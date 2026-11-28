@@ -1425,7 +1425,10 @@ export function parseSinglePage(page, objCache, n, dpi, type3GlyphMappings, dest
   const pageAreaPts = visualWidthPts * visualHeightPts;
   let largestImageFrac = 0;
   for (const p of mergedPlacements) {
-    const frac = Math.abs((p.right - p.left) * (p.top - p.bottom)) / pageAreaPts;
+    const w = Math.min(p.right, visualWidthPts) - Math.max(p.left, 0);
+    const h = Math.min(p.top, visualHeightPts) - Math.max(p.bottom, 0);
+    if (w <= 0 || h <= 0) continue;
+    const frac = (w * h) / pageAreaPts;
     if (frac > largestImageFrac) largestImageFrac = frac;
   }
   largestImageFrac = Math.round(largestImageFrac * 10000) / 10000;

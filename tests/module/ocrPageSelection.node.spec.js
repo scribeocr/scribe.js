@@ -219,6 +219,7 @@ describe('autoDeep OCR keep/discard gate', () => {
     const pdfDoc = await scribe.openDocument([`${ASSETS_PATH}/intel-history-1996-annual-report.pdf`]);
     const stats = /** @type {import('../../js/pdf/ocrPageSelection.js').PageStats[]} */ (pdfDoc.inputData.pageStats);
     expect(selectOcrPages(stats, pdfDoc.inputData.pdfType, 'autoDeep')[6]).toBe(true);
+    expect(stats[5].largestImageFrac, 'a full-page image overhanging the page edges must measure as covering exactly the page').toBe(1);
     const ocrDoc = await scribe.openDocument([`${ASSETS_PATH}/intel-history-1996-annual-report.p6.tesseract.hocr`]);
     expect(ocrAddsNewText(pdfDoc.getPage(6, { layer: 'pdf' }), ocrDoc.getPage(0))).toBe(false);
     await pdfDoc.close();

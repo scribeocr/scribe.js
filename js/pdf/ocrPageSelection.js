@@ -27,7 +27,7 @@ export const BODY_TEXT_MIN = 100;
 /**
  * Raw per-page measurements produced by the parser. No thresholds applied.
  * @typedef {object} PageStats
- * @property {number} largestImageFrac Largest single image placement as a fraction of page area.
+ * @property {number} largestImageFrac Largest single image placement as a fraction of page area, counting only the part inside the page box.
  * @property {number} invisibleTextChars Count of invisible printable chars (an OCR text layer).
  * @property {number} visibleChars Count of all visible glyphs (readable + PUA/broken + control).
  * @property {number} visibleReadableChars Count of visible glyphs excluding control/PUA/broken-font.

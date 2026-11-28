@@ -2,6 +2,7 @@ import {
   describe, test, expect, beforeAll, afterAll,
 } from 'vitest';
 import scribe from '../../scribe.js';
+import { selectOcrPages } from '../../js/pdf/ocrPageSelection.js';
 import { subsetPdf } from '../../js/export/pdf/subsetPdf.js';
 import { mergePdfs } from '../../js/export/pdf/mergePdfs.js';
 import { resolveRegionImage } from '../../js/export/export.js';
@@ -1924,6 +1925,11 @@ describe('Check deleting one of two visually-overlapping text layers removes onl
   afterAll(async () => {
     await reDoc.close();
     await editDoc.close();
+  });
+
+  test('Pages whose only sizeable image sits wholly above the page are not autoDeep OCR candidates', () => {
+    const selected = selectOcrPages(editDoc.inputData.pageStats, editDoc.inputData.pdfType, 'autoDeep');
+    expect(selected.map((v, i) => (v ? i : -1)).filter((i) => i >= 0), 'an image placed entirely off the page selected its page for autoDeep OCR').toEqual([3, 11, 12, 13]);
   });
 
   test('The HTML article keeps bold around a link whose neighbors are bold', async () => {
