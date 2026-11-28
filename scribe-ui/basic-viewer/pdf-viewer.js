@@ -389,7 +389,7 @@ const ICON_ROTATE_RIGHT = appMenuIcon('<path d="M11.8 6A5 5 0 1 1 7.5 3.5h2M7.5 
  * @typedef {{docOpen: boolean, combine: boolean, split: boolean,
  *   coverEnabled: boolean, coverChecked: boolean, darkChecked: boolean,
  *   fieldsEnabled: boolean, fieldsChecked: boolean, library: boolean, libraryConnected: boolean, closeFolderLabel: string,
- *   closeTab: boolean, folderName: ?string}} MenuState
+ *   closeTab: boolean, folderId: ?string}} MenuState
  */
 
 // A release still travelling down this fast, in px/ms, closes the panel.
@@ -1054,7 +1054,7 @@ class ScribePDFViewer {
      * Only a desktop shell with several windows ever turns it off.
      */
     this._resumeOwner = true;
-    /** @type {string[]} The names of the folders a desktop shell's other windows have open. */
+    /** @type {string[]} The registry ids of the root folders a desktop shell's other windows have open. */
     this._foldersOpenElsewhere = [];
     this._recents = createRecents();
     /**
@@ -6850,11 +6850,11 @@ class ScribePDFViewer {
   }
 
   /**
-   * Tell the viewer which folders other windows of a desktop shell have open.
-   * @param {string[]} names
+   * Tell the viewer which root folders other windows of a desktop shell have open.
+   * @param {string[]} ids - Their registry ids.
    */
-  setFoldersOpenElsewhere(names) {
-    this._foldersOpenElsewhere = names;
+  setFoldersOpenElsewhere(ids) {
+    this._foldersOpenElsewhere = ids;
     this._library?.syncFoldersOpenElsewhere?.();
   }
 
@@ -6982,7 +6982,7 @@ class ScribePDFViewer {
       // Mirrors closeActiveDocument's refusals.
       closeTab: front ? !!front.close : this._activeTab >= 0 && (this._libraryInstances.length > 0 || this._tabs.length >= 2),
       // Lets a shell with several windows find the one that has a folder open.
-      folderName: this._library?.folderName?.() || null,
+      folderId: this._library?.folderId?.() || null,
     };
   }
 

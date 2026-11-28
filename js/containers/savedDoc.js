@@ -41,6 +41,12 @@ export const SAVED_PREAMBLE = 16;
  */
 
 /**
+ * Byte length of a saved file's head, which is its preamble, document blocks and page table.
+ * @param {DataView} pre - The file's first `SAVED_PREAMBLE` bytes.
+ */
+export const savedHeadLength = (pre) => SAVED_PREAMBLE + pre.getUint32(8, true) + pre.getUint32(12, true);
+
+/**
  * Read a saved file's document blocks, page table, and page-data byte offset.
  * @param {Blob} file
  * @param {boolean} [blocksOnly] - When true, skip the page table and return `table: null`.
@@ -51,10 +57,9 @@ export async function readSavedHead(file, blocksOnly = false) {
   if (pre.byteLength < SAVED_PREAMBLE || pre.getUint32(0, true) !== SAVED_MAGIC) throw new Error('The saved file is not one this version of the application wrote.');
   if (pre.getUint32(4, true) !== SAVED_VERSION) throw new Error(`The saved file is of version ${pre.getUint32(4, true)}, and this version of the application reads version ${SAVED_VERSION}.`);
   const blocksLength = pre.getUint32(8, true);
-  const tableLength = pre.getUint32(12, true);
   const decoder = new TextDecoder();
   const blocks = JSON.parse(decoder.decode(await file.slice(SAVED_PREAMBLE, SAVED_PREAMBLE + blocksLength).arrayBuffer()));
-  const dataAt = SAVED_PREAMBLE + blocksLength + tableLength;
+  const dataAt = savedHeadLength(pre);
   const table = blocksOnly ? null : JSON.parse(decoder.decode(await file.slice(SAVED_PREAMBLE + blocksLength, dataAt).arrayBuffer()));
   return { blocks, table, dataAt };
 }

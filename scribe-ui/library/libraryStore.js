@@ -1,3 +1,5 @@
+import { SAVED_PREAMBLE, savedHeadLength } from '../../js/containers/savedDoc.js';
+
 const IDB_NAME = 'scribe-library';
 const IDB_STORE = 'handles';
 const RECENTS_KEY = 'recent-folders';
@@ -7,6 +9,8 @@ const APP_DATA_DIR = 'libraries';
 
 const MANIFEST_VERSION = 1;
 const MANIFEST_FILE = 'index.json';
+/** Name of the file in which a data directory records its root folder. */
+const FOLDER_FILE = 'folder.json';
 
 /** @param {ArrayBuffer} buf @returns {Promise<string>} First 16 hex chars of SHA-256. */
 export const hashBytes = async (buf) => {
@@ -178,6 +182,16 @@ const deleteFileIn = async (dir, name) => {
 };
 
 /**
+ * Return null for a `NotFoundError` and rethrow any other error.
+ * @param {unknown} err
+ * @returns {null}
+ */
+const nullIfAbsent = (err) => {
+  if (err instanceof DOMException && err.name === 'NotFoundError') return null;
+  throw err;
+};
+
+/**
  * First unused file name in `dir`, either `name` itself or a numbered variant of it.
  * @param {FileSystemDirectoryHandle} dir
  * @param {string} name
@@ -231,6 +245,123 @@ const sizeOfDir = async (dir, skip = new Set()) => {
   return total;
 };
 
+/**
+ * Desktop-shell IPC methods for managing saved-work directories and files by root folder id.
+ * @typedef {Object} ShellSavedWork
+ * @property {(id: string, name: string) => Promise<void>} opened
+ * @property {(id: string, name: string, bytes: ArrayBuffer) => Promise<void>} write
+ * @property {(id: string, name: string) => Promise<void>} delete
+ * @property {(id: string) => Promise<Array<{name: string, size: number}>>} list
+ * @property {() => Promise<Array<{id: string, name: ?string, files: Array<{name: string, size: number}>}>>} dirs
+ * @property {(id: string) => Promise<void>} remove
+ */
+
+/**
+ * Subset of `window.electronAPI` used by the document library store.
+ * @typedef {Object} ShellBridge
+ * @property {ShellSavedWork} [savedWork]
+ * @property {() => void} [folderPickBegin]
+ * @property {() => void} [folderPickCancel]
+ * @property {(folder: {id: ?string, freshId: string, name: string, listing: ?{count: number, head: Array<[string, number]>}}) =>
+ *   Promise<{id: string, path: ?string, dir: ?string, needsListing?: boolean}>} [bindFolder]
+ */
+
+/**
+ * Desktop-shell bridge on `globalThis.electronAPI`, or `undefined` in a browser.
+ * @returns {ShellBridge|undefined}
+ */
+const shellBridge = () => /** @type {{electronAPI?: ShellBridge}} */ (/** @type {unknown} */ (globalThis)).electronAPI;
+
+/**
+ * Read/write store for one root folder's saved-work files.
+ * @typedef {Object} DocsDir
+ * @property {(name: string, head?: boolean) => Promise<?Blob>} read - Null when the file is absent or empty.
+ *    With `head` set, the returned Blob may contain only the file's head.
+ * @property {(name: string, data: Blob|ArrayBuffer|Uint8Array) => Promise<void>} write
+ * @property {(name: string) => Promise<void>} remove - Rejects when the file exists and cannot be removed.
+ * @property {() => Promise<Array<{name: string, size: number}>>} list
+ */
+
+/**
+ * Wrap a `FileSystemDirectoryHandle` as a `DocsDir`.
+ * @param {FileSystemDirectoryHandle} dir
+ * @returns {DocsDir}
+ */
+export const handleDocs = (dir) => ({
+  read: (name) => readFileIn(dir, name),
+  write: (name, data) => writeFileIn(dir, name, data),
+  remove: async (name) => { await dir.removeEntry(name).catch(nullIfAbsent); },
+  list: async () => {
+    const out = [];
+    for await (const [name, handle] of dir.entries()) if (handle.kind === 'file') out.push({ name, size: (await handle.getFile()).size });
+    return out;
+  },
+});
+
+/**
+ * Wrap one root folder's desktop-shell saved-work files as a `DocsDir`.
+ * @param {ShellSavedWork} files
+ * @param {string} id
+ * @returns {DocsDir}
+ */
+const shellDocs = (files, id) => {
+  /**
+   * Cached file names in the root folder's saved-work directory.
+   * @type {?Promise<Set<string>>}
+   */
+  let names = null;
+  // Only this DocsDir mutates the directory while its root folder is open, so the set stays current in memory.
+  const known = () => {
+    names = names ?? files.list(id).then((list) => new Set(list.map((f) => f.name)));
+    return names;
+  };
+  return {
+    read: async (name, head) => {
+      if (!(await known()).has(name)) return null;
+      /**
+       * Fetch the file, or its first `end` bytes when `end` is given.
+       * @param {number} [end] - One past the last byte wanted, or omitted for the whole file.
+       */
+      const get = async (end) => {
+        const res = await fetch(`/_saved-work/${id}/${name}`, end === undefined ? undefined : { headers: { Range: `bytes=0-${end - 1}` } });
+        return res.ok ? res.blob() : null;
+      };
+      let blob = await get(head ? SAVED_PREAMBLE : undefined);
+      if (head && blob?.size === SAVED_PREAMBLE) blob = await get(savedHeadLength(new DataView(await blob.arrayBuffer())));
+      return blob?.size ? blob : null;
+    },
+    write: async (name, data) => {
+      await files.write(id, name, await new Blob([data]).arrayBuffer());
+      (await known()).add(name);
+    },
+    remove: async (name) => {
+      await files.delete(id, name);
+      (await known()).delete(name);
+    },
+    list: () => files.list(id),
+  };
+};
+
+/**
+ * Copy every file of `dirs` into `dest`, numbering a name that is taken there.
+ * @param {Array<?DocsDir>} dirs
+ * @param {FileSystemDirectoryHandle} dest
+ * @returns {Promise<number>} How many files were written.
+ */
+const copyDocs = async (dirs, dest) => {
+  let n = 0;
+  for (const dir of dirs) {
+    if (!dir) continue;
+    for (const { name } of await dir.list()) {
+      const file = await dir.read(name);
+      if (!file) continue;
+      await writeFileIn(dest, await freeNameIn(dest, name), file);
+      n++;
+    }
+  }
+  return n;
+};
+
 export class LibraryStore {
   /**
    * @param {FileSystemDirectoryHandle} rootHandle
@@ -238,8 +369,8 @@ export class LibraryStore {
    */
   constructor(rootHandle, { id = '', notesBeside = null } = {}) {
     this.root = rootHandle;
-    /** Name of the folder's data directory in the site's storage. */
-    this.id = id;
+    /** The root folder's 16-hex registry id. */
+    this.id = id || newFolderId();
     /**
      * Whether the sidecars live in the folder's hidden `.scribe/docs` rather than in the site's storage.
      * @type {?boolean}
@@ -247,15 +378,17 @@ export class LibraryStore {
     this.notesBeside = notesBeside;
     /** @type {?FileSystemDirectoryHandle} */
     this.folderDataDir = null;
+    /** Whether this root folder opened with neither an existing registry record nor a relinked desktop saved-work directory. */
+    this.unrecorded = false;
     this.persistAsked = false;
     /** @type {?FileSystemDirectoryHandle} */
     this.dataDir = null;
-    /** @type {?FileSystemDirectoryHandle} */
+    /** @type {?DocsDir} */
     this.docsDir = null;
     /**
      * The docs directory of the other setting, when it exists.
      * A move that stopped partway leaves notes in both, so reads consult both.
-     * @type {?FileSystemDirectoryHandle}
+     * @type {?DocsDir}
      */
     this.otherDocsDir = null;
     /** @type {?FileSystemDirectoryHandle} */
@@ -292,10 +425,11 @@ export class LibraryStore {
   }
 
   /**
-   * @returns {Promise<FileSystemDirectoryHandle[]>}
+   * Records of the root folders shown in the Recent list.
+   * @returns {Promise<RecentRecord[]>}
    */
   static async recentFolders() {
-    return (await LibraryStore.recentRecords()).filter((r) => r.listed !== false).slice(0, RECENTS_MAX).map((r) => r.handle);
+    return (await LibraryStore.recentRecords()).filter((r) => r.listed !== false).slice(0, RECENTS_MAX);
   }
 
   /**
@@ -313,7 +447,8 @@ export class LibraryStore {
    */
   static async forHandle(handle) {
     const rec = await LibraryStore.recordFor(handle);
-    return new LibraryStore(handle, { id: rec?.id ?? '', notesBeside: rec?.id ? !!rec.notesBeside : null });
+    // A record has no notesBeside boolean until init() opens the root folder.
+    return new LibraryStore(handle, { id: rec?.id ?? '', notesBeside: typeof rec?.notesBeside === 'boolean' ? rec.notesBeside : null });
   }
 
   /**
@@ -330,11 +465,13 @@ export class LibraryStore {
         const kept = [];
         for (const r of await LibraryStore.recentRecords()) {
           if (await sameEntry(r.handle, handle)) own = own ?? r;
-          else kept.push(r);
+          // Drop any stale handle record whose id was relinked to this root folder.
+          else if (!patch.id || r.id !== patch.id) kept.push(r);
         }
         // Every record stays, so a folder that leaves the Recent list keeps the id of its saved work.
+        // Assign the id before opening the root folder so every window keys the folder lock by the same id.
         const list = [{
-          ...(own ?? {}), ...patch, handle, listed: true,
+          ...(own ?? {}), ...patch, id: patch.id || own?.id || newFolderId(), handle, listed: true,
         }, ...kept];
         await idbOp('readwrite', (s) => s.put(list, RECENTS_KEY));
       } catch { /* Private mode or blocked storage. */ }
@@ -407,13 +544,52 @@ export class LibraryStore {
    * @returns {Promise<LibraryStore>}
    */
   static async connectNew() {
+    const shell = shellBridge();
     // Opening only reads the folder, so the browser's prompt asks to view it, and each action that writes asks to edit.
     // The desktop shell grants the picker's write request without a prompt and learns the folder's path from it, so there the picker still asks to edit.
-    const mode = /** @type {any} */ (window).electronAPI ? 'readwrite' : 'read';
-    // @ts-ignore - showDirectoryPicker is Chromium-only and absent from lib.dom.
-    const handle = await window.showDirectoryPicker({ mode });
-    await LibraryStore.persistHandle(handle);
-    return LibraryStore.forHandle(handle);
+    const mode = shell ? 'readwrite' : 'read';
+    // The shell counts the permission requests of this window from here to the bind below as this pick's.
+    shell?.folderPickBegin?.();
+    let handle;
+    try {
+      // @ts-ignore - showDirectoryPicker is Chromium-only and absent from lib.dom.
+      handle = await window.showDirectoryPicker({ mode });
+    } catch (err) {
+      shell?.folderPickCancel?.();
+      throw err;
+    }
+    const known = await LibraryStore.recordFor(handle);
+    const bound = await LibraryStore.bindFolder(handle, known?.id ?? null);
+    await LibraryStore.persistHandle(handle, bound ? { id: bound.id } : {});
+    const store = await LibraryStore.forHandle(handle);
+    store.unrecorded = !known && (!bound || bound.id === bound.freshId);
+    return store;
+  }
+
+  /**
+   * Bind a root folder handle to its OS path in the desktop shell and resolve its registry id.
+   * @param {FileSystemDirectoryHandle} handle
+   * @param {?string} id - Existing registry id, or null when the root folder has no record.
+   * @returns {Promise<?{id: string, freshId: string, path: ?string, dir: ?string}>} Null in a browser.
+   *    `id` is the given id, a relinked saved-work id for the same OS path, or `freshId`.
+   */
+  static async bindFolder(handle, id) {
+    const bind = shellBridge()?.bindFolder;
+    if (!bind) return null;
+    const folder = {
+      id, freshId: newFolderId(), name: handle.name, listing: /** @type {?{count: number, head: Array<[string, number]>}} */ (null),
+    };
+    let bound = await bind(folder);
+    if (bound.needsListing) {
+      const entries = [];
+      for await (const [name, entry] of handle.entries()) entries.push({ name: name.normalize('NFC'), entry });
+      entries.sort((a, b) => (a.name < b.name ? -1 : 1));
+      /** @type {Array<[string, number]>} */
+      const head = [];
+      for (const { name, entry } of entries.slice(0, 200)) head.push([name, entry.kind === 'file' ? (await entry.getFile()).size : -1]);
+      bound = await bind({ ...folder, listing: { count: entries.length, head } });
+    }
+    return { ...bound, freshId: folder.freshId };
   }
 
   /** @returns {'read'|'readwrite'} */
@@ -463,18 +639,20 @@ export class LibraryStore {
    * Nothing is written into the folder, so a folder picked read-only opens.
    */
   async init() {
-    if (!this.id) this.id = newFolderId();
     const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR, { create: true });
     this.dataDir = await appRoot.getDirectoryHandle(this.id, { create: true });
     this.thumbsDir = await this.dataDir.getDirectoryHandle('thumbs', { create: true });
     this.pagesDir = await this.dataDir.getDirectoryHandle('pages', { create: true });
     this.folderDataDir = await this.root.getDirectoryHandle(DATA_DIR).catch(() => null);
-    const besideDocs = this.folderDataDir ? await this.folderDataDir.getDirectoryHandle('docs').catch(() => null) : null;
+    const besideHandle = this.folderDataDir ? await this.folderDataDir.getDirectoryHandle('docs').catch(() => null) : null;
+    const besideDocs = besideHandle ? handleDocs(besideHandle) : null;
     // The record that holds this setting lives in one browser profile, so a folder opened without one keeps its notes beside its documents if they already live there.
     if (this.notesBeside === null) this.notesBeside = !!besideDocs;
-    const appDocs = await this.dataDir.getDirectoryHandle('docs', { create: !this.notesBeside }).catch(() => null);
+    await shellBridge()?.savedWork?.opened(this.id, this.root.name);
+    const appDocs = await LibraryStore.appDocs(this.id, !this.notesBeside);
     this.docsDir = this.notesBeside ? besideDocs : appDocs;
     this.otherDocsDir = this.notesBeside ? appDocs : besideDocs;
+    await writeFileIn(this.dataDir, FOLDER_FILE, new Blob([JSON.stringify({ name: this.root.name, lastOpened: Date.now() })]));
     await LibraryStore.updateRecord(this.root, { id: this.id, notesBeside: this.notesBeside });
     try {
       // The previews must leave room in the site's storage quota for the notes and the index.
@@ -484,18 +662,36 @@ export class LibraryStore {
   }
 
   /**
+   * Open a root folder's "In this app" saved-work store by registry id.
+   * @param {string} id
+   * @param {boolean} create
+   * @returns {Promise<?DocsDir>} Null when nothing is stored there and `create` is false.
+   */
+  static async appDocs(id, create) {
+    const files = shellBridge()?.savedWork;
+    if (files) return create || (await files.list(id)).length ? shellDocs(files, id) : null;
+    const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR, { create }).catch(nullIfAbsent);
+    const dataDir = appRoot ? await appRoot.getDirectoryHandle(id, { create }).catch(nullIfAbsent) : null;
+    const dir = dataDir ? await dataDir.getDirectoryHandle('docs', { create }).catch(nullIfAbsent) : null;
+    return dir ? handleDocs(dir) : null;
+  }
+
+  /**
+   * The docs directory of the "Beside the documents" setting, created in the root folder when it is missing.
+   * @returns {Promise<DocsDir>}
+   */
+  async #besideDocs() {
+    this.folderDataDir = this.folderDataDir ?? await this.root.getDirectoryHandle(DATA_DIR, { create: true });
+    return handleDocs(await this.folderDataDir.getDirectoryHandle('docs', { create: true }));
+  }
+
+  /**
    * The docs directory for a write, created when it is missing.
-   * @returns {Promise<FileSystemDirectoryHandle>}
+   * @returns {Promise<DocsDir>}
    */
   async docsDirForWrite() {
-    if (this.docsDir) return this.docsDir;
-    if (this.notesBeside) {
-      this.folderDataDir = this.folderDataDir ?? await this.root.getDirectoryHandle(DATA_DIR, { create: true });
-      this.docsDir = await this.folderDataDir.getDirectoryHandle('docs', { create: true });
-    } else {
-      this.docsDir = await /** @type {FileSystemDirectoryHandle} */ (this.dataDir).getDirectoryHandle('docs', { create: true });
-    }
-    return this.docsDir;
+    this.docsDir = this.docsDir ?? (this.notesBeside ? await this.#besideDocs() : await LibraryStore.appDocs(this.id, true));
+    return /** @type {DocsDir} */ (this.docsDir);
   }
 
   /**
@@ -732,7 +928,7 @@ export class LibraryStore {
    * @param {ArrayBuffer|Uint8Array|Blob} data
    */
   async writeSidecar(hash, data) {
-    await writeFileIn(await this.docsDirForWrite(), `${hash}.work`, data);
+    await (await this.docsDirForWrite()).write(`${hash}.work`, data);
     if (!this.notesBeside && !this.persistAsked) {
       this.persistAsked = true;
       navigator.storage.persist?.().catch(() => {});
@@ -740,13 +936,14 @@ export class LibraryStore {
   }
 
   /**
+   * Read a document's `.work` sidecar as a Blob, or null when none exists.
    * @param {string} hash
-   * @returns {Promise<?File>}
+   * @param {boolean} [head] - When true, the returned Blob may contain only the file's head.
+   * @returns {Promise<?Blob>}
    */
-  async sidecarBlob(hash) {
+  async sidecarBlob(hash, head = false) {
     for (const dir of [this.docsDir, this.otherDocsDir]) {
-      if (!dir) continue;
-      const file = await readFileIn(dir, `${hash}.work`);
+      const file = dir ? await dir.read(`${hash}.work`, head) : null;
       if (file) return file;
     }
     return null;
@@ -758,15 +955,9 @@ export class LibraryStore {
     return file ? file.arrayBuffer() : null;
   }
 
-  /** @param {string} hash @returns {Promise<?number>} Byte size of the stored sidecar without reading it, or null when absent. */
-  async sidecarSize(hash) {
-    const file = await this.sidecarBlob(hash);
-    return file ? file.size : null;
-  }
-
   /** @param {string} hash */
   async deleteSidecar(hash) {
-    for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await deleteFileIn(dir, `${hash}.work`);
+    for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await dir.remove(`${hash}.work`).catch(() => {});
   }
 
   /**
@@ -776,7 +967,7 @@ export class LibraryStore {
   async backupSidecar(hash) {
     const file = await this.sidecarBlob(hash);
     if (!file) return false;
-    await writeFileIn(await this.docsDirForWrite(), `${hash}.work.bak`, file);
+    await (await this.docsDirForWrite()).write(`${hash}.work.bak`, file);
     return true;
   }
 
@@ -787,16 +978,16 @@ export class LibraryStore {
    */
   async restoreSidecarBackup(hash) {
     const dir = await this.docsDirForWrite();
-    const file = await readFileIn(dir, `${hash}.work.bak`);
+    const file = await dir.read(`${hash}.work.bak`);
     if (!file) return false;
-    await writeFileIn(dir, `${hash}.work`, file);
-    await deleteFileIn(dir, `${hash}.work.bak`);
+    await dir.write(`${hash}.work`, file);
+    await dir.remove(`${hash}.work.bak`).catch(() => {});
     return true;
   }
 
   /** @param {string} hash */
   async deleteSidecarBackup(hash) {
-    for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await deleteFileIn(dir, `${hash}.work.bak`);
+    for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await dir.remove(`${hash}.work.bak`).catch(() => {});
   }
 
   /**
@@ -952,18 +1143,21 @@ export class LibraryStore {
    * @returns {Promise<{previews: number, index: number, searchAndCovers: number, notes: number}>}
    */
   async measure() {
-    const index = await sizeOfDir(this.dataDir, new Set(['pages', 'docs']));
+    const index = await sizeOfDir(this.dataDir, new Set(['pages', 'docs', FOLDER_FILE]));
     const manifestFile = await readFileIn(/** @type {FileSystemDirectoryHandle} */ (this.dataDir), MANIFEST_FILE);
+    let notes = 0;
+    for (const dir of [this.docsDir, this.otherDocsDir]) for (const file of dir ? await dir.list() : []) notes += file.size;
     return {
       previews: await sizeOfDir(this.pagesDir),
       index,
       searchAndCovers: index - (manifestFile?.size ?? 0),
-      notes: (await sizeOfDir(this.docsDir)) + (await sizeOfDir(this.otherDocsDir)),
+      notes,
     };
   }
 
   /**
-   * Every folder the app keeps data for, by its data directory in the site's storage.
+   * Every root folder the app keeps data for, whether the registry lists it or its data outlived its record.
+   * A root folder without a record has a null `handle`, and the name its data directory recorded, when it recorded one.
    * @returns {Promise<Array<{id: string, handle: ?FileSystemDirectoryHandle, name: ?string, listed: boolean, available: boolean,
    *   notesBeside: boolean, sizes: {previews: number, index: number, notes: number}, work: {files: number, edited: number, recognized: number, unknown: boolean}}>>}
    */
@@ -973,37 +1167,59 @@ export class LibraryStore {
     const dirs = new Map();
     // @ts-ignore - entries() is missing from lib.dom's FileSystemDirectoryHandle.
     if (appRoot) for await (const [name, handle] of appRoot.entries()) if (handle.kind === 'directory') dirs.set(name, handle);
-    /** @param {?FileSystemDirectoryHandle} dir */
-    const sizesOf = async (dir) => ({
-      previews: await sizeOfDir(dir ? await dir.getDirectoryHandle('pages').catch(() => null) : null),
-      index: await sizeOfDir(dir, new Set(['pages', 'docs'])),
-      notes: await sizeOfDir(dir ? await dir.getDirectoryHandle('docs').catch(() => null) : null),
-    });
+    // On the desktop a root folder's saved work sits outside the site's storage, and can outlive everything kept there.
+    /** @type {Map<string, ?string>} */
+    const shellNames = new Map();
+    for (const dir of await shellBridge()?.savedWork?.dirs() ?? []) shellNames.set(dir.id, dir.name);
+    /** @param {string} id */
+    const sizesOf = async (id) => {
+      const dir = dirs.get(id) ?? null;
+      let notes = 0;
+      try {
+        for (const file of await (await LibraryStore.appDocs(id, false))?.list() ?? []) notes += file.size;
+      } catch { /* A directory that cannot be read counts as nothing, and `savedWorkIn` reports it as not counted. */ }
+      return {
+        previews: await sizeOfDir(dir ? await dir.getDirectoryHandle('pages').catch(() => null) : null),
+        index: await sizeOfDir(dir, new Set(['pages', 'docs', FOLDER_FILE])),
+        notes,
+      };
+    };
     const out = [];
+    const recorded = new Set();
     for (const r of await LibraryStore.recentRecords()) {
-      if (!r.id) continue;
-      const dir = dirs.get(r.id) ?? null;
-      dirs.delete(r.id);
+      // A record whose root folder never finished opening has no notesBeside setting and no stored data.
+      if (!r.id || typeof r.notesBeside !== 'boolean') continue;
+      recorded.add(r.id);
       out.push({
         id: r.id,
         handle: r.handle,
         name: r.handle.name,
         listed: r.listed !== false,
         available: await LibraryStore.folderExists(r.handle),
-        notesBeside: !!r.notesBeside,
-        sizes: await sizesOf(dir),
+        notesBeside: r.notesBeside,
+        sizes: await sizesOf(r.id),
         work: await LibraryStore.savedWorkIn(r.id),
       });
     }
-    for (const [id, dir] of dirs) {
+    for (const id of new Set([...dirs.keys(), ...shellNames.keys()])) {
+      if (recorded.has(id)) continue;
+      let name = shellNames.get(id) ?? null;
+      const dir = dirs.get(id);
+      const file = !name && dir ? await readFileIn(dir, FOLDER_FILE) : null;
+      if (file) {
+        try {
+          const record = JSON.parse(await file.text());
+          if (typeof record?.name === 'string') name = record.name;
+        } catch { /* A directory whose record cannot be read is listed without a name. */ }
+      }
       out.push({
         id,
         handle: null,
-        name: null,
+        name,
         listed: false,
         available: false,
         notesBeside: false,
-        sizes: await sizesOf(dir),
+        sizes: await sizesOf(id),
         work: await LibraryStore.savedWorkIn(id),
       });
     }
@@ -1011,22 +1227,54 @@ export class LibraryStore {
   }
 
   /**
+   * Copy a closed root folder's in-app saved work into `dest` as plain files.
    * @param {string} id
    * @param {FileSystemDirectoryHandle} dest
-   * @returns {Promise<number>}
+   * @returns {Promise<number>} How many files were written.
    */
   static async exportNotes(id, dest) {
-    const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR);
-    const docs = await (await appRoot.getDirectoryHandle(id)).getDirectoryHandle('docs').catch(() => null);
-    if (!docs) return 0;
-    let n = 0;
-    // @ts-ignore - entries() is missing from lib.dom's FileSystemDirectoryHandle.
-    for await (const [name, handle] of docs.entries()) {
-      if (handle.kind !== 'file') continue;
-      await writeFileIn(dest, await freeNameIn(dest, name), await handle.getFile());
-      n++;
+    return copyDocs([await LibraryStore.appDocs(id, false)], dest);
+  }
+
+  /**
+   * Copy this root folder's saved work into `dest` as plain files.
+   * @param {FileSystemDirectoryHandle} dest
+   * @returns {Promise<number>} How many files were written.
+   */
+  async exportNotes(dest) {
+    return copyDocs([this.docsDir, this.otherDocsDir], dest);
+  }
+
+  /**
+   * Document hashes in `hashes` that have saved work in `from` and none in this root folder.
+   * @param {DocsDir} from
+   * @param {Set<string>} hashes
+   * @returns {Promise<string[]>}
+   */
+  async savedWorkToTake(from, hashes) {
+    const own = new Set();
+    for (const dir of [this.docsDir, this.otherDocsDir]) for (const file of dir ? await dir.list() : []) own.add(file.name);
+    const out = [];
+    for (const { name } of await from.list()) {
+      const hash = /^([0-9a-f]{16})\.work$/.exec(name)?.[1];
+      if (hash && hashes.has(hash) && !own.has(name)) out.push(hash);
     }
-    return n;
+    return out;
+  }
+
+  /**
+   * Copy or move saved work for `hashes` from `from` into this root folder.
+   * @param {DocsDir} from
+   * @param {string[]} hashes - Document hashes to transfer from `from`.
+   * @param {boolean} move - Whether to delete each transferred file from `from`.
+   */
+  async takeSavedWork(from, hashes, move) {
+    for (const hash of hashes) {
+      const file = await from.read(`${hash}.work`);
+      if (!file) continue;
+      await this.writeSidecar(hash, file);
+      if (move) await from.remove(`${hash}.work`).catch(() => {});
+    }
   }
 
   /**
@@ -1041,11 +1289,7 @@ export class LibraryStore {
     const recognized = entries.filter((e) => e && e.recognizedAt).length;
     let files = 0;
     try {
-      for (const dir of [this.docsDir, this.otherDocsDir]) {
-        if (!dir) continue;
-        // @ts-ignore - entries() is missing from lib.dom's FileSystemDirectoryHandle.
-        for await (const [name, handle] of dir.entries()) if (handle.kind === 'file' && name.endsWith('.work')) files++;
-      }
+      for (const dir of [this.docsDir, this.otherDocsDir]) for (const file of dir ? await dir.list() : []) if (file.name.endsWith('.work')) files++;
     } catch {
       return {
         files, edited, recognized, unknown: true,
@@ -1080,7 +1324,7 @@ export class LibraryStore {
   static async deleteCachesUnder(dataDir) {
     const names = [];
     // @ts-ignore - keys() is missing from lib.dom's FileSystemDirectoryHandle.
-    for await (const name of dataDir.keys()) if (name !== 'docs' && name !== MANIFEST_FILE) names.push(name);
+    for await (const name of dataDir.keys()) if (name !== 'docs' && name !== MANIFEST_FILE && name !== FOLDER_FILE) names.push(name);
     for (const name of names) await dataDir.removeEntry(name, { recursive: true }).catch(() => {});
   }
 
@@ -1097,8 +1341,8 @@ export class LibraryStore {
   }
 
   /**
-   * Delete the folder's data in the site's storage, and any docs directory in the folder's `.scribe`.
-   * Removing that directory needs write access to the folder, without which it silently stays.
+   * Delete everything the app keeps for this root folder, plus any `docs` directory in its `.scribe` folder.
+   * Removing that directory needs write access to the root folder, without which it silently stays.
    */
   async deleteAll() {
     await LibraryStore.deleteAppData(this.id);
@@ -1108,9 +1352,13 @@ export class LibraryStore {
     this.otherDocsDir = null;
   }
 
-  /** @param {string} id */
+  /**
+   * Delete a root folder's site-storage directory and desktop saved-work directory.
+   * @param {string} id
+   */
   static async deleteAppData(id) {
     if (!id) return;
+    await shellBridge()?.savedWork?.remove(id);
     try {
       const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR);
       await appRoot.removeEntry(id, { recursive: true });
@@ -1125,13 +1373,11 @@ export class LibraryStore {
    */
   static async savedWorkIn(id) {
     try {
-      const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR);
-      const dataDir = await appRoot.getDirectoryHandle(id);
-      let files = 0;
-      const docs = await dataDir.getDirectoryHandle('docs').catch(() => null);
-      // @ts-ignore - entries() is missing from lib.dom's FileSystemDirectoryHandle.
-      if (docs) for await (const [name, handle] of docs.entries()) if (handle.kind === 'file' && name.endsWith('.work')) files++;
-      const file = await readFileIn(dataDir, MANIFEST_FILE);
+      const docs = await LibraryStore.appDocs(id, false);
+      const files = docs ? (await docs.list()).filter((f) => f.name.endsWith('.work')).length : 0;
+      const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR).catch(nullIfAbsent);
+      const dataDir = appRoot ? await appRoot.getDirectoryHandle(id).catch(nullIfAbsent) : null;
+      const file = dataDir ? await readFileIn(dataDir, MANIFEST_FILE) : null;
       const entries = file ? Object.values(JSON.parse(await file.text())?.docs ?? {}) : [];
       return {
         files, edited: entries.filter((e) => e && e.editedAt).length, recognized: entries.filter((e) => e && e.recognizedAt).length, unknown: false,
@@ -1144,46 +1390,36 @@ export class LibraryStore {
   }
 
   /**
-   * Move the sidecars into the folder's hidden `.scribe/docs` directory, or back into the site's storage.
-   * Moving into the folder requires write access to it.
+   * Move the sidecars into the root folder's hidden `.scribe/docs` directory, or back into the app.
+   * Both directions write into the root folder, so both require write access to it.
    * @param {boolean} beside
    */
   async setNotesBeside(beside) {
     if (beside === this.notesBeside) return;
     const from = this.docsDir;
-    let to;
-    if (beside) {
-      this.folderDataDir = this.folderDataDir ?? await this.root.getDirectoryHandle(DATA_DIR, { create: true });
-      to = await this.folderDataDir.getDirectoryHandle('docs', { create: true });
-    } else {
-      to = await /** @type {FileSystemDirectoryHandle} */ (this.dataDir).getDirectoryHandle('docs', { create: true });
-    }
+    const to = beside ? await this.#besideDocs() : /** @type {DocsDir} */ (await LibraryStore.appDocs(this.id, true));
     // Reads find the files already moved, even when the move stops partway.
     this.otherDocsDir = to;
-    const names = [];
-    // @ts-ignore - entries() is missing from lib.dom's FileSystemDirectoryHandle.
-    if (from) for await (const [name, handle] of from.entries()) if (handle.kind === 'file') names.push(name);
+    const names = (from ? await from.list() : []).map((file) => file.name);
+    const there = new Map((await to.list()).map((file) => [file.name, file.size]));
     // A same-named file at the destination is a conflict unless it is empty or holds the same bytes, which a move that stopped partway leaves behind.
     const waiting = [];
     const copied = new Set();
     for (const name of names) {
-      const there = await to.getFileHandle(name).then((h) => h.getFile(), () => null);
-      if (!there || there.size === 0) continue;
-      const source = await (await /** @type {FileSystemDirectoryHandle} */ (from).getFileHandle(name)).getFile();
-      if (there.size === source.size && (await hashBytes(await there.arrayBuffer())) === (await hashBytes(await source.arrayBuffer()))) copied.add(name);
+      if (!there.get(name)) continue;
+      const source = await /** @type {DocsDir} */ (from).read(name);
+      const dest = await to.read(name);
+      if (source && dest && dest.size === source.size && (await hashBytes(await dest.arrayBuffer())) === (await hashBytes(await source.arrayBuffer()))) copied.add(name);
       else waiting.push(name);
     }
     if (waiting.length) {
       throw new Error(`${waiting.length} file${waiting.length === 1 ? '' : 's'} with the same name ${waiting.length === 1 ? 'is' : 'are'} already where the notes would go.`);
     }
     for (const name of names) {
-      if (!copied.has(name)) await writeFileIn(to, name, await (await /** @type {FileSystemDirectoryHandle} */ (from).getFileHandle(name)).getFile());
+      const source = copied.has(name) ? null : await /** @type {DocsDir} */ (from).read(name);
+      if (source) await to.write(name, source);
       // A source that cannot be removed stops the move here, so the setting never flips while files remain.
-      try {
-        await /** @type {FileSystemDirectoryHandle} */ (from).removeEntry(name);
-      } catch (err) {
-        if (!(err instanceof DOMException && err.name === 'NotFoundError')) throw err;
-      }
+      await /** @type {DocsDir} */ (from).remove(name);
     }
     this.docsDir = to;
     this.otherDocsDir = from;

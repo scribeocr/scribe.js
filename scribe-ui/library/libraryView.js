@@ -11,7 +11,7 @@ import { findText, goToMatch } from '../js/viewerSearch.js';
 import { CM_COPY_SVG } from '../js/viewerCanvasInteraction.js';
 import { filesNamedForPdf } from '../js/controls/tools.js';
 import {
-  LibraryStore, folderNameProblem, sameEntry, titleOf,
+  LibraryStore, folderNameProblem, handleDocs, sameEntry, titleOf,
   hashBytes,
 } from './libraryStore.js';
 import { PortfolioStore } from './portfolioStore.js';
@@ -92,7 +92,7 @@ const COLUMN_MAX_W = 480;
 const VIEW_STORAGE_KEY = 'scribe-library-view';
 const OTHERS_STORAGE_KEY = 'scribe-library-others';
 const COLS_STORAGE_KEY = 'scribe-library-cols';
-/** Storage key for the name of the folder that was open when the app last ran. */
+/** Storage key for the id of the root folder that was open when the app last ran. */
 const OPEN_FOLDER_KEY = 'scribe-library-open-folder';
 const REVEAL_UNKNOWN_HINT = 'Available after the folder is picked again with Open Another Folder…';
 const RESUME_STORAGE_KEY = 'scribe-library-resume';
@@ -131,6 +131,7 @@ const RESUME_STORAGE_KEY = 'scribe-library-resume';
  * @property {(tab: ?Object) => boolean} [ownsTab] Document library only: whether a tab holds a document from the open folder.
  * @property {() => string} [closeFolderLabel] Document library only: the Close Folder command's label, counting the folder's open documents.
  * @property {() => string} [folderName] Document library only: the open folder's name.
+ * @property {() => ?string} [folderId] Document library only: the open root folder's registry id.
  * @property {() => void} [syncFoldersOpenElsewhere] Document library only: reorder and redraw the Recent list once the folders other windows hold change.
  * @property {(tab: Object, toIndex: ?number) => Promise<void>} [copyTabIntoFolder] Document library only: copy a freestanding tab's PDF into the connected folder and associate the tab with that folder.
  * @property {(files: File[], target?: {group?: 0|1, move?: boolean}) => Promise<File[]>} [openDroppedFromFolder]
@@ -665,6 +666,8 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-confirm .foot button:focus-visible { outline: 2px solid var(--scribe-accent-ring); outline-offset: 1px; }
 .scribe-pdf-viewer .scribe-library-confirm .foot button.danger { background: var(--scribe-danger); border-color: var(--scribe-danger); color: #fff; font-weight: 650; }
 .scribe-pdf-viewer .scribe-library-confirm .foot button.danger:hover { filter: brightness(.94); }
+.scribe-pdf-viewer .scribe-library-confirm .foot button.primary { background: var(--scribe-accent); border-color: var(--scribe-accent); color: #fff; font-weight: 650; }
+.scribe-pdf-viewer .scribe-library-confirm .foot button.primary:hover { filter: brightness(.94); }
 .scribe-pdf-viewer .scribe-library-confirm .id .fth { width: 38px; height: 50px; flex: none; display: flex; align-items: center; justify-content: center; border: 1px solid var(--scribe-line-strong); background: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-canvas)); color: var(--scribe-ink-2); }
 .scribe-pdf-viewer .scribe-library-confirm .id .fth svg { width: 24px; height: 24px; }
 .scribe-pdf-viewer .scribe-library-confirm .chk { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0 2px; cursor: pointer; }
@@ -1097,7 +1100,7 @@ export function createLibraryInstance(viewer, opts) {
   /**
    * The open-tab record the previous page load left in sessionStorage.
    * The first `openLibrary` consumes it, so a later folder switch cannot replay it.
-   * @type {?{v: number, dir: string, tabs: Array<{hash: string, relPath: string, page: number, preview?: boolean}>, active: number,
+   * @type {?{v: number, folder: string, tabs: Array<{hash: string, relPath: string, page: number, preview?: boolean}>, active: number,
    *   view: ?{zoom: number, sx: number, sy: number}, lib: number}}
    */
   let resumeRecord = null;
@@ -1105,7 +1108,7 @@ export function createLibraryInstance(viewer, opts) {
     try {
       const rawResume = resumeStorage.getItem(RESUME_STORAGE_KEY);
       const parsedResume = rawResume ? JSON.parse(rawResume) : null;
-      if (parsedResume?.v === 1 && Array.isArray(parsedResume.tabs)) resumeRecord = parsedResume;
+      if (parsedResume?.v === 2 && Array.isArray(parsedResume.tabs)) resumeRecord = parsedResume;
     } catch { /* Storage unavailable, or the record is not JSON. */ }
   }
   /** Set while `openLibrary` is reopening recorded tabs, so interim writes cannot clobber the record mid-restore. */
@@ -1136,6 +1139,10 @@ export function createLibraryInstance(viewer, opts) {
   let storageWork = null;
   /** @type {?Awaited<ReturnType<typeof LibraryStore.inventory>>} */
   let storageInventory = null;
+  /** Count of documents in the open root folder with recoverable saved work in each other folder, keyed by folder id. @type {Map<string, number>} */
+  let storageRecoverable = new Map();
+  /** Whether the browser has agreed to keep this site's storage, or null while unknown. @type {?boolean} */
+  let storagePersisted = null;
   /** Set while the folder's data is being deleted, so closing the folder does not write it back. */
   let discardOnClose = false;
 
@@ -1922,9 +1929,8 @@ export function createLibraryInstance(viewer, opts) {
     const libTabs = viewer._tabs.filter((t) => ownsTab(t) && (t.libraryHash || t.libraryRelPath));
     if (!libTabs.length) return null;
     return {
-      v: 1,
-      // The folder name ties the record to the open folder so it cannot replay into a different one.
-      dir: store?.root?.name ?? '',
+      v: 2,
+      folder: store?.id ?? '',
       tabs: libTabs.map((t) => ({
         hash: t.libraryHash || '',
         relPath: t.libraryRelPath || '',
@@ -2008,7 +2014,8 @@ export function createLibraryInstance(viewer, opts) {
   /**
    * Checkpoint-save one document library tab's sidecar when it has unsaved edits.
    * Resolves once no save of the tab is under way, so a caller that closes the document next never closes it under a save.
-   * @param {?{doc: Object, libraryHash?: string, libraryDirty?: boolean, librarySaving?: ?Promise<void>, libraryRecognized?: boolean}} tab
+   * @param {?{doc: Object, name?: string, libraryHash?: string, libraryDirty?: boolean, librarySaving?: ?Promise<void>, libraryRecognized?: boolean,
+   *   librarySaveFailed?: string}} tab - `librarySaveFailed` holds the report of a failed save until a save goes through.
    */
   const saveTabIfDirty = async (tab) => {
     // A tab another instance opened (the document library's, or another portfolio's) checkpoints through that instance.
@@ -2048,10 +2055,18 @@ export function createLibraryInstance(viewer, opts) {
         await store.writeSidecar(tab.libraryHash, sidecar);
         sessions.dropPixels(tab.libraryHash);
         tab.libraryRecognized = false;
+        if (tab.librarySaveFailed && viewer._banner?.querySelector('.scribe-banner-text')?.textContent === tab.librarySaveFailed) viewer._hideBanner();
+        tab.librarySaveFailed = undefined;
         await indexed;
         await afterSidecarSaved(tab.libraryHash, tab.doc, recognized);
-      } catch {
+      } catch (err) {
         tab.libraryDirty = true;
+        // Unsaved edits live only in the open tab, so keep a banner visible instead of a transient toast.
+        if (!tab.librarySaveFailed) {
+          const reason = err instanceof Error ? err.message.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, '').replace(/\.$/, '') : 'the file could not be written';
+          tab.librarySaveFailed = `Changes to “${tab.name || 'this document'}” were not saved: ${reason}. They are kept while the document stays open.`;
+          viewer._showBanner(tab.librarySaveFailed);
+        }
       } finally {
         importing?.savesInFlight.delete(tab.libraryHash);
       }
@@ -2133,8 +2148,7 @@ export function createLibraryInstance(viewer, opts) {
     const leaf = segs.length ? segs[segs.length - 1] : rootLabel;
     if (finderBar) {
       titleName.setAttribute('aria-label', leaf);
-      // A portfolio can share a name with a folder of the document library, and only the folder has a place on disk.
-      const parent = isLibrary ? folderDirs.get(rootLabel) : undefined;
+      const parent = isLibrary && store ? folderDirs.get(store.id) : undefined;
       const separator = shell?.platform === 'win32' ? '\\' : '/';
       titleName.dataset.tip = parent ? [parent.replace(/[/\\]$/, ''), rootLabel, ...segs].join(separator) : [rootLabel, ...segs].join(' › ');
       if (barSwapped && store) finderBar.fit(leaf);
@@ -2530,7 +2544,7 @@ export function createLibraryInstance(viewer, opts) {
         list.className = 'scribe-library-recent';
         list.innerHTML = '<div class="h">Recent</div>';
         recentRows.forEach((entry, i) => {
-          const elsewhere = entry.kind === 'folder' && viewer._foldersOpenElsewhere.includes(entry.label);
+          const elsewhere = entry.kind === 'folder' && !!entry.id && viewer._foldersOpenElsewhere.includes(entry.id);
           const row = document.createElement('div');
           row.className = 'r';
           row.role = 'button';
@@ -2540,7 +2554,7 @@ export function createLibraryInstance(viewer, opts) {
           /** @type {HTMLElement} */ (row.querySelector('.n')).textContent = entry.label;
           /** @type {HTMLElement} */ (row.querySelector('.p')).textContent = entry.dir;
           row.title = entry.dir ? `${entry.dir}/${entry.label}` : entry.label;
-          const open = () => (elsewhere ? shell?.focusFolderWindow?.(entry.label) : entry.open());
+          const open = () => (elsewhere ? shell?.focusFolderWindow?.(entry.id) : entry.open());
           /** @param {boolean} fromKeyboard */
           const remove = async (fromKeyboard) => {
             if (row.classList.contains('leaving')) return;
@@ -2992,7 +3006,7 @@ export function createLibraryInstance(viewer, opts) {
    */
   const openCardMenu = (clientX, clientY, relPath, card, openHit) => {
     if (!store || !manifest) return;
-    const canReveal = isLibrary && !!shell?.revealFile && folderDirs.has(store.root.name);
+    const canReveal = isLibrary && !!shell?.revealFile && folderDirs.has(store.id);
     closeCardMenu();
     card.classList.add('context');
     menuTargetElem = card;
@@ -3065,7 +3079,7 @@ export function createLibraryInstance(viewer, opts) {
       const docsUnder = Object.keys(manifest.docs).filter((p) => p.startsWith(relPath));
       addIndexItem(docsUnder);
       addRecognizeItem(docsUnder);
-      if (canReveal) addItem(revealLabel, false, () => { if (store) shell.revealFile(store.root.name, relPath.slice(0, -1)); });
+      if (canReveal) addItem(revealLabel, false, () => { if (store) shell.revealFile(store.id, relPath.slice(0, -1)); });
     } else {
       const multi = selectedPaths.has(relPath) && selectedPaths.size >= 2;
       // Folder keys in a mixed selection drop out here, because these actions are document and file verbs.
@@ -3098,7 +3112,7 @@ export function createLibraryInstance(viewer, opts) {
       if (!readOnly && paths.length) addItem('Move to…', false, () => openMovePicker(moveSetFor(relPath), card));
       addIndexItem(paths);
       addRecognizeItem(paths);
-      if (canReveal && all.length === 1) addItem(revealLabel, false, () => { if (store) shell.revealFile(store.root.name, all[0]); });
+      if (canReveal && all.length === 1) addItem(revealLabel, false, () => { if (store) shell.revealFile(store.id, all[0]); });
       const single = paths.length === 1 && !otherPaths.length ? manifest.docs[paths[0]] : null;
       const revertPath = single && single.status === 'indexed' && single.hash && (single.editedAt || single.recognizedAt) ? paths[0] : null;
       const canRemove = isLibrary && paths.length > 0 && !otherPaths.length;
@@ -5755,8 +5769,9 @@ export function createLibraryInstance(viewer, opts) {
   let confirmClose = null;
 
   /**
-   * @param {{title: string, name: string, meta: string, intro: string, items: string[], note: string, confirmLabel: string, keep?: string}} spec
+   * @param {{title: string, name: string, meta: string, intro: string, items: string[], note: string, confirmLabel: string, keep?: string, danger?: boolean}} spec
    *   A `keep` label adds a checkbox under the list.
+   *   `danger` is off for a confirmation that deletes nothing.
    * @returns {Promise<?{keep: boolean}>} Null when the dialog was dismissed.
    */
   const openStorageConfirm = (spec) => new Promise((resolve) => {
@@ -5807,7 +5822,7 @@ export function createLibraryInstance(viewer, opts) {
     cancel.textContent = 'Cancel';
     const confirm = document.createElement('button');
     confirm.type = 'button';
-    confirm.className = 'danger';
+    confirm.className = spec.danger === false ? 'primary' : 'danger';
     confirm.textContent = spec.confirmLabel;
     foot.append(cancel, confirm);
     dlg.append(ttl, id, intro, list);
@@ -5862,6 +5877,72 @@ export function createLibraryInstance(viewer, opts) {
 
   const notesWhere = () => (store?.notesBeside ? 'beside the documents' : 'in this app');
 
+  const docHashes = () => new Set(Object.values(manifest?.docs ?? {}).map((e) => e.hash).filter(Boolean));
+
+  /**
+   * Saved work recoverable into `s` from another root folder, and how many documents match.
+   * @param {LibraryStore} s
+   * @param {{id: string, available: boolean}} item
+   * @returns {Promise<{from: ?import('./libraryStore.js').DocsDir, n: number}>}
+   */
+  const recoverableFrom = async (s, item) => {
+    // Skip reachable root folders that still use their own saved work when they share a PDF with this one.
+    const from = item.available ? null : await LibraryStore.appDocs(item.id, false).catch(() => null);
+    return { from, n: from ? (await s.savedWorkToTake(from, docHashes())).length : 0 };
+  };
+
+  /**
+   * Copy or move matching saved work from `from` into the open root folder for documents that have none, then re-index them.
+   * @param {import('./libraryStore.js').DocsDir} from
+   * @param {boolean} move - Whether each file leaves `from`.
+   * @returns {Promise<number>} How many documents received saved work.
+   */
+  const takeSavedWork = async (from, move) => {
+    if (!store || !manifest || !ingest) return 0;
+    const s = store;
+    // Edits not yet saved count as saved work, which a document keeps over what `from` holds.
+    for (const tab of viewer._tabs) await saveTabIfDirty(tab);
+    const taken = await s.savedWorkToTake(from, docHashes());
+    await s.takeSavedWork(from, taken, move);
+    if (store !== s || !manifest || !ingest) return taken.length;
+    for (const hash of taken) closeTabsFor(hash);
+    for (const [relPath, entry] of Object.entries(manifest.docs)) if (taken.includes(entry.hash)) await ingest.enqueue(relPath);
+    render();
+    ingest.start();
+    return taken.length;
+  };
+
+  /**
+   * Prompt to recover matching saved work from unreachable root folders when a root folder opens for the first time.
+   */
+  const offerSavedWork = async () => {
+    if (!store || !manifest) return;
+    const s = store;
+    s.unrecorded = false;
+    const sources = [];
+    for (const item of await LibraryStore.inventory()) {
+      const { from, n } = item.id === s.id ? { from: null, n: 0 } : await recoverableFrom(s, item);
+      if (from && n) sources.push({ from, n, name: item.name });
+    }
+    if (!sources.length || store !== s) return;
+    const n = sources.reduce((sum, source) => sum + source.n, 0);
+    const names = [...new Set(sources.map((source) => (source.name ? `“${source.name}”` : 'a folder no longer connected')))];
+    const choice = await openStorageConfirm({
+      title: 'Recover saved work for this folder?',
+      name: s.root.name,
+      meta: `Saved work for ${n} of its documents is kept for ${names.join(' and ')}`,
+      intro: 'This moves into this folder:',
+      items: [`Notes, edits and recognized text for ${n} document${n === 1 ? '' : 's'}`],
+      note: 'The PDF files are not changed. Declined, the saved work stays where it is, under Library Storage.',
+      confirmLabel: 'Recover',
+      danger: false,
+    });
+    if (!choice || store !== s) return;
+    let taken = 0;
+    for (const source of sources) taken += await takeSavedWork(source.from, true);
+    viewer._showToast(`Recovered saved work for ${taken} document${taken === 1 ? '' : 's'}.`);
+  };
+
   /** @type {?Element} */
   let storageReturnFocus = null;
 
@@ -5883,11 +5964,19 @@ export function createLibraryInstance(viewer, opts) {
         colUpBtn.focus({ preventScroll: true });
       }
     }
-    Promise.all([s.measure(), manifest ? s.savedWork(manifest) : null, isLibrary ? LibraryStore.inventory() : []]).then(([sizes, work, inventory]) => {
+    Promise.all([
+      s.measure(), manifest ? s.savedWork(manifest) : null, isLibrary ? LibraryStore.inventory() : [],
+      shell || !navigator.storage?.persisted ? null : navigator.storage.persisted().catch(() => null),
+    ]).then(async ([sizes, work, inventory, persisted]) => {
+      const others = inventory.filter((item) => item.id !== s.id);
+      const recoverable = new Map();
+      for (const item of others) recoverable.set(item.id, (await recoverableFrom(s, item)).n);
       if (store !== s || !storageOpen) return;
       storageSizes = sizes;
       storageWork = work;
-      storageInventory = inventory.filter((item) => item.id !== s.id);
+      storageInventory = others;
+      storageRecoverable = recoverable;
+      storagePersisted = persisted;
       render();
     }).catch(() => { });
   };
@@ -6064,6 +6153,63 @@ export function createLibraryInstance(viewer, opts) {
     else if (saved === null) notesDetail = `The saved work could not be counted. Kept ${notesWhere()}.`;
     else if (saved) notesDetail = `${saved} of ${docs} document${docs === 1 ? '' : 's'} ${saved === 1 ? 'has' : 'have'} saved work, which cannot be regenerated. Kept ${notesWhere()}.`;
     row('Notes, edits and recognized text', notesDetail, sizes?.notes ?? 0, 'Delete…', deleteAllNotes, true);
+    const pickerWindow = /** @type {{showDirectoryPicker: (options: {mode: 'read'|'readwrite'}) => Promise<FileSystemDirectoryHandle>}} */ (/** @type {unknown} */ (window));
+    /**
+     * Copy saved work into a folder the user picks, and report it.
+     * @param {(dest: FileSystemDirectoryHandle) => Promise<number>} run - Writes the files and resolves with how many.
+     */
+    const exportTo = async (run) => {
+      const dest = await pickerWindow.showDirectoryPicker({ mode: 'readwrite' }).catch(() => null);
+      if (!dest) return;
+      try {
+        const n = await run(dest);
+        viewer._showToast(`Exported ${n} file${n === 1 ? '' : 's'} of saved work to ${dest.name}.`);
+      } catch (err) {
+        viewer._showToast(`Couldn't export the saved work — ${err instanceof Error ? err.message.replace(/\.$/, '') : 'the files could not be written'}.`);
+      }
+    };
+    if (isLibrary) {
+      const files = document.createElement('div');
+      files.className = 'row';
+      const text = document.createElement('div');
+      const l = document.createElement('div');
+      l.className = 'l';
+      l.textContent = 'Saved work as files';
+      const d = document.createElement('div');
+      d.className = 'd';
+      d.textContent = 'Export writes one file per document into a folder you choose. Import reads such files back for the documents in this folder.';
+      text.append(l, d);
+      const acts = document.createElement('div');
+      acts.className = 'acts';
+      const exp = document.createElement('button');
+      exp.type = 'button';
+      exp.className = 'act';
+      exp.textContent = 'Export…';
+      exp.disabled = !(sizes && sizes.notes > 0);
+      exp.addEventListener('click', () => exportTo((dest) => s.exportNotes(dest)));
+      const imp = document.createElement('button');
+      imp.type = 'button';
+      imp.className = 'act';
+      imp.textContent = 'Import…';
+      imp.disabled = docs === 0;
+      imp.addEventListener('click', async () => {
+        const src = await pickerWindow.showDirectoryPicker({ mode: 'read' }).catch(() => null);
+        if (!src || store !== s) return;
+        try {
+          const n = await takeSavedWork(handleDocs(src), false);
+          viewer._showToast(n ? `Imported saved work for ${n} document${n === 1 ? '' : 's'}.`
+            : `Nothing imported — no file in ${src.name} is for a document here without saved work.`);
+        } catch (err) {
+          viewer._showToast(`Couldn't import the saved work — ${err instanceof Error ? err.message.replace(/\.$/, '') : 'the files could not be read'}.`);
+        }
+        if (store === s && storageOpen) openStorage();
+      });
+      acts.append(exp, imp);
+      const size = document.createElement('div');
+      size.className = 'sz';
+      files.append(text, size, acts);
+      sheet.appendChild(files);
+    }
     const loc = document.createElement('div');
     loc.className = 'loc';
     const lt = document.createElement('div');
@@ -6095,7 +6241,13 @@ export function createLibraryInstance(viewer, opts) {
       radios.push(input);
       loc.appendChild(el);
     };
-    option('app', 'In this app', `Nothing is written into ${name}. Notes stay on this computer, in this app.`);
+    let appDetail = `Nothing is written into ${name}. Notes are kept as files on this computer, in this app's own data folder.`;
+    if (!shell) {
+      appDetail = `Nothing is written into ${name}. Notes are kept in this browser's storage for this site.`;
+      if (storagePersisted === true) appDetail += ' The browser keeps that storage until this site\'s data is cleared.';
+      else if (storagePersisted === false) appDetail += ' The browser can clear that storage when the device runs low on space, and a private window clears it on closing.';
+    }
+    option('app', 'In this app', appDetail);
     option('beside', 'Beside the documents', `A hidden .scribe folder inside ${name} holds your notes, so they travel with the folder. Previews and the index stay in this app.${shell ? '' : ' The browser will ask for permission to edit the folder.'}`);
     const mv = document.createElement('div');
     mv.className = 'mv';
@@ -6184,9 +6336,9 @@ export function createLibraryInstance(viewer, opts) {
       const d = document.createElement('div');
       d.className = 'd';
       const parts = [];
-      if (!item.name) parts.push('Its record was lost before records were kept');
+      if (!item.handle) parts.push('No longer connected');
       else if (!item.listed) parts.push('Not in the Recent list');
-      if (item.name && !item.available) parts.push('Folder not found');
+      if (item.handle && !item.available) parts.push('Folder not found');
       const savedText = item.work.unknown ? 'saved work that could not be counted' : `saved work for ${item.work.files} document${item.work.files === 1 ? '' : 's'}`;
       parts.push(item.notesBeside ? 'Notes beside the documents' : savedText);
       d.textContent = parts.join(' · ');
@@ -6201,27 +6353,42 @@ export function createLibraryInstance(viewer, opts) {
         exp.type = 'button';
         exp.className = 'act';
         exp.textContent = 'Export…';
-        exp.addEventListener('click', async () => {
-          // @ts-ignore - showDirectoryPicker is Chromium-only and absent from lib.dom.
-          const dest = await window.showDirectoryPicker({ mode: 'readwrite' }).catch(() => null);
-          if (!dest) return;
-          try {
-            const n = await LibraryStore.exportNotes(item.id, dest);
-            viewer._showToast(`Exported ${n} file${n === 1 ? '' : 's'} of saved work to ${dest.name}.`);
-          } catch (err) {
-            viewer._showToast(`Couldn't export the saved work — ${err instanceof Error ? err.message.replace(/\.$/, '') : 'the files could not be written'}.`);
-          }
-        });
+        exp.addEventListener('click', () => exportTo((dest) => LibraryStore.exportNotes(item.id, dest)));
         acts.appendChild(exp);
+      }
+      const recoverN = storageRecoverable.get(item.id) ?? 0;
+      if (recoverN) {
+        const rec = document.createElement('button');
+        rec.type = 'button';
+        rec.className = 'act';
+        rec.textContent = 'Recover…';
+        rec.addEventListener('click', async () => {
+          const ok = await openStorageConfirm({
+            title: `Recover saved work from ${item.name ?? 'this folder'}?`,
+            name,
+            meta: `${recoverN} of its documents ${recoverN === 1 ? 'has' : 'have'} saved work kept for ${item.name ? `“${item.name}”` : 'the other folder'}`,
+            intro: `This moves into ${name}:`,
+            items: [`Notes, edits and recognized text for ${recoverN} document${recoverN === 1 ? '' : 's'}`],
+            note: 'Documents that already have saved work here keep it. The PDF files are not changed.',
+            confirmLabel: 'Recover',
+            danger: false,
+          });
+          const { from } = ok && store === s ? await recoverableFrom(s, item) : { from: null };
+          if (!from) return;
+          const n = await takeSavedWork(from, true);
+          viewer._showToast(`Recovered saved work for ${n} document${n === 1 ? '' : 's'}.`);
+          if (store === s && storageOpen) openStorage();
+        });
+        acts.appendChild(rec);
       }
       const forget = document.createElement('button');
       forget.type = 'button';
       forget.className = 'act danger';
-      forget.textContent = 'Forget…';
+      forget.textContent = item.handle ? 'Forget…' : 'Delete…';
       forget.addEventListener('click', async () => {
         const who = item.name ?? 'this folder';
         const ok = await openStorageConfirm({
-          title: `Forget ${who}?`,
+          title: item.handle ? `Forget ${who}?` : `Delete the data kept for ${who}?`,
           name: who,
           meta: item.notesBeside ? 'Notes beside the documents' : savedText,
           intro: 'This deletes everything this app keeps for the folder:',
@@ -6229,7 +6396,7 @@ export function createLibraryInstance(viewer, opts) {
             ? ['Page previews and thumbnails, document covers and the search index']
             : ['Page previews and thumbnails, document covers and the search index', `Notes, edits and recognized text, ${savedText} (${fmtBytes(item.sizes.notes)})`],
           note: item.name ? `Nothing in ${item.name} is changed. This cannot be undone.` : 'This cannot be undone.',
-          confirmLabel: 'Forget folder',
+          confirmLabel: item.handle ? 'Forget folder' : 'Delete',
         });
         if (!ok) return;
         await LibraryStore.deleteAppData(item.id);
@@ -6474,7 +6641,7 @@ export function createLibraryInstance(viewer, opts) {
 
   // --- Ingest wiring ------------------------------------------------------
 
-  /** @type {FileSystemDirectoryHandle[]} */
+  /** @type {Awaited<ReturnType<typeof LibraryStore.recentFolders>>} */
   let recentFolders = [];
   /**
    * Take a folder off the Recent list, leaving its saved work where it is.
@@ -6506,15 +6673,16 @@ export function createLibraryInstance(viewer, opts) {
   const publishFolders = () => {
     if (!isLibrary) return;
     // A folder open in another window heads the list, so the way to that window is always in sight.
-    const held = (/** @type {FileSystemDirectoryHandle} */ h) => Number(viewer._foldersOpenElsewhere.includes(h.name));
+    const held = (/** @type {typeof recentFolders[number]} */ r) => Number(!!r.id && viewer._foldersOpenElsewhere.includes(r.id));
     const ordered = [...recentFolders].sort((a, b) => held(b) - held(a));
-    viewer._recents.setFolders(ordered.map((h) => ({
+    viewer._recents.setFolders(ordered.map((r) => ({
       kind: 'folder',
-      label: h.name,
-      dir: folderDirs.get(h.name) ?? '',
-      open: () => openRecentFolder(h),
+      id: r.id ?? '',
+      label: r.handle.name,
+      dir: folderDirs.get(r.id ?? '') ?? '',
+      open: () => openRecentFolder(r.handle),
       remove: async () => {
-        await hideFolder(h);
+        await hideFolder(r.handle);
         recentFolders = await LibraryStore.recentFolders();
         publishFolders();
       },
@@ -6560,7 +6728,7 @@ export function createLibraryInstance(viewer, opts) {
     }, 120);
   });
 
-  /** Each folder's parent directory, keyed by the folder's name, as the desktop shell reports it. @type {Map<string, string>} */
+  /** Each root folder's parent directory, keyed by the folder's id, as the desktop shell reports it. @type {Map<string, string>} */
   const folderDirs = new Map();
   /** The copies the Just added row lists, newest first, each with the name of the directory it came from. @type {Array<{relPath: string, from: string}>} */
   let justAdded = [];
@@ -6588,24 +6756,17 @@ export function createLibraryInstance(viewer, opts) {
 
   /** @type {?(() => void)} */
   let releaseFolderLock = null;
-  /** @param {string} name */
-  const folderLockKey = async (name) => {
-    const known = await shell?.getFolderPath?.(name).catch(() => null);
-    return `scribe-folder:${known?.path || name}`;
-  };
-
   /**
-   * Take the lock that marks a folder open in this window, or report that another window holds it.
-   * @param {string} name
+   * Take the lock that marks a root folder open in this window, or report that another window holds it.
+   * @param {string} id
    * @returns {Promise<boolean>}
    */
-  const holdFolderLock = async (name) => {
+  const holdFolderLock = async (id) => {
     releaseFolderLock?.();
     releaseFolderLock = null;
     if (!navigator.locks) return true;
-    const key = await folderLockKey(name);
     return new Promise((resolve) => {
-      navigator.locks.request(key, { ifAvailable: true }, (lock) => {
+      navigator.locks.request(`scribe-folder:${id}`, { ifAvailable: true }, (lock) => {
         if (!lock) {
           resolve(false);
           return undefined;
@@ -6618,27 +6779,27 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
-   * Whether another window holds a folder.
+   * Whether another window holds a root folder.
    * Call it before a pick closes the open folder, so a refusal leaves that folder open.
-   * @param {string} name
+   * @param {string} id
    * @returns {Promise<boolean>}
    */
-  const heldElsewhere = async (name) => {
-    if (!isLibrary || !navigator.locks || name === store?.root.name) return false;
-    return navigator.locks.request(await folderLockKey(name), { ifAvailable: true }, (lock) => !lock).catch(() => true);
+  const heldElsewhere = async (id) => {
+    if (!isLibrary || !navigator.locks || id === store?.id) return false;
+    return navigator.locks.request(`scribe-folder:${id}`, { ifAvailable: true }, (lock) => !lock).catch(() => true);
   };
-  /** @param {string} name */
-  const refuseHeldElsewhere = (name) => {
-    viewer._showToast(`“${name}” is already open in another window.`);
-    shell?.focusFolderWindow?.(name);
+  /** @param {LibraryStore} s */
+  const refuseHeldElsewhere = (s) => {
+    viewer._showToast(`“${s.root.name}” is already open in another window.`);
+    shell?.focusFolderWindow?.(s.id);
   };
   /**
    * @param {LibraryStore} s
    * @param {{resumed?: boolean}} [opts] - `resumed` marks a launch reopening its last folder: the user asked for nothing, so a failure reports nothing.
    */
   const openLibrary = async (s, { resumed = false } = {}) => {
-    if (isLibrary && !(await holdFolderLock(s.root.name))) {
-      refuseHeldElsewhere(s.root.name);
+    if (isLibrary && !(await holdFolderLock(s.id))) {
+      refuseHeldElsewhere(s);
       return;
     }
     store = s;
@@ -6667,6 +6828,8 @@ export function createLibraryInstance(viewer, opts) {
       viewer._notifyMenuState();
       return;
     }
+    // The root folder was closed, or another opened, while this one was being read.
+    if (store !== s) return;
     ingest = new LibraryIngest(store, manifest, {
       engine,
       onProgress: ({
@@ -6684,6 +6847,11 @@ export function createLibraryInstance(viewer, opts) {
             viewer._showBanner(n === 1
               ? 'Text recognition didn’t finish for 1 document. It was left unchanged.'
               : `Text recognition didn’t finish for ${n} documents. They were left unchanged.`);
+          }
+          // Matching saved work needs every document's hash, which exists only once initial indexing finishes.
+          if (store?.unrecorded && manifest && !confirmScrim && visible && surface.style.display !== 'none' && !ingest?.pendingCount()) {
+            const entries = Object.values(manifest.docs);
+            if (entries.length && entries.every((e) => e.status !== 'pending')) offerSavedWork().catch(() => { });
           }
           // The queue also drains here after idle ticks, which change nothing a card or row displays.
           if (done > 0) {
@@ -6770,7 +6938,7 @@ export function createLibraryInstance(viewer, opts) {
     });
     const prior = resumeRecord;
     resumeRecord = null;
-    const record = prior && prior.tabs.length && (!prior.dir || prior.dir === store.root?.name) ? prior : null;
+    const record = prior && prior.tabs.length && (!prior.folder || prior.folder === store.id) ? prior : null;
     restoringDocs = !!record && !record.lib;
     viewer._renderTabs();
     if (visible) applyForm();
@@ -6781,15 +6949,19 @@ export function createLibraryInstance(viewer, opts) {
     recentFolders = await LibraryStore.recentFolders();
     publishFolders();
     if (viewer._resumeOwner) {
-      try { resumeStorage.setItem(OPEN_FOLDER_KEY, store.root.name); } catch { /* Storage unavailable. */ }
+      try { resumeStorage.setItem(OPEN_FOLDER_KEY, store.id); } catch { /* Storage unavailable. */ }
     }
-    const folderName = store.root.name;
-    shell?.getFolderPath?.(folderName).then((/** @type {any} */ r) => {
-      if (!r?.dir || destroyed) return;
-      folderDirs.set(folderName, r.dir);
-      if (store?.root.name === folderName) syncBar();
-      publishFolders();
-    }).catch(() => { });
+    if (isLibrary && shell?.getFolderPath) {
+      const opened = store;
+      (async () => {
+        // A stored handle whose path is missing from shell state is bound here via its directory listing.
+        const r = await shell.getFolderPath(opened.id) ?? await LibraryStore.bindFolder(opened.root, opened.id);
+        if (!r?.dir || destroyed) return;
+        folderDirs.set(opened.id, r.dir);
+        if (store === opened) syncBar();
+        publishFolders();
+      })().catch(() => { });
+    }
     syncHeadForStore();
     syncFolderRows();
     viewer._notifyMenuState();
@@ -7157,8 +7329,8 @@ export function createLibraryInstance(viewer, opts) {
   const openFolder = async () => {
     const s = await pickFolder();
     if (!s) return;
-    if (await heldElsewhere(s.root.name)) {
-      refuseHeldElsewhere(s.root.name);
+    if (await heldElsewhere(s.id)) {
+      refuseHeldElsewhere(s);
       return;
     }
     await closeFolder();
@@ -7181,12 +7353,12 @@ export function createLibraryInstance(viewer, opts) {
       viewer._showToast(`Couldn't open “${handle.name}” — ${err instanceof Error ? err.message.replace(/\.$/, '') : 'the folder is not available'}.`);
       return;
     }
-    if (await heldElsewhere(handle.name)) {
-      refuseHeldElsewhere(handle.name);
+    if (await heldElsewhere(s.id)) {
+      refuseHeldElsewhere(s);
       return;
     }
     await closeFolder();
-    await LibraryStore.persistHandle(handle);
+    await LibraryStore.persistHandle(handle, { id: s.id });
     activate({ render: false });
     await openLibrary(s);
   };
@@ -7252,9 +7424,9 @@ export function createLibraryInstance(viewer, opts) {
     folderActions.push({
       svg: MENU_REVEAL_SVG,
       label: revealLabel,
-      act: () => { if (store && folderDirs.has(store.root.name)) shell.revealFolder(store.root.name); },
-      // The shell learns a folder's location from the picker or from the permission check a restored folder raises at launch, so a folder picked under an earlier version has none until a relaunch.
-      disabledHint: () => (store && !folderDirs.has(store.root.name) ? REVEAL_UNKNOWN_HINT : null),
+      act: () => { if (store && folderDirs.has(store.id)) shell.revealFolder(store.id); },
+      // Listing fallback leaves the path unknown when two checked directories share the root folder's name and listing.
+      disabledHint: () => (store && !folderDirs.has(store.id) ? REVEAL_UNKNOWN_HINT : null),
     });
   }
   if (closeFolderRow) {
@@ -7605,7 +7777,7 @@ export function createLibraryInstance(viewer, opts) {
    */
   const openDroppedFromFolder = async (files, target = {}) => {
     if (!store || !manifest || !ingest) return files;
-    const folderPath = String((await shell?.getFolderPath?.(store.root.name).catch(() => null))?.path || '').replace(/\\/g, '/');
+    const folderPath = String((await shell?.getFolderPath?.(store.id).catch(() => null))?.path || '').replace(/\\/g, '/');
     if (!folderPath) return files;
     const names = files.map((f) => f.name || '');
     const opened = new Set();
@@ -7783,11 +7955,11 @@ export function createLibraryInstance(viewer, opts) {
       add('Copy name', CM_COPY_SVG, async () => {
         try { await navigator.clipboard.writeText(name); } catch { viewer._showToast('Couldn’t copy the name.'); }
       });
-      // A portfolio can share a name with a folder of the document library, and Show in Finder must not open that folder.
-      if (isLibrary && folderDirs.has(rootLabel) && (path ? shell?.revealFile : shell?.revealFolder)) {
+      const folderId = store.id;
+      if (isLibrary && folderDirs.has(folderId) && (path ? shell?.revealFile : shell?.revealFolder)) {
         add(revealLabel, MENU_REVEAL_SVG, () => {
-          if (path) shell.revealFile(rootLabel, path);
-          else shell.revealFolder(rootLabel);
+          if (path) shell.revealFile(folderId, path);
+          else shell.revealFolder(folderId);
         });
       }
       const host = viewer.pdfViewerElem;
@@ -7911,6 +8083,7 @@ export function createLibraryInstance(viewer, opts) {
       ownsTab: (/** @type {?{libraryHash?: string, libraryRelPath?: string}} */ tab) => ownsTab(tab) && !!(tab?.libraryHash || tab?.libraryRelPath),
       closeFolderLabel,
       folderName: () => store?.root.name ?? '',
+      folderId: () => store?.id || null,
       copyTabIntoFolder,
       openDroppedFromFolder,
       showTab,
@@ -7958,7 +8131,7 @@ export function createLibraryInstance(viewer, opts) {
     ...(isLibrary ? {
       syncResume: () => {
         try {
-          if (store) resumeStorage.setItem(OPEN_FOLDER_KEY, store.root.name);
+          if (store) resumeStorage.setItem(OPEN_FOLDER_KEY, store.id);
           else resumeStorage.removeItem(OPEN_FOLDER_KEY);
         } catch { /* Storage unavailable. */ }
         writeResumeRecord();
@@ -7993,17 +8166,18 @@ export function createLibraryInstance(viewer, opts) {
     recentFolders = await LibraryStore.recentFolders();
     if (destroyed) return;
     publishFolders();
-    recentFolders.forEach((h) => {
-      shell?.getFolderPath?.(h.name).then((/** @type {any} */ r) => {
+    recentFolders.forEach(({ id }) => {
+      if (!id) return;
+      shell?.getFolderPath?.(id).then((/** @type {any} */ r) => {
         if (!r?.dir || destroyed) return;
-        folderDirs.set(h.name, r.dir);
+        folderDirs.set(id, r.dir);
         publishFolders();
       }).catch(() => { });
     });
     // A launch by file opens only that file, and a folder closed before quitting stays closed.
-    let openName = null;
-    try { openName = resumeStorage.getItem(OPEN_FOLDER_KEY); } catch { /* Storage unavailable. */ }
-    const handle = shell?.launchedWithFile || shell?.freshWindow || !openName ? null : (recentFolders.find((h) => h.name === openName) ?? null);
+    let openId = null;
+    try { openId = resumeStorage.getItem(OPEN_FOLDER_KEY); } catch { /* Storage unavailable. */ }
+    const handle = shell?.launchedWithFile || shell?.freshWindow || !openId ? null : (recentFolders.find((r) => r.id === openId)?.handle ?? null);
     if (handle) {
       const s = await LibraryStore.forHandle(handle);
       if ((await s.permissionState()) === 'granted') {

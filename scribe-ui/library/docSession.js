@@ -194,7 +194,7 @@ export class DocSessions {
     if (!store) throw new Error('No library is open.');
     const s = this.session(ref.hash);
     if (!s.storedThumbs) s.storedThumbs = store.listPageThumbs(ref.hash).catch(() => new Set());
-    const [file, records, work] = await Promise.all([store.readFile(ref.relPath), store.recordsBlob(ref.hash), store.sidecarBlob(ref.hash), s.storedThumbs]);
+    const [file, records, work] = await Promise.all([store.readFile(ref.relPath), store.recordsBlob(ref.hash), store.sidecarBlob(ref.hash, !text), s.storedThumbs]);
     if (!records && text) throw new Error('The document has no records file.');
     const dims = ref.entry.pageDims;
     const doc = await scribeLib.openDocument({ pdfFiles: [file] }, records ? {

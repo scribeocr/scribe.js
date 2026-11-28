@@ -3,6 +3,7 @@ const {
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { Readable } = require('stream');
 const { pathToFileURL } = require('url');
 
 // Module workers must be same-origin under COEP, and file:// origins are opaque, so every worker dies at spawn.
@@ -10,6 +11,8 @@ const { pathToFileURL } = require('url');
 const APP_SCHEME = 'app';
 // Both dev (repo checkout) and the packaged staging tree keep main.js at scribe-ui/basic-viewer/electron/, three levels below the bundle root.
 const APP_ROOT = path.join(__dirname, '..', '..', '..');
+// Electron defaults userData to package.json's productName, so pinning it keeps a product-name change from moving the profile directory.
+if (!app.commandLine.hasSwitch('user-data-dir')) app.setPath('userData', path.join(app.getPath('appData'), '21 Viewer'));
 protocol.registerSchemesAsPrivileged([{
   scheme: APP_SCHEME,
   privileges: {
@@ -21,7 +24,7 @@ protocol.registerSchemesAsPrivileged([{
 /**
  * One open window and what the shell tracks about it.
  * @typedef {{win: import('electron').BrowserWindow, shuttingDown: boolean, rendererReady: boolean,
- *   menuState: ?MenuState, folderName: ?string, finish: ?(() => void)}} WindowState
+ *   menuState: ?MenuState, folderId: ?string, finish: ?(() => void)}} WindowState
  */
 /** @type {Map<number, WindowState>} */
 const windows = new Map();
@@ -71,7 +74,7 @@ const broadcast = (channel, payload) => {
 };
 function pushFoldersOpenElsewhere() {
   const open = [...windows.values()].filter((s) => !s.win.isDestroyed());
-  for (const s of open) s.win.webContents.send('folders-open-elsewhere', open.filter((o) => o !== s && o.folderName).map((o) => o.folderName));
+  for (const s of open) s.win.webContents.send('folders-open-elsewhere', open.filter((o) => o !== s && o.folderId).map((o) => o.folderId));
 }
 
 // The Linux window is transparent so the renderer can round its corners the way GNOME rounds every window.
@@ -83,7 +86,8 @@ let shellState = {
   bounds: null,
   isMaximized: false,
   recentFiles: [],
-  recentFolders: [],
+  /** @type {Object<string, string>} Each root folder's real path, by the folder's registry id. */
+  folderPaths: {},
 };
 try {
   shellState = { ...shellState, ...JSON.parse(fs.readFileSync(shellStatePath, 'utf8')) };
@@ -227,7 +231,7 @@ function createWindow({ fresh = false } = {}) {
   });
   /** @type {WindowState} */
   const state = {
-    win, shuttingDown: false, rendererReady: false, menuState: null, folderName: null, finish: null,
+    win, shuttingDown: false, rendererReady: false, menuState: null, folderId: null, finish: null,
   };
   windows.set(win.id, state);
   if (shellState.isMaximized && !cascade) win.maximize();
@@ -563,9 +567,9 @@ ipcMain.on('menu-state', (event, /** @type {MenuState} */ state) => {
   const s = stateOf(event.sender);
   if (!s) return;
   s.menuState = state;
-  const folderName = typeof state.folderName === 'string' && state.folderName ? state.folderName : null;
-  const folderChanged = folderName !== s.folderName;
-  s.folderName = folderName;
+  const folderId = typeof state.folderId === 'string' && state.folderId ? state.folderId : null;
+  const folderChanged = folderId !== s.folderId;
+  s.folderId = folderId;
   if (process.platform === 'win32') s.win.setTitleBarOverlay(overlayColors(!!state.darkChecked));
   if (targetWindow() === s) applyMenuState(state);
   if (folderChanged) pushFoldersOpenElsewhere();
@@ -583,48 +587,249 @@ app.on('browser-window-focus', (_event, win) => {
   if (s?.menuState) applyMenuState(s.menuState);
 });
 
-ipcMain.on('focus-folder-window', (_event, /** @type {string} */ name) => {
-  const s = liveWindows().find((w) => w.folderName === name);
+ipcMain.on('focus-folder-window', (_event, /** @type {string} */ id) => {
+  const s = liveWindows().find((w) => w.folderId === id);
   if (!s) return;
   if (s.win.isMinimized()) s.win.restore();
   s.win.focus();
 });
 ipcMain.on('new-window', () => createWindow({ fresh: true }));
 
+const FOLDER_ID = /^[0-9a-f]{16}$/;
+const SAVED_FILE = /^[0-9a-f]{16}\.work(?:\.bak)?$/;
+
+// Kept outside Electron's userData directory so clearing or resetting the Chromium profile does not delete saved work.
+// VIEWER_21_DATA_DIR overrides the root for isolated test launches.
+const savedWorkRoot = path.join(process.env.VIEWER_21_DATA_DIR || path.join(
+  process.platform === 'darwin' ? app.getPath('appData')
+    : process.platform === 'win32' ? (process.env.LOCALAPPDATA || path.join(app.getPath('home'), 'AppData', 'Local'))
+      : (process.env.XDG_DATA_HOME || path.join(app.getPath('home'), '.local', 'share')),
+  'ai.21.viewer',
+), 'saved-work');
+
 /**
- * Record the path of the folder a permission request or check names.
- * @param {{filePath?: string, isDirectory?: boolean}} details
- * @param {boolean} picked - Whether a picker chose the folder just now.
+ * Filesystem path to a root folder's saved-work directory, or to `name` inside it.
+ * @param {string} id
+ * @param {string} [name]
+ * @returns {string}
  */
-const learnFolderPath = (details, picked) => {
-  // File System Access handles carry no path, so the renderer's permission traffic is the only place the shell sees where a folder is.
-  const p = details.isDirectory && details.filePath ? details.filePath : '';
-  if (!p) return;
-  const known = shellState.recentFolders;
-  // A folder restored from storage raises a permission check and never a request, so a check can name a folder the shell has never seen.
-  // Checks for directories inside a known folder stay out, so the ten slots hold folders the user picked.
-  if (!picked && known.some((q) => p === q || p.startsWith(q + path.sep))) return;
-  if (known[0] === p) return;
-  shellState.recentFolders = [p, ...known.filter((q) => q !== p)].slice(0, 10);
-  saveShellState();
+const savedWorkPath = (id, name) => {
+  if (typeof id !== 'string' || !FOLDER_ID.test(id) || (name !== undefined && (typeof name !== 'string' || !SAVED_FILE.test(name)))) {
+    throw new Error('Not a saved-work file.');
+  }
+  return name === undefined ? path.join(savedWorkRoot, id) : path.join(savedWorkRoot, id, name);
 };
 
-// These channels take a folder's name, and at most a path inside that folder, so the renderer cannot point the shell at arbitrary files.
-/** @param {string} name */
-const folderPathFor = (name) => (typeof name === 'string' && name ? shellState.recentFolders.find((p) => path.basename(p) === name) ?? null : null);
-ipcMain.handle('folder-path', (_event, name) => {
-  const p = folderPathFor(name);
+/**
+ * List the saved-work files in `dir`, or return `[]` when `dir` does not exist.
+ * @param {string} dir
+ * @returns {Promise<Array<{name: string, size: number}>>}
+ */
+const savedWorkFiles = async (dir) => {
+  const out = [];
+  for (const name of await fs.promises.readdir(dir).catch(() => [])) {
+    if (!SAVED_FILE.test(name)) continue;
+    const stat = await fs.promises.stat(path.join(dir, name)).catch(() => null);
+    if (stat) out.push({ name, size: stat.size });
+  }
+  return out;
+};
+
+/**
+ * Every saved-work directory that holds saved work, with the root folder it records.
+ * @returns {Promise<Array<{id: string, name: ?string, path: ?string, lastOpened: number, files: Array<{name: string, size: number}>}>>}
+ */
+const folderRecords = async () => {
+  const out = [];
+  for (const id of await fs.promises.readdir(savedWorkRoot).catch(() => [])) {
+    if (!FOLDER_ID.test(id)) continue;
+    const files = await savedWorkFiles(path.join(savedWorkRoot, id));
+    // Files removed from outside the app leave a directory holding its record and nothing else.
+    if (!files.length) continue;
+    let record = null;
+    try {
+      record = JSON.parse(await fs.promises.readFile(path.join(savedWorkRoot, id, 'folder.json'), 'utf8'));
+    } catch { /* A directory without a readable record is still listed. */ }
+    out.push({
+      id,
+      name: typeof record?.name === 'string' ? record.name : null,
+      path: typeof record?.path === 'string' ? record.path : null,
+      lastOpened: typeof record?.lastOpened === 'number' ? record.lastOpened : 0,
+      files,
+    });
+  }
+  return out;
+};
+
+/** @type {Map<string, string>} Each root folder's name as its page last reported it, by id. */
+const folderNames = new Map();
+/**
+ * Write `folder.json` in a root folder's saved-work directory.
+ * @param {string} id
+ */
+const writeFolderRecord = async (id) => {
+  // Ties the directory back to its root folder if the renderer's IndexedDB registry is cleared.
+  const record = { name: folderNames.get(id) ?? null, path: shellState.folderPaths[id] ?? null, lastOpened: Date.now() };
+  await fs.promises.writeFile(path.join(savedWorkPath(id), 'folder.json'), JSON.stringify(record)).catch(() => {});
+};
+
+/** @type {Map<string, Promise<unknown>>} The change last started in each root folder's saved-work directory. */
+const savedWorkTurns = new Map();
+/**
+ * Run a change to a root folder's saved-work directory once the changes started before it have finished.
+ * @template T
+ * @param {string} id
+ * @param {() => Promise<T>} change
+ * @returns {Promise<T>}
+ */
+const inTurn = (id, change) => {
+  // Deleting the last file removes the directory, which must not race a concurrent write into it.
+  const turn = (savedWorkTurns.get(id) ?? Promise.resolve()).then(change);
+  savedWorkTurns.set(id, turn.catch(() => {}));
+  return turn;
+};
+
+/**
+ * Remove a saved-work directory that holds no saved work.
+ * @param {string} dir
+ * @returns {Promise<boolean>} Whether the directory was removed.
+ */
+const removeIfNoSavedWork = async (dir) => {
+  if ((await savedWorkFiles(dir)).length) return false;
+  await fs.promises.rm(dir, { recursive: true, force: true });
+  return true;
+};
+
+ipcMain.handle('saved-work-opened', async (_event, id, name) => {
+  const dir = savedWorkPath(id);
+  if (typeof name === 'string') folderNames.set(id, name);
+  return inTurn(id, async () => {
+    const names = await fs.promises.readdir(dir).catch(() => null);
+    if (!names) return;
+    for (const left of names) if (left.endsWith('.tmp')) await fs.promises.rm(path.join(dir, left), { force: true });
+    if (!(await removeIfNoSavedWork(dir))) await writeFolderRecord(id);
+  });
+});
+let savedWorkWrites = 0;
+ipcMain.handle('saved-work-write', async (_event, id, name, /** @type {ArrayBuffer} */ bytes) => {
+  const file = savedWorkPath(id, name);
+  return inTurn(id, async () => {
+    const created = await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    const temp = `${file}.${process.pid}-${++savedWorkWrites}.tmp`;
+    try {
+      const handle = await fs.promises.open(temp, 'w');
+      try {
+        await handle.writeFile(new Uint8Array(bytes));
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await fs.promises.rename(temp, file);
+    } catch (err) {
+      await fs.promises.rm(temp, { force: true }).catch(() => {});
+      throw err;
+    }
+    if (created) await writeFolderRecord(id);
+  });
+});
+ipcMain.handle('saved-work-delete', async (_event, id, name) => {
+  const file = savedWorkPath(id, name);
+  return inTurn(id, async () => {
+    await fs.promises.rm(file, { force: true });
+    await removeIfNoSavedWork(path.dirname(file));
+  });
+});
+ipcMain.handle('saved-work-list', (_event, id) => savedWorkFiles(savedWorkPath(id)));
+ipcMain.handle('saved-work-dirs', async () => (await folderRecords()).map(({ id, name, files }) => ({ id, name, files })));
+ipcMain.handle('saved-work-remove', async (_event, id) => {
+  const dir = savedWorkPath(id);
+  return inTurn(id, () => fs.promises.rm(dir, { recursive: true, force: true }));
+});
+
+// File System Access handles carry no path, so permission traffic is the only place the shell sees where a root folder sits on disk.
+/**
+ * Directories a window's folder picker asked permission for since `folder-pick-begin`.
+ * @type {Map<number, string[]>}
+ */
+const pickedDirs = new Map();
+/**
+ * Directories named by recent file-system permission checks, newest last.
+ * @type {Set<string>}
+ */
+const checkedDirs = new Set();
+ipcMain.on('folder-pick-begin', (event) => { pickedDirs.set(event.sender.id, []); });
+ipcMain.on('folder-pick-cancel', (event) => { pickedDirs.delete(event.sender.id); });
+
+/**
+ * Bind a root folder's registry id to its real OS path.
+ * @param {{id: ?string, freshId: string, name: string, listing: ?{count: number, head: Array<[string, number]>}}} folder - `id` is null when the root folder has no registry record.
+ * @returns {Promise<{id: string, path: ?string, dir: ?string, needsListing?: boolean}>} `needsListing` asks the caller to retry with `listing`.
+ *    `id` reuses a recorded saved-work directory's id when an unrecorded root folder opens at that path.
+ */
+ipcMain.handle('folder-bind', async (event, folder) => {
+  if (!folder || !FOLDER_ID.test(folder.freshId) || (folder.id !== null && !FOLDER_ID.test(folder.id)) || typeof folder.name !== 'string') throw new Error('Not a folder.');
+  const picked = [...new Set(pickedDirs.get(event.sender.id) ?? [])];
+  pickedDirs.delete(event.sender.id);
+  let dir = picked.length === 1 ? picked[0] : null;
+  if (!dir && !folder.listing) {
+    return {
+      id: folder.id ?? folder.freshId, path: null, dir: null, needsListing: true,
+    };
+  }
+  if (!dir) {
+    // Permission checks carry no webContents, so a checked path matches only when its listing equals the handle's.
+    const wanted = JSON.stringify(folder.listing);
+    const matches = [...checkedDirs].filter((p) => {
+      if (path.basename(p) !== folder.name) return false;
+      try {
+        // Symbolic links are left out, since a folder handle never lists them.
+        const entries = fs.readdirSync(p, { withFileTypes: true }).filter((e) => e.isFile() || e.isDirectory())
+          .map((e) => ({ name: e.name.normalize('NFC'), file: e.isFile() ? e.name : null }))
+          .sort((x, y) => (x.name < y.name ? -1 : 1));
+        const head = entries.slice(0, 200).map((e) => [e.name, e.file === null ? -1 : fs.statSync(path.join(p, e.file)).size]);
+        return JSON.stringify({ count: entries.length, head }) === wanted;
+      } catch {
+        return false;
+      }
+    });
+    if (matches.length === 1) [dir] = matches;
+  }
+  let real = dir;
+  if (dir) {
+    try {
+      real = fs.realpathSync.native(dir);
+    } catch { /* The path as the permission traffic gave it. */ }
+  }
+  const recorded = !folder.id && real ? (await folderRecords()).filter((r) => r.path === real).sort((x, y) => y.lastOpened - x.lastOpened)[0] : undefined;
+  /** @type {string} */
+  const id = folder.id ?? recorded?.id ?? folder.freshId;
+  if (!real) return { id, path: null, dir: null };
+  if (shellState.folderPaths[id] !== real) {
+    shellState.folderPaths[id] = real;
+    saveShellState();
+  }
+  await inTurn(id, async () => { if (fs.existsSync(savedWorkPath(id))) await writeFolderRecord(id); });
+  const home = app.getPath('home');
+  const parent = path.dirname(real);
+  return { id, path: real, dir: parent === home || parent.startsWith(home + path.sep) ? `~${parent.slice(home.length)}` : parent };
+});
+
+// Take only a root folder's id and a relative path inside it so the renderer cannot reveal arbitrary files.
+/** @param {string} id */
+const folderPathFor = (id) => (typeof id === 'string' && FOLDER_ID.test(id) ? shellState.folderPaths[id] ?? null : null);
+ipcMain.handle('folder-path', (_event, id) => {
+  const p = folderPathFor(id);
   if (!p) return null;
   const home = app.getPath('home');
   const dir = path.dirname(p);
   return { path: p, dir: dir === home || dir.startsWith(home + path.sep) ? `~${dir.slice(home.length)}` : dir };
 });
-ipcMain.on('reveal-folder', (_event, name) => {
-  const p = folderPathFor(name);
+ipcMain.on('reveal-folder', (_event, id) => {
+  const p = folderPathFor(id);
   if (p) shell.showItemInFolder(p);
 });
-ipcMain.on('reveal-file', (_event, name, relPath) => {
-  const folder = folderPathFor(name);
+ipcMain.on('reveal-file', (_event, id, relPath) => {
+  const folder = folderPathFor(id);
   if (!folder || typeof relPath !== 'string' || !relPath || relPath.includes('\0')) return;
   const root = path.resolve(folder);
   const target = path.resolve(root, relPath);
@@ -720,18 +925,27 @@ if (!gotTheLock) {
       // Ctrl+W quits, Ctrl+R reloads and loses the session, and Ctrl+0 and Ctrl+plus/minus drive Chromium page zoom over the app's own.
       Menu.setApplicationMenu(null);
     }
-    // Electron grants renderer permission requests by default when no handler is installed, so everything but the two APIs the app uses is denied here.
+    // Electron grants renderer permission requests by default when no handler is installed, so everything but the three the app uses is denied here.
     // The File System Access API arrives as `fileSystem` when the library's folder picker asks for write access to the chosen folder; denying it leaves the picker failing silently.
-    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback, details) => {
-      if (permission === 'fileSystem') learnFolderPath(/** @type {{filePath?: string, isDirectory?: boolean}} */ (details), true);
-      callback(permission === 'clipboard-sanitized-write' || permission === 'fileSystem');
+    // Electron never evicts an origin's storage, so granting `persistent-storage` changes only the answer the page's request gets.
+    session.defaultSession.setPermissionRequestHandler((wc, permission, callback, details) => {
+      const asked = /** @type {{filePath?: string, isDirectory?: boolean}} */ (details);
+      if (permission === 'fileSystem' && asked.isDirectory && asked.filePath) pickedDirs.get(wc.id)?.push(asked.filePath);
+      callback(permission === 'clipboard-sanitized-write' || permission === 'fileSystem' || permission === 'persistent-storage');
     });
     // Without a check handler a folder handle restored from storage reports 'prompt' after a relaunch, and reopening the folder costs a click.
     // A check answered false makes the handle 'denied' for good, with no request to fall back on, so the check cannot be narrowed to recorded paths.
     // Granting every file-system check is safe because the renderer runs only this app's code, which stores handles only from the folder picker.
     // Other checks pass as they do with no handler installed, except the deprecated synchronous clipboard read, which nothing in the app uses.
     session.defaultSession.setPermissionCheckHandler((_wc, permission, _origin, details) => {
-      if (permission === 'fileSystem') learnFolderPath(details, false);
+      if (permission === 'fileSystem' && details.isDirectory && details.filePath) {
+        checkedDirs.delete(details.filePath);
+        checkedDirs.add(details.filePath);
+        if (checkedDirs.size > 64) {
+          const [oldest] = checkedDirs;
+          checkedDirs.delete(oldest);
+        }
+      }
       return permission !== 'deprecated-sync-clipboard-read';
     });
     // These headers make the renderer crossOriginIsolated, which is what lets PDF bytes be shared across workers instead of cloned per worker.
@@ -739,6 +953,27 @@ if (!gotTheLock) {
     // A webRequest hook cannot replace this either, since it never decorates worker-script responses, which must carry COEP themselves to spawn.
     protocol.handle(APP_SCHEME, async (request) => {
       const { pathname } = new URL(request.url);
+      const saved = /^\/_saved-work\/([0-9a-f]{16})\/([0-9a-f]{16}\.work(?:\.bak)?)$/.exec(pathname);
+      if (saved) {
+        const file = path.join(savedWorkRoot, saved[1], saved[2]);
+        const stat = await fs.promises.stat(file).catch(() => null);
+        const range = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get('range') || '');
+        const start = range ? Number(range[1]) : 0;
+        const end = stat ? Math.min(range ? Number(range[2]) : Infinity, stat.size - 1) : -1;
+        const headers = {
+          'Cross-Origin-Opener-Policy': 'same-origin',
+          'Cross-Origin-Embedder-Policy': 'require-corp',
+          'Cross-Origin-Resource-Policy': 'same-origin',
+          'Cache-Control': 'no-store',
+          'Content-Length': String(Math.max(0, end - start + 1)),
+        };
+        if (!stat) return new Response(null, { status: 404, headers });
+        if (end < start) return new Response(null, { status: range ? 416 : 200, headers });
+        return new Response(/** @type {ReadableStream} */ (Readable.toWeb(fs.createReadStream(file, { start, end }))), {
+          status: range ? 206 : 200,
+          headers: range ? { ...headers, 'Content-Range': `bytes ${start}-${end}/${stat.size}` } : headers,
+        });
+      }
       const target = path.normalize(path.join(APP_ROOT, decodeURIComponent(pathname)));
       if (!target.startsWith(APP_ROOT + path.sep)) return new Response('Not found', { status: 404 });
       // Without this the inner fetch outlives an abandoned request (window closed mid-load) and its stream holds the main process open on exit.

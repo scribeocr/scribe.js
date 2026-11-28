@@ -169,11 +169,6 @@ export class PortfolioStore {
     return data ? new Blob([data]) : null;
   }
 
-  /** @param {string} hash @returns {Promise<?number>} */
-  async sidecarSize(hash) {
-    return this.sidecars.get(hash)?.byteLength ?? null;
-  }
-
   /** @param {string} hash */
   async deleteSidecar(hash) {
     this.sidecars.delete(hash);

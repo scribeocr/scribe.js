@@ -8,6 +8,7 @@
  * @property {'folder'|'file'} kind
  * @property {string} label - The folder or file name.
  * @property {string} dir - Where it is, or '' while unknown.
+ * @property {string} [id] - The root folder's registry id.
  * @property {() => void} open
  * @property {() => void} remove - Drops the entry from its store, after which the list changes.
  * @property {() => Promise<boolean>} [confirm] - Asked before `remove` when removing would lose something, and resolves false to keep the entry.

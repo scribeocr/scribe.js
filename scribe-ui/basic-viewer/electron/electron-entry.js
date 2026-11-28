@@ -161,7 +161,7 @@ window.electronAPI.onRecentFiles((files) => pdfViewer.setRecentFiles(
 ));
 
 window.electronAPI.onWindowFocused((on) => pdfViewer.setResumeOwner(on));
-window.electronAPI.onFoldersOpenElsewhere((names) => pdfViewer.setFoldersOpenElsewhere(names));
+window.electronAPI.onFoldersOpenElsewhere((ids) => pdfViewer.setFoldersOpenElsewhere(ids));
 
 // destroy flushes dirty library sidecars, which needs the documents and their worker pools still alive, so it must run before terminate.
 window.electronAPI.onAppTeardown(async ({ resume = true } = {}) => {
