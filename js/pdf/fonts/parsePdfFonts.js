@@ -4,7 +4,7 @@ import {
   findXrefOffset, parseXref,
 } from '../parsePdfUtils.js';
 import {
-  extractDict, resolveIntValue, resolveNumValue, resolveArrayValue, resolveDictValue, decodePdfName, scopeDictKeys,
+  extractDict, readLiteralToken, resolveIntValue, resolveNumValue, resolveArrayValue, resolveDictValue, decodePdfName, scopeDictKeys,
 } from '../pdfPrimitives.js';
 import { ObjectCache } from '../objectCache.js';
 import {
@@ -849,38 +849,44 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
   const fontDictText = resourcesText && resolveDictValue(scopeDictKeys(resourcesText).keyText('Font'), 'Font', objCache);
   if (!fontDictText) return fonts;
 
+  /** @type {Array<[string, string, ?number]>} */
   const fontEntryPairs = [];
-  const fontEntryRegex = /\/([^\s/]+)\s+(\d+)\s+\d+\s+R/g;
-  for (const match of fontDictText.matchAll(fontEntryRegex)) {
-    const fontObjNum = Number(match[2]);
-    const fontObjText = objCache.getObjectText(fontObjNum);
-    const fontTag = decodePdfName(match[1]);
-    if (fontObjText) fontEntryPairs.push([fontTag, fontObjText, fontObjNum]);
-  }
+  // A reference inside a font dictionary written inline names a part of that font, so only entries at the dictionary's own level are fonts.
   {
+    const entryRe = /\/([^\s()<>[\]{}/%]+)(?:\s|%[^\r\n]*)*(?:(\d+)\s+\d+\s+R|(<<))?/y;
     let depth = 0;
-    for (let i = 0; i < fontDictText.length; i++) {
-      if (fontDictText[i] === '<' && fontDictText[i + 1] === '<') {
+    let i = 0;
+    while (i < fontDictText.length) {
+      const c = fontDictText[i];
+      if (c === '%') {
+        while (i < fontDictText.length && fontDictText[i] !== '\n' && fontDictText[i] !== '\r') i++;
+      } else if (c === '(') {
+        i += readLiteralToken(fontDictText, i).length;
+      } else if (c === '<' && fontDictText[i + 1] === '<') {
         depth++;
-        i++;
-      } else if (fontDictText[i] === '>' && fontDictText[i + 1] === '>') {
+        i += 2;
+      } else if (c === '<') {
+        const close = fontDictText.indexOf('>', i + 1);
+        i = close === -1 ? fontDictText.length : close + 1;
+      } else if (c === '>' && fontDictText[i + 1] === '>') {
         depth--;
-        i++;
-      } else if (depth === 1 && fontDictText[i] === '/') {
-        const nameMatch = /^\/([^\s/<>[\]]+)/.exec(fontDictText.substring(i));
-        if (nameMatch) {
-          const tag = decodePdfName(nameMatch[1]);
-          const afterIdx = i + nameMatch[0].length;
-          const afterName = fontDictText.substring(afterIdx).trimStart();
-          if (afterName.startsWith('<<') && !fontEntryPairs.some(([t]) => t === tag)) {
-            const dictPos = afterIdx + fontDictText.substring(afterIdx).indexOf('<<');
-            const fontObjText = extractDict(fontDictText, dictPos);
-            if (fontObjText) {
-              fontEntryPairs.push([tag, fontObjText, null]);
-              i = dictPos + fontObjText.length - 1;
-            }
-          }
+        i += 2;
+      } else if (c === '/' && depth === 1) {
+        entryRe.lastIndex = i;
+        const entry = entryRe.exec(fontDictText);
+        i = entry ? entryRe.lastIndex : i + 1;
+        if (entry?.[2]) {
+          const fontObjNum = Number(entry[2]);
+          const fontObjText = objCache.getObjectText(fontObjNum);
+          if (fontObjText) fontEntryPairs.push([decodePdfName(entry[1]), fontObjText, fontObjNum]);
+        } else if (entry?.[3]) {
+          const tag = decodePdfName(entry[1]);
+          const fontObjText = extractDict(fontDictText, i - 2);
+          if (!fontEntryPairs.some(([t]) => t === tag)) fontEntryPairs.push([tag, fontObjText, null]);
+          i += fontObjText.length - 2;
         }
+      } else {
+        i++;
       }
     }
   }

@@ -367,6 +367,8 @@ export function extractDict(text, start) {
         else if (c === ')') strDepth--;
         i++;
       }
+    } else if (text[i] === '%') {
+      while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i++;
     } else if (text[i] === '<' && text[i + 1] === '<') {
       depth++;
       i += 2;
@@ -715,7 +717,7 @@ export function resolveNameValue(dictText, key, objCache) {
  * @param {string} text
  * @param {number} start - Index of the opening `(`.
  */
-function readLiteralToken(text, start) {
+export function readLiteralToken(text, start) {
   let depth = 0;
   for (let j = start; j < text.length; j++) {
     const ch = text[j];
