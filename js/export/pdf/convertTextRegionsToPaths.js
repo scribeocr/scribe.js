@@ -462,7 +462,7 @@ function codeToHex(code, numBytes) {
  * @param {GlyphResolver} resolver
  * @param {{ initialCtm?: number[], parentXobjects?: Map<string, number> | null,
  *   parentImages?: Map<string, number> | null,
- *   targetFontObjNums?: Set<number> | null,
+ *   targetFontNums?: Set<number> | null,
  *   redactBboxes?: Array<[number, number, number, number]> | null,
  *   formPatchActive?: boolean, markedContentProps?: Map<string, string> | null,
  *   initialLineWidth?: number | null, initialDashActive?: boolean, initialMiterLimit?: number | null,
@@ -473,28 +473,28 @@ function codeToHex(code, numBytes) {
  *     Used when recursing into a Form XObject so the form's content is hit-tested in page user space.
  *   - `parentXobjects`: in-scope Form XObject names -> objNum, used to identify Do calls that target a Form XObject for recursive conversion.
  *     Records appear in `formInvocations` on the return value.
- *   - `targetFontObjNums`: font object numbers whose glyphs are always converted (broken-Type3 fonts), independent of `bboxes`.
+ *   - `targetFontNums`: numbers of the fonts whose glyphs are always converted (broken-Type3 fonts), independent of `bboxes`.
  *   - `initialLineWidth`/`initialDashActive`/`initialMiterLimit`: pen state at stream start.
  *     Page streams start from the spec defaults (1 / false / 10).
  *     A recursed form inherits its caller's state as recorded at the Do site, with null meaning unknown (Tr 1/2 shows then stay verbatim).
  *   - `extGStates`: in-scope /ExtGState name -> stroke-relevant params, applied by `gs` ops.
  *     An unknown name degrades the pen state to unknown.
  * @returns {{ ok: true, text: string, changed: boolean,
- *   usedXobj: Map<string, {fontObjNum: number, glyphIndex: number,
+ *   usedXobj: Map<string, {fontNum: number, glyphIndex: number,
  *     bbox: {xMin: number, yMin: number, xMax: number, yMax: number},
  *     formMatrix: number[], pathCommands: Array<any>,
  *     paintMode: string, evenOdd: boolean}>,
- *   skipped: Array<{fontObjNum: number, charCode: number, reason: string}>,
+ *   skipped: Array<{fontNum: number, charCode: number, reason: string}>,
  *   formInvocations: Array<FormInvocation>, imageInvocations: Array<ImageInvocation>,
  *   verbatimImageNames: Set<string>, imageDeleteDroppedNames: Set<string>,
  *   imageDeleteKeptNames: Set<string>, imageDeleteDroppedObjNums: Set<number>, finalCtm: number[] }
  *   | { ok: false, reason: string }}
  *
- * @typedef {{ fontObjNum: number, widths: Map<number, number>, defaultWidth: number,
+ * @typedef {{ fontNum: number, widths: Map<number, number>, defaultWidth: number,
  *   verticalMode: boolean, codespaceRanges: ReadonlyArray<{bytes: number, low: number, high: number}> | null,
  *   charCodeToCID: Map<number, number> | null, isType0: boolean, isType3?: boolean }} FontBinding
  *
- * @typedef {(arg: { fontObjNum: number, charCode: number }) => { glyphIndex: number, formMatrix: number[],
+ * @typedef {(arg: { fontNum: number, charCode: number }) => { glyphIndex: number, formMatrix: number[],
  *   pathCommands: Array<any>, bbox: {xMin: number, yMin: number, xMax: number, yMax: number},
  *   paintMode?: string, evenOdd?: boolean, subAdvanceEm?: number } | { error: string }} GlyphResolver
  */
@@ -502,7 +502,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
   const initialCtm = opts.initialCtm || [1, 0, 0, 1, 0, 0];
   const parentXobjects = opts.parentXobjects || null;
   const parentImages = opts.parentImages || null;
-  const targetFontObjNums = opts.targetFontObjNums || null;
+  const targetFontNums = opts.targetFontNums || null;
   const extGStates = opts.extGStates || null;
   // A glyph overlapping any redaction rect (page user space) is dropped and replaced by an advance-mimicking spacer, never converted to a path.
   // Where a glyph also falls inside `bboxes`, redaction wins.
@@ -589,7 +589,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
   let pendingConverts = [];
 
   /**
-   * @type {Map<string, {fontObjNum: number, glyphIndex: number,
+   * @type {Map<string, {fontNum: number, glyphIndex: number,
    *   bbox: {xMin: number, yMin: number, xMax: number, yMax: number}, formMatrix: number[],
    *   pathCommands: Array<any>, paintMode: string, evenOdd: boolean}>}
    */
@@ -599,7 +599,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
    * @type {Map<string, string>}
    */
   const inlineBodyByTag = new Map();
-  /** @type {Array<{fontObjNum: number, charCode: number, reason: string}>} */
+  /** @type {Array<{fontNum: number, charCode: number, reason: string}>} */
   const skipped = [];
 
   /** @type {Array<FormInvocation>} */
@@ -986,7 +986,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
           if (imageDrawMatchesDelete(ctm, g, null)) { dropDelete = true; break; }
         }
         if (dropDelete) {
-          skipped.push({ fontObjNum: -1, charCode: -1, reason: 'imagedelete-dropped-inline-image' });
+          skipped.push({ fontNum: -1, charCode: -1, reason: 'imagedelete-dropped-inline-image' });
           changed = true;
           continue;
         }
@@ -1000,7 +1000,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
           ix0 = Math.min(ix0, gx); iy0 = Math.min(iy0, gy); ix1 = Math.max(ix1, gx); iy1 = Math.max(iy1, gy);
         }
         if (redactBboxes.some((b) => ix0 < b[2] && ix1 > b[0] && iy0 < b[3] && iy1 > b[1])) {
-          skipped.push({ fontObjNum: -1, charCode: -1, reason: 'redact-dropped-inline-image' });
+          skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-dropped-inline-image' });
           changed = true;
           continue;
         }
@@ -1069,7 +1069,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         }
         if (!pathBboxKnown && pathBuf.length > 0) {
           // Keeping an unverifiable path is safe: redaction's raster box still covers the rect, and a missed path delete is visible and recoverable.
-          skipped.push({ fontObjNum: -1, charCode: -1, reason: redactActive ? 'redact-unverifiable-path' : 'path-delete-unverifiable-path' });
+          skipped.push({ fontNum: -1, charCode: -1, reason: redactActive ? 'redact-unverifiable-path' : 'path-delete-unverifiable-path' });
         }
         if (op !== 'n' && !pathIsClip && (intersects || deleteHit) && pathBuf.length > 0) {
           resetPathBuf();
@@ -1358,7 +1358,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
             operandBuf.pop();
             imageDeleteDroppedNames.add(nameTok.value);
             imageDeleteDroppedObjNums.add(imgObjNum);
-            skipped.push({ fontObjNum: -1, charCode: -1, reason: 'imagedelete-dropped-image' });
+            skipped.push({ fontNum: -1, charCode: -1, reason: 'imagedelete-dropped-image' });
             changed = true;
             continue;
           }
@@ -1576,7 +1576,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         }
         if (hitRedact) {
           // No advance can be replayed without widths, but later absolute positioning (Tm/Td/TD/T*) re-anchors, so only same-object relative text drifts.
-          skipped.push({ fontObjNum: -1, charCode: -1, reason: 'redact-dropped-unresolved-font-show' });
+          skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-dropped-unresolved-font-show' });
           changed = true;
           if (inBT) {
             if (op === "'" || op === '"') {
@@ -1594,10 +1594,10 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
           operandBuf.length = 0;
           continue;
         }
-        skipped.push({ fontObjNum: -1, charCode: -1, reason: redactActive ? 'redact-unverifiable-font' : 'textedit-unverifiable-font' });
+        skipped.push({ fontNum: -1, charCode: -1, reason: redactActive ? 'redact-unverifiable-font' : 'textedit-unverifiable-font' });
       }
       if (binding && operand && verbatimReason) {
-        skipped.push({ fontObjNum: binding.fontObjNum, charCode: -1, reason: verbatimReason });
+        skipped.push({ fontNum: binding.fontNum, charCode: -1, reason: verbatimReason });
       }
       // Replay the verbatim show's advance onto tm so a later converted run in the same BT lands after the kept text instead of overlapping it.
       if (binding && operand) {
@@ -1691,9 +1691,9 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
           }
         }
       }
-      const fontTargeted = !didConvert && canConvert && targetFontObjNums !== null && targetFontObjNums.has(binding.fontObjNum);
+      const fontTargeted = !didConvert && canConvert && targetFontNums !== null && targetFontNums.has(binding.fontNum);
       if (inBbox || fontTargeted) {
-        const res = resolver({ fontObjNum: binding.fontObjNum, charCode: code });
+        const res = resolver({ fontNum: binding.fontNum, charCode: code });
         if ('error' in res) {
           if (res.error === 'empty-path') {
             // A numeric spacer matching the advance takes the residual whitespace a viewer would otherwise extract from this TJ.
@@ -1701,7 +1701,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
             outputElems.push({ kind: 'spacer', value: spacerForGlyphMimic(binding, code, numBytes) });
             anyConvert = true;
           } else {
-            skipped.push({ fontObjNum: binding.fontObjNum, charCode: code, reason: res.error });
+            skipped.push({ fontNum: binding.fontNum, charCode: code, reason: res.error });
           }
         } else {
           /** @type {number | undefined} */
@@ -1733,7 +1733,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
             }
             if (runStrokeBad !== null) {
               // The glyph falls through to literal text below, which still renders in mode `tr`.
-              skipped.push({ fontObjNum: binding.fontObjNum, charCode: code, reason: runStrokeBad });
+              skipped.push({ fontNum: binding.fontNum, charCode: code, reason: runStrokeBad });
             } else if (runStrokeW !== null) {
               strokeW = runStrokeW;
             }
@@ -1741,7 +1741,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
           if (!strokeMode || strokeW !== undefined) {
             didConvert = true;
             const suffix = strokeMode === 'stroke' ? 's' : (strokeMode === 'fillStroke' ? 'b' : '');
-            const xobjTag = `TGP${binding.fontObjNum}g${res.glyphIndex}${suffix}`;
+            const xobjTag = `TGP${binding.fontNum}g${res.glyphIndex}${suffix}`;
             if (!usedXobj.has(xobjTag)) {
               // Stroke-form BBoxes get a one-em pad per side: the BBox clips form content and the pen extends past the outline.
               // Pad a copy, since res.bbox belongs to the resolver.
@@ -1754,7 +1754,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
                 }
                 : res.bbox;
               usedXobj.set(xobjTag, {
-                fontObjNum: binding.fontObjNum,
+                fontNum: binding.fontNum,
                 glyphIndex: res.glyphIndex,
                 bbox,
                 formMatrix: res.formMatrix,
@@ -2041,14 +2041,16 @@ export function charCodeToGlyphIndex(fontInfo, charCode, loaded) {
 /**
  * @typedef {object} ConversionState
  * @property {Map<number, ReturnType<typeof loadGlyphsForOutlines>>} fontGlyphsCache
- *   Loaded glyph outlines, keyed by source font objNum.
+ *   Loaded glyph outlines, keyed by font number.
+ * @property {Map<string, number>} inlineFontNums
+ *   The number of each font dictionary written inline in /Resources, keyed by the dictionary's text.
  * @property {Set<number>} inProgress
  *   Form objNums currently on the recursion stack.
  * @property {Map<string, number>} formCloneByKey
  *   Cloned Form XObject dedup, keyed by `${origObjNum}|${contentHash}|${redirectsHash}`.
  *   Lets pages sharing the same form with identical CTM reuse one clone object.
  * @property {Map<string, number>} type3GlyphIndexByKey
- *   Stable ordinal per Type3 (fontObjNum, glyphName), so the existing `TGP{font}g{gid}` Form-XObject dedup keys the same Type3 glyph the same way across pages.
+ *   Stable ordinal per Type3 (fontNum, glyphName), so one Type3 glyph gets the same `TGP{font}g{gid}` outline name on every page.
  * @property {string[]} redactTraceTexts
  * @property {Map<string, number>} imageScrubCache
  */
@@ -2060,6 +2062,7 @@ export function charCodeToGlyphIndex(fontInfo, charCode, loaded) {
 export function createConversionState() {
   return {
     fontGlyphsCache: new Map(),
+    inlineFontNums: new Map(),
     inProgress: new Set(),
     formCloneByKey: new Map(),
     type3GlyphIndexByKey: new Map(),
@@ -2097,14 +2100,14 @@ export function createConversionState() {
 /**
  * Build a glyph resolver closure for the conversion state.
  *
- * @param {Map<number, FontInfo>} fontInfoByObjNum - Shared map: fontObjNum -> FontInfo.
+ * @param {Map<number, FontInfo>} fontInfoByNum - Shared map: fontNum -> FontInfo.
  *   Mutated as fonts from forms are encountered.
  * @param {ReturnType<typeof createConversionState>} state
  * @returns {GlyphResolver}
  */
-function buildResolver(fontInfoByObjNum, state) {
-  return ({ fontObjNum, charCode }) => {
-    const fi = fontInfoByObjNum.get(fontObjNum);
+function buildResolver(fontInfoByNum, state) {
+  return ({ fontNum, charCode }) => {
+    const fi = fontInfoByNum.get(fontNum);
     if (!fi) return { error: 'font-not-found' };
 
     if (fi.type3) {
@@ -2133,7 +2136,7 @@ function buildResolver(fontInfoByObjNum, state) {
       if (pm === 'stroke' || pm === 'fillStroke') {
         return { error: `type3-d1-${pm}-colour-mismatch` };
       }
-      const key = `${fontObjNum}|${glyphName}`;
+      const key = `${fontNum}|${glyphName}`;
       let glyphIndex = state.type3GlyphIndexByKey.get(key);
       if (glyphIndex == null) {
         glyphIndex = state.type3GlyphIndexByKey.size;
@@ -2153,8 +2156,8 @@ function buildResolver(fontInfoByObjNum, state) {
     }
 
     let loaded;
-    if (state.fontGlyphsCache.has(fontObjNum)) {
-      loaded = state.fontGlyphsCache.get(fontObjNum);
+    if (state.fontGlyphsCache.has(fontNum)) {
+      loaded = state.fontGlyphsCache.get(fontNum);
     } else {
       let fontFile = null;
       if (fi.type0 && fi.type0.fontFile) fontFile = fi.type0.fontFile;
@@ -2186,7 +2189,7 @@ function buildResolver(fontInfoByObjNum, state) {
           }
         }
       }
-      state.fontGlyphsCache.set(fontObjNum, loaded);
+      state.fontGlyphsCache.set(fontNum, loaded);
     }
     if (!loaded) return { error: 'font-not-embedded-or-unsupported' };
     let glyphIndex;
@@ -2250,17 +2253,28 @@ function buildResolver(fontInfoByObjNum, state) {
 }
 
 /**
- * Add a container's fonts (parsed from its /Resources) into the shared fontInfoByObjNum and into a per-container fontsByTag map.
+ * Add a container's fonts (parsed from its /Resources) into the shared fontInfoByNum and into a per-container fontsByTag map.
+ * A font's number is its object number, or a negative number for a dictionary written inline in /Resources.
  *
  * @param {Map<string, any>} pdfFontInfos - Output of parsePageFonts.
  * @param {Map<string, FontBinding>} fontsByTag - Mutated: adds container fonts.
- * @param {Map<number, any>} fontInfoByObjNum - Mutated: adds container fonts.
+ * @param {Map<number, any>} fontInfoByNum - Mutated: adds container fonts.
+ * @param {ConversionState} state - Mutated: assigns negative IDs to new inline fonts.
  */
-function mergeContainerFonts(pdfFontInfos, fontsByTag, fontInfoByObjNum) {
+function mergeContainerFonts(pdfFontInfos, fontsByTag, fontInfoByNum, state) {
   for (const [tag, fi] of pdfFontInfos) {
-    if (typeof fi.fontObjNum !== 'number') continue;
+    let fontNum = fi.fontObjNum;
+    if (typeof fontNum !== 'number') {
+      // Two scopes can give one resource name to different inline fonts, so the dictionary's text identifies the font.
+      fontNum = state.inlineFontNums.get(fi.inlineDictText);
+      if (fontNum === undefined) {
+        // A `skipped` entry carries -1 when it names no font.
+        fontNum = -2 - state.inlineFontNums.size;
+        state.inlineFontNums.set(fi.inlineDictText, fontNum);
+      }
+    }
     fontsByTag.set(tag, {
-      fontObjNum: fi.fontObjNum,
+      fontNum,
       widths: fi.widths,
       defaultWidth: fi.defaultWidth,
       verticalMode: !!fi.verticalMode,
@@ -2269,20 +2283,20 @@ function mergeContainerFonts(pdfFontInfos, fontsByTag, fontInfoByObjNum) {
       isType0: !!fi.isCIDFont || !!fi.type0,
       isType3: !!fi.type3,
     });
-    if (!fontInfoByObjNum.has(fi.fontObjNum)) fontInfoByObjNum.set(fi.fontObjNum, fi);
+    if (!fontInfoByNum.has(fontNum)) fontInfoByNum.set(fontNum, fi);
   }
 }
 
 /**
- * Add to `into` the object numbers of Type3 fonts with broken ToUnicode, whose glyphs are converted to paths so their gibberish PUA text stops being selectable.
+ * Add to `into` the numbers of Type3 fonts with broken ToUnicode, whose glyphs are converted to paths so their gibberish PUA text stops being selectable.
  *
- * @param {Map<number, any>} fontInfoByObjNum
- * @param {Set<number>} into - Mutated: broken-Type3 font object numbers added.
+ * @param {Map<number, any>} fontInfoByNum
+ * @param {Set<number>} into - Mutated: broken-Type3 font numbers added.
  */
-function collectBrokenType3FontObjNums(fontInfoByObjNum, into) {
+function collectBrokenType3FontObjNums(fontInfoByNum, into) {
   const FILLER_MIN = 3;
-  for (const [objNum, fi] of fontInfoByObjNum) {
-    if (into.has(objNum) || !fi || !fi.type3 || !fi.toUnicode) continue;
+  for (const [fontNum, fi] of fontInfoByNum) {
+    if (into.has(fontNum) || !fi || !fi.type3 || !fi.toUnicode) continue;
     const enc = fi.type3.encoding || {};
     const glyphs = fi.type3.glyphs || {};
     /** @param {number} cc */
@@ -2296,11 +2310,11 @@ function collectBrokenType3FontObjNums(fontInfoByObjNum, into) {
     for (const [cc, str] of fi.toUnicode) {
       if (str == null || str === '') continue;
       const cp = str.codePointAt(0);
-      if (cp === 0xFFFD) { into.add(objNum); break; }
+      if (cp === 0xFFFD) { into.add(fontNum); break; }
       if (cp < 0xE000 || cp > 0xF8FF) continue;
       const g = glyphOf(cc);
       const isFiller = g && g.pathHash && (hashCount.get(g.pathHash) || 0) >= FILLER_MIN;
-      if (!isFiller) { into.add(objNum); break; }
+      if (!isFiller) { into.add(fontNum); break; }
     }
   }
 }
@@ -2656,7 +2670,7 @@ async function scrubImageXObject({
  * @param {boolean} params.humanReadable
  * @param {Map<string, number>} params.aliasEntries - alias -> objNum entries (rides the formClones channel).
  * @param {Set<string>} params.droppedNames - original names to remove from the /XObject dict.
- * @param {Array<{fontObjNum: number, charCode: number, reason: string}>} params.skipped
+ * @param {Array<{fontNum: number, charCode: number, reason: string}>} params.skipped
  */
 async function applyImageRedactions({
   imageInvocations, verbatimImageNames, redactBboxes, state, objCache, allocObjNum, pushObj, humanReadable,
@@ -2699,7 +2713,7 @@ async function applyImageRedactions({
         objNum: imgObjNum, unitRects: rec.degenerate ? null : rec.unitRects, objCache, allocObjNum, pushObj, humanReadable,
       });
       scrubbed = res.objNum;
-      if (res.fallback) skipped.push({ fontObjNum: -1, charCode: -1, reason: 'redact-image-fallback-black' });
+      if (res.fallback) skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-image-fallback-black' });
       state.imageScrubCache.set(key, scrubbed);
     }
     for (const alias of rec.aliases) aliasEntries.set(alias, scrubbed);
@@ -2721,11 +2735,10 @@ async function applyImageRedactions({
  * @param {number} params.formObjNum
  * @param {number[]} params.ctm - CTM at the time of the Do call.
  * @param {Map<string, FontBinding>} params.parentFontsByTag - Caller's font scope.
- * @param {Map<number, any>} params.fontInfoByObjNum - Shared font info map.
+ * @param {Map<number, any>} params.fontInfoByNum - Shared font info map.
  * @param {GlyphResolver} params.resolver
  * @param {ReadonlyArray<ReadonlyArray<number>>} params.bboxes
- * @param {Set<number> | null} [params.targetFontObjNums] - Broken-Type3 font object numbers,
- *   extended with this form's fonts so glyphs drawn inside it convert too.
+ * @param {Set<number> | null} [params.targetFontNums] - Broken-Type3 font numbers, extended with this form's fonts so glyphs drawn inside it convert too.
  * @param {ReturnType<typeof createConversionState>} params.state
  * @param {import('../../pdf/objectCache.js').ObjectCache} params.objCache
  * @param {() => number} params.allocObjNum
@@ -2747,11 +2760,11 @@ async function applyImageRedactions({
  * @param {string} [params.formPath]
  * @param {?Map<string, number>} [params.editFontRefs]
  * @returns {Promise<{ changed: boolean, cloneObjNum: number,
- *   skipped: Array<{fontObjNum: number, charCode: number, reason: string}>, deletedImageObjNums?: Set<number> }>}
+ *   skipped: Array<{fontNum: number, charCode: number, reason: string}>, deletedImageObjNums?: Set<number> }>}
  */
 async function rewriteFormContentForRegions({
-  formObjNum, ctm, parentFontsByTag, fontInfoByObjNum, resolver,
-  bboxes, targetFontObjNums = null, state, objCache, allocObjNum, pushObj, humanReadable,
+  formObjNum, ctm, parentFontsByTag, fontInfoByNum, resolver,
+  bboxes, targetFontNums = null, state, objCache, allocObjNum, pushObj, humanReadable,
   parentResourcesText = null, initialLineWidth = null, initialDashActive = false, initialMiterLimit = null,
   initialTextState = null, redactBboxes = null, imageDeletes = null, pathDeletes = null,
   textPatches = null, formPath = '', editFontRefs = null,
@@ -2810,9 +2823,9 @@ async function rewriteFormContentForRegions({
       formFontInfos = new Map();
     }
     if (formFontInfos && formFontInfos.size > 0) {
-      mergeContainerFonts(formFontInfos, fontsByTag, fontInfoByObjNum);
+      mergeContainerFonts(formFontInfos, fontsByTag, fontInfoByNum, state);
       // Pick up any broken-Type3 fonts this form introduces (shared set).
-      if (targetFontObjNums) collectBrokenType3FontObjNums(fontInfoByObjNum, targetFontObjNums);
+      if (targetFontNums) collectBrokenType3FontObjNums(fontInfoByNum, targetFontNums);
       // Load built-in symbol faces a form-local Dingbats/Symbol font needs.
       await preloadSymbolSubstituteFonts(formFontInfos.values());
     }
@@ -2837,7 +2850,7 @@ async function rewriteFormContentForRegions({
       initialCtm: effectiveCtm,
       parentXobjects: formXobjectsByName,
       parentImages: formImagesByName,
-      targetFontObjNums,
+      targetFontNums,
       redactBboxes,
       imageDeletes,
       pathDeletes,
@@ -2877,10 +2890,10 @@ async function rewriteFormContentForRegions({
           formObjNum: inv.formObjNum,
           ctm: inv.ctm,
           parentFontsByTag: fontsByTag,
-          fontInfoByObjNum,
+          fontInfoByNum,
           resolver,
           bboxes,
-          targetFontObjNums,
+          targetFontNums,
           redactBboxes,
           imageDeletes,
           pathDeletes,
@@ -2941,10 +2954,10 @@ async function rewriteFormContentForRegions({
           formObjNum: inv.formObjNum,
           ctm: inv.ctm,
           parentFontsByTag: fontsByTag,
-          fontInfoByObjNum,
+          fontInfoByNum,
           resolver,
           bboxes,
-          targetFontObjNums,
+          targetFontNums,
           state,
           objCache,
           allocObjNum,
@@ -3019,13 +3032,13 @@ async function rewriteFormContentForRegions({
  * @param {?Map<string, number>} [params.editFontRefs]
  * @returns {Promise<{
  *   changed: false,
- *   skipped?: Array<{fontObjNum: number, charCode: number, reason: string}>,
+ *   skipped?: Array<{fontNum: number, charCode: number, reason: string}>,
  * } | {
  *   changed: true,
  *   text: string,
  *   xobjEntries: Map<string, number>,
  *   formClones: Map<string, number>,
- *   skipped: Array<{fontObjNum: number, charCode: number, reason: string}>,
+ *   skipped: Array<{fontNum: number, charCode: number, reason: string}>,
  *   redactedFormNames: Set<string> | null,
  *   deletedImageObjNums: Set<number>,
  *   deletedImageNames: Set<string>,
@@ -3067,19 +3080,19 @@ export async function convertSinglePageForRegions({
   /** @type {Map<string, FontBinding>} */
   const fontsByTag = new Map();
   /** @type {Map<number, any>} */
-  const fontInfoByObjNum = new Map();
-  mergeContainerFonts(pageFontInfos, fontsByTag, fontInfoByObjNum);
+  const fontInfoByNum = new Map();
+  mergeContainerFonts(pageFontInfos, fontsByTag, fontInfoByNum, state);
   // Bring in the built-in symbol faces (Dingbats/StandardSymbolsPS) this page needs before building the synchronous resolver.
   // Form-introduced symbol fonts are covered by the matching preload in rewriteFormContentForRegions.
-  await preloadSymbolSubstituteFonts(fontInfoByObjNum.values());
+  await preloadSymbolSubstituteFonts(fontInfoByNum.values());
 
   // Broken-Type3 target set is shared (by reference) with the form recursion,
   // so glyphs drawn inside Form XObjects are covered as each form's fonts are merged.
   /** @type {Set<number> | null} */
-  const targetFontObjNums = convertBrokenType3ToPaths ? new Set() : null;
-  if (targetFontObjNums) collectBrokenType3FontObjNums(fontInfoByObjNum, targetFontObjNums);
+  const targetFontNums = convertBrokenType3ToPaths ? new Set() : null;
+  if (targetFontNums) collectBrokenType3FontObjNums(fontInfoByNum, targetFontNums);
 
-  const resolver = buildResolver(fontInfoByObjNum, state);
+  const resolver = buildResolver(fontInfoByNum, state);
 
   /** @type {Map<string, number>} */
   const pageXobjectsByName = new Map();
@@ -3109,7 +3122,7 @@ export async function convertSinglePageForRegions({
   const smResult = rewritePageContentForRegions(streamText, fontsByTag, safeBboxes, resolver, {
     parentXobjects: pageXobjectsByName,
     parentImages: pageImagesByName,
-    targetFontObjNums,
+    targetFontNums,
     redactBboxes,
     imageDeletes,
     pathDeletes,
@@ -3148,10 +3161,10 @@ export async function convertSinglePageForRegions({
         formObjNum: inv.formObjNum,
         ctm: inv.ctm,
         parentFontsByTag: fontsByTag,
-        fontInfoByObjNum,
+        fontInfoByNum,
         resolver,
         bboxes: safeBboxes,
-        targetFontObjNums,
+        targetFontNums,
         redactBboxes,
         imageDeletes,
         pathDeletes,
@@ -3215,10 +3228,10 @@ export async function convertSinglePageForRegions({
         formObjNum: inv.formObjNum,
         ctm: inv.ctm,
         parentFontsByTag: fontsByTag,
-        fontInfoByObjNum,
+        fontInfoByNum,
         resolver,
         bboxes: safeBboxes,
-        targetFontObjNums,
+        targetFontNums,
         state,
         objCache,
         allocObjNum,
@@ -3277,7 +3290,7 @@ export async function convertTextRegionsToPaths({
   const state = createConversionState();
   /** @type {Map<number, { newContentObjNum: number, xobjEntries: Map<string, number>, formClones: Map<string, number> }>} */
   const pageRewrites = new Map();
-  /** @type {Array<{pageIndex: number, items: Array<{fontObjNum: number, charCode: number, reason: string}>}>} */
+  /** @type {Array<{pageIndex: number, items: Array<{fontNum: number, charCode: number, reason: string}>}>} */
   const skippedReports = [];
 
   for (const i of pageIndices) {

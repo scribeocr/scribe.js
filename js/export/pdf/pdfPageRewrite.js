@@ -99,7 +99,7 @@ export async function rewriteContentsStrippingInvisibleText(existingContentsRefs
  *   refs: string[],
  *   xobjEntries: Map<string, number>,
  *   formClones: Map<string, number>,
- *   skipped: Array<{fontObjNum: number, charCode: number, reason: string}>,
+ *   skipped: Array<{fontNum: number, charCode: number, reason: string}>,
  *   redactedFormNames?: ?Set<string>,
  *   deletedImageObjNums?: Set<number>,
  *   deletedImageNames?: Set<string>,
@@ -184,7 +184,7 @@ export async function rewriteContentsStripAndConvert({
   let xobjEntries = emptyXobj;
   /** @type {Map<string, number>} */
   let formClones = emptyFormClones;
-  /** @type {Array<{fontObjNum: number, charCode: number, reason: string}>} */
+  /** @type {Array<{fontNum: number, charCode: number, reason: string}>} */
   let skipped = [];
   let converted = false;
   /** @type {?Set<string>} */

@@ -2372,6 +2372,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       verticalMode,
       preferEncodingCase,
       fontObjNum,
+      inlineDictText: fontObjNum === null ? fontObj : null,
     };
     fonts.set(fontTag, fontInfo);
     if (fontObjNum !== null) objCache.fontCache.set(fontObjNum, fontInfo);
