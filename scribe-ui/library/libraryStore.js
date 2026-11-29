@@ -1,4 +1,7 @@
 import { SAVED_PREAMBLE, savedHeadLength } from '../../js/containers/savedDoc.js';
+import {
+  DETAILS_FILE, DocDetails, canonicalKey, emptyDetails, importRecords, mergeDetails, parseDetails, serializeDetails,
+} from '../../js/docDetails.js';
 
 const IDB_NAME = 'scribe-library';
 const IDB_STORE = 'handles';
@@ -317,7 +320,8 @@ const shellDocs = (files, id) => {
   };
   return {
     read: async (name, head) => {
-      if (!(await known()).has(name)) return null;
+      // The details file is read past the cache, since another program may write it while the folder is open.
+      if (name !== DETAILS_FILE && !(await known()).has(name)) return null;
       /**
        * Fetch the file, or its first `end` bytes when `end` is given.
        * @param {number} [end] - One past the last byte wanted, or omitted for the whole file.
@@ -362,6 +366,23 @@ const copyDocs = async (dirs, dest) => {
   return n;
 };
 
+/**
+ * Present document keys and first path per hash from a manifest's `docs` map.
+ * @param {Object<string, LibraryDocEntry>} docs
+ */
+const docsHere = (docs) => {
+  const paths = new Set();
+  /** @type {Map<string, string>} */
+  const hashToPath = new Map();
+  for (const [relPath, entry] of Object.entries(docs)) {
+    if (entry.status === 'missing') continue;
+    const key = canonicalKey(relPath);
+    paths.add(key);
+    if (entry.hash && !hashToPath.has(entry.hash)) hashToPath.set(entry.hash, key);
+  }
+  return { paths, hashToPath };
+};
+
 export class LibraryStore {
   /**
    * @param {FileSystemDirectoryHandle} rootHandle
@@ -391,6 +412,11 @@ export class LibraryStore {
      * @type {?DocsDir}
      */
     this.otherDocsDir = null;
+    /**
+     * The details of the folder's documents, read from and written to `details.json` in the docs directory.
+     * @type {?DocDetails}
+     */
+    this.details = null;
     /** @type {?FileSystemDirectoryHandle} */
     this.thumbsDir = null;
     /** @type {?FileSystemDirectoryHandle} */
@@ -652,6 +678,16 @@ export class LibraryStore {
     const appDocs = await LibraryStore.appDocs(this.id, !this.notesBeside);
     this.docsDir = this.notesBeside ? besideDocs : appDocs;
     this.otherDocsDir = this.notesBeside ? appDocs : besideDocs;
+    this.details = new DocDetails({
+      read: async () => {
+        for (const dir of [this.docsDir, this.otherDocsDir]) {
+          const file = dir ? await dir.read(DETAILS_FILE) : null;
+          if (file) return file.text();
+        }
+        return null;
+      },
+      write: async (text) => { await (await this.docsDirForWrite()).write(DETAILS_FILE, new Blob([text])); },
+    });
     await writeFileIn(this.dataDir, FOLDER_FILE, new Blob([JSON.stringify({ name: this.root.name, lastOpened: Date.now() })]));
     await LibraryStore.updateRecord(this.root, { id: this.id, notesBeside: this.notesBeside });
     try {
@@ -1140,18 +1176,25 @@ export class LibraryStore {
   /**
    * Byte totals of what the app keeps for the folder.
    * `index` covers the manifest, the search index and the covers.
-   * @returns {Promise<{previews: number, index: number, searchAndCovers: number, notes: number}>}
+   * @returns {Promise<{previews: number, index: number, searchAndCovers: number, notes: number, details: number}>}
    */
   async measure() {
     const index = await sizeOfDir(this.dataDir, new Set(['pages', 'docs', FOLDER_FILE]));
     const manifestFile = await readFileIn(/** @type {FileSystemDirectoryHandle} */ (this.dataDir), MANIFEST_FILE);
     let notes = 0;
-    for (const dir of [this.docsDir, this.otherDocsDir]) for (const file of dir ? await dir.list() : []) notes += file.size;
+    let details = 0;
+    for (const dir of [this.docsDir, this.otherDocsDir]) {
+      for (const file of dir ? await dir.list() : []) {
+        if (file.name === DETAILS_FILE) details += file.size;
+        else notes += file.size;
+      }
+    }
     return {
       previews: await sizeOfDir(this.pagesDir),
       index,
       searchAndCovers: index - (manifestFile?.size ?? 0),
       notes,
+      details,
     };
   }
 
@@ -1159,7 +1202,8 @@ export class LibraryStore {
    * Every root folder the app keeps data for, whether the registry lists it or its data outlived its record.
    * A root folder without a record has a null `handle`, and the name its data directory recorded, when it recorded one.
    * @returns {Promise<Array<{id: string, handle: ?FileSystemDirectoryHandle, name: ?string, listed: boolean, available: boolean,
-   *   notesBeside: boolean, sizes: {previews: number, index: number, notes: number}, work: {files: number, edited: number, recognized: number, unknown: boolean}}>>}
+   *   notesBeside: boolean, sizes: {previews: number, index: number, notes: number, details: number},
+   *   work: {files: number, edited: number, recognized: number, details: number, detailsFile: boolean, unknown: boolean}}>>}
    */
   static async inventory() {
     const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR).catch(() => null);
@@ -1175,13 +1219,18 @@ export class LibraryStore {
     const sizesOf = async (id) => {
       const dir = dirs.get(id) ?? null;
       let notes = 0;
+      let details = 0;
       try {
-        for (const file of await (await LibraryStore.appDocs(id, false))?.list() ?? []) notes += file.size;
+        for (const file of await (await LibraryStore.appDocs(id, false))?.list() ?? []) {
+          if (file.name === DETAILS_FILE) details += file.size;
+          else notes += file.size;
+        }
       } catch { /* A directory that cannot be read counts as nothing, and `savedWorkIn` reports it as not counted. */ }
       return {
         previews: await sizeOfDir(dir ? await dir.getDirectoryHandle('pages').catch(() => null) : null),
         index: await sizeOfDir(dir, new Set(['pages', 'docs', FOLDER_FILE])),
         notes,
+        details,
       };
     };
     const out = [];
@@ -1278,25 +1327,80 @@ export class LibraryStore {
   }
 
   /**
-   * Whether the folder holds saved work, and how much.
+   * How many documents here would gain details from the details file in `from`.
+   * @param {DocsDir} from
+   * @param {Object<string, LibraryDocEntry>} docs - The manifest's documents.
+   * @returns {Promise<number>}
+   */
+  async detailsToTake(from, docs) {
+    const file = await from.read(DETAILS_FILE);
+    if (!file) return 0;
+    const details = /** @type {DocDetails} */ (this.details);
+    await details.refresh();
+    return importRecords(structuredClone(details.data), parseDetails(await file.text()), docsHere(docs)).taken;
+  }
+
+  /**
+   * Bring the details `from` holds for documents here, matched by path and then by hash, filling the fields that are empty here.
+   * On a move, the records brought leave `from`, and its file goes with the last of them.
+   * @param {DocsDir} from
+   * @param {Object<string, LibraryDocEntry>} docs - The manifest's documents.
+   * @param {boolean} move
+   * @returns {Promise<number>} How many documents gained details.
+   */
+  async takeDetails(from, docs, move) {
+    const file = await from.read(DETAILS_FILE);
+    if (!file) return 0;
+    const source = parseDetails(await file.text());
+    const details = /** @type {DocDetails} */ (this.details);
+    await details.refresh();
+    const { taken, matched } = importRecords(details.data, source, docsHere(docs));
+    await details.save();
+    if (move && matched.length) {
+      for (const key of matched) delete source.docs[key];
+      if (Object.keys(source.docs).length) await from.write(DETAILS_FILE, new Blob([serializeDetails(source)]));
+      else await from.remove(DETAILS_FILE).catch(() => {});
+    }
+    return taken;
+  }
+
+  /** Delete the details of every document, in both docs directories. */
+  async deleteDetails() {
+    for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await dir.remove(DETAILS_FILE);
+    await /** @type {DocDetails} */ (this.details).load();
+  }
+
+  /**
+   * Whether the folder holds saved work, and how much, how many documents have details, and whether a details file exists at all.
    * A caller treats a result with `unknown` set as saved work present, since nothing may be deleted on a count that failed.
    * @param {LibraryManifest} manifest
-   * @returns {Promise<{files: number, edited: number, recognized: number, unknown: boolean}>}
+   * @returns {Promise<{files: number, edited: number, recognized: number, details: number, detailsFile: boolean, unknown: boolean}>}
    */
   async savedWork(manifest) {
     const entries = Object.values(manifest.docs);
     const edited = entries.filter((e) => e && e.editedAt).length;
     const recognized = entries.filter((e) => e && e.recognizedAt).length;
     let files = 0;
+    let details = 0;
+    let detailsFile = false;
     try {
-      for (const dir of [this.docsDir, this.otherDocsDir]) for (const file of dir ? await dir.list() : []) if (file.name.endsWith('.work')) files++;
+      await /** @type {DocDetails} */ (this.details).refresh();
+      details = Object.keys(/** @type {DocDetails} */ (this.details).docs).length;
+    } catch { /* Corrupt details.json. */ }
+    try {
+      for (const dir of [this.docsDir, this.otherDocsDir]) {
+        for (const file of dir ? await dir.list() : []) {
+          if (file.name.endsWith('.work')) files++;
+          else if (file.name === DETAILS_FILE) detailsFile = true;
+        }
+      }
     } catch {
       return {
-        files, edited, recognized, unknown: true,
+        files, edited, recognized, details, detailsFile, unknown: true,
       };
     }
     return {
-      files, edited, recognized, unknown: false,
+      files, edited, recognized, details, detailsFile, unknown: false,
     };
   }
 
@@ -1366,25 +1470,34 @@ export class LibraryStore {
   }
 
   /**
-   * Whether a closed folder holds saved work in the app.
+   * Whether a closed folder holds saved work in the app, how many documents its details file covers, and whether that file exists at all.
    * A caller treats a result with `unknown` set as saved work present, since nothing may be deleted on a count that failed.
    * @param {string} id
-   * @returns {Promise<{files: number, edited: number, recognized: number, unknown: boolean}>}
+   * @returns {Promise<{files: number, edited: number, recognized: number, details: number, detailsFile: boolean, unknown: boolean}>}
    */
   static async savedWorkIn(id) {
     try {
       const docs = await LibraryStore.appDocs(id, false);
-      const files = docs ? (await docs.list()).filter((f) => f.name.endsWith('.work')).length : 0;
+      const names = docs ? await docs.list() : [];
+      const files = names.filter((f) => f.name.endsWith('.work')).length;
+      const detailsFile = names.some((f) => f.name === DETAILS_FILE);
+      let details = 0;
+      const text = docs && detailsFile ? await docs.read(DETAILS_FILE) : null;
+      if (text) {
+        try {
+          details = Object.keys(parseDetails(await text.text()).docs).length;
+        } catch { /* Corrupt details.json. */ }
+      }
       const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR).catch(nullIfAbsent);
       const dataDir = appRoot ? await appRoot.getDirectoryHandle(id).catch(nullIfAbsent) : null;
       const file = dataDir ? await readFileIn(dataDir, MANIFEST_FILE) : null;
       const entries = file ? Object.values(JSON.parse(await file.text())?.docs ?? {}) : [];
       return {
-        files, edited: entries.filter((e) => e && e.editedAt).length, recognized: entries.filter((e) => e && e.recognizedAt).length, unknown: false,
+        files, edited: entries.filter((e) => e && e.editedAt).length, recognized: entries.filter((e) => e && e.recognizedAt).length, details, detailsFile, unknown: false,
       };
     } catch {
       return {
-        files: 0, edited: 0, recognized: 0, unknown: true,
+        files: 0, edited: 0, recognized: 0, details: 0, detailsFile: false, unknown: true,
       };
     }
   }
@@ -1405,10 +1518,17 @@ export class LibraryStore {
     // A same-named file at the destination is a conflict unless it is empty or holds the same bytes, which a move that stopped partway leaves behind.
     const waiting = [];
     const copied = new Set();
+    /** Merged `details.json` text when both directories have one, with the moving copy's fields winning. @type {?string} */
+    let mergedDetails = null;
     for (const name of names) {
       if (!there.get(name)) continue;
       const source = await /** @type {DocsDir} */ (from).read(name);
       const dest = await to.read(name);
+      if (name === DETAILS_FILE) {
+        if (source && dest) mergedDetails = serializeDetails(mergeDetails(emptyDetails(), parseDetails(await source.text()), parseDetails(await dest.text())));
+        copied.add(name);
+        continue;
+      }
       if (source && dest && dest.size === source.size && (await hashBytes(await dest.arrayBuffer())) === (await hashBytes(await source.arrayBuffer()))) copied.add(name);
       else waiting.push(name);
     }
@@ -1416,6 +1536,7 @@ export class LibraryStore {
       throw new Error(`${waiting.length} file${waiting.length === 1 ? '' : 's'} with the same name ${waiting.length === 1 ? 'is' : 'are'} already where the notes would go.`);
     }
     for (const name of names) {
+      if (name === DETAILS_FILE && mergedDetails) await to.write(name, new Blob([mergedDetails]));
       const source = copied.has(name) ? null : await /** @type {DocsDir} */ (from).read(name);
       if (source) await to.write(name, source);
       // A source that cannot be removed stops the move here, so the setting never flips while files remain.
@@ -1430,6 +1551,7 @@ export class LibraryStore {
       this.otherDocsDir = null;
     }
     await LibraryStore.updateRecord(this.root, { notesBeside: beside });
+    await /** @type {DocDetails} */ (this.details).refresh().catch(() => {});
   }
 
   /**

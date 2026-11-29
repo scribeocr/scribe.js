@@ -1133,13 +1133,13 @@ export function createLibraryInstance(viewer, opts) {
   /** @type {?string} Pivot card for Shift ranges. */
   let selAnchor = null;
   let storageOpen = false;
-  /** @type {?{previews: number, index: number, searchAndCovers: number, notes: number}} */
+  /** @type {?{previews: number, index: number, searchAndCovers: number, notes: number, details: number}} */
   let storageSizes = null;
-  /** @type {?{files: number, edited: number, recognized: number, unknown: boolean}} */
+  /** @type {?{files: number, edited: number, recognized: number, details: number, detailsFile: boolean, unknown: boolean}} */
   let storageWork = null;
   /** @type {?Awaited<ReturnType<typeof LibraryStore.inventory>>} */
   let storageInventory = null;
-  /** Count of documents in the open root folder with recoverable saved work in each other folder, keyed by folder id. @type {Map<string, number>} */
+  /** Counts of documents in the open root folder with recoverable saved work (`n`) and details in each other folder, keyed by folder id. @type {Map<string, {n: number, details: number}>} */
   let storageRecoverable = new Map();
   /** Whether the browser has agreed to keep this site's storage, or null while unknown. @type {?boolean} */
   let storagePersisted = null;
@@ -3948,6 +3948,8 @@ export function createLibraryInstance(viewer, opts) {
     const restored = [];
     /** @type {string[]} */
     const restoredDirs = [];
+    /** @type {Array<[string, string]>} */
+    const pairs = [];
     if (!(await store.ensureWritable())) {
       viewer._showToast(`Couldn't move them back — editing ${store.root.name} wasn't allowed.`);
       // The undo is spent, so a render takes away its line and any vacated slot.
@@ -3964,7 +3966,7 @@ export function createLibraryInstance(viewer, opts) {
         try {
           // The folder takes its old name back, unless something else took it meanwhile.
           const back = await store.moveDir(move.to, backDir, titleOf(move.from));
-          rekeyDirRecords(move.to, back.relPath, back.mtimes);
+          pairs.push(...rekeyDirRecords(move.to, back.relPath, back.mtimes));
           selectedPaths.add(`${back.relPath}/`);
           restoredDirs.push(back.relPath);
         } catch (err) {
@@ -3979,6 +3981,7 @@ export function createLibraryInstance(viewer, opts) {
         const back = await store.moveFile(move.to, backDir);
         delete manifest.docs[move.to];
         manifest.docs[back.relPath] = entry;
+        pairs.push([move.to, back.relPath]);
         entry.mtime = back.mtime;
         if (move.arrivedBefore) entry.arrived = move.arrivedBefore;
         else delete entry.arrived;
@@ -3993,6 +3996,7 @@ export function createLibraryInstance(viewer, opts) {
     } catch {
       saveManifestSoon();
     }
+    await moveDetails(pairs);
     if (ingest) ingest.paused = false;
     // A failed folder transfer may have left a partial tree, and a scan reconciles whatever state the disk is in.
     if (partial) await ingest?.scan().catch(() => { });
@@ -4619,12 +4623,13 @@ export function createLibraryInstance(viewer, opts) {
       ingest?.start();
       return;
     }
-    rekeyDirRecords(oldDirPath, newDirPath, mtimes);
+    const pairs = rekeyDirRecords(oldDirPath, newDirPath, mtimes);
     try {
       await store.writeManifest(manifest);
     } catch {
       saveManifestSoon();
     }
+    await moveDetails(pairs);
     if (ingest) ingest.paused = false;
     fsOpBusy = false;
     render();
@@ -4632,13 +4637,29 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
+   * Move the details of documents that moved inside the app to their new paths.
+   * @param {Array<[string, string]>} pairs - Old path to new path.
+   */
+  const moveDetails = async (pairs) => {
+    if (!store?.details || !pairs.length) return;
+    try {
+      await store.details.moveRecords(pairs);
+    } catch (err) {
+      viewer._showToast(`The document details did not follow the move — ${err instanceof Error ? err.message.replace(/\.$/, '') : 'the details file could not be written'}.`);
+    }
+  };
+
+  /**
    * Re-key every path-shaped record under `oldDirPath` once the folder lives at `newDirPath` on disk.
    * @param {string} oldDirPath
    * @param {string} newDirPath
    * @param {Map<string, number>} mtimes - Timestamp of every transferred file, keyed by its new relative path.
+   * @returns {Array<[string, string]>} Each document's old and new path.
    */
   const rekeyDirRecords = (oldDirPath, newDirPath, mtimes) => {
-    if (!manifest) return;
+    /** @type {Array<[string, string]>} */
+    const pairs = [];
+    if (!manifest) return pairs;
     /** @param {string} p */
     const rekey = (p) => {
       if (p === oldDirPath) return newDirPath;
@@ -4650,6 +4671,7 @@ export function createLibraryInstance(viewer, opts) {
     for (const p of Object.keys(manifest.docs)) {
       const np = rekey(p);
       if (np === p) continue;
+      pairs.push([p, np]);
       const entry = manifest.docs[p];
       delete manifest.docs[p];
       manifest.docs[np] = entry;
@@ -4679,6 +4701,7 @@ export function createLibraryInstance(viewer, opts) {
       }
       if (undoInfo.slot) undoInfo.slot.dir = rekey(undoInfo.slot.dir);
     }
+    return pairs;
   };
 
   /**
@@ -4708,6 +4731,8 @@ export function createLibraryInstance(viewer, opts) {
     if (!writable) return { moves, failed: keys };
     /** @type {string[]} */
     const failed = [];
+    /** @type {Array<[string, string]>} */
+    const pairs = [];
     fsOpBusy = true;
     if (ingest) ingest.paused = true;
     const arrivedAt = Date.now();
@@ -4720,7 +4745,7 @@ export function createLibraryInstance(viewer, opts) {
         const slotIndex = elem ? [...(elem.parentElement?.children ?? [])].filter((c) => c.classList.contains('folder') && !c.classList.contains('vacated')).indexOf(elem) : -1;
         try {
           const moved = await store.moveDir(dirPath, destDir);
-          rekeyDirRecords(dirPath, moved.relPath, moved.mtimes);
+          pairs.push(...rekeyDirRecords(dirPath, moved.relPath, moved.mtimes));
           selectedPaths.delete(`${moved.relPath}/`);
           moves.push({
             kind: 'dir', from: dirPath, to: moved.relPath, index: slotIndex,
@@ -4741,6 +4766,7 @@ export function createLibraryInstance(viewer, opts) {
         const moved = await store.moveFile(key, destDir);
         delete manifest.docs[key];
         manifest.docs[moved.relPath] = entry;
+        pairs.push([key, moved.relPath]);
         entry.mtime = moved.mtime;
         moves.push({
           kind: 'doc', from: key, to: moved.relPath, hash: entry.hash, arrivedBefore: entry.arrived ?? null,
@@ -4758,6 +4784,7 @@ export function createLibraryInstance(viewer, opts) {
       } catch {
         saveManifestSoon();
       }
+      await moveDetails(pairs);
     }
     if (ingest) ingest.paused = false;
     // A failed folder transfer may have left a partial tree, and a scan reconciles whatever state the disk is in.
@@ -5877,39 +5904,50 @@ export function createLibraryInstance(viewer, opts) {
 
   const notesWhere = () => (store?.notesBeside ? 'beside the documents' : 'in this app');
 
+  /**
+   * The counts as a phrase, such as "saved work for 3 documents and details for 2 documents", with a zero count left out.
+   * @param {number} notes @param {number} details
+   */
+  const takenText = (notes, details) => [
+    notes ? `saved work for ${notes} document${notes === 1 ? '' : 's'}` : '',
+    details ? `details for ${details} document${details === 1 ? '' : 's'}` : '',
+  ].filter(Boolean).join(' and ') || 'nothing';
+
   const docHashes = () => new Set(Object.values(manifest?.docs ?? {}).map((e) => e.hash).filter(Boolean));
 
   /**
-   * Saved work recoverable into `s` from another root folder, and how many documents match.
+   * Saved work recoverable into `s` from another root folder, and how many documents would gain saved work and details.
    * @param {LibraryStore} s
    * @param {{id: string, available: boolean}} item
-   * @returns {Promise<{from: ?import('./libraryStore.js').DocsDir, n: number}>}
+   * @returns {Promise<{from: ?import('./libraryStore.js').DocsDir, n: number, details: number}>}
    */
   const recoverableFrom = async (s, item) => {
     // Skip reachable root folders that still use their own saved work when they share a PDF with this one.
     const from = item.available ? null : await LibraryStore.appDocs(item.id, false).catch(() => null);
-    return { from, n: from ? (await s.savedWorkToTake(from, docHashes())).length : 0 };
+    if (!from) return { from, n: 0, details: 0 };
+    return { from, n: (await s.savedWorkToTake(from, docHashes())).length, details: manifest ? await s.detailsToTake(from, manifest.docs).catch(() => 0) : 0 };
   };
 
   /**
-   * Copy or move matching saved work from `from` into the open root folder for documents that have none, then re-index them.
+   * Copy or move matching saved work and details from `from` into the open root folder for documents that have none, then re-index them.
    * @param {import('./libraryStore.js').DocsDir} from
    * @param {boolean} move - Whether each file leaves `from`.
-   * @returns {Promise<number>} How many documents received saved work.
+   * @returns {Promise<{notes: number, details: number}>} How many documents received saved work, and how many details.
    */
   const takeSavedWork = async (from, move) => {
-    if (!store || !manifest || !ingest) return 0;
+    if (!store || !manifest || !ingest) return { notes: 0, details: 0 };
     const s = store;
     // Edits not yet saved count as saved work, which a document keeps over what `from` holds.
     for (const tab of viewer._tabs) await saveTabIfDirty(tab);
     const taken = await s.savedWorkToTake(from, docHashes());
     await s.takeSavedWork(from, taken, move);
-    if (store !== s || !manifest || !ingest) return taken.length;
+    const details = await s.takeDetails(from, manifest.docs, move);
+    if (store !== s || !manifest || !ingest) return { notes: taken.length, details };
     for (const hash of taken) closeTabsFor(hash);
     for (const [relPath, entry] of Object.entries(manifest.docs)) if (taken.includes(entry.hash)) await ingest.enqueue(relPath);
     render();
     ingest.start();
-    return taken.length;
+    return { notes: taken.length, details };
   };
 
   /**
@@ -5921,26 +5959,38 @@ export function createLibraryInstance(viewer, opts) {
     s.unrecorded = false;
     const sources = [];
     for (const item of await LibraryStore.inventory()) {
-      const { from, n } = item.id === s.id ? { from: null, n: 0 } : await recoverableFrom(s, item);
-      if (from && n) sources.push({ from, n, name: item.name });
+      const { from, n, details } = item.id === s.id ? { from: null, n: 0, details: 0 } : await recoverableFrom(s, item);
+      if (from && (n || details)) {
+        sources.push({
+          from, n, details, name: item.name,
+        });
+      }
     }
     if (!sources.length || store !== s) return;
     const n = sources.reduce((sum, source) => sum + source.n, 0);
+    const details = sources.reduce((sum, source) => sum + source.details, 0);
     const names = [...new Set(sources.map((source) => (source.name ? `“${source.name}”` : 'a folder no longer connected')))];
     const choice = await openStorageConfirm({
       title: 'Recover saved work for this folder?',
       name: s.root.name,
-      meta: `Saved work for ${n} of its documents is kept for ${names.join(' and ')}`,
+      meta: `${[n ? `Saved work for ${n}` : '', details ? `${n ? 'details' : 'Details'} for ${details}` : ''].filter(Boolean).join(' and ')} of its documents ${details ? 'are' : 'is'} kept for ${names.join(' and ')}`,
       intro: 'This moves into this folder:',
-      items: [`Notes, edits and recognized text for ${n} document${n === 1 ? '' : 's'}`],
+      items: [
+        n ? `Notes, edits and recognized text for ${n} document${n === 1 ? '' : 's'}` : '',
+        details ? `Document details for ${details} document${details === 1 ? '' : 's'}` : '',
+      ].filter(Boolean),
       note: 'The PDF files are not changed. Declined, the saved work stays where it is, under Library Storage.',
       confirmLabel: 'Recover',
       danger: false,
     });
     if (!choice || store !== s) return;
-    let taken = 0;
-    for (const source of sources) taken += await takeSavedWork(source.from, true);
-    viewer._showToast(`Recovered saved work for ${taken} document${taken === 1 ? '' : 's'}.`);
+    const taken = { notes: 0, details: 0 };
+    for (const source of sources) {
+      const t = await takeSavedWork(source.from, true);
+      taken.notes += t.notes;
+      taken.details += t.details;
+    }
+    viewer._showToast(`Recovered ${takenText(taken.notes, taken.details)}.`);
   };
 
   /** @type {?Element} */
@@ -5970,7 +6020,10 @@ export function createLibraryInstance(viewer, opts) {
     ]).then(async ([sizes, work, inventory, persisted]) => {
       const others = inventory.filter((item) => item.id !== s.id);
       const recoverable = new Map();
-      for (const item of others) recoverable.set(item.id, (await recoverableFrom(s, item)).n);
+      for (const item of others) {
+        const { n, details } = await recoverableFrom(s, item);
+        recoverable.set(item.id, { n, details });
+      }
       if (store !== s || !storageOpen) return;
       storageSizes = sizes;
       storageWork = work;
@@ -6009,9 +6062,7 @@ export function createLibraryInstance(viewer, opts) {
       meta: `${docs} document${docs === 1 ? '' : 's'} · saved work for ${savedText}, kept ${notesWhere()}`,
       intro: 'This discards the saved work for every document in the folder:',
       items: [`Notes, edits and recognized text for ${savedText} (${fmtBytes(sizes.notes)})`],
-      note: touchesFolder
-        ? 'The index and previews in this app are kept; the PDF files are not changed. This cannot be undone.'
-        : `The index and previews are kept; nothing in ${name} is changed. This cannot be undone.`,
+      note: `${work.details ? 'The index, the previews and the document details' : 'The index and previews'}${touchesFolder ? ' in this app' : ''} are kept; ${touchesFolder ? 'the PDF files are not changed' : `nothing in ${name} is changed`}. This cannot be undone.`,
       confirmLabel: 'Delete notes and edits',
     });
     if (!choice || store !== s || !manifest || !ingest) return;
@@ -6030,6 +6081,30 @@ export function createLibraryInstance(viewer, opts) {
     ingest.start();
   };
 
+  const deleteAllDetails = async () => {
+    if (!store || !manifest) return;
+    const s = store;
+    const name = s.root.name;
+    const sizes = storageSizes ?? await s.measure();
+    const n = (storageWork ?? await s.savedWork(manifest)).details;
+    const choice = await openStorageConfirm({
+      title: 'Delete all document details?',
+      name,
+      meta: n ? `Details for ${n} document${n === 1 ? '' : 's'}, kept ${notesWhere()}` : `A details file with no document detailed, kept ${notesWhere()}`,
+      intro: n ? 'This discards the details recorded for every document in the folder:' : 'This discards the details file and the fields set up in it:',
+      items: [n ? `Title, authors, date and every other detail of ${n} document${n === 1 ? '' : 's'} (${fmtBytes(sizes.details)})` : `The details file, with its fields and no document (${fmtBytes(sizes.details)})`],
+      note: `Notes, edits and recognized text are kept; ${s.notesBeside ? 'the PDF files are not changed' : `nothing in ${name} is changed`}. This cannot be undone.`,
+      confirmLabel: 'Delete details',
+    });
+    if (!choice || store !== s) return;
+    if (s.notesBeside && !(await s.ensureWritable())) {
+      viewer._showToast(`Editing ${name} wasn't allowed, so the details inside its .scribe folder stay.`);
+      return;
+    }
+    await s.deleteDetails();
+    if (store === s && storageOpen) openStorage();
+  };
+
   const deleteLibraryData = async () => {
     if (!store || !manifest) return;
     const s = store;
@@ -6038,13 +6113,21 @@ export function createLibraryInstance(viewer, opts) {
     const docs = Object.keys(manifest.docs).length;
     const work = await s.savedWork(manifest);
     const saved = work.files > 0 || work.unknown;
+    // A details file holds the folder's fields even while no document is detailed.
+    const detailed = work.details > 0 || work.detailsFile;
     const beside = !!s.notesBeside;
     const plural = (/** @type {number} */ count) => (count === 1 ? '' : 's');
     const savedText = work.unknown ? 'documents that could not be counted' : `${work.files} document${plural(work.files)}`;
-    const inApp = sizes.previews + sizes.index + (beside ? 0 : sizes.notes);
+    const detailsText = work.details ? `document details for ${work.details} document${plural(work.details)}` : 'the document details file, with its fields and no document';
+    const inApp = sizes.previews + sizes.index + (beside ? 0 : sizes.notes + sizes.details);
     const items = [`Page previews and thumbnails, document covers and the search index (${fmtBytes(sizes.previews + sizes.index)})`];
-    if (beside) items.push(`The notes directory inside the hidden .scribe folder of ${name}${saved ? `, holding notes, edits and recognized text for ${savedText}` : ''} (${fmtBytes(sizes.notes)})`);
-    else if (saved) items.push(`Notes, edits and recognized text for ${savedText} (${fmtBytes(sizes.notes)})`);
+    if (beside) {
+      const holding = [saved ? `notes, edits and recognized text for ${savedText}` : '', detailed ? detailsText : ''].filter(Boolean).join(' and ');
+      items.push(`The notes directory inside the hidden .scribe folder of ${name}${holding ? `, holding ${holding}` : ''} (${fmtBytes(sizes.notes + sizes.details)})`);
+    } else {
+      if (saved) items.push(`Notes, edits and recognized text for ${savedText} (${fmtBytes(sizes.notes)})`);
+      if (detailed) items.push(`${work.details ? `Document details for ${work.details} document${plural(work.details)}` : 'The document details file, with its fields and no document'} (${fmtBytes(sizes.details)})`);
+    }
     if (!beside && s.otherDocsDir) items.push(`A notes directory left inside the hidden .scribe folder of ${name}`);
     items.push('Its place in the Recent list');
     const touchesFolder = beside || !!s.otherDocsDir;
@@ -6052,11 +6135,13 @@ export function createLibraryInstance(viewer, opts) {
       title: `Delete library data for ${name}?`,
       name,
       meta: beside
-        ? `${docs} document${plural(docs)} · ${fmtBytes(inApp)} in this app, ${fmtBytes(sizes.notes)} of notes beside the documents`
+        ? `${docs} document${plural(docs)} · ${fmtBytes(inApp)} in this app, ${fmtBytes(sizes.notes + sizes.details)} of notes${detailed ? ' and details' : ''} beside the documents`
         : `${docs} document${plural(docs)} · ${fmtBytes(inApp)} in this app`,
       intro: 'This deletes everything this app keeps for the folder:',
       items,
-      keep: saved ? `Keep notes and edits (${savedText}, ${fmtBytes(sizes.notes)}${beside ? ', beside the documents' : ''})` : undefined,
+      keep: saved || detailed
+        ? `Keep ${saved ? `notes and edits (${savedText})` : ''}${saved && detailed ? ' and ' : ''}${detailed ? detailsText : ''} (${fmtBytes(sizes.notes + sizes.details)}${beside ? ', beside the documents' : ''})`
+        : undefined,
       note: touchesFolder ? 'The PDF files are not changed. This cannot be undone.' : `Nothing in ${name} is changed. This cannot be undone.`,
       confirmLabel: 'Delete library data',
     });
@@ -6092,6 +6177,7 @@ export function createLibraryInstance(viewer, opts) {
     const sizes = storageSizes;
     const docs = manifest ? Object.keys(manifest.docs).length : 0;
     const saved = storageWork ? (storageWork.unknown ? null : storageWork.files) : 0;
+    const detailed = storageWork?.details ?? 0;
     const sheet = document.createElement('div');
     sheet.className = 'scribe-library-storage';
     if (controlsIn !== 'col') {
@@ -6153,6 +6239,11 @@ export function createLibraryInstance(viewer, opts) {
     else if (saved === null) notesDetail = `The saved work could not be counted. Kept ${notesWhere()}.`;
     else if (saved) notesDetail = `${saved} of ${docs} document${docs === 1 ? '' : 's'} ${saved === 1 ? 'has' : 'have'} saved work, which cannot be regenerated. Kept ${notesWhere()}.`;
     row('Notes, edits and recognized text', notesDetail, sizes?.notes ?? 0, 'Delete…', deleteAllNotes, true);
+    let detailsDetail = `No document has details. Kept ${notesWhere()}.`;
+    if (!storageWork && form === 'column') detailsDetail = `Kept ${notesWhere()}.`;
+    else if (detailed) detailsDetail = `${detailed} of ${docs} document${docs === 1 ? '' : 's'} ${detailed === 1 ? 'has' : 'have'} details: title, authors, date and more. Kept ${notesWhere()}.`;
+    else if (storageWork?.detailsFile) detailsDetail = `No document has details yet, though the fields are set up. Kept ${notesWhere()}.`;
+    row('Document details', detailsDetail, sizes?.details ?? 0, 'Delete…', deleteAllDetails, true);
     const pickerWindow = /** @type {{showDirectoryPicker: (options: {mode: 'read'|'readwrite'}) => Promise<FileSystemDirectoryHandle>}} */ (/** @type {unknown} */ (window));
     /**
      * Copy saved work into a folder the user picks, and report it.
@@ -6177,7 +6268,7 @@ export function createLibraryInstance(viewer, opts) {
       l.textContent = 'Saved work as files';
       const d = document.createElement('div');
       d.className = 'd';
-      d.textContent = 'Export writes one file per document into a folder you choose. Import reads such files back for the documents in this folder.';
+      d.textContent = 'Export writes one file per document, and the document details, into a folder you choose. Import reads such files back for the documents in this folder.';
       text.append(l, d);
       const acts = document.createElement('div');
       acts.className = 'acts';
@@ -6185,7 +6276,7 @@ export function createLibraryInstance(viewer, opts) {
       exp.type = 'button';
       exp.className = 'act';
       exp.textContent = 'Export…';
-      exp.disabled = !(sizes && sizes.notes > 0);
+      exp.disabled = !(sizes && sizes.notes + sizes.details > 0);
       exp.addEventListener('click', () => exportTo((dest) => s.exportNotes(dest)));
       const imp = document.createElement('button');
       imp.type = 'button';
@@ -6197,8 +6288,8 @@ export function createLibraryInstance(viewer, opts) {
         if (!src || store !== s) return;
         try {
           const n = await takeSavedWork(handleDocs(src), false);
-          viewer._showToast(n ? `Imported saved work for ${n} document${n === 1 ? '' : 's'}.`
-            : `Nothing imported — no file in ${src.name} is for a document here without saved work.`);
+          viewer._showToast(n.notes || n.details ? `Imported ${takenText(n.notes, n.details)}.`
+            : `Nothing imported — no file in ${src.name} is for a document here without saved work or details.`);
         } catch (err) {
           viewer._showToast(`Couldn't import the saved work — ${err instanceof Error ? err.message.replace(/\.$/, '') : 'the files could not be read'}.`);
         }
@@ -6241,14 +6332,14 @@ export function createLibraryInstance(viewer, opts) {
       radios.push(input);
       loc.appendChild(el);
     };
-    let appDetail = `Nothing is written into ${name}. Notes are kept as files on this computer, in this app's own data folder.`;
+    let appDetail = `Nothing is written into ${name}. Notes and document details are kept as files on this computer, in this app's own data folder.`;
     if (!shell) {
-      appDetail = `Nothing is written into ${name}. Notes are kept in this browser's storage for this site.`;
+      appDetail = `Nothing is written into ${name}. Notes and document details are kept in this browser's storage for this site.`;
       if (storagePersisted === true) appDetail += ' The browser keeps that storage until this site\'s data is cleared.';
       else if (storagePersisted === false) appDetail += ' The browser can clear that storage when the device runs low on space, and a private window clears it on closing.';
     }
     option('app', 'In this app', appDetail);
-    option('beside', 'Beside the documents', `A hidden .scribe folder inside ${name} holds your notes, so they travel with the folder. Previews and the index stay in this app.${shell ? '' : ' The browser will ask for permission to edit the folder.'}`);
+    option('beside', 'Beside the documents', `A hidden .scribe folder inside ${name} holds your notes and document details, so they travel with the folder. Previews and the index stay in this app.${shell ? '' : ' The browser will ask for permission to edit the folder.'}`);
     const mv = document.createElement('div');
     mv.className = 'mv';
     mv.hidden = true;
@@ -6274,7 +6365,7 @@ export function createLibraryInstance(viewer, opts) {
           mv.hidden = true;
           return;
         }
-        mvText.textContent = `Move ${sizes ? fmtBytes(sizes.notes) : 'the'} notes ${chosen() === 'beside' ? 'beside the documents' : 'into this app'}?`;
+        mvText.textContent = `Move ${sizes ? `${fmtBytes(sizes.notes + sizes.details)} of ` : 'the '}notes and details ${chosen() === 'beside' ? 'beside the documents' : 'into this app'}?`;
         mv.hidden = false;
       });
     }
@@ -6301,7 +6392,7 @@ export function createLibraryInstance(viewer, opts) {
     foot.className = 'foot';
     const tot = document.createElement('span');
     tot.className = 'tot';
-    tot.textContent = sizes ? `${fmtBytes(sizes.previews + sizes.index + sizes.notes)} in all` : 'Measuring…';
+    tot.textContent = sizes ? `${fmtBytes(sizes.previews + sizes.index + sizes.notes + sizes.details)} in all` : 'Measuring…';
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'act danger';
@@ -6340,15 +6431,18 @@ export function createLibraryInstance(viewer, opts) {
       else if (!item.listed) parts.push('Not in the Recent list');
       if (item.handle && !item.available) parts.push('Folder not found');
       const savedText = item.work.unknown ? 'saved work that could not be counted' : `saved work for ${item.work.files} document${item.work.files === 1 ? '' : 's'}`;
+      const detailsText = item.work.details ? `details for ${item.work.details} document${item.work.details === 1 ? '' : 's'}` : 'a details file with fields and no documents';
+      const detailed = item.work.details > 0 || item.work.detailsFile;
       parts.push(item.notesBeside ? 'Notes beside the documents' : savedText);
+      if (!item.notesBeside && detailed) parts.push(detailsText);
       d.textContent = parts.join(' · ');
       text.append(l, d);
       const size = document.createElement('div');
       size.className = 'sz';
-      size.textContent = fmtBytes(item.sizes.previews + item.sizes.index + item.sizes.notes);
+      size.textContent = fmtBytes(item.sizes.previews + item.sizes.index + item.sizes.notes + item.sizes.details);
       const acts = document.createElement('div');
       acts.className = 'acts';
-      if (item.work.files > 0 || item.work.unknown) {
+      if (item.work.files > 0 || item.work.unknown || detailed) {
         const exp = document.createElement('button');
         exp.type = 'button';
         exp.className = 'act';
@@ -6356,8 +6450,8 @@ export function createLibraryInstance(viewer, opts) {
         exp.addEventListener('click', () => exportTo((dest) => LibraryStore.exportNotes(item.id, dest)));
         acts.appendChild(exp);
       }
-      const recoverN = storageRecoverable.get(item.id) ?? 0;
-      if (recoverN) {
+      const recoverable = storageRecoverable.get(item.id);
+      if (recoverable && (recoverable.n || recoverable.details)) {
         const rec = document.createElement('button');
         rec.type = 'button';
         rec.className = 'act';
@@ -6366,17 +6460,23 @@ export function createLibraryInstance(viewer, opts) {
           const ok = await openStorageConfirm({
             title: `Recover saved work from ${item.name ?? 'this folder'}?`,
             name,
-            meta: `${recoverN} of its documents ${recoverN === 1 ? 'has' : 'have'} saved work kept for ${item.name ? `“${item.name}”` : 'the other folder'}`,
+            meta: `${[
+              recoverable.n ? `${recoverable.n} of its documents ${recoverable.n === 1 ? 'has' : 'have'} saved work` : '',
+              recoverable.details ? `${recoverable.details} ${recoverable.n ? '' : 'of its documents '}${recoverable.details === 1 ? 'has' : 'have'} details` : '',
+            ].filter(Boolean).join(' and ')} kept for ${item.name ? `“${item.name}”` : 'the other folder'}`,
             intro: `This moves into ${name}:`,
-            items: [`Notes, edits and recognized text for ${recoverN} document${recoverN === 1 ? '' : 's'}`],
-            note: 'Documents that already have saved work here keep it. The PDF files are not changed.',
+            items: [
+              recoverable.n ? `Notes, edits and recognized text for ${recoverable.n} document${recoverable.n === 1 ? '' : 's'}` : '',
+              recoverable.details ? `Document details for ${recoverable.details} document${recoverable.details === 1 ? '' : 's'}` : '',
+            ].filter(Boolean),
+            note: 'Documents that already have saved work or a detail here keep it. The PDF files are not changed.',
             confirmLabel: 'Recover',
             danger: false,
           });
           const { from } = ok && store === s ? await recoverableFrom(s, item) : { from: null };
           if (!from) return;
           const n = await takeSavedWork(from, true);
-          viewer._showToast(`Recovered saved work for ${n} document${n === 1 ? '' : 's'}.`);
+          viewer._showToast(`Recovered ${takenText(n.notes, n.details)}.`);
           if (store === s && storageOpen) openStorage();
         });
         acts.appendChild(rec);
@@ -6390,11 +6490,13 @@ export function createLibraryInstance(viewer, opts) {
         const ok = await openStorageConfirm({
           title: item.handle ? `Forget ${who}?` : `Delete the data kept for ${who}?`,
           name: who,
-          meta: item.notesBeside ? 'Notes beside the documents' : savedText,
+          meta: item.notesBeside ? 'Notes beside the documents' : [savedText, detailed ? detailsText : ''].filter(Boolean).join(' · '),
           intro: 'This deletes everything this app keeps for the folder:',
-          items: item.notesBeside || !(item.work.files > 0 || item.work.unknown)
-            ? ['Page previews and thumbnails, document covers and the search index']
-            : ['Page previews and thumbnails, document covers and the search index', `Notes, edits and recognized text, ${savedText} (${fmtBytes(item.sizes.notes)})`],
+          items: [
+            'Page previews and thumbnails, document covers and the search index',
+            !item.notesBeside && (item.work.files > 0 || item.work.unknown) ? `Notes, edits and recognized text, ${savedText} (${fmtBytes(item.sizes.notes)})` : '',
+            !item.notesBeside && detailed ? `${item.work.details ? `Document details for ${item.work.details} document${item.work.details === 1 ? '' : 's'}` : 'The document details file, with its fields and no document'} (${fmtBytes(item.sizes.details)})` : '',
+          ].filter(Boolean),
           note: item.name ? `Nothing in ${item.name} is changed. This cannot be undone.` : 'This cannot be undone.',
           confirmLabel: item.handle ? 'Forget folder' : 'Delete',
         });
@@ -6644,9 +6746,9 @@ export function createLibraryInstance(viewer, opts) {
   /** @type {Awaited<ReturnType<typeof LibraryStore.recentFolders>>} */
   let recentFolders = [];
   /**
-   * Take a folder off the Recent list, leaving its saved work where it is.
-   * A closed folder with no saved work in the app loses its record and its data.
-   * One with saved work keeps its record, unlisted, and loses its regenerable data.
+   * Take a folder off the Recent list, leaving its saved work and details where they are.
+   * A closed folder with neither saved work nor a details file in the app loses its record and its data.
+   * One with either keeps its record, unlisted, and loses its regenerable data.
    * The open folder is only unlisted.
    * @param {FileSystemDirectoryHandle} h
    */
@@ -6662,7 +6764,7 @@ export function createLibraryInstance(viewer, opts) {
       return;
     }
     const work = await LibraryStore.savedWorkIn(rec.id);
-    if (work.files > 0 || work.unknown) {
+    if (work.files > 0 || work.unknown || work.details > 0 || work.detailsFile) {
       await LibraryStore.deleteCachesIn(rec.id);
       await LibraryStore.updateRecord(h, { listed: false });
     } else {
@@ -6749,7 +6851,10 @@ export function createLibraryInstance(viewer, opts) {
     onBattery = !!s?.onBattery;
     ingest?.start();
   });
-  const onVisibilityChange = () => { ingest?.start(); };
+  const onVisibilityChange = () => {
+    ingest?.start();
+    if (document.visibilityState === 'visible') store?.details?.refresh().catch(() => {});
+  };
   document.addEventListener('visibilitychange', onVisibilityChange);
   // The gate opening is not an event, so a slow tick is what resumes queued recognition once the reader goes idle.
   const warmTimer = window.setInterval(() => { ingest?.start(); }, 15 * 1000);

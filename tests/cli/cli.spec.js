@@ -7,6 +7,10 @@ import scribe from '../../scribe.js';
 import {
   checkCLI, confCLI, detectPDFTypeCLI, extractCLI, overlayCLI, renderCLI, subsetCLI,
 } from '../../cli/cli.js';
+import {
+  detailsFieldsCLI, detailsGetCLI, detailsInitCLI, detailsListCLI, detailsPruneCLI, detailsSetCLI, detailsVerifyCLI,
+} from '../../cli/details.js';
+import { locateDetails, openDetails } from '../../js/docDetailsNode.js';
 import { getRandomAlphanum } from '../../js/utils/miscUtils.js';
 import { getPngDimensions } from '../../js/utils/imageUtils.js';
 import { ASSETS_PATH } from '../module/_paths.js';
@@ -452,5 +456,225 @@ describe('Subset CLI command.', () => {
 
   afterAll(() => {
     tmpUnique.delete();
+  });
+});
+
+describe('Details CLI commands.', () => {
+  const tmpDir = `${tmpdir()}/${getRandomAlphanum(8)}`;
+  const rootDir = `${tmpDir}/details-root`;
+  const appDataDir = `${tmpDir}/details-app-data`;
+  const realRoot = () => fs.realpathSync.native(rootDir);
+  const readDetails = () => JSON.parse(fs.readFileSync(`${rootDir}/.scribe/docs/details.json`, 'utf8'));
+  const COMPLAINT_HASH = 'a0acf9747379c95a';
+  const ARTICLE_HASH = '9b01388d38fd7142';
+  const STARTER_KEYS = ['title', 'authors', 'date', 'type', 'publication', 'tags'];
+  const complaint = {
+    title: 'Complaint', authors: [{ family: 'Doe', given: 'Jane' }, { literal: 'Acme Corp' }], date: '2024-07', type: 'Court filing', tags: ['civil'],
+  };
+  const dataDirBefore = process.env.VIEWER_21_DATA_DIR;
+  const exitCodeBefore = process.exitCode;
+  const originalConsoleLog = console.log;
+  const originalConsoleError = console.error;
+  let output = '';
+  let errors = '';
+
+  beforeAll(() => {
+    fs.mkdirSync(`${rootDir}/a`, { recursive: true });
+    fs.mkdirSync(appDataDir, { recursive: true });
+    fs.copyFileSync(`${ASSETS_PATH}/complaint_1.pdf`, `${rootDir}/a/complaint_1.pdf`);
+    fs.copyFileSync(`${ASSETS_PATH}/academic_article_1.pdf`, `${rootDir}/academic_article_1.pdf`);
+    process.env.VIEWER_21_DATA_DIR = appDataDir;
+  });
+
+  afterAll(() => {
+    if (dataDirBefore === undefined) delete process.env.VIEWER_21_DATA_DIR;
+    else process.env.VIEWER_21_DATA_DIR = dataDirBefore;
+    process.exitCode = exitCodeBefore;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    output = '';
+    errors = '';
+    console.log = (...args) => { output += `${args.join(' ')}\n`; };
+    console.error = (...args) => { errors += `${args.join(' ')}\n`; };
+    process.exitCode = 0;
+  });
+
+  afterEach(() => {
+    console.log = originalConsoleLog;
+    console.error = originalConsoleError;
+  });
+
+  it('reads nothing, and names init, for a folder that keeps no details', async () => {
+    await detailsGetCLI(rootDir, 'academic_article_1.pdf');
+    expect(errors, 'the read says where details would have to be set up').toBe(`${rootDir} is not inside a document library that keeps details. Run \`scribe details init <root>\` on its root folder first.\n`);
+    expect(process.exitCode, 'and fails').toBe(1);
+    expect(fs.existsSync(`${rootDir}/.scribe`), 'without writing into the folder').toBe(false);
+  });
+
+  it('init --beside writes an empty details file beside the documents, and a subfolder cannot become a second root', async () => {
+    await detailsInitCLI(rootDir, { beside: true });
+    expect(errors, 'init succeeds').toBe('');
+    expect(output, 'init reports the root and the file').toBe(`Initialized: ${realRoot()}\nDetails beside the documents: ${realRoot()}/.scribe/docs/details.json\n`);
+    expect([readDetails().fields.map((f) => f.key), readDetails().docs], 'the file holds the starter fields and no record').toEqual([STARTER_KEYS, {}]);
+    await detailsInitCLI(`${rootDir}/a`, {});
+    expect(errors, 'a subfolder of a root is refused as a root of its own').toBe(`${realRoot()}/a is inside ${realRoot()}, which already keeps the details of every document under it.\n`);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('set records fields that get reads back, parsing names and extending the type\'s choices, and refuses a value a field cannot hold', async () => {
+    await detailsSetCLI(rootDir, `${rootDir}/a/complaint_1.pdf`, ['title=Complaint', 'authors=Doe, Jane; org:Acme Corp', 'date=2024-07', 'type=Court filing', 'tags+=civil']);
+    expect(errors, 'set succeeds').toBe('');
+    expect(output, 'set reports the document by its key and the file written').toBe(`Set 5 fields on a/complaint_1.pdf (${realRoot()}/.scribe/docs/details.json).\n`);
+    output = '';
+    await detailsGetCLI(rootDir, 'a/complaint_1.pdf');
+    expect(JSON.parse(output), 'get reads the record back, a comma splitting a person\'s name and org: marking an organization').toEqual({ root: realRoot(), key: 'a/complaint_1.pdf', details: complaint });
+    output = '';
+    await detailsFieldsCLI(rootDir, { format: 'json' });
+    expect(JSON.parse(output).fields.find((f) => f.key === 'type').choices, 'a type outside the list joins it')
+      .toEqual(['Book', 'Book section', 'Journal article', 'Working paper', 'Government report', 'Industry report', 'Online article', 'Court opinion', 'Expert report', 'Court filing']);
+    await detailsSetCLI(rootDir, 'a/complaint_1.pdf', ['tags-=civil', 'tags+=state; appeal']);
+    expect(readDetails().docs['a/complaint_1.pdf'].tags, '-= removes from a list and += adds to it, several values at once').toEqual(['state', 'appeal']);
+    await detailsSetCLI(rootDir, 'a/complaint_1.pdf', ['date=July 2024']);
+    expect(errors, 'a date in another form is refused').toBe('Date must be a date as YYYY, YYYY-MM or YYYY-MM-DD, not "July 2024".\n');
+    expect(readDetails().docs['a/complaint_1.pdf'].date, 'and the record is unchanged').toBe('2024-07');
+    errors = '';
+    await detailsSetCLI(rootDir, 'a/complaint_1.pdf', ['pages=12']);
+    expect(errors, 'a key that is not a field is refused, naming the fields').toBe('"pages" is not a field of this document library. Its fields: title, authors, date, type, publication, tags.\n');
+  });
+
+  it('list filters by where and prints a table, JSON or CSV, for the root or a subfolder', async () => {
+    await detailsSetCLI(rootDir, 'academic_article_1.pdf', ['title=Article', 'date=2007', 'type=Journal article']);
+    output = '';
+    await detailsListCLI(rootDir, { where: ['date>=2010'], format: 'json' });
+    expect(JSON.parse(output), 'a date clause compares at the precision given and JSON carries the records').toEqual({
+      root: realRoot(), docs: { 'a/complaint_1.pdf': { ...complaint, tags: ['state', 'appeal'] } },
+    });
+    output = '';
+    await detailsListCLI(rootDir, { where: ['type=Journal article'], format: 'csv', columns: 'title,date' });
+    expect(output, 'CSV takes the columns asked for').toBe('path,title,date\n"academic_article_1.pdf","Article","2007"\n');
+    output = '';
+    await detailsListCLI(rootDir, { where: [], format: 'table', columns: 'title' });
+    expect(output, 'the table lists every document, keys in order').toBe('path                    title\na/complaint_1.pdf       Complaint\nacademic_article_1.pdf  Article\n');
+    output = '';
+    await detailsListCLI(`${rootDir}/a`, { where: [], format: 'json' });
+    expect(Object.keys(JSON.parse(output).docs), 'a subfolder lists its own documents alone').toEqual(['a/complaint_1.pdf']);
+    output = '';
+    await detailsListCLI(rootDir, { where: ['authors~=acme', 'tags=appeal'], format: 'json' });
+    expect(Object.keys(JSON.parse(output).docs), '~= matches part of a name and = matches one of several tags').toEqual(['a/complaint_1.pdf']);
+    await detailsListCLI(rootDir, { where: ['date 2010'], format: 'table' });
+    expect(errors, 'a clause without an operator is refused').toBe('Cannot read the condition "date 2010". Write it as field=value, field!=value, field>=value, field<=value, field>value, field<value or field~=text.\n');
+  });
+
+  it('verify fills in the hashes, follows a moved file by its bytes and reports a file that is gone, which prune drops', async () => {
+    await detailsVerifyCLI(rootDir);
+    expect(output, 'verify reports the hashes it filled in').toBe('2 records · 2 hashes filled in · 0 moved · 0 without a document\n');
+    expect([readDetails().docs['a/complaint_1.pdf'].hash, readDetails().docs['academic_article_1.pdf'].hash], 'each record carries the first 16 hex characters of its file\'s SHA-256').toEqual([COMPLAINT_HASH, ARTICLE_HASH]);
+    fs.mkdirSync(`${rootDir}/b`);
+    fs.renameSync(`${rootDir}/a/complaint_1.pdf`, `${rootDir}/b/complaint_1.pdf`);
+    output = '';
+    await detailsListCLI(rootDir, { where: [], format: 'json', orphans: true });
+    expect(Object.keys(JSON.parse(output).docs), 'before verify, the moved file\'s record is listed as without its document').toEqual(['a/complaint_1.pdf']);
+    output = '';
+    await detailsVerifyCLI(rootDir);
+    expect(output, 'verify moves the record to the path that holds the same bytes').toBe('2 records · 0 hashes filled in · 1 moved · 0 without a document\nmoved: a/complaint_1.pdf → b/complaint_1.pdf\n');
+    expect(readDetails().docs['b/complaint_1.pdf'], 'the record keeps its values at the new key').toEqual({
+      ...complaint, hash: COMPLAINT_HASH, tags: ['state', 'appeal'],
+    });
+    fs.rmSync(`${rootDir}/academic_article_1.pdf`);
+    output = '';
+    await detailsVerifyCLI(rootDir);
+    expect(output, 'a record whose file is gone is reported and kept').toBe('2 records · 0 hashes filled in · 0 moved · 1 without a document (scribe details prune drops them)\ngone: academic_article_1.pdf\n');
+    output = '';
+    await detailsPruneCLI(rootDir);
+    expect(output, 'prune reports what it dropped').toBe('Dropped 1 record without a document.\ndropped: academic_article_1.pdf\n');
+    expect(Object.keys(readDetails().docs), 'and the file keeps the rest').toEqual(['b/complaint_1.pdf']);
+  });
+
+  it('two writers sharing the file keep each other\'s changes', async () => {
+    const location = await locateDetails(rootDir);
+    const first = openDetails(/** @type {NonNullable<typeof location>} */ (location));
+    const second = openDetails(/** @type {NonNullable<typeof location>} */ (location));
+    await first.load();
+    await second.load();
+    first.set('b/complaint_1.pdf', 'publication', 'Reporter');
+    second.set('b/complaint_1.pdf', 'tags', ['merged']);
+    await second.save();
+    await first.save();
+    expect(readDetails().docs['b/complaint_1.pdf'], 'the later save keeps the field the earlier one set').toEqual({
+      ...complaint, hash: COMPLAINT_HASH, publication: 'Reporter', tags: ['merged'],
+    });
+  });
+
+  it('a folder the app never opened keeps its details in the app\'s saved-work directory, found through its record and then through the shell\'s mirror', async () => {
+    const appRoot = `${tmpDir}/details-app-root`;
+    fs.mkdirSync(appRoot);
+    fs.copyFileSync(`${ASSETS_PATH}/academic_article_1.pdf`, `${appRoot}/academic_article_1.pdf`);
+    const realAppRoot = fs.realpathSync.native(appRoot);
+    await detailsSetCLI(appRoot, `${appRoot}/academic_article_1.pdf`, ['title=In the app']);
+    expect(errors, 'a set that names a root the app never opened creates its store').toBe('');
+    const savedWork = `${appDataDir}/saved-work`;
+    const ids = fs.readdirSync(savedWork);
+    expect([ids.length, /^[0-9a-f]{16}$/.test(ids[0])], 'under a fresh 16-hex id').toEqual([1, true]);
+    expect(fs.readdirSync(`${savedWork}/${ids[0]}`).sort(), 'the directory holds the details and the folder\'s record').toEqual(['details.json', 'folder.json']);
+    expect(JSON.parse(fs.readFileSync(`${savedWork}/${ids[0]}/folder.json`, 'utf8')), 'the record names the folder by its real path, never opened').toEqual({ name: 'details-app-root', path: realAppRoot, lastOpened: 0 });
+    expect(fs.existsSync(`${appRoot}/.scribe`), 'nothing is written into the folder').toBe(false);
+    output = '';
+    await detailsGetCLI(`${appRoot}/academic_article_1.pdf`, 'academic_article_1.pdf');
+    expect(JSON.parse(output), 'a read from a file inside the folder finds the record through folder.json').toEqual({ root: realAppRoot, key: 'academic_article_1.pdf', details: { title: 'In the app' } });
+    fs.writeFileSync(`${appDataDir}/folders.json`, JSON.stringify({ 2222222222222222: realAppRoot }));
+    output = '';
+    await detailsGetCLI(appRoot, 'academic_article_1.pdf');
+    expect(JSON.parse(output).details, 'the mirror\'s id has no details yet').toEqual({});
+    await detailsSetCLI(appRoot, 'academic_article_1.pdf', ['title=Bound']);
+    expect(JSON.parse(fs.readFileSync(`${savedWork}/2222222222222222/details.json`, 'utf8')).docs, 'a write lands under the id the mirror gives').toEqual({ 'academic_article_1.pdf': { title: 'Bound' } });
+    await detailsInitCLI(appRoot, { beside: true });
+    expect(errors, 'init --beside is refused where the app keeps the folder\'s details in the app').toBe(`${realAppRoot} already keeps its details in the app. Choose "Beside the documents" under Library Storage in the app to move them.\n`);
+    expect(JSON.parse(fs.readFileSync(`${savedWork}/2222222222222222/folder.json`, 'utf8')), 'a directory the mirror led to gets the folder\'s record when the first write makes it').toEqual({ name: 'details-app-root', path: realAppRoot, lastOpened: 0 });
+  });
+
+  it('a record on a file that is not a PDF is kept by list, verify and prune, and goes only when the file does', async () => {
+    fs.copyFileSync(`${ASSETS_PATH}/simple.png`, `${rootDir}/exhibit-1.png`);
+    await detailsSetCLI(rootDir, 'exhibit-1.png', ['title=Exhibit one']);
+    expect(errors, 'set accepts a file of another kind').toBe('');
+    output = '';
+    await detailsListCLI(rootDir, { where: [], format: 'json', orphans: true });
+    expect(JSON.parse(output).docs, 'a present file of another kind is not listed as without its document').toEqual({});
+    output = '';
+    await detailsVerifyCLI(rootDir);
+    expect(output, 'verify hashes it and reports nothing gone').toBe('2 records · 1 hash filled in · 0 moved · 0 without a document\n');
+    expect(readDetails().docs['exhibit-1.png'], 'the record carries the file\'s hash').toEqual({ hash: 'c41b917ecafe5db6', title: 'Exhibit one' });
+    output = '';
+    await detailsPruneCLI(rootDir);
+    expect(output, 'prune drops nothing while the file exists').toBe('Dropped 0 records without a document.\n');
+    fs.rmSync(`${rootDir}/exhibit-1.png`);
+    output = '';
+    await detailsVerifyCLI(rootDir);
+    expect(output, 'once the file is gone, verify reports its record').toBe('2 records · 0 hashes filled in · 0 moved · 1 without a document (scribe details prune drops them)\ngone: exhibit-1.png\n');
+    output = '';
+    await detailsPruneCLI(rootDir);
+    expect(output, 'and prune drops it').toBe('Dropped 1 record without a document.\ndropped: exhibit-1.png\n');
+    expect(Object.keys(readDetails().docs), 'the PDF\'s record stays').toEqual(['b/complaint_1.pdf']);
+  });
+
+  it('verify follows two records whose files share their bytes to distinct files in path order, so prune drops neither', async () => {
+    fs.mkdirSync(`${rootDir}/dup`);
+    fs.copyFileSync(`${ASSETS_PATH}/complaint_1.pdf`, `${rootDir}/dup/one.pdf`);
+    fs.copyFileSync(`${ASSETS_PATH}/complaint_1.pdf`, `${rootDir}/dup/two.pdf`);
+    await detailsSetCLI(rootDir, 'dup/one.pdf', ['title=One']);
+    await detailsSetCLI(rootDir, 'dup/two.pdf', ['title=Two']);
+    output = '';
+    await detailsVerifyCLI(rootDir);
+    expect(output, 'verify hashes both copies').toBe('3 records · 2 hashes filled in · 0 moved · 0 without a document\n');
+    fs.renameSync(`${rootDir}/dup`, `${rootDir}/moved`);
+    output = '';
+    await detailsVerifyCLI(rootDir);
+    expect(output, 'each record moves to the first unrecorded file in path order that holds its bytes, the next taking the next')
+      .toBe('3 records · 0 hashes filled in · 2 moved · 0 without a document\nmoved: dup/one.pdf → moved/one.pdf\nmoved: dup/two.pdf → moved/two.pdf\n');
+    expect([readDetails().docs['moved/one.pdf'], readDetails().docs['moved/two.pdf']], 'both records stand at their new keys').toEqual([{ hash: COMPLAINT_HASH, title: 'One' }, { hash: COMPLAINT_HASH, title: 'Two' }]);
+    output = '';
+    await detailsPruneCLI(rootDir);
+    expect(output, 'prune drops no record whose bytes are still in the folder').toBe('Dropped 0 records without a document.\n');
   });
 });

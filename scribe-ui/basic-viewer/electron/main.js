@@ -597,6 +597,7 @@ ipcMain.on('new-window', () => createWindow({ fresh: true }));
 
 const FOLDER_ID = /^[0-9a-f]{16}$/;
 const SAVED_FILE = /^[0-9a-f]{16}\.work(?:\.bak)?$/;
+const DETAILS_FILE = 'details.json';
 
 // Kept outside Electron's userData directory so clearing or resetting the Chromium profile does not delete saved work.
 // VIEWER_21_DATA_DIR overrides the root for isolated test launches.
@@ -607,6 +608,12 @@ const savedWorkRoot = path.join(process.env.VIEWER_21_DATA_DIR || path.join(
   'ai.21.viewer',
 ), 'saved-work');
 
+// Mirror folderPaths beside saved-work so CLI and MCP tools can locate bound folders without knowing the Electron profile directory.
+const folderPathsFile = path.join(path.dirname(savedWorkRoot), 'folders.json');
+const writeFolderPathsFile = () => fs.promises.mkdir(path.dirname(folderPathsFile), { recursive: true })
+  .then(() => fs.promises.writeFile(folderPathsFile, JSON.stringify(shellState.folderPaths))).catch(() => {});
+if (Object.keys(shellState.folderPaths).length && !fs.existsSync(folderPathsFile)) writeFolderPathsFile();
+
 /**
  * Filesystem path to a root folder's saved-work directory, or to `name` inside it.
  * @param {string} id
@@ -614,7 +621,7 @@ const savedWorkRoot = path.join(process.env.VIEWER_21_DATA_DIR || path.join(
  * @returns {string}
  */
 const savedWorkPath = (id, name) => {
-  if (typeof id !== 'string' || !FOLDER_ID.test(id) || (name !== undefined && (typeof name !== 'string' || !SAVED_FILE.test(name)))) {
+  if (typeof id !== 'string' || !FOLDER_ID.test(id) || (name !== undefined && (typeof name !== 'string' || !(SAVED_FILE.test(name) || name === DETAILS_FILE)))) {
     throw new Error('Not a saved-work file.');
   }
   return name === undefined ? path.join(savedWorkRoot, id) : path.join(savedWorkRoot, id, name);
@@ -628,7 +635,7 @@ const savedWorkPath = (id, name) => {
 const savedWorkFiles = async (dir) => {
   const out = [];
   for (const name of await fs.promises.readdir(dir).catch(() => [])) {
-    if (!SAVED_FILE.test(name)) continue;
+    if (!SAVED_FILE.test(name) && name !== DETAILS_FILE) continue;
     const stat = await fs.promises.stat(path.join(dir, name)).catch(() => null);
     if (stat) out.push({ name, size: stat.size });
   }
@@ -743,7 +750,15 @@ ipcMain.handle('saved-work-list', (_event, id) => savedWorkFiles(savedWorkPath(i
 ipcMain.handle('saved-work-dirs', async () => (await folderRecords()).map(({ id, name, files }) => ({ id, name, files })));
 ipcMain.handle('saved-work-remove', async (_event, id) => {
   const dir = savedWorkPath(id);
-  return inTurn(id, () => fs.promises.rm(dir, { recursive: true, force: true }));
+  return inTurn(id, async () => {
+    await fs.promises.rm(dir, { recursive: true, force: true });
+    // The folder is forgotten with its data, so a path left behind would send the command line's next write to a directory the app no longer knows.
+    if (id in shellState.folderPaths) {
+      delete shellState.folderPaths[id];
+      saveShellState();
+      await writeFolderPathsFile();
+    }
+  });
 });
 
 // File System Access handles carry no path, so permission traffic is the only place the shell sees where a root folder sits on disk.
@@ -807,8 +822,19 @@ ipcMain.handle('folder-bind', async (event, folder) => {
   if (shellState.folderPaths[id] !== real) {
     shellState.folderPaths[id] = real;
     saveShellState();
+    await writeFolderPathsFile();
   }
-  await inTurn(id, async () => { if (fs.existsSync(savedWorkPath(id))) await writeFolderRecord(id); });
+  await inTurn(id, async () => {
+    if (fs.existsSync(savedWorkPath(id))) {
+      await writeFolderRecord(id);
+      return;
+    }
+    // A directory the command line made for the folder before the app bound it, under an id of its own, becomes the folder's.
+    const unclaimed = folder.id ? (await folderRecords()).find((r) => r.path === real && !(r.id in shellState.folderPaths)) : undefined;
+    if (!unclaimed) return;
+    await fs.promises.rename(savedWorkPath(unclaimed.id), savedWorkPath(id)).catch(() => {});
+    await writeFolderRecord(id);
+  });
   const home = app.getPath('home');
   const parent = path.dirname(real);
   return { id, path: real, dir: parent === home || parent.startsWith(home + path.sep) ? `~${parent.slice(home.length)}` : parent };
@@ -953,7 +979,7 @@ if (!gotTheLock) {
     // A webRequest hook cannot replace this either, since it never decorates worker-script responses, which must carry COEP themselves to spawn.
     protocol.handle(APP_SCHEME, async (request) => {
       const { pathname } = new URL(request.url);
-      const saved = /^\/_saved-work\/([0-9a-f]{16})\/([0-9a-f]{16}\.work(?:\.bak)?)$/.exec(pathname);
+      const saved = /^\/_saved-work\/([0-9a-f]{16})\/([0-9a-f]{16}\.work(?:\.bak)?|details\.json)$/.exec(pathname);
       if (saved) {
         const file = path.join(savedWorkRoot, saved[1], saved[2]);
         const stat = await fs.promises.stat(file).catch(() => null);

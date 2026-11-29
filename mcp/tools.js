@@ -5,7 +5,7 @@
 
 import { fileURLToPath, pathToFileURL } from 'url';
 import {
-  dirname, resolve, join, extname,
+  dirname, resolve, join, extname, relative, isAbsolute, sep,
 } from 'path';
 import fs from 'node:fs';
 
@@ -21,6 +21,11 @@ const { buildStructuredPageText } = await import(pathToFileURL(resolve(__dirname
 
 const { subsetPdf } = await import(pathToFileURL(resolve(__dirname, '..', 'js', 'export', 'pdf', 'subsetPdf.js')).href);
 const { mergePdfs } = await import(pathToFileURL(resolve(__dirname, '..', 'js', 'export', 'pdf', 'mergePdfs.js')).href);
+
+const {
+  canonicalKey, matchesWhere, parseWhere, valueFromText,
+} = await import(pathToFileURL(resolve(__dirname, '..', 'js', 'docDetails.js')).href);
+const { findRoot, initDetails, openDetails } = await import(pathToFileURL(resolve(__dirname, '..', 'js', 'docDetailsNode.js')).href);
 
 const SUPPORTED_EXTENSIONS = ['.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tiff', '.tif'];
 const DATA_EXTENSIONS = ['.scribe.json', '.json', '.json.gz', '.hocr', '.xml', '.stext', '.txt', '.docx', '.md'];
@@ -96,7 +101,33 @@ function hasDataExtension(fileName) {
   return DATA_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
-async function listDocuments({ directory, dataDir }) {
+/**
+ * Canonical `details.json` key for `filePath` under `root`, or null if outside `root`.
+ * @param {string} root - Real path of the document library root.
+ * @param {string} filePath - Real path of the file.
+ * @returns {?string}
+ */
+function keyUnder(root, filePath) {
+  const rel = relative(root, filePath);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
+  return canonicalKey(rel.split(sep).join('/'));
+}
+
+/**
+ * Load the document details for the root containing `startPath`, or null if none exist.
+ * @param {string} startPath
+ */
+async function detailsAt(startPath) {
+  const location = await findRoot(startPath);
+  if (!location) return null;
+  const details = openDetails(location);
+  await details.load();
+  return { location, details };
+}
+
+async function listDocuments({
+  directory, dataDir, recursive, where,
+}) {
   const dir = resolve(directory);
   let entries;
   try {
@@ -104,58 +135,159 @@ async function listDocuments({ directory, dataDir }) {
   } catch (e) {
     return { error: `Cannot read directory: ${dir}` };
   }
-
-  // Collect all filenames in the main directory for companion lookup.
-  const fileNames = [];
-  for (const entry of entries) {
-    if (entry.isFile()) fileNames.push(entry.name);
+  let kept;
+  try {
+    kept = await detailsAt(dir);
+  } catch (e) {
+    return { error: e.message };
   }
-
-  // Also collect filenames from the optional dataDir subdirectory.
-  let dataDirFiles = [];
-  if (dataDir) {
-    const dataDirPath = join(dir, dataDir);
+  let clauses = [];
+  if (where && where.length) {
+    if (!kept) return { error: `No document details are kept for ${dir}, so there is nothing to match "where" against. Run \`scribe details init <root>\` on its document library root, or set_details with a root, first.` };
     try {
-      const dataDirEntries = fs.readdirSync(dataDirPath, { withFileTypes: true });
-      dataDirFiles = dataDirEntries.filter((e) => e.isFile()).map((e) => e.name);
-    } catch (e) { /* empty */ }
+      clauses = where.map(parseWhere);
+    } catch (e) {
+      return { error: e.message };
+    }
   }
+  const fieldsByKey = kept ? kept.details.fieldsByKey : new Map();
+  const realDir = fs.realpathSync.native(dir);
 
   const docs = [];
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    const ext = extname(entry.name).toLowerCase();
-    if (!SUPPORTED_EXTENSIONS.includes(ext)) continue;
-    const fullPath = join(dir, entry.name);
-    const stats = fs.statSync(fullPath);
-    const stem = entry.name.replace(/\.[^.]+$/, '').toLowerCase();
-
-    // Find companion data files: files that start with the same stem and have a data extension.
-    const companions = [];
-    for (const fn of fileNames) {
-      if (fn === entry.name) continue;
-      if (fn.toLowerCase().startsWith(stem) && hasDataExtension(fn)) {
-        companions.push({ path: join(dir, fn), name: fn });
-      }
+  /**
+   * @param {string} d - A directory as the caller named it.
+   * @param {string} realD - The same directory's real path.
+   * @param {fs.Dirent[]} dirEntries
+   */
+  const walk = (d, realD, dirEntries) => {
+    // Collect all filenames in the directory for companion lookup.
+    const fileNames = [];
+    for (const entry of dirEntries) {
+      if (entry.isFile()) fileNames.push(entry.name);
     }
+
+    // Also collect filenames from the optional dataDir subdirectory.
+    let dataDirFiles = [];
     if (dataDir) {
-      for (const fn of dataDirFiles) {
+      const dataDirPath = join(d, dataDir);
+      try {
+        const dataDirEntries = fs.readdirSync(dataDirPath, { withFileTypes: true });
+        dataDirFiles = dataDirEntries.filter((e) => e.isFile()).map((e) => e.name);
+      } catch (e) { /* empty */ }
+    }
+
+    for (const entry of dirEntries) {
+      if (entry.isDirectory()) {
+        if (!recursive || entry.name.startsWith('.') || entry.name === dataDir) continue;
+        try {
+          walk(join(d, entry.name), join(realD, entry.name), fs.readdirSync(join(d, entry.name), { withFileTypes: true }));
+        } catch (e) { /* empty */ }
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const ext = extname(entry.name).toLowerCase();
+      if (!SUPPORTED_EXTENSIONS.includes(ext)) continue;
+      const fullPath = join(d, entry.name);
+      const key = kept ? keyUnder(kept.location.root, join(realD, entry.name)) : null;
+      const record = key ? kept.details.record(key) : null;
+      if (clauses.length && !matchesWhere(record ?? {}, fieldsByKey, clauses)) continue;
+      const stats = fs.statSync(fullPath);
+      const stem = entry.name.replace(/\.[^.]+$/, '').toLowerCase();
+
+      // Find companion data files: files that start with the same stem and have a data extension.
+      const companions = [];
+      for (const fn of fileNames) {
+        if (fn === entry.name) continue;
         if (fn.toLowerCase().startsWith(stem) && hasDataExtension(fn)) {
-          companions.push({ path: join(dir, dataDir, fn), name: `${dataDir}/${fn}` });
+          companions.push({ path: join(d, fn), name: fn });
         }
       }
-    }
+      if (dataDir) {
+        for (const fn of dataDirFiles) {
+          if (fn.toLowerCase().startsWith(stem) && hasDataExtension(fn)) {
+            companions.push({ path: join(d, dataDir, fn), name: `${dataDir}/${fn}` });
+          }
+        }
+      }
 
-    const docEntry = {
-      path: fullPath,
-      name: entry.name,
-      sizeKb: Math.round(stats.size / 1024),
-      extension: ext,
-    };
-    if (companions.length > 0) docEntry.companionDataFiles = companions;
-    docs.push(docEntry);
+      const docEntry = {
+        path: fullPath,
+        name: entry.name,
+        sizeKb: Math.round(stats.size / 1024),
+        extension: ext,
+      };
+      if (companions.length > 0) docEntry.companionDataFiles = companions;
+      if (record) docEntry.details = record;
+      docs.push(docEntry);
+    }
+  };
+  walk(dir, realDir, entries);
+  const out = { documents: docs, count: docs.length };
+  if (kept) out.detailsRoot = kept.location.root;
+  return out;
+}
+
+async function getDetails({ file, root }) {
+  const filePath = resolve(file);
+  let kept;
+  try {
+    kept = await detailsAt(root ? resolve(root) : filePath);
+  } catch (e) {
+    return { error: e.message };
   }
-  return { documents: docs, count: docs.length };
+  if (!kept) return { root: null, key: null, details: {}, note: `No document details are kept for ${dirname(filePath)}. set_details with the document library root creates them.` };
+  let real = filePath;
+  try {
+    real = fs.realpathSync.native(filePath);
+  } catch (e) { /* A file that is gone may still have a record, under the path as given. */ }
+  const key = keyUnder(kept.location.root, real);
+  if (!key) return { error: `${filePath} is not inside ${kept.location.root}.` };
+  return { root: kept.location.root, key, details: kept.details.record(key) ?? {} };
+}
+
+async function setDetails({ file, root, values }) {
+  const filePath = resolve(file);
+  if (!fs.existsSync(filePath)) return { error: `File not found: ${filePath}` };
+  if (!values || typeof values !== 'object' || Array.isArray(values)) return { error: '"values" must be an object of field keys to values.' };
+  let kept;
+  try {
+    kept = await detailsAt(root ? resolve(root) : filePath);
+    if (!kept && root) {
+      const location = await initDetails(resolve(root));
+      const details = openDetails(location);
+      await details.load();
+      kept = { location, details };
+    }
+  } catch (e) {
+    return { error: e.message };
+  }
+  if (!kept) return { error: `${dirname(filePath)} is inside no document library that keeps details. Pass the document library root as "root" to create one there, or run \`scribe details init <root>\`.` };
+  const key = keyUnder(kept.location.root, fs.realpathSync.native(filePath));
+  if (!key) return { error: `${filePath} is not inside ${kept.location.root}.` };
+  const { details } = kept;
+  try {
+    for (const [fieldKey, raw] of Object.entries(values)) {
+      const field = details.fieldsByKey.get(fieldKey);
+      if (!field) throw new Error(`"${fieldKey}" is not a field of this document library. Its fields: ${details.fields.map((f) => f.key).join(', ')}.`);
+      details.set(key, fieldKey, typeof raw === 'string' ? valueFromText(field, raw) : raw);
+    }
+    await details.save();
+  } catch (e) {
+    return { error: e.message };
+  }
+  return { root: kept.location.root, key, details: details.record(key) ?? {} };
+}
+
+async function listDetailFields({ directory }) {
+  const dir = resolve(directory);
+  let kept;
+  try {
+    kept = await detailsAt(dir);
+  } catch (e) {
+    return { error: e.message };
+  }
+  if (!kept) return { root: null, fields: [], note: `No document details are kept for ${dir}.` };
+  return { root: kept.location.root, fields: kept.details.fields };
 }
 
 async function extractDocumentText({
@@ -623,7 +755,8 @@ async function convertDocxToJson({ file, outputPath, lineSplitMode }) {
 const TOOLS = [
   {
     name: 'list_documents',
-    description: 'List PDF and image documents in a directory. Discovers companion data files (OCR exports, .scribe.json) that can be loaded alongside documents.',
+    description: 'List PDF and image documents in a directory. Discovers companion data files (OCR exports, .scribe.json) that can be loaded alongside documents. '
+      + 'Where the document library keeps details (title, authors, date, type, publication, tags), each document carries its "details" and the result names the "detailsRoot".',
     inputSchema: {
       type: 'object',
       properties: {
@@ -634,6 +767,75 @@ const TOOLS = [
         dataDir: {
           type: 'string',
           description: 'Optional subdirectory name to also search for companion data files (e.g., "_data"). By default, only the same directory as the documents is searched.',
+        },
+        recursive: {
+          type: 'boolean',
+          description: 'Also list the documents of every subfolder, skipping hidden folders. Default: false.',
+        },
+        where: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Conditions on the details, every one of which a listed document must meet: "type=Working paper", "date>=2015", "authors~=marolf", "tags!=draft", or "title=" for an unset field. '
+            + 'Operators: = != >= <= > < and ~= (contains). A date compares at the precision given, so "date>=2015" holds for "2015-03".',
+        },
+      },
+      required: ['directory'],
+    },
+  },
+  {
+    name: 'get_details',
+    description: 'Read the details recorded for one document: title, authors, date, type, publication, tags, and any field its document library added. '
+      + 'The document library root is found by walking up from the file; a file in no such root reads as an empty record.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file: {
+          type: 'string',
+          description: 'Path to the document file.',
+        },
+        root: {
+          type: 'string',
+          description: 'The document library root. Optional; found by walking up from the file when omitted.',
+        },
+      },
+      required: ['file'],
+    },
+  },
+  {
+    name: 'set_details',
+    description: 'Record details for one document in its document library\'s details file, never in the PDF. '
+      + '"values" maps field keys to values: text for title and publication; a date as YYYY, YYYY-MM or YYYY-MM-DD; a type from the field\'s choices or a new one; a list of strings for tags; '
+      + 'for authors a list of {family, given} or {literal} objects, or one string with "; " between names, where "Family, Given" is a person and "org:Name" an organization. null clears a field. '
+      + 'Without "root" the document library root is found by walking up from the file, and a file in no such root is refused; pass "root" to create the details there.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        file: {
+          type: 'string',
+          description: 'Path to the document file.',
+        },
+        root: {
+          type: 'string',
+          description: 'The document library root. A folder that keeps no details yet starts keeping them where the desktop app would.',
+        },
+        values: {
+          type: 'object',
+          additionalProperties: true,
+          description: 'Field keys to values. list_detail_fields gives the keys.',
+        },
+      },
+      required: ['file', 'values'],
+    },
+  },
+  {
+    name: 'list_detail_fields',
+    description: 'List the fields a document library records for its documents, each with its key, label, kind (text, number, date, choice, choices, names, link or bool) and choices.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        directory: {
+          type: 'string',
+          description: 'The document library root, or any folder or file inside it.',
         },
       },
       required: ['directory'],
@@ -1056,6 +1258,9 @@ const toolHandlers = {
   convert_docx_to_json: (args) => enqueue(() => convertDocxToJson(args)),
   // create_xlsx: (args) => enqueue(() => createXlsxHandler(args)),
   batch_extract_text: (args) => enqueue(() => batchExtractText(args)),
+  get_details: (args) => enqueue(() => getDetails(args)),
+  set_details: (args) => enqueue(() => setDetails(args)),
+  list_detail_fields: (args) => enqueue(() => listDetailFields(args)),
 };
 
 export { TOOLS, toolHandlers, ensureFileLoaded };

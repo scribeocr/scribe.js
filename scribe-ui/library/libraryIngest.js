@@ -175,7 +175,10 @@ export class LibraryIngest {
    * An entry left `pending` by an interrupted ingest re-enqueues here, which is what makes the queue resumable across reloads.
    */
   async scan() {
+    await this.store.details?.refresh().catch(() => {});
     const seen = new Set();
+    /** Hash by path for indexed documents confirmed unchanged on disk. @type {Map<string, string>} */
+    const current = new Map();
     const dirs = [];
     const others = [];
     for await (const f of this.store.listFiles()) {
@@ -214,6 +217,8 @@ export class LibraryIngest {
         this.discoveryLane.push({ relPath: f.relPath, kind: 'ingest' });
       } else if (entry.size !== f.size || entry.mtime !== f.mtime) {
         this.discoveryLane.push({ relPath: f.relPath, kind: 'verify' });
+      } else if (entry.status === 'indexed' && entry.hash) {
+        current.set(f.relPath, entry.hash);
       }
       // A recognition request survives a reload, so it resumes here as non-explicit work that waits for an idle machine.
       if (entry?.ocrQueued && !this.recognizeLane.some((r) => r.relPath === f.relPath)) {
@@ -223,6 +228,7 @@ export class LibraryIngest {
     for (const [relPath, entry] of Object.entries(this.manifest.docs)) {
       if (!seen.has(relPath) && entry.status !== 'missing') entry.status = 'missing';
     }
+    await this.store.details?.fillHashes(current).catch(() => {});
     this.manifest.dirs = dirs.sort();
     this.manifest.others = others.sort();
     await this.store.writeManifest(this.manifest);
@@ -457,6 +463,7 @@ export class LibraryIngest {
         const [oldPath, oldEntry] = moved;
         const indexed = await this.engine.hasDoc(hash);
         delete this.manifest.docs[oldPath];
+        await this.store.details?.noteScan(relPath, { hash, movedFrom: oldPath }).catch(() => {});
         if (indexed) {
           /** @type {import('./libraryStore.js').LibraryDocEntry} */
           const adopted = {
@@ -507,6 +514,7 @@ export class LibraryIngest {
       const superseded = entry.hash && entry.hash !== hash && !Object.values(this.manifest.docs).some((e) => e !== entry && e.hash === entry.hash) ? entry.hash : '';
       if (entry.hash !== hash) this.store.trimDue = true;
       entry.hash = hash;
+      await this.store.details?.noteScan(relPath, { hash }).catch(() => {});
       if (superseded) await this.engine.removeDoc(superseded).catch(() => {});
       const records = new Blob((await writeSavedDoc(doc)).parts);
       await this.store.writeRecords(hash, records);

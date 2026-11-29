@@ -9,9 +9,63 @@ import {
   detectPDFTypeCLI,
   evalInternalCLI, extractCLI, metadataCLI, overlayCLI, recognizeCLI, renderCLI, stripMetadataCLI, subsetCLI,
 } from './cli.js';
+import {
+  detailsFieldsCLI, detailsGetCLI, detailsInitCLI, detailsListCLI, detailsPruneCLI, detailsSetCLI, detailsVerifyCLI,
+} from './details.js';
 import { parseModelOption, recognitionModels } from './recognitionModels.js';
 
 const program = new Command();
+
+/** @param {string} value @param {string[]} previous */
+const collect = (value, previous) => [...previous, value];
+
+const details = program
+  .command('details')
+  .description('Read and write the details of a document library\'s documents (title, authors, date, type, publication, tags), kept in its details.json and never in the PDFs.');
+details
+  .command('list')
+  .argument('<path>', 'The document library root, or a folder or file inside it.')
+  .option('-w, --where <clause>', 'Keep documents matching field=value, field!=value, field>=value, field<=value, field>value, field<value or field~=text. Repeatable; every clause must hold.', collect, [])
+  .addOption(new Option('-f, --format <format>', 'Output format.').choices(['table', 'json', 'csv']).default('table'))
+  .option('--columns <keys>', 'Comma-separated field keys to show, for table and csv. Default: every field.')
+  .option('--orphans', 'List only the records whose document is gone.')
+  .description('List the documents under a document library root with their details.')
+  .action(detailsListCLI);
+details
+  .command('get')
+  .argument('<path>', 'The document library root, or a folder or file inside it.')
+  .argument('<doc>', 'The document, as a path on disk or as its key under the root.')
+  .description('Print one document\'s details as JSON.')
+  .action(detailsGetCLI);
+details
+  .command('set')
+  .argument('<root>', 'The document library root. A folder that is not one yet becomes one, keeping details where the desktop app would.')
+  .argument('<doc>', 'The document, as a path on disk or as its key under the root.')
+  .argument('<assignments...>', 'field=value sets a field, field+=value adds to a list, field-=value removes from one, field= clears. Several names or tags in one value are separated by ";"; an organization is written org:Name.')
+  .description('Set a document\'s details.')
+  .action(detailsSetCLI);
+details
+  .command('fields')
+  .argument('<path>', 'The document library root, or a folder or file inside it.')
+  .addOption(new Option('-f, --format <format>', 'Output format.').choices(['table', 'json']).default('table'))
+  .description('List the fields a document library\'s details have.')
+  .action(detailsFieldsCLI);
+details
+  .command('verify')
+  .argument('<path>', 'The document library root, or a folder or file inside it.')
+  .description('Fill in missing hashes, move records whose document moved, and report records whose document is gone.')
+  .action(detailsVerifyCLI);
+details
+  .command('prune')
+  .argument('<path>', 'The document library root, or a folder or file inside it.')
+  .description('Drop the records whose document is gone.')
+  .action(detailsPruneCLI);
+details
+  .command('init')
+  .argument('<root>', 'The folder to make a document library root.')
+  .option('--beside', 'Keep the details beside the documents, in <root>/.scribe/docs/, as the desktop app does under "Beside the documents". Without it they are kept where the desktop app keeps the folder\'s notes under "In this app".')
+  .description('Make a folder a document library root that keeps details, and write an empty details.json where the desktop app would keep it.')
+  .action(detailsInitCLI);
 
 program
   .command('conf')

@@ -224,3 +224,75 @@ describeNode('MCP tool: convert_docx_to_json', () => {
     fs.unlinkSync(outputPath);
   });
 });
+
+describeNode('MCP tools: document details', () => {
+  const root = path.join(TMP, 'mcp_details_root');
+  const dataDir = path.join(TMP, 'mcp_details_app');
+  const top = path.join(root, 'complaint_1.pdf');
+  const sub = path.join(root, 'papers', 'academic_article_1.pdf');
+  const dataDirBefore = process.env.VIEWER_21_DATA_DIR;
+  const values = {
+    title: 'Quantum de Sitter', authors: 'Giddings, Steven B.; org:U.S. Federal Trade Commission', date: '2007', type: 'Working paper', tags: ['physics'],
+  };
+  const record = {
+    title: 'Quantum de Sitter',
+    authors: [{ family: 'Giddings', given: 'Steven B.' }, { literal: 'U.S. Federal Trade Commission' }],
+    date: '2007',
+    type: 'Working paper',
+    tags: ['physics'],
+  };
+
+  test('details are written under a named root, read back by file, listed with the documents, and refused where no root exists', async () => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(sub), { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.copyFileSync(path.join(ASSETS, 'complaint_1.pdf'), top);
+    fs.copyFileSync(path.join(ASSETS, 'academic_article_1.pdf'), sub);
+    process.env.VIEWER_21_DATA_DIR = dataDir;
+    try {
+      const refused = await toolHandlers.set_details({ file: sub, values });
+      expect(refused.error, 'a write that names no root, in a tree the app never opened, is refused and points at init').toContain('init');
+      expect(fs.readdirSync(root).sort(), 'the refused write creates nothing in the tree').toEqual(['complaint_1.pdf', 'papers']);
+
+      const set = await toolHandlers.set_details({ file: sub, root, values });
+      expect([set.root, set.key, set.details], 'a write with the root creates the store and keys the record by the path from the root')
+        .toEqual([fs.realpathSync.native(root), 'papers/academic_article_1.pdf', record]);
+      expect(fs.existsSync(path.join(root, '.scribe')), 'a root the app never set to Beside the documents gets nothing written into it').toBe(false);
+      const ids = fs.readdirSync(path.join(dataDir, 'saved-work'));
+      expect(ids.length, 'the store is the folder\'s saved-work directory under the app\'s data directory').toBe(1);
+      expect(fs.readdirSync(path.join(dataDir, 'saved-work', ids[0])).sort(), 'with the folder\'s record beside the details').toEqual(['details.json', 'folder.json']);
+
+      const got = await toolHandlers.get_details({ file: sub });
+      expect([got.key, got.details], 'a read by file alone finds the root above it').toEqual(['papers/academic_article_1.pdf', record]);
+      const none = await toolHandlers.get_details({ file: top });
+      expect(none.details, 'a document without a record reads as an empty record').toEqual({});
+
+      const fields = await toolHandlers.list_detail_fields({ directory: path.dirname(sub) });
+      expect(fields.fields.map((f) => f.key), 'the starter fields are listed from a subfolder').toEqual(['title', 'authors', 'date', 'type', 'publication', 'tags']);
+
+      const flat = await toolHandlers.list_documents({ directory: root });
+      expect(flat.documents.map((d) => d.name), 'a flat listing keeps its one-directory reach').toEqual(['complaint_1.pdf']);
+      expect(flat.detailsRoot, 'and names the root whose details apply').toBe(fs.realpathSync.native(root));
+      const deep = await toolHandlers.list_documents({ directory: root, recursive: true });
+      expect(deep.documents.map((d) => [d.name, d.details ?? null]), 'a recursive listing reaches the subfolder and carries each record')
+        .toEqual([['complaint_1.pdf', null], ['academic_article_1.pdf', record]]);
+      const papers = await toolHandlers.list_documents({ directory: root, recursive: true, where: ['type=Working paper', 'date>=2007'] });
+      expect(papers.documents.map((d) => d.name), 'a where clause keeps the documents whose record matches').toEqual(['academic_article_1.pdf']);
+      const later = await toolHandlers.list_documents({ directory: root, recursive: true, where: ['date>=2008'] });
+      expect(later.count, 'a date compares at the precision given').toBe(0);
+
+      const cleared = await toolHandlers.set_details({ file: sub, values: { tags: null, publication: 'arXiv' } });
+      expect(cleared.details, 'a null clears a field and the rest of the record stands').toEqual({
+        title: record.title, authors: record.authors, date: record.date, type: record.type, publication: 'arXiv',
+      });
+      const bad = await toolHandlers.set_details({ file: sub, values: { pages: 12 } });
+      expect(bad.error, 'a key that is not a field is refused, naming the fields').toBe('"pages" is not a field of this document library. Its fields: title, authors, date, type, publication, tags.');
+    } finally {
+      if (dataDirBefore === undefined) delete process.env.VIEWER_21_DATA_DIR;
+      else process.env.VIEWER_21_DATA_DIR = dataDirBefore;
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
