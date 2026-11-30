@@ -1190,6 +1190,18 @@ export class TextSelection {
 
   // Gestures
 
+  /**
+   * The click count a press would get.
+   * @param {PointerEvent} event
+   * @returns {number}
+   */
+  clickCount(event) {
+    // `PointerEvent.detail` is 0 on `pointerdown` per the Pointer Events spec.
+    const near = Math.abs(event.clientX - this._lastDown.x) < MULTI_CLICK_PX
+      && Math.abs(event.clientY - this._lastDown.y) < MULTI_CLICK_PX;
+    return (near && event.timeStamp - this._lastDown.t < MULTI_CLICK_MS) ? this._lastDown.count + 1 : 1;
+  }
+
   /** @param {PointerEvent} event */
   _onPointerDown(event) {
     // Non-primary buttons belong to the pan and the context menu.
@@ -1215,10 +1227,7 @@ export class TextSelection {
       this.viewer._touchCalloutHide?.();
     }
 
-    const near = Math.abs(event.clientX - this._lastDown.x) < MULTI_CLICK_PX
-      && Math.abs(event.clientY - this._lastDown.y) < MULTI_CLICK_PX;
-    // `PointerEvent.detail` carries the click count only in Chrome, so the counter is kept here.
-    this._lastDown.count = (near && event.timeStamp - this._lastDown.t < MULTI_CLICK_MS) ? this._lastDown.count + 1 : 1;
+    this._lastDown.count = this.clickCount(event);
     this._lastDown.t = event.timeStamp;
     this._lastDown.x = event.clientX;
     this._lastDown.y = event.clientY;

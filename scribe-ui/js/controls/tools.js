@@ -257,6 +257,8 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
     updateHighlightCursorStyle();
     /** Set for the rest of the event turn when a paint-mode drag has just made a highlight, so the click that ends the drag does not open that highlight's card. */
     let paintedOnMouseup = false;
+    /** Whether the current press closed the open card on its own highlight. */
+    let pressClosedCard = false;
     const mouseupHandler = (event) => {
       if (!highlightMode) return;
       if (!(event.target instanceof Node) || !rootElem.contains(event.target)) return;
@@ -756,17 +758,8 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
         }
       }
       surfaceLayer.appendChild(ghost);
-      const t0 = performance.now();
-      const step = (now) => {
-        if (!ghost.isConnected) return;
-        const u = Math.max(0, Math.min(1, (now - t0) / 150));
-        if (u >= 1) { ghost.remove(); return; }
-        const e = 1 - ((1 - u) ** 2.6);
-        ghost.style.opacity = (1 - e).toFixed(3);
-        ghost.style.transform = `scale(${(1 - 0.06 * e).toFixed(4)})`;
-        requestAnimationFrame(step);
-      };
-      requestAnimationFrame(step);
+      const anim = ghost.animate([{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(0.94)' }], { duration: 150, easing: EASE_OUT, fill: 'both' });
+      anim.finished.then(() => ghost.remove(), () => ghost.remove());
     };
 
     /**
@@ -784,7 +777,7 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
     };
 
     /**
-     * Fold a closing card into its target's mark.
+     * Fold a closing card into its target's mark or resting spot.
      * @param {{left: number, top: number, right: number, bottom: number, w: number, h: number}} fromRect - The part of the card that showed, in client coordinates.
      * @param {CommentTarget} target
      * @param {HTMLElement} face - A copy of the card as it looked when it closed, carrying the card's full size as `data-w` and `data-h`.
@@ -795,7 +788,7 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
       cancelShellMorph(key);
       const markEl = cmtMarkEl(target);
       const home = targetScreenHome(target);
-      if (!markEl || !home || home.offscreen) {
+      if (!home || home.offscreen) {
         fadeCardOut(fromRect, target);
         return;
       }
@@ -803,12 +796,19 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
       if (home.bBottom < view.top || home.bTop > view.bottom || home.bRight < view.left || home.bLeft > view.right) return;
 
       const isNote = target.kind === 'note';
-      markEl.style.transition = 'none';
-      markEl.classList.remove('is-unrolled', 'is-active', 'is-lifted', 'is-hidden-for-card');
-      const m = markEl.getBoundingClientRect();
-      const markTail = isNote ? markEl.querySelector(':scope > .scribe-bub-shell > .scribe-note-tail')?.getBoundingClientRect() : null;
-      markEl.style.transition = '';
-      markEl.classList.add('is-morph-target');
+      let m = {
+        left: home.bLeft, top: home.bTop, width: home.restW, height: home.restH,
+      };
+      /** @type {?DOMRect} */
+      let markTail = null;
+      if (markEl) {
+        markEl.style.transition = 'none';
+        markEl.classList.remove('is-unrolled', 'is-active', 'is-lifted', 'is-hidden-for-card');
+        m = markEl.getBoundingClientRect();
+        markTail = (isNote && markEl.querySelector(':scope > .scribe-bub-shell > .scribe-note-tail')?.getBoundingClientRect()) || null;
+        markEl.style.transition = '';
+        markEl.classList.add('is-morph-target');
+      }
 
       const base = fitSurfaceLayer();
       const fw = Number(face.dataset.w) || fromRect.w;
@@ -867,8 +867,8 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
           x: mx, y: my, w: m.width, h: m.height,
         }, timing, pinRight),
         body.animate([{ opacity: 1, offset: 0 }, { opacity: 1, offset: 0.7 }, { opacity: 0, offset: 1 }], timing),
-        markEl.animate([{ opacity: 0, offset: 0 }, { opacity: 0, offset: 0.5 }, { opacity: 1, offset: 1 }], timing),
       );
+      if (markEl) anims.push(markEl.animate([{ opacity: 0, offset: 0 }, { opacity: 0, offset: 0.5 }, { opacity: 1, offset: 1 }], timing));
       const thread = face.querySelector('.scribe-cmt-thread');
       if (thread) {
         anims.push(thread.animate([{ opacity: 1, offset: 0 }, { opacity: 0, offset: 0.43 }, { opacity: 0, offset: 1 }], timing));
@@ -1374,17 +1374,16 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
 
     /**
      * Close the card without committing anything in flight.
-     * @param {boolean} [animate] - Fold the card into its target's mark, or fade it out when the target has no comment to show one.
+     * @param {boolean} [animate]
      */
     const cmtClose = (animate = false) => {
       const closingTarget = cmtTarget;
       // Measured now, before the card hides.
       let fromRect = animate ? liveClientRect(cmtCard) : null;
       if (fromRect && cmtBox.classList.contains('is-on')) fromRect = shownRect(cmtBox, cmtBoxClips[2]);
-      const annot = closingTarget ? cmtAnnot(closingTarget) : null;
       /** @type {?HTMLElement} */
       let face = null;
-      if (fromRect && annot && annot.comment && !reducedMotion()) {
+      if (fromRect && !reducedMotion()) {
         face = /** @type {HTMLElement} */ (cmtCard.cloneNode(true));
         face.dataset.w = String(cmtCard.offsetWidth);
         face.dataset.h = String(cmtCard.offsetHeight);
@@ -2319,6 +2318,8 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
 
     const cmtPress = (event) => {
       if (paintedOnMouseup) { paintedOnMouseup = false; return; }
+      // A double-click into Proofread word editing or an Alt box selection arrives here with no text selection.
+      if (pressClosedCard) { pressClosedCard = false; return; }
       if (!(event.target instanceof Element)) return;
       const markEl = /** @type {?HTMLElement} */ (event.target.closest('.scribe-hl-cmark, .scribe-note-icon'));
       if (markEl) {
@@ -2331,7 +2332,7 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
       if (!markEl) {
         // A drag that leaves a text selection is a selection gesture, not a click on the highlight.
         if (scribe.hasTextSelection()) {
-          cmtDismiss(false);
+          cmtDismiss(true);
           return;
         }
         event.stopPropagation();
@@ -2578,13 +2579,24 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
     // Capture phase, so the commit lands before the press can open another card or start a selection.
     const cmtOutsidePress = (event) => {
       paintedOnMouseup = false;
+      pressClosedCard = false;
       if (event.button !== 0) return;
       const node = event.target instanceof Node ? event.target : null;
-      // A press on the open card's own highlight or mark is left to the click that follows, which toggles the card shut.
-      if (cmtTarget && !(node && cmtCard.contains(node)) && cmtSameTarget(cmtTarget, pressTargetFromEvent(event))) return;
+      if (cmtTarget && !(node && cmtCard.contains(node)) && cmtSameTarget(cmtTarget, pressTargetFromEvent(event))) {
+        const onMark = node instanceof Element && !!node.closest('.scribe-hl-cmark, .scribe-note-icon');
+        const second = !!(scribe.useCustomSelection && scribe.textSel && scribe.textSel.clickCount(event) >= 2);
+        if (!onMark && second) {
+          pressClosedCard = true;
+          cmtDismiss(true);
+        }
+        // Any other press on the open card's own highlight or mark is left to the click that follows, which toggles the card shut.
+        return;
+      }
       dismissTransient(node, true);
     };
     document.addEventListener('pointerdown', cmtOutsidePress, true);
+    const cmtPressCancel = () => { pressClosedCard = false; };
+    document.addEventListener('pointercancel', cmtPressCancel, true);
 
     const cmtContextDismiss = (event) => dismissTransient(event.target instanceof Node ? event.target : null);
     document.addEventListener('contextmenu', cmtContextDismiss, true);
@@ -2676,6 +2688,7 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
       scribe.elem.removeEventListener('click', cmtPress);
       scribe.elem.removeEventListener('keydown', cmtKeyOpen);
       document.removeEventListener('pointerdown', cmtOutsidePress, true);
+      document.removeEventListener('pointercancel', cmtPressCancel, true);
       document.removeEventListener('wheel', cmtScrollDismiss, true);
       scribe.scrollContainer?.removeEventListener('scroll', cmtScrollDismiss);
       if (cmtMoveRaf !== null) cancelAnimationFrame(cmtMoveRaf);
