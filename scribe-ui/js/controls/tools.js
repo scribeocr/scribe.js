@@ -18,7 +18,7 @@ import { createLineEditor } from '../editTextLineEditor.js';
 import {
   createStyleCluster, FACE_FAMILIES, faceIdOf, faceNameOf, docFontDisplayName, docFontIdOf, docFontObjNumOf, loadPageFonts, pageHasSiblingWithout,
 } from '../editTextStyle.js';
-import { createFillSignPalette } from '../viewerFillSign.js';
+import { createFillSignPalette, closeFillTextEditor, deselectFillItem } from '../viewerFillSign.js';
 import { nativeTextForPage, wordDrawBox } from '../../../js/textEdits.js';
 import { GlobalFonts } from '../../../js/containers/fontContainer.js';
 import { resolveReplacementChar } from '../../../js/pdf/glyphResolve.js';
@@ -2734,7 +2734,8 @@ const REDACT_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" 
  * @param {HTMLElement} rootElem - The app's root element (for selection scope).
  * @param {object} cfg
  * @param {(marksAdded: number) => void} [cfg.onMark] - Called after each marking gesture.
- * @returns {{ toolbarElem: HTMLSpanElement, installBehaviors: (viewer?: import('../../viewer.js').ScribeViewer) => (() => void) }}
+ * @returns {{ toolbarElem: HTMLSpanElement, installBehaviors: (viewer?: import('../../viewer.js').ScribeViewer) => (() => void),
+ *   setArmed: (on: boolean) => void, isArmed: () => boolean }}
  */
 export function createRedactTool(initialViewer, rootElem, { onMark } = {}) {
   let scribe = initialViewer;
@@ -2763,11 +2764,17 @@ export function createRedactTool(initialViewer, rootElem, { onMark } = {}) {
     return true;
   }
 
-  toolbarElem.addEventListener('click', () => {
-    if (applyToSelection()) return;
-    redactMode = !redactMode;
+  /** @param {boolean} on */
+  const setArmed = (on) => {
+    if (redactMode === on) return;
+    redactMode = on;
     toolbarElem.classList.toggle('active', redactMode);
     updateRedactCursor();
+  };
+
+  toolbarElem.addEventListener('click', () => {
+    if (applyToSelection()) return;
+    setArmed(!redactMode);
   });
 
   /**
@@ -2872,7 +2879,9 @@ export function createRedactTool(initialViewer, rootElem, { onMark } = {}) {
     };
   }
 
-  return { toolbarElem, installBehaviors };
+  return {
+    toolbarElem, installBehaviors, setArmed, isArmed: () => redactMode,
+  };
 }
 
 /**
@@ -3190,6 +3199,24 @@ export const whenTextArrived = async (doc) => {
   return !doc || !doc._loadFailed;
 };
 
+/** The text sources of a document imported from a text format, whose words are neither native PDF text nor machine-read. */
+export const DOCUMENT_IMPORT_SOURCES = new Set(['docx', 'md', 'text']);
+
+/**
+ * Whether `doc` has machine-read words to proofread.
+ * A document whose text is still arriving counts until it settles.
+ * @param {?import('../../../js/containers/scribeDoc.js').ScribeDoc} doc
+ * @returns {boolean}
+ */
+export const docProofreadable = (doc) => {
+  if (!doc || doc.pageMetrics.length === 0) return false;
+  if ('_textArriving' in doc && doc._textArriving) return true;
+  return doc.pageMetrics.some((pm, n) => {
+    const counts = doc.pageStore.pageCounts(n);
+    return !!counts && !DOCUMENT_IMPORT_SOURCES.has(counts.textSource) && counts.words > counts.nativeWords;
+  });
+};
+
 /**
  * The "Edit Text" mode tool.
  * While the mode is active, lines of visible native PDF text are selectable objects that can be edited in place or deleted.
@@ -3223,9 +3250,13 @@ export function createEditTextTool(initialViewer) {
   /** @param {?import('../../../js/objects/ocrObjects.js').OcrLine} line */
   const lineEligible = (line) => nativeLineEligible(scribe.doc, line);
 
-  toolbarElem.addEventListener('click', async () => {
-    if (!editMode && !(await whenTextArrived(scribe.doc))) return;
-    editMode = !editMode;
+  /**
+   * Turn Edit Text mode on or off.
+   * @param {boolean} next
+   */
+  const setOn = (next) => {
+    if (editMode === next) return;
+    editMode = next;
     scribe._editTextActive = editMode;
     toolbarElem.classList.toggle('active', editMode);
     if (scribe.textSel) scribe.textSel.cursorOverride = editMode ? 'default' : null;
@@ -3239,7 +3270,7 @@ export function createEditTextTool(initialViewer) {
       clearBoxSelection();
       editor?.commit().catch((e) => console.error('Edit Text: commit failed:', e));
     }
-  });
+  };
 
   /**
    * Wire the mode's pointer and keyboard behaviors.
@@ -4297,6 +4328,8 @@ export function createEditTextTool(initialViewer) {
       // A drag across words summons the bar; keyboard selections never do.
       onRangeSelected: (x) => showBarAt(x),
       onCaretChanged: () => syncStyleUi(),
+      onChanged: () => scribe._editTextPendingChanged?.(),
+      onLanded: (doc) => scribe._editTextCommitLanded?.(doc),
     });
     scribe._editTextLineEditor = editor;
 
@@ -4811,7 +4844,9 @@ export function createEditTextTool(initialViewer) {
     clearBoxSelection();
   };
 
-  return { toolbarElem, installBehaviors, docChanged };
+  return {
+    toolbarElem, installBehaviors, docChanged, setOn, isOn: () => editMode,
+  };
 }
 
 const IMAGE_EDIT_SVG = modeIcon('<rect x="2.5" y="3.5" width="12" height="10" rx="1"/><circle cx="5.5" cy="6.5" r="1"/><path d="M2.5 12.5l3-3 2 2 3-3 4 4"/>');
@@ -4972,9 +5007,13 @@ export function createGraphicsEditTool(initialViewer) {
     removeMarquee();
   };
 
-  toolbarElem.addEventListener('click', async () => {
-    if (!graphicsMode && !(await whenTextArrived(scribe.doc))) return;
-    graphicsMode = !graphicsMode;
+  /**
+   * Turn Edit Graphics mode on or off.
+   * @param {boolean} next
+   */
+  const setOn = (next) => {
+    if (graphicsMode === next) return;
+    graphicsMode = next;
     scribe._graphicsEditActive = graphicsMode;
     toolbarElem.classList.toggle('active', graphicsMode);
     // A selection carried in from the viewer would stay painted over the placements.
@@ -4984,7 +5023,7 @@ export function createGraphicsEditTool(initialViewer) {
       resetSelection();
       hideTouchCallout();
     }
-  });
+  };
 
   /**
    * Wire the mode's pointer and keyboard behaviors.
@@ -5259,7 +5298,9 @@ export function createGraphicsEditTool(initialViewer) {
     renderFrames();
   };
 
-  return { toolbarElem, installBehaviors, docChanged };
+  return {
+    toolbarElem, installBehaviors, docChanged, setOn, isOn: () => graphicsMode,
+  };
 }
 
 const FILL_SIGN_SVG = modeIcon('<path d="M2.5 12C4.3 8.1 5.7 6.4 6.4 7.1S4.8 11.9 5.7 12.4C6.5 12.9 7.8 10.6 8.5 10.8C9.2 11 8.7 12.4 9.6 12.4C10.3 12.4 10.9 11.7 11.7 11.7"/>'
@@ -5268,7 +5309,8 @@ const FILL_SIGN_SVG = modeIcon('<path d="M2.5 12C4.3 8.1 5.7 6.4 6.4 7.1S4.8 11.
 /**
  * Toolbar control that toggles the Fill & Sign palette for placing checks, crosses, and signatures.
  * @param {import('../../basic-viewer/pdf-viewer.js').ScribePDFViewer} app
- * @returns {{ toolbarElem: HTMLElement, installBehaviors: () => (() => void), isOpen: () => boolean, close: () => void, paletteElem: () => ?HTMLElement }}
+ * @returns {{ toolbarElem: HTMLElement, installBehaviors: () => (() => void), isOpen: () => boolean, isOn: () => boolean, setOn: (on: boolean) => void,
+ *   close: () => void, paletteElem: () => ?HTMLElement }}
  */
 export function createFillSignTool(app) {
   const toolbarElem = makeIconButton('Fill & Sign', FILL_SIGN_SVG);
@@ -5284,24 +5326,18 @@ export function createFillSignTool(app) {
     open = next;
     toolbarElem.classList.toggle('active', open);
     if (open) {
-      // The palette places onto the viewer it was built for.
-      if (palette && palette.viewer !== app._activeViewer()) {
-        palette.destroy();
-        palette = null;
-      }
       if (!palette) {
         palette = createFillSignPalette(app);
         app.pdfViewerElem.appendChild(palette.elem);
       }
       palette.show();
     } else if (palette) {
+      closeFillTextEditor(palette.viewer);
+      deselectFillItem(palette.viewer);
+      palette.disarm();
       palette.hide();
     }
   };
-  toolbarElem.addEventListener('click', () => {
-    if (toolbarElem.classList.contains('disabled')) return;
-    setOpen(!open);
-  });
 
   function installBehaviors() {
     return () => {
@@ -5314,6 +5350,8 @@ export function createFillSignTool(app) {
     toolbarElem,
     installBehaviors,
     isOpen: () => open,
+    isOn: () => open,
+    setOn: setOpen,
     close: () => setOpen(false),
     paletteElem: () => (palette ? palette.elem : null),
   };
@@ -5324,7 +5362,7 @@ export function createFillSignTool(app) {
  * While the mode is active the thumbnail rail arms its page mutations: drag to reorder, select to rotate or delete.
  * Out of the mode the rail is navigation-only, so a click goes to the page and a drag scrolls.
  * @param {import('../../basic-viewer/pdf-viewer.js').ScribePDFViewer} app
- * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, close: () => void }}
+ * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, isOn: () => boolean, setOn: (on: boolean) => void, close: () => void }}
  */
 export function createEditPagesTool(app) {
   const toolbarElem = makeIconButton('Edit Pages', EDIT_PAGES_SVG);
@@ -5345,11 +5383,9 @@ export function createEditPagesTool(app) {
     app._activeThumbnails()?.setPageEditMode(active);
     if (active) app._showActiveSidebar('thumbnails');
   };
-  toolbarElem.addEventListener('click', () => {
-    if (toolbarElem.classList.contains('disabled')) return;
-    setActive(!active);
-  });
-  return { toolbarElem, isActive: () => active, close: () => setActive(false) };
+  return {
+    toolbarElem, isActive: () => active, isOn: () => active, setOn: setActive, close: () => setActive(false),
+  };
 }
 
 const EXTRACT_TABLES_MODE_SVG = modeIcon('<rect x="2.5" y="2.5" width="12" height="12" rx="1"/><path d="M2.5 6.5h12M2.5 10.5h12M6.5 6.5v8"/>');
@@ -5357,7 +5393,8 @@ const EXTRACT_TABLES_MODE_SVG = modeIcon('<rect x="2.5" y="2.5" width="12" heigh
 /**
  * The Extract Tables mode tool: the surface for reviewing and exporting the document's tables.
  * @param {import('../../basic-viewer/pdf-viewer.js').ScribePDFViewer} app
- * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, close: () => void }}
+ * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, isOn: () => boolean, setOn: (on: boolean) => void, open: () => Promise<void>, close: () => void,
+ *   viewSegElem: () => HTMLElement, docChanged: () => void, armAddTable: () => void, hintText: () => ?string, syncBeside: () => void, ended: () => void }}
  */
 export function createExtractTablesTool(app) {
   const toolbarElem = makeIconButton('Extract Tables', EXTRACT_TABLES_MODE_SVG);
@@ -5368,20 +5405,24 @@ export function createExtractTablesTool(app) {
   toolbarElem.appendChild(toolbarLabelElem);
   let active = false;
   let view = 'page';
+  /** View last chosen by the user in the banner switch. */
+  let chosen = 'page';
+  /**
+   * The active table of each document the mode has been on, kept while the mode is set aside.
+   * @type {WeakMap<Object, ?string>}
+   */
+  const activeTables = new WeakMap();
   /** @type {?string} */
   let priorDisplayMode = null;
-  // The mode's viewer is fixed at entry, since a press into the other group during Side by side makes that group active without ending the mode.
-  let modeViewer = null;
-  const viewerOf = () => modeViewer || app._activeViewer();
 
   let armed = false;
   let priorCanvasSelection = false;
   /** @type {?Set<string>} */
   let beforeIds = null;
   const hintText = () => (armed ? 'Drag a box around the table \u00b7 Esc cancels' : null);
-  const armPointerDown = () => { beforeIds = new Set(viewerOf().doc.layoutDataTables.pages.flatMap((p) => (p?.tables || []).map((t) => t.id))); };
+  const armPointerDown = () => { beforeIds = new Set(app.scribe.doc.layoutDataTables.pages.flatMap((p) => (p?.tables || []).map((t) => t.id))); };
   const armPointerUp = () => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     const before = beforeIds;
     beforeIds = null;
     const added = before ? sv.doc.layoutDataTables.pages.flatMap((p) => (p?.tables || []).filter((t) => !before.has(t.id)).map((t) => ({ table: t, n: p.n }))) : [];
@@ -5396,7 +5437,7 @@ export function createExtractTablesTool(app) {
   const disarm = () => {
     if (!armed) return;
     armed = false;
-    const sv = viewerOf();
+    const sv = app.scribe;
     sv.mode = 'select';
     sv.enableCanvasSelection = priorCanvasSelection;
     sv.elem.classList.remove('scribe-xt-armed');
@@ -5406,7 +5447,7 @@ export function createExtractTablesTool(app) {
     app._setToolHint?.(tool);
   };
   const armAddTable = () => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (!sv.doc || !active) return;
     if (view === 'preview') setView('page');
     if (armed) return;
@@ -5428,11 +5469,13 @@ export function createExtractTablesTool(app) {
   Object.assign(viewSeg.style, {
     display: 'inline-flex', border: '1px solid var(--scribe-line-strong)', borderRadius: '6px', overflow: 'hidden', margin: '0 2px 0 10px', flex: 'none',
   });
-  const segBtn = (label, key) => {
+  const segBtn = (label, key, short = label) => {
     const b = document.createElement('button');
     b.type = 'button';
     b.dataset.tableView = key;
     b.textContent = label;
+    b.dataset.long = label;
+    b.dataset.short = short;
     Object.assign(b.style, {
       border: 'none',
       background: 'var(--scribe-surface)',
@@ -5448,28 +5491,25 @@ export function createExtractTablesTool(app) {
     return b;
   };
   const pageBtn = segBtn('Page', 'page');
-  const previewBtn = segBtn('Preview Export', 'preview');
+  const previewBtn = segBtn('Preview Export', 'preview', 'Preview');
   previewBtn.style.borderLeft = '1px solid var(--scribe-line-strong)';
-  const besideBtn = segBtn('Side by side', 'beside');
+  const besideBtn = segBtn('Side by side', 'beside', 'Beside');
   besideBtn.style.borderLeft = '1px solid var(--scribe-line-strong)';
   const syncSeg = () => {
-    const canBeside = !!modeViewer && modeViewer === app.scribe;
-    besideBtn.disabled = !canBeside;
-    besideBtn.title = canBeside ? '' : 'Side by side works from the left half';
     [pageBtn, previewBtn, besideBtn].forEach((b) => {
       const on = b.dataset.tableView === view;
       b.style.background = on ? 'var(--scribe-accent)' : 'var(--scribe-surface)';
-      b.style.color = on ? 'var(--scribe-accent-ink)' : (b.disabled ? 'var(--scribe-ink-3)' : 'var(--scribe-ink-2)');
-      b.style.cursor = on || b.disabled ? 'default' : 'pointer';
+      b.style.color = on ? 'var(--scribe-accent-ink)' : 'var(--scribe-ink-2)';
+      b.style.cursor = on ? 'default' : 'pointer';
     });
   };
   // This must beat the mode-exit handler that also listens on document, so it registers in the capture phase and marks the press handled.
   // A single selected column falls through deliberately, so Escape still exits the mode.
   const pageEscKey = (e) => {
     if (e.key !== 'Escape' || e.defaultPrevented) return;
+    const sv = app.scribe;
     const t = /** @type {?HTMLElement} */ (e.target);
     if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
-    const sv = viewerOf();
     if (armed) {
       e.preventDefault();
       disarm();
@@ -5485,12 +5525,12 @@ export function createExtractTablesTool(app) {
   const previewViewer = () => {
     const g = app._rightGroup;
     if (view === 'beside' && g && app._sideView && g.active === app._sideView.tab) return g.viewer;
-    return viewerOf();
+    return app.scribe;
   };
 
   const syncBeside = () => {
     const pv = previewViewer();
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (pv === sv) return Promise.resolve();
     pv.state.activeTableId = sv.state.activeTableId;
     pv.state.tablePreviewGhost = sv.state.tablePreviewGhost;
@@ -5533,7 +5573,7 @@ export function createExtractTablesTool(app) {
 
   /** @param {boolean} on */
   const setLanePreview = (on) => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (sv.state.tablePreview === on) return;
     sv.state.tablePreview = on;
     if (on) {
@@ -5569,11 +5609,11 @@ export function createExtractTablesTool(app) {
   let laneEditedHook = null;
   const dropBesideHooks = () => {
     if (!laneEditedHook) return;
-    viewerOf().onLayoutTablesEdited = laneEditedHook.prev;
+    app.scribe.onLayoutTablesEdited = laneEditedHook.prev;
     laneEditedHook = null;
   };
   const openBeside = () => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     const configure = async (v) => {
       v.state.layoutMode = true;
       v.state.tablePreview = true;
@@ -5589,10 +5629,10 @@ export function createExtractTablesTool(app) {
       v._tpSel = null;
       if (v.onLayoutTablesEdited === paneEdited) v.onLayoutTablesEdited = null;
     };
-    const retarget = (doc) => doc.layoutDataTables.pages.some((p) => p?.tables?.length > 0) || !!doc._textReadySettle;
-    const onClose = () => {
+    const onClose = (reason) => {
       if (view !== 'beside') return;
       view = 'page';
+      if (reason === 'user') chosen = 'page';
       dropBesideHooks();
       document.removeEventListener('keydown', previewKey);
       syncSeg();
@@ -5611,16 +5651,18 @@ export function createExtractTablesTool(app) {
       prev?.(n);
     };
     app._openSideView({
-      label: 'Preview Export', icon: EXTRACT_TABLES_MODE_SVG, configure, release, onClose, retarget,
+      label: 'Preview Export', icon: EXTRACT_TABLES_MODE_SVG, configure, release, onClose, retarget: besideHolds,
     });
   };
+  /** Whether the Side by side view holds for a document. */
+  const besideHolds = (doc) => doc.layoutDataTables.pages.some((p) => p?.tables?.length > 0) || !!doc._textReadySettle;
   /** @param {'page'|'preview'|'beside'} next */
   const setView = (next) => {
     if (next === view) {
       if (next === 'beside') app._raiseSideView();
       return;
     }
-    if (next === 'beside' && (!active || besideBtn.disabled)) return;
+    if (next === 'beside' && !active) return;
     const prev = view;
     view = next;
     if (prev === 'beside') {
@@ -5633,31 +5675,34 @@ export function createExtractTablesTool(app) {
     if (next === 'beside') openBeside();
     syncSeg();
   };
-  pageBtn.addEventListener('click', () => setView('page'));
-  previewBtn.addEventListener('click', () => setView('preview'));
-  besideBtn.addEventListener('click', () => setView('beside'));
+  pageBtn.addEventListener('click', () => { chosen = 'page'; setView('page'); });
+  previewBtn.addEventListener('click', () => { chosen = 'preview'; setView('preview'); });
+  besideBtn.addEventListener('click', () => { chosen = 'beside'; setView('beside'); });
   syncSeg();
 
   const setActive = (next) => {
     if (active === next) return;
-    const sv = next ? app._activeViewer() : viewerOf();
+    const sv = app.scribe;
     if (next && !sv.doc) return;
     active = next;
     toolbarElem.classList.toggle('active', active);
-    // The view returns to the page before the mode's viewer is let go, since leaving a view undoes its changes to that viewer.
     if (!active && view !== 'page') setView('page');
-    modeViewer = next ? sv : null;
     syncSeg();
     // One flag gates the layout overlays, the selection fork, and the context-menu table verbs together.
     sv.state.layoutMode = active;
     if (active) {
+      const kept = activeTables.get(sv.doc);
+      sv.state.activeTableId = kept && sv.doc.layoutDataTables.pages.some((p) => p?.tables?.some((t) => t.id === kept)) ? kept : null;
       sv.clearTextSelection?.();
       document.addEventListener('keydown', pageEscKey, true);
       // Re-displayed so that displayPage's layout branch paints the window pages' overlays now that the flag is on.
       sv.displayPage(sv.state.cp.n, false, false);
       app._automatePanel?.openTablesWorkspace();
       sv._armAddLayoutTable = armAddTable;
+      if (chosen === 'beside') setView('beside');
+      else if (chosen === 'preview' && resolveActiveSheet(sv)) setView('preview');
     } else {
+      if (sv.doc) activeTables.set(sv.doc, sv.state.activeTableId ?? null);
       disarm();
       delete sv._armAddLayoutTable;
       document.removeEventListener('keydown', pageEscKey, true);
@@ -5672,22 +5717,23 @@ export function createExtractTablesTool(app) {
       app._automatePanel?.closeTablesWorkspace();
     }
   };
-  toolbarElem.addEventListener('click', async () => {
-    if (toolbarElem.classList.contains('disabled')) return;
-    if (!active && !(await whenTextArrived(app._activeViewer().doc))) return;
-    setActive(!active);
-  });
 
-  /* Re-derives this mode's surfaces for a newly opened document, since a tab switch keeps the mode running.
-     The shell has to call this after the new document's first displayPage, or the navigation below is overridden. */
+  /**
+   * Refresh the active view and workspace for the lane document once its text has arrived.
+   * The shell calls this after the document's first displayPage, or the navigation below is overridden.
+   */
   const docChanged = () => {
     if (!active) return;
     disarm();
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (view === 'preview') {
       const sheet = resolveActiveSheet(sv);
       if (!sheet && !sv.doc._textReadySettle) setView('page');
       else if (sheet && sheet.n !== sv.state.cp.n) sv.displayPage(sheet.n, true, true);
+    } else if (chosen === 'preview' && view === 'page' && resolveActiveSheet(sv)) {
+      setView('preview');
+    } else if (chosen === 'beside' && view === 'page' && besideHolds(sv.doc)) {
+      setView('beside');
     }
     app._automatePanel?.openTablesWorkspace();
   };
@@ -5695,12 +5741,22 @@ export function createExtractTablesTool(app) {
   // The catalog row's entry point, which unlike the toolbar button never toggles the mode off.
   const open = async () => {
     if (active) { app._automatePanel?.openTablesWorkspace(); return; }
-    if (!(await whenTextArrived(app._activeViewer().doc))) return;
-    setActive(true);
+    await app._modes.pick('extractTables');
   };
 
   const tool = {
-    toolbarElem, isActive: () => active, open, close: () => setActive(false), viewSegElem: () => viewSeg, docChanged, armAddTable, hintText, syncBeside,
+    toolbarElem,
+    isActive: () => active,
+    isOn: () => active,
+    setOn: setActive,
+    open,
+    close: () => setActive(false),
+    viewSegElem: () => viewSeg,
+    docChanged,
+    armAddTable,
+    hintText,
+    syncBeside,
+    ended: () => { chosen = 'page'; },
   };
   return tool;
 }
@@ -5715,7 +5771,7 @@ const INSPECT_ARMED_HINT = 'Click a word on the page to identify its font · Esc
  * The context menu and the touch callout offer the same verb without arming.
  * A click on the ringed word or on blank paper drops the pin.
  * @param {import('../../basic-viewer/pdf-viewer.js').ScribePDFViewer} app
- * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, open: () => void, close: () => void, docChanged: () => void,
+ * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, isOn: () => boolean, setOn: (on: boolean) => void, open: () => void, close: () => void, docChanged: () => void,
  *   setArmed: (on: boolean) => void, isArmed: () => boolean, hintText: () => ?string, identify: (kw: any) => boolean }}
  */
 export function createInspectDocumentTool(app) {
@@ -5761,19 +5817,19 @@ export function createInspectDocumentTool(app) {
 
   /** Whether the inventory can name the font that drew a UI word: native text whose font object is known. */
   const identifiable = (kw) => {
-    const doc = app._activeViewer().doc;
+    const doc = app.scribe.doc;
     const page = kw?.word?.line?.page;
     if (!doc || !page || page.textSource !== 'pdf') return false;
     return doc.pageStore.extras(page.n, false)?.nativeText?.[kw.word.id]?.fontObjNum != null;
   };
   /** Mount `el` over `word` in its page's text group, `pad` px out from the drawn box; off-window pages get nothing. */
   const placeBox = (el, word, pad) => {
-    const sv = app._activeViewer();
+    const sv = app.scribe;
     const n = word.line.page.n;
     if (!sv.doc || !sv.windowPages(sv.state.cp.n).includes(n)) { el.remove(); return; }
     const group = sv.getTextGroup(n, word.line.orientation || 0);
     if (!group) { el.remove(); return; }
-    const box = wordDrawBox(app._activeViewer().doc, word);
+    const box = wordDrawBox(app.scribe.doc, word);
     el.style.left = `${box.left - pad}px`;
     el.style.top = `${box.top - pad}px`;
     el.style.width = `${box.right - box.left + 2 * pad}px`;
@@ -5785,7 +5841,7 @@ export function createInspectDocumentTool(app) {
   const setArmed = (on) => {
     if ((on && !active) || armed === on) return;
     armed = on;
-    const sv = app._activeViewer();
+    const sv = app.scribe;
     // The Edit Text convention: the arrow while a pick is armed, since the hover box marks what a click takes.
     if (sv.textSel) sv.textSel.cursorOverride = on ? 'default' : null;
     if (!on) hideHover();
@@ -5824,7 +5880,7 @@ export function createInspectDocumentTool(app) {
   const hoverHandler = (ev) => {
     // The phone has no hover; a compat mouse event after a tap would leave a stray box.
     if (!armed || app._phoneUi || ev.buttons !== 0) { hideHover(); return; }
-    const kw = app._activeViewer().textSel?.wordAt?.(ev.clientX, ev.clientY);
+    const kw = app.scribe.textSel?.wordAt?.(ev.clientX, ev.clientY);
     if (!kw || !identifiable(kw)) { hideHover(); return; }
     placeBox(hoverElem, kw.word, 2);
   };
@@ -5843,7 +5899,7 @@ export function createInspectDocumentTool(app) {
     const d = down;
     down = null;
     if (!d || Math.hypot(ev.clientX - d.x, ev.clientY - d.y) > 6) return;
-    const kw = app._activeViewer().textSel?.wordAt?.(ev.clientX, ev.clientY) || null;
+    const kw = app.scribe.textSel?.wordAt?.(ev.clientX, ev.clientY) || null;
     // Armed: a click on text with no known font, a picture or blank paper leaves the pick armed.
     if (armed) { if (kw) pickWord(kw); return; }
     if (kw && workspace()?.wordClicked?.(kw)) return;
@@ -5868,7 +5924,7 @@ export function createInspectDocumentTool(app) {
 
   const setActive = (next) => {
     if (active === next) return;
-    const sv = app._activeViewer();
+    const sv = app.scribe;
     if (next && !sv.doc) return;
     active = next;
     toolbarElem.classList.toggle('active', active);
@@ -5905,12 +5961,6 @@ export function createInspectDocumentTool(app) {
       app._closeInspectSheet?.();
     }
   };
-  toolbarElem.addEventListener('click', async () => {
-    if (toolbarElem.classList.contains('disabled')) return;
-    if (!active && !(await whenTextArrived(app._activeViewer().doc))) return;
-    setActive(!active);
-  });
-
   /** Re-derive the workspace on the current layout's surface after a tab switch or a layout switch. */
   const docChanged = () => {
     if (!active) return;
@@ -5921,16 +5971,17 @@ export function createInspectDocumentTool(app) {
     showWorkspace();
   };
 
-  // The app-menu row's entry point, driving the button with a programmatic click so mode exclusivity and the banner sync keep their one implementation.
-  // Entering an already-active mode never toggles it off.
+  /** Enter Inspect Document from the app menu, or refresh it if already active. */
   const open = () => {
     if (active) docChanged();
-    else if (!toolbarElem.classList.contains('disabled')) toolbarElem.click();
+    else if (!toolbarElem.classList.contains('disabled')) app._modes.pick('inspect').catch(() => {});
   };
 
   return {
     toolbarElem,
     isActive: () => active,
+    isOn: () => active,
+    setOn: setActive,
     open,
     close: () => setActive(false),
     docChanged,
@@ -5945,7 +5996,7 @@ export function createInspectDocumentTool(app) {
 /**
  * The "Recognize Text" mode tool.
  * The mode's banner carries its working surface — the recognition language and the Start control — so this tool is only the row button and its active state.
- * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, close: () => void }}
+ * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, isOn: () => boolean, setOn: (on: boolean) => void, close: () => void }}
  */
 export function createRecognizeTextTool() {
   const toolbarElem = makeIconButton('Recognize Text', RECOGNIZE_SVG);
@@ -5960,11 +6011,9 @@ export function createRecognizeTextTool() {
     active = next;
     toolbarElem.classList.toggle('active', active);
   };
-  toolbarElem.addEventListener('click', () => {
-    if (toolbarElem.classList.contains('disabled')) return;
-    setActive(!active);
-  });
-  return { toolbarElem, isActive: () => active, close: () => setActive(false) };
+  return {
+    toolbarElem, isActive: () => active, isOn: () => active, setOn: setActive, close: () => setActive(false),
+  };
 }
 
 const PROOFREAD_SVG = modeIcon('<path d="M2.5 4.5h12M2.5 7.5h8M2.5 10.5h5"/><path d="M9.5 12.5l2 2 3.5-4.5"/>');
@@ -5973,7 +6022,8 @@ const PROOFREAD_SVG = modeIcon('<path d="M2.5 4.5h12M2.5 7.5h8M2.5 10.5h5"/><pat
  * Create the Proofread Text mode tool.
  * The mode draws the recognized text over the page, colored by confidence, with each word selectable and editable in place.
  * @param {import('../../basic-viewer/pdf-viewer.js').ScribePDFViewer} app
- * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, close: () => void }}
+ * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, isOn: () => boolean, setOn: (on: boolean) => void, close: () => void,
+ *   docChanged: () => void, hintText: () => ?string }}
  */
 export function createProofreadTextTool(app) {
   const toolbarElem = makeIconButton('Proofread Text', PROOFREAD_SVG);
@@ -5983,43 +6033,52 @@ export function createProofreadTextTool(app) {
   toolbarLabelElem.textContent = 'Proofread Text';
   toolbarElem.appendChild(toolbarLabelElem);
   let active = false;
-  // The mode's viewer is fixed at entry, since a press into the other group during Side by side makes that group active without ending the mode.
-  let modeViewer = null;
-  /** @param {boolean} next */
-  const setActive = (next) => {
-    if (active === next) return;
-    const sv = next ? app._activeViewer() : (modeViewer || app._activeViewer());
-    if (next && !sv.doc) return;
-    active = next;
-    modeViewer = next ? sv : null;
-    toolbarElem.classList.toggle('active', active);
-    UiText.enableEditing = active;
-    sv.state.displayMode = active ? 'proof' : 'invis';
-    if (active) sv.clearTextSelection?.();
+  /** Whether proof display and word editing are enabled on the viewer. */
+  let pageOn = false;
+  const applyPage = (sv, on) => {
+    if (pageOn === on) return;
+    pageOn = on;
+    sv.proofreadEditing = on;
+    sv.state.displayMode = on ? 'proof' : 'invis';
+    if (on) sv.clearTextSelection?.();
     else sv.destroyControls(true);
     sv.destroyText(false);
     sv.displayPage(sv.state.cp.n, false, true);
   };
-  toolbarElem.addEventListener('click', () => {
-    // Leaving comes before the disabled check, since the gate can disable the row while the mode is on and every exit runs through this click.
-    if (active) { setActive(false); return; }
-    if (toolbarElem.classList.contains('disabled')) return;
-    const doc = app._activeViewer().doc;
-    // Awaiting before the toggle would let the exclusivity click see this button inactive and leave the other mode on.
-    if (doc && doc._textArriving) {
-      whenTextArrived(doc).then((ok) => {
-        if (!ok || app._activeViewer().doc !== doc) return;
-        app._syncDocGatedControls?.();
-        if (toolbarElem.classList.contains('disabled')) return;
-        // The exclusivity click saw this button inactive, so the mode that was on is closed here before this one opens.
-        for (const other of app._exclusiveToolBtns || []) if (other !== toolbarElem && other.classList.contains('active')) other.click();
-        setActive(true);
-      });
-      return;
-    }
-    setActive(true);
-  });
-  return { toolbarElem, isActive: () => active, close: () => setActive(false) };
+  /**
+   * Turn Proofread Text mode on or off.
+   * @param {boolean} next
+   */
+  const setActive = (next) => {
+    if (active === next) return;
+    const sv = app.scribe;
+    if (next && !sv.doc) return;
+    active = next;
+    toolbarElem.classList.toggle('active', active);
+    applyPage(sv, active && docProofreadable(sv.doc));
+  };
+  const docChanged = () => {
+    if (!active) return;
+    applyPage(app.scribe, docProofreadable(app.scribe.doc));
+  };
+  return {
+    toolbarElem,
+    isActive: () => active,
+    isOn: () => active,
+    setOn: setActive,
+    close: () => setActive(false),
+    docChanged,
+    /**
+     * Banner hint when the document has nothing to proofread, or null for the default hint.
+     * @returns {?string}
+     */
+    hintText: () => (active && !docProofreadable(app.scribe.doc) ? 'Nothing to proofread in this document' : null),
+    /** The mode ended, so its next entry starts at the scan view. */
+    ended: () => {
+      app._proofView = 'scan';
+      app._syncProofSeg();
+    },
+  };
 }
 
 const COMPARE_SVG = modeIcon('<path d="M5.5 5.5v-3h9v9h-3"/><rect x="2.5" y="5.5" width="9" height="9" rx="1"/><path d="M4.5 8.5h5M4.5 11.5h5"/>');
@@ -6044,23 +6103,13 @@ export function createCompareVersionsTool(app) {
     toolbarElem.classList.toggle('active', active);
     if (active) app._startCompare(); else app._endCompare();
   };
-  toolbarElem.addEventListener('click', () => {
-    if (active) { setActive(false); return; }
-    if (toolbarElem.classList.contains('disabled')) return;
-    const arriving = app._compareDocs().filter((doc) => doc && doc._textArriving);
-    if (arriving.length) {
-      Promise.all(arriving.map((doc) => whenTextArrived(doc))).then((oks) => {
-        if (oks.some((ok) => !ok)) return;
-        if (app._compareDocs().some((doc) => !doc || doc._textArriving)) return;
-        app._syncDocGatedControls?.();
-        if (toolbarElem.classList.contains('disabled')) return;
-        // The exclusivity click saw this button inactive, so the mode that was on is closed here before this one opens.
-        for (const other of app._exclusiveToolBtns || []) if (other !== toolbarElem && other.classList.contains('active')) other.click();
-        setActive(true);
-      });
-      return;
-    }
-    setActive(true);
-  });
-  return { toolbarElem, isActive: () => active, close: () => setActive(false) };
+  return {
+    toolbarElem,
+    isActive: () => active,
+    isOn: () => active,
+    setOn: setActive,
+    close: () => setActive(false),
+    /** Compare again, against the document the right half shows now. */
+    restart: () => { if (active) { app._endCompare(); app._startCompare(); } },
+  };
 }

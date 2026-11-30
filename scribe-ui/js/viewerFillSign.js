@@ -856,7 +856,7 @@ export function placeSignatureAsset(viewer, n, asset, rect) {
  */
 export function signIntoField(app, n, fieldRow) {
   const sigs = loadSignatures();
-  const place = (asset) => placeSignatureAsset(app._activeViewer(), n, asset, fieldRow.bbox);
+  const place = (asset) => placeSignatureAsset(app.scribe, n, asset, fieldRow.bbox);
   if (sigs.length > 0) place(sigs[sigs.length - 1]);
   else openSignatureDialog(app, place);
 }
@@ -869,8 +869,7 @@ export function signIntoField(app, n, fieldRow) {
  * @returns {{ elem: HTMLDivElement, viewer: import('../viewer.js').ScribeViewer, show: () => void, hide: () => void, isOpen: () => boolean, destroy: () => void }}
  */
 export function createFillSignPalette(app) {
-  // The Fill & Sign tool rebuilds the palette when it opens in the other group.
-  const viewer = app._activeViewer();
+  const viewer = app.scribe;
   const pal = document.createElement('div');
   pal.className = 'scribe-fs-pal';
   pal.style.display = 'none';
@@ -1340,6 +1339,7 @@ export function createFillSignPalette(app) {
     viewer,
     show,
     hide,
+    disarm,
     isOpen: () => pal.style.display !== 'none',
     destroy: () => {
       hide();

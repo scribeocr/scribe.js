@@ -23,8 +23,8 @@ protocol.registerSchemesAsPrivileged([{
 /** @typedef {import('../pdf-viewer.js').MenuState} MenuState */
 /**
  * One open window and what the shell tracks about it.
- * @typedef {{win: import('electron').BrowserWindow, shuttingDown: boolean, rendererReady: boolean,
- *   menuState: ?MenuState, folderId: ?string, finish: ?(() => void)}} WindowState
+ * @typedef {{win: import('electron').BrowserWindow, shuttingDown: boolean, rendererReady: boolean, closeQuery: boolean,
+ *   menuState: ?MenuState, folderId: ?string, finish: ?(() => void), beginTeardown: ?(() => void)}} WindowState
  */
 /** @type {Map<number, WindowState>} */
 const windows = new Map();
@@ -231,7 +231,7 @@ function createWindow({ fresh = false } = {}) {
   });
   /** @type {WindowState} */
   const state = {
-    win, shuttingDown: false, rendererReady: false, menuState: null, folderId: null, finish: null,
+    win, shuttingDown: false, rendererReady: false, closeQuery: false, menuState: null, folderId: null, finish: null, beginTeardown: null,
   };
   windows.set(win.id, state);
   if (shellState.isMaximized && !cascade) win.maximize();
@@ -252,22 +252,12 @@ function createWindow({ fresh = false } = {}) {
   win.on('unmaximize', () => { noteBounds(); win.webContents.send('window-maximized', false); });
   win.on('enter-full-screen', () => win.webContents.send('window-fullscreen', true));
   win.on('leave-full-screen', () => win.webContents.send('window-fullscreen', false));
-  win.on('close', (event) => {
-    clearTimeout(saveTimer);
-    shellState.bounds = win.getNormalBounds();
-    shellState.isMaximized = win.isMaximized();
-    saveShellState();
-    // A quit re-closes the window while teardown is already under way.
-    // Restarting the pass would re-send the IPC and re-arm the failsafe, so let the scheduled destroy finish the job.
-    if (state.shuttingDown) {
-      event.preventDefault();
-      return;
-    }
+  state.beginTeardown = () => {
+    if (state.shuttingDown || win.isDestroyed()) return;
     // The renderer flushes dirty library sidecars while their documents are still alive, then winds down its worker pools.
     // Hiding first keeps the close feeling instant.
     // The failsafe destroys the window regardless, so a stuck renderer cannot turn the close into a hang.
     state.shuttingDown = true;
-    event.preventDefault();
     win.hide();
     // A relaunch resumes a single window, the last one standing or, at a quit, the one focused last.
     const resume = quitting ? win.id === lastFocusedId : liveWindows().length === 0;
@@ -279,6 +269,22 @@ function createWindow({ fresh = false } = {}) {
       if (!win.isDestroyed()) win.destroy();
     };
     failsafe = setTimeout(state.finish, 3000);
+  };
+  win.on('close', (event) => {
+    clearTimeout(saveTimer);
+    shellState.bounds = win.getNormalBounds();
+    shellState.isMaximized = win.isMaximized();
+    saveShellState();
+    event.preventDefault();
+    // A quit re-closes the window while teardown is already under way, or while the renderer is still being asked.
+    // Restarting the pass would re-send the IPC and re-arm the failsafe, so let the scheduled destroy finish the job.
+    if (state.shuttingDown || state.closeQuery) return;
+    if (!state.rendererReady) {
+      state.beginTeardown?.();
+      return;
+    }
+    state.closeQuery = true;
+    win.webContents.send('app-close-query');
   });
 
   // A remote page navigated into this window would inherit the preload bridge.
@@ -307,6 +313,7 @@ function createWindow({ fresh = false } = {}) {
 
   win.loadURL(`${APP_SCHEME}://bundle/scribe-ui/basic-viewer/electron/electron.html`);
 
+  win.webContents.on('render-process-gone', () => { state.rendererReady = false; });
   win.webContents.on('did-finish-load', () => {
     state.rendererReady = true;
     pushRecentFiles();
@@ -878,6 +885,13 @@ ipcMain.on('window-fullscreen-toggle', (event) => {
   if (win) win.setFullScreen(!win.isFullScreen());
 });
 ipcMain.on('app-teardown-done', (event) => stateOf(event.sender)?.finish?.());
+ipcMain.on('app-close-answer', (event, proceed) => {
+  const s = stateOf(event.sender);
+  if (!s || !s.closeQuery) return;
+  s.closeQuery = false;
+  if (proceed) s.beginTeardown?.();
+  else quitting = false;
+});
 
 // The renderer names recents by index into the main-owned list, never by path.
 ipcMain.on('open-recent', (event, index) => {

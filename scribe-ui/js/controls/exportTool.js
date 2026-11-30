@@ -7,7 +7,6 @@ import { bboxToPageSpace } from '../../../js/addHighlights.js';
 import { docxStrings } from '../../../js/export/resources/docxFiles.js';
 import { scribeDocDefaults } from '../../../js/containers/scribeDocDefaults.js';
 import { makeIconButton } from './toolbar.js';
-import { whenTextArrived } from './tools.js';
 import { resolveActiveSheet } from '../viewerTablePreview.js';
 
 const modeIcon = (inner) => `<svg viewBox="0 0 17 17" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" style="pointer-events:none;display:block;width:100%;height:100%;" aria-hidden="true">${inner}</svg>`;
@@ -278,8 +277,8 @@ const esc = (s) => String(s)
 /**
  * The Export mode tool.
  * @param {import('../../basic-viewer/pdf-viewer.js').ScribePDFViewer} app
- * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, open: (format?: string) => void, close: () => void, viewSegElem: () => HTMLElement,
- *   toolsElem: () => HTMLElement, docChanging: () => void, docChanged: () => void, hintText: () => ?string, format: () => string }}
+ * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, isOn: () => boolean, setOn: (on: boolean) => void, open: (format?: string) => void, close: () => void, viewSegElem: () => HTMLElement,
+ *   toolsElem: () => HTMLElement, docChanging: () => void, docChanged: () => void, hintText: () => ?string, format: () => string, ended: () => void }}
  */
 export function createExportTool(app) {
   const toolbarElem = makeIconButton('Export', EXPORT_MODE_SVG);
@@ -291,9 +290,8 @@ export function createExportTool(app) {
   let active = false;
   /** @type {'page'|'preview'|'beside'} */
   let view = 'page';
-  // The mode's viewer is fixed at entry, since a press into the other group during Side by side makes that group active without ending the mode.
-  let modeViewer = null;
-  const viewerOf = () => modeViewer || app._activeViewer();
+  /** The view the reader chose, kept while the mode is set aside and dropped when it ends. */
+  let chosen = 'beside';
   const settings = {
     /** @type {ExportFormat['id']} */
     format: 'pdf',
@@ -340,7 +338,7 @@ export function createExportTool(app) {
   pane.addEventListener('mousedown', (e) => {
     if (e.button !== 1) return;
     e.stopPropagation();
-    viewerOf().startAutoScroll(e, pane);
+    app.scribe.startAutoScroll(e, pane);
   });
   const shadow = pane.attachShadow({ mode: 'open' });
   const paneStyle = document.createElement('style');
@@ -371,7 +369,7 @@ export function createExportTool(app) {
   let previewPages = null;
   /** @param {HTMLElement} el */
   const blockSpanOf = (el) => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     const at = parInfo.get(el.dataset.par || '') || lineInfo.get(el.dataset.line || '');
     if (!at) return null;
     return { top: sv.localToContent(at.n, at.orientation, at.left, at.top).y, bottom: sv.localToContent(at.n, at.orientation, at.left, at.bottom).y };
@@ -390,7 +388,7 @@ export function createExportTool(app) {
     blockTops = articleBlocks.map((el) => paneOffset(el).y);
     blockHeights = articleBlocks.map((el) => el.offsetHeight);
     blockSpans = [];
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (!sv.doc) return;
     let i = 0;
     while (i < articleBlocks.length) {
@@ -513,7 +511,7 @@ export function createExportTool(app) {
     const info = el ? parInfo.get(el.dataset.par || '') : null;
     closeRoleMenu();
     hideChip();
-    const { doc } = viewerOf();
+    const { doc } = app.scribe;
     if (!info || !el || !doc) return;
     const { n } = info;
     const parId = el.dataset.par;
@@ -744,7 +742,7 @@ export function createExportTool(app) {
    * @param {number} n
    */
   const pageMarks = (n) => {
-    const { doc } = viewerOf();
+    const { doc } = app.scribe;
     const page = doc?.pageStore.readOnlyPage(n);
     if (!active || !page || !dropActive()) return [];
     const pages = includedPages(doc);
@@ -752,7 +750,7 @@ export function createExportTool(app) {
     return page.pars.filter((par) => parIsFurniture(par)).map((par) => ({ bbox: bboxToPageSpace(par.bbox, par.lines[0]?.orientation || 0, page.dims) }));
   };
   /** @param {import('../../viewer.js').ScribeViewer} [sv] */
-  const syncPageMarks = (sv = viewerOf()) => {
+  const syncPageMarks = (sv = app.scribe) => {
     if (!sv.doc) return;
     sv.pageContainerArr.forEach((pc, n) => { if (pc) sv.renderModeMarks(n); });
   };
@@ -904,7 +902,7 @@ export function createExportTool(app) {
   };
 
   const renderAll = async () => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     const { doc } = sv;
     if (!doc) return;
     const gen = ++renderRun;
@@ -1086,7 +1084,7 @@ export function createExportTool(app) {
    */
   const rerender = (pages) => {
     if (mounted?.kind === 'pdf') { refreshPdfPreview(); return; }
-    const { doc } = viewerOf();
+    const { doc } = app.scribe;
     if (!doc || !pane.isConnected) return;
     if (!pages || doc !== docRendered || surfaceOf() !== 'pages') { renderAll(); return; }
     // Only re-render pages currently mounted in the preview window.
@@ -1094,7 +1092,7 @@ export function createExportTool(app) {
   };
 
   const ensureRendered = () => {
-    const { doc } = viewerOf();
+    const { doc } = app.scribe;
     if (doc && doc !== docRendered) return renderAll();
     return Promise.resolve();
   };
@@ -1130,7 +1128,7 @@ export function createExportTool(app) {
   };
   /** @param {number} target */
   const scrollLaneTo = (target) => {
-    const sc = viewerOf().scrollContainer;
+    const sc = app.scribe.scrollContainer;
     if (Math.abs(sc.scrollTop - target) < 1) return;
     sc.scrollTop = target;
     linkState.expectLane = sc.scrollTop;
@@ -1147,7 +1145,7 @@ export function createExportTool(app) {
   const rebuildLinkKeys = () => {
     linkLane = [0];
     linkPane = [0];
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (!sv.doc) return;
     // Anchor scroll-sync at shown[0] rather than page 0 when previewing a subset window of pages.
     const shown = blockSurface() ? previewPages : null;
@@ -1190,24 +1188,24 @@ export function createExportTool(app) {
     return w > 0 ? ys[lo] + ((x - xs[lo]) / w) * (ys[hi] - ys[lo]) : ys[lo];
   };
   const laneToPane = () => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (!sv.doc || !pane.isConnected || linkLane.length < 2) return;
     scrollPaneTo(linkMap(linkLane, linkPane, sv.scrollContainer.scrollTop / (sv.zoomLevel || 1)));
   };
   const paneToLane = () => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (!sv.doc || linkLane.length < 2) return;
     scrollLaneTo(linkMap(linkPane, linkLane, pane.scrollTop) * (sv.zoomLevel || 1));
   };
   let windowTimer = 0;
   const onLaneScroll = () => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (previewPages && blockSurface() && pane.isConnected) {
       clearTimeout(windowTimer);
       windowTimer = window.setTimeout(() => {
-        const { doc } = viewerOf();
+        const { doc } = app.scribe;
         if (!doc || !previewPages || !pane.isConnected || !blockSurface()) return;
-        const cur = viewerOf().state.cp.n;
+        const cur = app.scribe.state.cp.n;
         const all = includedPages(doc) || doc.pageMetrics.map((pm, i) => i);
         const nearest = all.reduce((best, n) => (Math.abs(n - cur) < Math.abs(best - cur) ? n : best), all[0]);
         if (!previewPages.includes(nearest)) renderAll();
@@ -1223,7 +1221,7 @@ export function createExportTool(app) {
     if (surfaceOf() === 'pages' && docRendered) {
       clearTimeout(pagesTimer);
       pagesTimer = window.setTimeout(() => {
-        const { doc } = viewerOf();
+        const { doc } = app.scribe;
         if (!doc || doc !== docRendered || surfaceOf() !== 'pages' || !pane.isConnected) return;
         const mid = (pane.scrollTop + pane.clientHeight / 2) / paneScale;
         const center = placedOrder.find((n) => {
@@ -1292,7 +1290,7 @@ export function createExportTool(app) {
       // The document's area moves with the sidebar and the right group, which resize the lane's scroll container.
       if (typeof ResizeObserver !== 'undefined') {
         laneObserver = new ResizeObserver(() => requestAnimationFrame(placeOverLane));
-        laneObserver.observe(viewerOf().scrollContainer);
+        laneObserver.observe(app.scribe.scrollContainer);
       }
     } else {
       pane.style.left = '';
@@ -1301,7 +1299,7 @@ export function createExportTool(app) {
     host.appendChild(pane);
     layoutPane();
     // Linked to stale content, the pane would scroll against the old surface, and the clamp when the new one arrives would read as the reader scrolling it.
-    if (docRendered === viewerOf().doc) laneToPane();
+    if (docRendered === app.scribe.doc) laneToPane();
     pane.focus({ preventScroll: true });
   };
   const unmountPane = () => {
@@ -1315,7 +1313,7 @@ export function createExportTool(app) {
   let priorDisplayMode = null;
   /** @param {boolean} on */
   const setLanePreview = (on) => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (!sv.doc || sv.state.tablePreview === on) return;
     sv.state.tablePreview = on;
     if (on) {
@@ -1361,7 +1359,7 @@ export function createExportTool(app) {
         for (const g of v._overlayGroups || []) g?.querySelectorAll('[data-scribe-tp]').forEach((el) => el.remove());
         v.destroyText(false);
       },
-      onClose: () => onSideViewClosed(token),
+      onClose: (reason) => onSideViewClosed(token, reason),
       retarget: () => true,
     });
   };
@@ -1391,7 +1389,7 @@ export function createExportTool(app) {
   };
   let previewBusy = false;
   const syncExportBtn = () => {
-    exportBtn.disabled = previewBusy || !formatAllowed(format(), viewerOf().doc);
+    exportBtn.disabled = previewBusy || !formatAllowed(format(), app.scribe.doc);
   };
   const setBusy = (busy) => {
     previewBusy = busy;
@@ -1418,7 +1416,7 @@ export function createExportTool(app) {
     setBusy(true);
   };
   const openBesidePdf = async () => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (!sv.doc) return;
     const run = ++pdfRun;
     setBusy(true);
@@ -1442,8 +1440,8 @@ export function createExportTool(app) {
       doc: previewDoc,
       configure: (v) => { v.state.displayMode = 'invis'; },
       release: () => {},
-      onClose: () => {
-        onSideViewClosed(token);
+      onClose: (reason) => {
+        onSideViewClosed(token, reason);
         // A refresh may have swapped a later preview into the item, which closes with the item too.
         const current = pdfPreviewDoc;
         pdfPreviewDoc = null;
@@ -1459,7 +1457,7 @@ export function createExportTool(app) {
     if (pdfTimer) clearTimeout(pdfTimer);
     pdfTimer = setTimeout(async () => {
       pdfTimer = null;
-      const sv = viewerOf();
+      const sv = app.scribe;
       if (!sv.doc || !active || mounted?.kind !== 'pdf') return;
       // A document whose text is still arriving reruns `docChanged` once it is in, which refreshes again.
       if (sv.doc._textArriving) return;
@@ -1488,11 +1486,13 @@ export function createExportTool(app) {
   Object.assign(viewSeg.style, {
     display: 'inline-flex', border: '1px solid var(--scribe-line-strong)', borderRadius: '6px', overflow: 'hidden', margin: '0 2px 0 10px', flex: 'none',
   });
-  const segBtn = (label, key) => {
+  const segBtn = (label, key, short = label) => {
     const b = document.createElement('button');
     b.type = 'button';
     b.dataset.exportView = key;
     b.textContent = label;
+    b.dataset.long = label;
+    b.dataset.short = short;
     Object.assign(b.style, {
       border: 'none',
       background: 'var(--scribe-surface)',
@@ -1510,17 +1510,14 @@ export function createExportTool(app) {
   const pageBtn = segBtn('Page', 'page');
   const previewBtn = segBtn('Preview', 'preview');
   previewBtn.style.borderLeft = '1px solid var(--scribe-line-strong)';
-  const besideBtn = segBtn('Side by side', 'beside');
+  const besideBtn = segBtn('Side by side', 'beside', 'Beside');
   besideBtn.style.borderLeft = '1px solid var(--scribe-line-strong)';
   const syncSeg = () => {
-    const canBeside = !!modeViewer && modeViewer === app.scribe;
-    besideBtn.disabled = !canBeside;
-    besideBtn.title = canBeside ? '' : 'Side by side works from the left half';
     [pageBtn, previewBtn, besideBtn].forEach((b) => {
       const on = b.dataset.exportView === view;
       b.style.background = on ? 'var(--scribe-accent)' : 'var(--scribe-surface)';
-      b.style.color = on ? 'var(--scribe-accent-ink)' : (b.disabled ? 'var(--scribe-ink-3)' : 'var(--scribe-ink-2)');
-      b.style.cursor = on || b.disabled ? 'default' : 'pointer';
+      b.style.color = on ? 'var(--scribe-accent-ink)' : 'var(--scribe-ink-2)';
+      b.style.cursor = on ? 'default' : 'pointer';
     });
   };
 
@@ -1581,7 +1578,7 @@ export function createExportTool(app) {
   const openPick = () => {
     if (!pickMenu.hidden) return;
     closeOptions();
-    const { doc } = viewerOf();
+    const { doc } = app.scribe;
     pickMenu.replaceChildren(...EXPORT_FORMATS.map((f) => {
       const b = document.createElement('button');
       b.type = 'button';
@@ -1814,7 +1811,7 @@ export function createExportTool(app) {
     return opts;
   };
   exportBtn.addEventListener('click', async () => {
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (!sv.doc || exportBtn.disabled) return;
     const f = format();
     exportBtn.disabled = true;
@@ -1871,10 +1868,14 @@ export function createExportTool(app) {
   let mounted = null;
   // A side view closed by the tool itself reports its close after the next view has opened, so each open takes a token and a stale close is ignored.
   let sideSeq = 0;
-  /** @param {number} token */
-  const onSideViewClosed = (token) => {
+  /**
+   * @param {number} token
+   * @param {'user'|'app'} reason
+   */
+  const onSideViewClosed = (token, reason) => {
     if (token !== sideSeq || view !== 'beside') return;
     view = 'page';
+    if (reason === 'user') chosen = 'page';
     mounted = null;
     syncSeg();
   };
@@ -1906,7 +1907,7 @@ export function createExportTool(app) {
         chip.remove();
         unmountPane();
       },
-      onClose: () => onSideViewClosed(token),
+      onClose: (reason) => onSideViewClosed(token, reason),
       // The view holds even for a document without text, and the pane shows a note for it.
       retarget: () => true,
     });
@@ -1950,7 +1951,7 @@ export function createExportTool(app) {
       if (next === 'beside') app._raiseSideView();
       return;
     }
-    if (next === 'beside' && (!active || besideBtn.disabled)) return;
+    if (next === 'beside' && !active) return;
     unmountSurface();
     view = next;
     // Closing the second view can close the right group, and the mode with it.
@@ -1958,9 +1959,9 @@ export function createExportTool(app) {
     mountSurface();
     syncSeg();
   };
-  pageBtn.addEventListener('click', () => setView('page'));
-  previewBtn.addEventListener('click', () => setView('preview'));
-  besideBtn.addEventListener('click', () => setView('beside'));
+  pageBtn.addEventListener('click', () => { chosen = 'page'; setView('page'); });
+  previewBtn.addEventListener('click', () => { chosen = 'preview'; setView('preview'); });
+  besideBtn.addEventListener('click', () => { chosen = 'beside'; setView('beside'); });
   syncSeg();
   /** @param {ExportFormat['id']} id */
   const setFormat = (id) => {
@@ -1973,12 +1974,11 @@ export function createExportTool(app) {
 
   const setActive = (next) => {
     if (active === next) return;
-    const sv = next ? app._activeViewer() : viewerOf();
+    const sv = app.scribe;
     if (next && !sv.doc) return;
     active = next;
     toolbarElem.classList.toggle('active', active);
     if (!active && view !== 'page') setView('page');
-    modeViewer = next ? sv : null;
     syncSeg();
     if (active) {
       if (!formatAllowed(format(), sv.doc)) settings.format = 'pdf';
@@ -1987,7 +1987,7 @@ export function createExportTool(app) {
       sv.pageMarks = pageMarks;
       syncPageMarks(sv);
       sv.scrollContainer.addEventListener('scroll', onLaneScroll, { passive: true });
-      setView(besideBtn.disabled ? 'preview' : 'beside');
+      setView(chosen);
     } else {
       if (unhook) unhook();
       sv.pageMarks = null;
@@ -2009,11 +2009,6 @@ export function createExportTool(app) {
       paneStyle.textContent = '';
     }
   };
-  toolbarElem.addEventListener('click', async () => {
-    if (toolbarElem.classList.contains('disabled')) return;
-    if (!active && !(await whenTextArrived(app._activeViewer().doc))) return;
-    setActive(!active);
-  });
 
   /**
    * Clear the preview before the mode's viewer paints another document.
@@ -2022,7 +2017,7 @@ export function createExportTool(app) {
   const docChanging = () => {
     if (!active || view === 'page') return;
     if (mounted?.kind === 'pdf') clearPdfPreview();
-    else if (mounted?.kind !== 'sheet' && docRendered !== viewerOf().doc) paneNote('Building the preview…');
+    else if (mounted?.kind !== 'sheet' && docRendered !== app.scribe.doc) paneNote('Building the preview…');
   };
 
   /** Carry the mode over to a newly opened document. */
@@ -2030,7 +2025,7 @@ export function createExportTool(app) {
     if (!active) return;
     settings.range = '';
     if (settings.pages === 'range') settings.pages = 'all';
-    const sv = viewerOf();
+    const sv = app.scribe;
     if (!sv.doc) { setActive(false); return; }
     syncOptions();
     syncExportBtn();
@@ -2065,13 +2060,14 @@ export function createExportTool(app) {
       else settings.format = /** @type {ExportFormat['id']} */ (formatId);
     }
     if (active) return;
-    if (!(await whenTextArrived(app._activeViewer().doc))) return;
-    setActive(true);
+    await app._modes.pick('export');
   };
 
   return {
     toolbarElem,
     isActive: () => active,
+    isOn: () => active,
+    setOn: setActive,
     open,
     close: () => setActive(false),
     viewSegElem: () => viewSeg,
@@ -2080,5 +2076,6 @@ export function createExportTool(app) {
     docChanged,
     hintText: () => null,
     format: () => settings.format,
+    ended: () => { chosen = 'beside'; },
   };
 }

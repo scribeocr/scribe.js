@@ -2401,22 +2401,60 @@ export function createAutomatePanel(app, rootClass, hooks) {
     runTurn(doc, live, adapter, recaps.length ? `${recaps.join('\n')}\n\n${text}` : text);
   }
 
+  /** The views the mode workspaces show in. */
+  const MODE_VIEWS = new Set(['tables', 'inspect', 'compare']);
+  /**
+   * The mode view the panel shows, or null while no mode holds it.
+   * @type {?string}
+   */
+  let modeView = null;
+  /**
+   * What the panel showed before any mode took it, and whether it was open.
+   * @type {?{view: string, open: boolean}}
+   */
+  let beforeModes = null;
+  /**
+   * Show a mode's workspace in the panel, recording what it displaces.
+   * @param {'tables'|'inspect'|'compare'} key
+   */
+  const takePanel = (key) => {
+    if (!beforeModes) beforeModes = { view, open: openState };
+    modeView = key;
+    open();
+    setView(key);
+  };
+  /** Restore the panel view and open state saved before a mode workspace took over. */
+  const restorePanel = () => {
+    const before = beforeModes;
+    if (!before || modeView) return;
+    beforeModes = null;
+    if (MODE_VIEWS.has(view)) setView(before.view);
+    if (!before.open) close();
+  };
+  /**
+   * Release `key`'s hold on the panel and restore the prior state.
+   * @param {'tables'|'inspect'|'compare'} key
+   */
+  const releasePanel = (key) => {
+    if (modeView !== key) return;
+    modeView = null;
+    // During a mode switch, defer restoration to syncMode so the panel does not close and reopen between the two modes.
+    if (!app._modes?.switching()) restorePanel();
+  };
+
   /** @type {?{refresh: () => void}} */
   let wsHandle = null;
   /** @type {?import('../../viewer.js').ScribeViewer} */
   let wsViewer = null;
-  let wsPriorView = 'rest';
 
   async function openTablesWorkspace() {
-    open();
-    if (view !== 'tables') wsPriorView = view;
-    setView('tables');
+    takePanel('tables');
     if (wsHandle) { wsHandle.refresh(); return; }
     const module = await AUTOMATIONS.find((a) => a.id === 'extract-tables').load();
     // The mode may have exited (or the view moved on) during the await.
     if (view !== 'tables' || wsHandle) return;
     tablesElem.textContent = '';
-    wsViewer = app._activeViewer();
+    wsViewer = app.scribe;
     wsHandle = module.buildTablesWorkspace({ app, viewer: wsViewer }, tablesElem);
     wsViewer.onLayoutTablesEdited = () => wsHandle?.refresh();
     wsViewer.onTablesPageChanged = (n) => wsHandle?.pageChanged(n);
@@ -2431,27 +2469,21 @@ export function createAutomatePanel(app, rootClass, hooks) {
     wsViewer = null;
     wsHandle = null;
     tablesElem.textContent = '';
-    if (view === 'tables') setView(wsPriorView === 'tables' ? 'rest' : wsPriorView);
+    releasePanel('tables');
   }
 
   /** @type {?ReturnType<import('../automations/inspectDocument.js').buildInspectWorkspace>} */
   let inspectHandle = null;
-  let inspectPriorView = 'rest';
-  /** Whether the mode opened a closed panel, so leaving the mode closes it again. */
-  let inspectOpenedPanel = false;
 
   /** Called by the Inspect Document mode: show its workspace, building it on first use and refreshing it after. */
   async function openInspectWorkspace() {
-    if (view !== 'inspect') inspectOpenedPanel = !openState;
-    open();
-    if (view !== 'inspect') inspectPriorView = view;
-    setView('inspect');
+    takePanel('inspect');
     if (inspectHandle) { inspectHandle.refresh(); return; }
     const module = await import('../automations/inspectDocument.js');
     // The mode may have exited (or the view moved on) during the await.
     if (view !== 'inspect' || inspectHandle) return;
     inspectElem.textContent = '';
-    inspectHandle = module.buildInspectWorkspace({ app, viewer: app._activeViewer() }, inspectElem, {
+    inspectHandle = module.buildInspectWorkspace({ app, viewer: app.scribe }, inspectElem, {
       // With no automations catalog there is no list to go back to, so the back control appears only for a sub-view.
       setSubview: (title) => {
         if (view !== 'inspect') return;
@@ -2463,29 +2495,21 @@ export function createAutomatePanel(app, rootClass, hooks) {
     });
   }
 
-  /** Called when the Inspect Document mode exits: tear the workspace down and restore the prior view. */
+  /** Tear down the Inspect Document workspace and release the panel. */
   function closeInspectWorkspace() {
     if (!inspectHandle && view !== 'inspect') return;
     inspectHandle?.teardown();
     inspectHandle = null;
     inspectElem.textContent = '';
-    if (view === 'inspect') setView(inspectPriorView === 'inspect' ? 'rest' : inspectPriorView);
-    // Done, Esc and View close both the mode and the panel it opened; a panel that was already open stays.
-    if (inspectOpenedPanel) close();
-    inspectOpenedPanel = false;
+    releasePanel('inspect');
   }
 
   /** @type {?ReturnType<import('../automations/compareVersions.js').buildCompareWorkspace>} */
   let compareHandle = null;
-  let comparePriorView = 'rest';
-  let compareOpenedPanel = false;
 
   /** @param {Parameters<import('../automations/compareVersions.js').buildCompareWorkspace>[1]} state */
   async function openCompareWorkspace(state) {
-    if (view !== 'compare') compareOpenedPanel = !openState;
-    open();
-    if (view !== 'compare') comparePriorView = view;
-    setView('compare');
+    takePanel('compare');
     if (compareHandle) { compareHandle.setDiff(state.diff); compareHandle.setCurrent(state.current); return; }
     const module = await import('../automations/compareVersions.js');
     if (view !== 'compare' || compareHandle) return;
@@ -2497,9 +2521,7 @@ export function createAutomatePanel(app, rootClass, hooks) {
     compareHandle?.teardown();
     compareHandle = null;
     compareElem.textContent = '';
-    if (view === 'compare') setView(comparePriorView === 'compare' ? 'rest' : comparePriorView);
-    if (compareOpenedPanel) close();
-    compareOpenedPanel = false;
+    releasePanel('compare');
   }
 
   /** @type {?{refresh: () => void, prefill: (term: string) => void}} */
@@ -2643,8 +2665,7 @@ export function createAutomatePanel(app, rootClass, hooks) {
     if (view === 'compare') app._syncCompareRow?.();
   };
   const dismiss = () => {
-    if (view === 'inspect' && app._inspectTool?.isActive()) app._inspectTool.toolbarElem.click();
-    else if (view === 'tables' && app._extractTablesTool?.isActive()) app._extractTablesTool.toolbarElem.click();
+    if ((view === 'inspect' && app._inspectTool?.isActive()) || (view === 'tables' && app._extractTablesTool?.isActive())) app._modes?.leave().catch(() => {});
     close();
   };
   toggleElem.addEventListener('click', () => (openState ? dismiss() : open()));
@@ -2680,8 +2701,12 @@ export function createAutomatePanel(app, rootClass, hooks) {
     open,
     close,
     isOpen: () => openState,
-    /** Called by the mode-change funnel so the catalog can surface the active mode's automations. */
+    /**
+     * Restore the panel if no mode workspace holds it and refresh the catalog for the active mode.
+     * @param {?string} name
+     */
     syncMode: (name) => {
+      restorePanel();
       if (name === modeName) return;
       modeName = name;
       if (automations && openState && view === 'rest') paintCatalog();

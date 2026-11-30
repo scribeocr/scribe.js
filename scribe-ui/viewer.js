@@ -191,6 +191,10 @@ export class ScribeViewer {
     this.proofFollow = null;
     /** Proofread Text's Text only view is on, so the scan peek shows the scan it hides. */
     this.proofTextOnly = false;
+    /** Whether a click selects a recognized word and a double-click edits it. */
+    this.proofreadEditing = false;
+    /** The history depth Undo does not reach below, which a saving session sets to the depth it began at. */
+    this.undoFloor = 0;
 
     /**
      * [Debug] When `true` the text overlay is never built, unlike `textOverlayHidden` which only hides an already-built one.
@@ -1574,6 +1578,7 @@ export class ScribeViewer {
     const stack = dir === 'undo' ? this.doc.docHistory.undoStack : this.doc.docHistory.redoStack;
     const top = stack[stack.length - 1];
     if (!top) return false;
+    if (dir === 'undo' && stack.length <= this.undoFloor) return false;
     if (top.surface === 'page' && !this.opt.enablePageEditing) return false;
     const res = this.doc.docHistory[dir]();
     if (!res) return false;
@@ -2873,6 +2878,7 @@ export class ScribeViewer {
 
     // Re-check the bounds at each use rather than baking them into the list.
     // The awaits below yield, so a document swapped or shrunk meanwhile must not receive renders for pages it no longer has.
+    const docAtStart = this.doc;
     const windowArr = [n, ...this.windowPages(n).filter((p) => p !== n)];
     const inDoc = (p) => p < this.doc.pageMetrics.length && (p === n || p < this.doc.pageStore.slotCount());
 
@@ -2886,6 +2892,7 @@ export class ScribeViewer {
         }
       }
     }
+    if (this.doc !== docAtStart) return;
 
     for (const p of windowArr) {
       if (!inDoc(p)) continue;

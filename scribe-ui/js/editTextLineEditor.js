@@ -90,15 +90,25 @@ const tokenSpans = (text) => {
 /**
  * @param {any} scribe - The viewer instance.
  * @param {{onCommitted?: (pages: Array<number>) => void, onOpenChanged?: (open: boolean) => void,
- *   onRangeSelected?: (clientX: number, clientY: number) => void, onCaretChanged?: () => void}} [hooks]
+ *   onRangeSelected?: (clientX: number, clientY: number) => void, onCaretChanged?: () => void,
+ *   onChanged?: () => void, onLanded?: (doc: import('../../js/containers/scribeDoc.js').ScribeDoc) => void}} [hooks]
  *   `onRangeSelected` fires when a pointer drag ends on a non-empty range.
  *   `onCaretChanged` fires after every redraw.
+ *   `onChanged` fires when the open line turns changed or unchanged against the line as opened.
+ *   `onLanded` fires when a commit lands on a document the viewer no longer shows.
  */
 export function createLineEditor(scribe, {
-  onCommitted, onOpenChanged, onRangeSelected, onCaretChanged,
+  onCommitted, onOpenChanged, onRangeSelected, onCaretChanged, onChanged, onLanded,
 } = {}) {
   /** @type {?EditSession} */
   let st = null;
+  /** Whether the last redraw found the open line changed, so `onChanged` reports a flip once. */
+  let lastPending = false;
+  /**
+   * The commit in flight and the document it lands on.
+   * @type {?{doc: import('../../js/containers/scribeDoc.js').ScribeDoc, promise: Promise<void>}}
+   */
+  let inFlight = null;
 
   const canvas = document.createElement('canvas');
   canvas.className = 'scribe-edit-text-editor';
@@ -413,6 +423,11 @@ export function createLineEditor(scribe, {
   const draw = () => {
     if (!st) return;
     if (onCaretChanged) onCaretChanged();
+    const pending = changed(st);
+    if (pending !== lastPending) {
+      lastPending = pending;
+      if (onChanged) onChanged();
+    }
     const {
       draws, xs, ys, szs,
     } = layout(st);
@@ -968,6 +983,7 @@ export function createLineEditor(scribe, {
     st.text = st.origText;
     st.words = st.origWords;
     st.wordsText = st.origText;
+    st.styleOv = new Map();
     detachInput();
     st = null;
     // The session's own document, since the viewer may show another by now.
@@ -976,7 +992,16 @@ export function createLineEditor(scribe, {
     removeCanvasAfterRefresh(n);
   };
 
-  const commit = async () => {
+  /**
+   * Whether a session's text or styles differ from the line as it was opened.
+   * @param {EditSession} s
+   */
+  const changed = (s) => {
+    const toggled = [...s.styleOv.values()].some((o) => o.bold !== undefined || o.italic !== undefined || o.color !== undefined || o.font !== undefined || o.fontObjNum !== undefined);
+    return toggled || (s.text.trim() !== s.origText && s.text.trim() !== s.origText.trim());
+  };
+
+  const runCommit = async () => {
     if (!st) return;
     const session = st;
     if (session.committing) return;
@@ -987,7 +1012,7 @@ export function createLineEditor(scribe, {
       line, n, text, origText, styleOv, doc,
     } = st;
     const hasToggles = [...styleOv.values()].some((o) => o.bold !== undefined || o.italic !== undefined || o.color !== undefined || o.font !== undefined || o.fontObjNum !== undefined);
-    if ((text.trim() === origText || text.trim() === origText.trim()) && !hasToggles) {
+    if (!changed(st)) {
       close();
       return;
     }
@@ -1006,6 +1031,7 @@ export function createLineEditor(scribe, {
       if (st === session) {
         detachInput();
         st = null;
+        reportClosed();
       }
       if (!(st && st.n === n)) doc.images.setEphemeralRecords(n, null);
       if (scribe.doc === doc) scribe.refreshPageRaster(n);
@@ -1020,14 +1046,35 @@ export function createLineEditor(scribe, {
     if (st === session) {
       detachInput();
       st = null;
+      reportClosed();
     }
     // A session that opened on this page while replaceTextLine ran relies on the page's ephemeral records to hide its line's original text.
     if (!(st && st.n === n)) doc.images.setEphemeralRecords(n, null);
     if (scribe.doc === doc) {
       if (res && res.pages && onCommitted) onCommitted(res.pages);
       else scribe.refreshPageRaster(n);
+    } else {
+      for (const p of (res && res.pages) || [n]) doc.images.invalidatePageRender(p);
+      if (onLanded) onLanded(doc);
     }
     removeCanvasAfterRefresh(n);
+  };
+
+  /** Report the line closed after a commit, since the redraw inside the detach still saw the typed text. */
+  const reportClosed = () => {
+    if (!lastPending) return;
+    lastPending = false;
+    if (onChanged) onChanged();
+  };
+
+  /** Commit the open line, or join the commit already in flight. */
+  const commit = () => {
+    if (inFlight) return inFlight.promise;
+    if (!st) return Promise.resolve();
+    const entry = { doc: st.doc, promise: Promise.resolve() };
+    inFlight = entry;
+    entry.promise = runCommit().finally(() => { if (inFlight === entry) inFlight = null; });
+    return entry.promise;
   };
 
   const commitSafe = () => {
@@ -1264,6 +1311,8 @@ export function createLineEditor(scribe, {
     if (ev.target === hiddenInput || containsPoint(ev.clientX, ev.clientY)) return;
     // The phone's editing toolbar acts on the open session, so its presses must not read as clicking away.
     if (ev.target instanceof Element && ev.target.closest('.scribe-edit-text-tools')) return;
+    // The mode bar's Save and Discard decide what happens to the open line, so a press on them must not commit it first.
+    if (ev.target instanceof Element && ev.target.closest('.scribe-mode-banner-exit, .scribe-dock-mode-save, .scribe-dock-mode-discard, .scribe-dock-mode-done')) return;
     // The color plate's loupe is sampling the page: that press picks a color, it does not leave the line.
     if (scribe.scrollContainer?.classList.contains('scribe-edit-text-sampling')) return;
     commitSafe();
@@ -1284,6 +1333,7 @@ export function createLineEditor(scribe, {
    */
   const open = async (info, clientX, clientY, openOpts = {}) => {
     if (st) await commit();
+    lastPending = false;
     const { line, n, orientation } = info;
     const page = line.page;
     const dims = page.dims;
@@ -1507,6 +1557,12 @@ export function createLineEditor(scribe, {
     previewFont: previewWordFont,
     fontFits,
     pageN: () => (st ? st.n : null),
+    /** Whether the open line's text or styles differ from the line as it was opened. */
+    pending: () => !!st && changed(st),
+    /** The document the open line belongs to, or null. */
+    openDoc: () => (st ? st.doc : null),
+    /** The commit in flight with the document it lands on, or null. */
+    inFlight: () => inFlight,
     bandClientRect,
     // The plate takes focus while it is up; a pick or a close hands the keyboard back here.
     focus: () => { if (st) hiddenInput.focus({ preventScroll: true }); },

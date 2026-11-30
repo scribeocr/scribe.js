@@ -152,7 +152,8 @@ const RESUME_STORAGE_KEY = 'scribe-library-resume';
  * @property {() => void} phoneUiChanged
  * @property {() => void} docOpened The viewer put a tab's document on screen.
  * @property {() => void} emptied
- * @property {(tab: ?Object) => Promise<void>} saveTabIfDirty
+ * @property {(tab: ?Object, options?: {lift?: boolean}) => Promise<void>} saveTabIfDirty Checkpoint one tab's saved work unless an active session holds writes back (`lift` overrides the hold).
+ * @property {(hash: ?string) => ?string} coverUrlFor The cover image URL a document's card shows, when one is loaded.
  * @property {ReturnType<typeof createSearchClient>} engine
  * @property {?LibraryIngest} ingest
  * @property {(options?: {resume?: boolean}) => Promise<void>} saveAllDirty
@@ -1804,7 +1805,6 @@ export function createLibraryInstance(viewer, opts) {
     if (form === 'full') {
       if (viewer._rightGroup && !viewer._groupTabs(1).length) viewer._closeGroup();
       viewer._setActiveGroup(0);
-      viewer._exclusiveToolBtns?.find((b) => b.classList.contains('active'))?.click();
       viewer._searchBar?.closeSearch();
       surface.style.display = 'flex';
     } else {
@@ -2016,8 +2016,9 @@ export function createLibraryInstance(viewer, opts) {
    * Resolves once no save of the tab is under way, so a caller that closes the document next never closes it under a save.
    * @param {?{doc: Object, name?: string, libraryHash?: string, libraryDirty?: boolean, librarySaving?: ?Promise<void>, libraryRecognized?: boolean,
    *   librarySaveFailed?: string}} tab - `librarySaveFailed` holds the report of a failed save until a save goes through.
+   * @param {{lift?: boolean}} [options] - `lift` writes a session's unsaved edits, which a checkpoint otherwise leaves in memory until the session's Save.
    */
-  const saveTabIfDirty = async (tab) => {
+  const saveTabIfDirty = async (tab, { lift = false } = {}) => {
     // A tab another instance opened (the document library's, or another portfolio's) checkpoints through that instance.
     if (!ownsTab(tab)) return;
     // This checkpoint is the only per-tab exit hook, so clean tabs persist their visited rasters here too.
@@ -2026,6 +2027,10 @@ export function createLibraryInstance(viewer, opts) {
       if (entry && tab.libraryRelPath) loads.persistRasterWindow(tab.libraryRelPath, entry, /** @type {any} */(tab).lastPage ?? 0);
     }
     if (!tab || !tab.libraryHash || !store) return;
+    // A line edit still committing lands first, so the hold below sees it and a lifted save carries it.
+    const landing = viewer._modes?.commitInFlight(tab);
+    if (landing) await landing;
+    if (!lift && viewer._modes?.dirty(tab)) return;
     // What is edited during a save is still unsaved after it, and is saved here.
     while (tab.librarySaving) await tab.librarySaving;
     if (!tab.libraryDirty) return;
@@ -5552,8 +5557,9 @@ export function createLibraryInstance(viewer, opts) {
         entry.lastOpened = Date.now();
         saveManifestSoon();
         const openTab = viewer._tabs[openIdx];
-        // A document already open is shown where it is; only a drop, which places it by hand, moves it across.
-        const wantGroup = target.move && target.group != null ? target.group : (openTab.group || 0);
+        // Keep tabs with a suspended mode in the lane, since moving a tab to the right pane ends its mode.
+        const toRight = target.group === 1 && (openTab.group || 0) === 0 && !openTab.mode && !viewer._viewerShowing(openTab.doc);
+        const wantGroup = (target.move && target.group != null) || toRight ? target.group : (openTab.group || 0);
         const onScreen = (openTab.group || 0) === wantGroup && !!viewer._viewerShowing(openTab.doc);
         if ((openTab.group || 0) !== wantGroup) await viewer._moveTabToGroup(openTab, wantGroup, Infinity, { program: !!target.program });
         // An open turns a preview tab into a kept one, and a preview never turns a kept tab back.
@@ -5744,7 +5750,7 @@ export function createLibraryInstance(viewer, opts) {
       const tab = viewer._tabs[i];
       if (tab.libraryHash !== hash || !ownsTab(tab)) continue;
       tab.libraryDirty = false;
-      viewer._closeTab(i);
+      viewer._closeTab(i, { force: true });
     }
     sessions.invalidate(hash);
   };
@@ -5932,12 +5938,20 @@ export function createLibraryInstance(viewer, opts) {
    * Copy or move matching saved work and details from `from` into the open root folder for documents that have none, then re-index them.
    * @param {import('./libraryStore.js').DocsDir} from
    * @param {boolean} move - Whether each file leaves `from`.
-   * @returns {Promise<{notes: number, details: number}>} How many documents received saved work, and how many details.
+   * @returns {Promise<{notes: number, details: number, cancelled?: boolean}>} How many documents received saved work, and how many details.
+   *   `cancelled` says the question about unsaved edits was cancelled, and nothing was taken.
    */
   const takeSavedWork = async (from, move) => {
     if (!store || !manifest || !ingest) return { notes: 0, details: 0 };
     const s = store;
-    // Edits not yet saved count as saved work, which a document keeps over what `from` holds.
+    // Settle dirty sessions before scanning sidecars so an unsaved session on a pristine document is not overwritten by `from`.
+    const unsaved = viewer._modes.dirtyTabs().filter(ownsTab);
+    if (unsaved.length) {
+      const answer = await viewer._askSession(unsaved, 'leave');
+      if (answer === 'cancel') return { notes: 0, details: 0, cancelled: true };
+      for (const t of unsaved) if (!(await viewer._modes.settleTab(t, answer))) return { notes: 0, details: 0, cancelled: true };
+      if (store !== s || !manifest || !ingest) return { notes: 0, details: 0, cancelled: true };
+    }
     for (const tab of viewer._tabs) await saveTabIfDirty(tab);
     const taken = await s.savedWorkToTake(from, docHashes());
     await s.takeSavedWork(from, taken, move);
@@ -5987,6 +6001,7 @@ export function createLibraryInstance(viewer, opts) {
     const taken = { notes: 0, details: 0 };
     for (const source of sources) {
       const t = await takeSavedWork(source.from, true);
+      if (t.cancelled) return;
       taken.notes += t.notes;
       taken.details += t.details;
     }
@@ -6159,11 +6174,13 @@ export function createLibraryInstance(viewer, opts) {
     if (touchesFolder && !(await s.ensureWritable())) viewer._showToast(`Editing ${name} wasn't allowed, so the notes inside its .scribe folder stay.`);
     const handle = s.root;
     discardOnClose = true;
+    let closed = false;
     try {
-      await closeFolder();
+      closed = await closeFolder();
     } finally {
       discardOnClose = false;
     }
+    if (!closed) return;
     await s.deleteAll();
     await LibraryStore.forgetFolder(handle);
     recentFolders = await LibraryStore.recentFolders();
@@ -6288,8 +6305,10 @@ export function createLibraryInstance(viewer, opts) {
         if (!src || store !== s) return;
         try {
           const n = await takeSavedWork(handleDocs(src), false);
-          viewer._showToast(n.notes || n.details ? `Imported ${takenText(n.notes, n.details)}.`
-            : `Nothing imported — no file in ${src.name} is for a document here without saved work or details.`);
+          if (!n.cancelled) {
+            viewer._showToast(n.notes || n.details ? `Imported ${takenText(n.notes, n.details)}.`
+              : `Nothing imported — no file in ${src.name} is for a document here without saved work or details.`);
+          }
         } catch (err) {
           viewer._showToast(`Couldn't import the saved work — ${err instanceof Error ? err.message.replace(/\.$/, '') : 'the files could not be read'}.`);
         }
@@ -6476,7 +6495,7 @@ export function createLibraryInstance(viewer, opts) {
           const { from } = ok && store === s ? await recoverableFrom(s, item) : { from: null };
           if (!from) return;
           const n = await takeSavedWork(from, true);
-          viewer._showToast(`Recovered ${takenText(n.notes, n.details)}.`);
+          if (!n.cancelled) viewer._showToast(`Recovered ${takenText(n.notes, n.details)}.`);
           if (store === s && storageOpen) openStorage();
         });
         acts.appendChild(rec);
@@ -7365,9 +7384,19 @@ export function createLibraryInstance(viewer, opts) {
     return null;
   };
 
-  /** Close the open folder, saving and closing the documents open from it. */
+  /**
+   * Close the open root folder after saving and closing its open tabs.
+   * @returns {Promise<boolean>} Whether the root folder closed (`false` if canceled at the unsaved-edits prompt).
+   */
   const closeFolder = async () => {
-    if (!store) return;
+    if (!store) return true;
+    const unsaved = viewer._modes.dirtyTabs().filter(ownsTab);
+    if (unsaved.length) {
+      const answer = await viewer._askSession(unsaved, 'close');
+      if (answer === 'cancel') return false;
+      for (const t of unsaved) if (!(await viewer._modes.settleTab(t, answer))) return false;
+      if (!store) return false;
+    }
     closeMovePicker();
     const folderTabs = viewer._tabs.filter((t) => ownsTab(t) && (t.libraryHash || t.libraryRelPath));
     for (const tab of folderTabs) await saveTabIfDirty(tab);
@@ -7415,9 +7444,9 @@ export function createLibraryInstance(viewer, opts) {
     // The active one closes last, so no document in between is attached only to be closed in turn.
     const activeTab = viewer._tabs[viewer._activeTab];
     for (let i = viewer._tabs.length - 1; i >= 0; i--) {
-      if (folderTabs.includes(viewer._tabs[i]) && viewer._tabs[i] !== activeTab) viewer._closeTab(i);
+      if (folderTabs.includes(viewer._tabs[i]) && viewer._tabs[i] !== activeTab) viewer._closeTab(i, { force: true });
     }
-    if (folderTabs.includes(activeTab)) viewer._closeTab(viewer._tabs.indexOf(activeTab));
+    if (folderTabs.includes(activeTab)) viewer._closeTab(viewer._tabs.indexOf(activeTab), { force: true });
     viewer._renderTabs();
     if (visible) applyForm();
     else positionSurface();
@@ -7430,6 +7459,7 @@ export function createLibraryInstance(viewer, opts) {
       try { resumeStorage.removeItem(OPEN_FOLDER_KEY); } catch { /* Storage unavailable. */ }
     }
     if (visible) render();
+    return true;
   };
   const openFolder = async () => {
     const s = await pickFolder();
@@ -7438,16 +7468,20 @@ export function createLibraryInstance(viewer, opts) {
       refuseHeldElsewhere(s);
       return;
     }
-    await closeFolder();
+    if (!(await closeFolder())) return;
     activate({ render: false });
     await openLibrary(s);
   };
   /**
-   * Open a folder from the start screen's Recent list.
+   * Open a root folder from the Recent list.
    * The click is the user gesture a stored handle may need to regain its permission.
    * @param {FileSystemDirectoryHandle} handle
    */
   const openRecentFolder = async (handle) => {
+    if (store && await sameEntry(store.root, handle)) {
+      activate();
+      return;
+    }
     const s = await LibraryStore.forHandle(handle);
     try {
       if ((await s.permissionState()) !== 'granted' && (await s.requestPermission()) !== 'granted') {
@@ -7462,7 +7496,7 @@ export function createLibraryInstance(viewer, opts) {
       refuseHeldElsewhere(s);
       return;
     }
-    await closeFolder();
+    if (!(await closeFolder())) return;
     await LibraryStore.persistHandle(handle, { id: s.id });
     activate({ render: false });
     await openLibrary(s);
@@ -8226,6 +8260,7 @@ export function createLibraryInstance(viewer, opts) {
       writeResumeRecord();
     },
     saveTabIfDirty,
+    coverUrlFor: (hash) => (hash ? sessions.coverUrlNow(hash) : null),
     saveAllDirty: async ({ resume = true } = {}) => {
       // The desktop shell destroys its window without a pagehide, so teardown is the last chance to record the open tabs.
       // The shell's teardown decides which window a relaunch resumes, overriding the role that focus gave.

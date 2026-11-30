@@ -950,7 +950,8 @@ export function buildInspectWorkspace(host, container, nav = null) {
     const next = el('div', 'scribe-am-ins-part');
     next.hidden = !!drill;
     // An empty viewer still holds a document object, with no pages.
-    if (viewer.doc && viewer.doc.pageMetrics.length > 0) next.append(inventoryGroups());
+    const d = viewer.doc;
+    if (d && d.pageMetrics.length > 0 && !d._textArriving && !d._loadFailed) next.append(inventoryGroups());
     if (invPart) invPart.replaceWith(next); else if (drill?.part) body.insertBefore(next, drill.part); else body.append(next);
     invPart = next;
   };
@@ -1789,7 +1790,7 @@ export function buildInspectWorkspace(host, container, nav = null) {
     paintInventory();
     // Building the inventory reads the whole file.
     // The document facts paint first so the panel never opens blank.
-    if (!inv && viewer.doc?.images?.pdfData && !invTimer) {
+    if (!inv && viewer.doc?.images?.pdfData && !viewer.doc._textArriving && !viewer.doc._loadFailed && !invTimer) {
       invTimer = setTimeout(() => {
         invTimer = 0;
         if (!viewer.doc) return;

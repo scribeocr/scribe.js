@@ -48,6 +48,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openRecent: (index) => ipcRenderer.send('open-recent', index),
   clearRecent: () => ipcRenderer.send('clear-recent'),
   removeRecent: (index) => ipcRenderer.send('remove-recent', index),
+  onAppCloseQuery: (callback) => ipcRenderer.on('app-close-query', () => callback()),
+  appCloseAnswer: (proceed) => ipcRenderer.send('app-close-answer', !!proceed),
   onAppTeardown: (callback) => ipcRenderer.on('app-teardown', (_event, data) => callback(data)),
   appTeardownDone: () => ipcRenderer.send('app-teardown-done'),
 });

@@ -163,6 +163,14 @@ window.electronAPI.onRecentFiles((files) => pdfViewer.setRecentFiles(
 window.electronAPI.onWindowFocused((on) => pdfViewer.setResumeOwner(on));
 window.electronAPI.onFoldersOpenElsewhere((ids) => pdfViewer.setFoldersOpenElsewhere(ids));
 
+window.electronAPI.onAppCloseQuery(async () => {
+  let proceed = true;
+  try {
+    proceed = await pdfViewer.confirmClose();
+  } catch { /* Never block window close on error. */ }
+  window.electronAPI.appCloseAnswer(proceed);
+});
+
 // destroy flushes dirty library sidecars, which needs the documents and their worker pools still alive, so it must run before terminate.
 window.electronAPI.onAppTeardown(async ({ resume = true } = {}) => {
   try {

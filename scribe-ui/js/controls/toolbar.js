@@ -689,7 +689,7 @@ const TAB_FADE_WIDTH = 24;
  *   Called on each move of a dragged tab and at its drop, to ask whether the pointer is over a drop target outside this strip.
  *   When it answers true to a `drop`, the owner applies the drop and the strip only restores its tabs.
  * @returns {{ tabStripElem: HTMLDivElement,
- *   render: (tabs: Array<{ name: string, asleep?: boolean, waking?: boolean, preview?: boolean, view?: Object, icon?: string, sub?: string }>,
+ *   render: (tabs: Array<{ name: string, asleep?: boolean, waking?: boolean, preview?: boolean, view?: Object, icon?: string, sub?: string, modeIcon?: string, unsaved?: boolean }>,
  *     activeIndex: number, group?: {grouped: boolean, inGroup: (tab: Object) => boolean}) => void,
  *   addPinnedTab: (elem: HTMLElement) => void, removePinnedTab: (elem: HTMLElement) => void, setPinnedActive: (on: boolean) => void,
  *   showTabNote: (index: number, message: string, options?: {actionLabel?: string, onAction?: () => void}) => void }}
@@ -991,7 +991,8 @@ export function createTabStrip({
    * With `group`, the tabs `inGroup` admits sit first, in a group that continues the pinned folder tab, and the rest follow after a gap.
    * A tab with `view` is a view item, a mode's second view of another tab's document.
    * It is not dragged, its name is italic, `icon` draws before the name, and alone in the strip it is a wide header with `sub` after the name.
-   * @param {Array<{ name: string, asleep?: boolean, waking?: boolean, preview?: boolean, view?: Object, icon?: string, sub?: string }>} tabs
+   * @param {Array<{ name: string, asleep?: boolean, waking?: boolean, preview?: boolean, view?: Object, icon?: string, sub?: string, modeIcon?: string, unsaved?: boolean }>} tabs
+   *   `modeIcon` is the glyph of a mode the tab holds while another tab is active, and `unsaved` marks a session with edits not yet saved.
    * @param {number} activeIndex
    * @param {{grouped: boolean, inGroup: (tab: Object) => boolean}} [group]
    */
@@ -1036,6 +1037,12 @@ export function createTabStrip({
         pin.innerHTML = barIcon('pin');
         tabElem.appendChild(pin);
       }
+      if (tab.modeIcon) {
+        const mode = document.createElement('span');
+        mode.className = 'scribe-tab-mode';
+        mode.innerHTML = tab.modeIcon;
+        tabElem.appendChild(mode);
+      }
       if (tab.icon) {
         const icon = document.createElement('span');
         icon.className = 'scribe-tab-icon';
@@ -1062,7 +1069,8 @@ export function createTabStrip({
         close.className = 'scribe-tab-close';
         close.textContent = '×';
         close.role = 'button';
-        close.ariaLabel = `Close ${tab.name}`;
+        close.ariaLabel = tab.unsaved ? `Close ${tab.name}, which has unsaved edits` : `Close ${tab.name}`;
+        if (tab.unsaved) close.classList.add('unsaved');
         tabElem.appendChild(close);
         // Stop the click reaching the tab, so closing it never also selects it.
         close.addEventListener('click', (event) => {
@@ -1074,6 +1082,17 @@ export function createTabStrip({
       tabElem.addEventListener('click', () => {
         if (suppressClick) return;
         onSelect(i);
+      });
+      // A touch has no hover to bring the close control back from its unsaved dot, so a tap on the tab does, until a press elsewhere.
+      tabElem.addEventListener('pointerdown', (event) => {
+        if (event.pointerType !== 'touch' || tabElem.classList.contains('touched')) return;
+        tabElem.classList.add('touched');
+        const release = (/** @type {PointerEvent} */ e) => {
+          if (tabElem.contains(/** @type {Node} */ (e.target))) return;
+          tabElem.classList.remove('touched');
+          document.removeEventListener('pointerdown', release, true);
+        };
+        document.addEventListener('pointerdown', release, true);
       });
       if (!tab.view) tabElem.addEventListener('pointerdown', beginTabDrag);
       tabElem.dataset.tabIndex = String(i);
@@ -2982,6 +3001,13 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       background: var(--scribe-hover);
       color: var(--scribe-ink);
     }
+    .${r} .scribe-tab-mode { width: 16px; height: 16px; flex: none; display: inline-flex; color: var(--scribe-ink-2); }
+    .${r} .scribe-tab-mode svg { width: 100%; height: 100%; display: block; }
+    .${r} .scribe-tab-close.unsaved { position: relative; font-size: 0; color: inherit; }
+    .${r} .scribe-tab-close.unsaved::before { content: ''; position: absolute; left: 4px; top: 4px; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+    .${r} .scribe-tab:hover .scribe-tab-close.unsaved, .${r} .scribe-tab:focus-within .scribe-tab-close.unsaved, .${r} .scribe-tab.touched .scribe-tab-close.unsaved { font-size: 14px; color: var(--scribe-ink-3); }
+    .${r} .scribe-tab:hover .scribe-tab-close.unsaved:hover { color: var(--scribe-ink); }
+    .${r} .scribe-tab:hover .scribe-tab-close.unsaved::before, .${r} .scribe-tab:focus-within .scribe-tab-close.unsaved::before, .${r} .scribe-tab.touched .scribe-tab-close.unsaved::before { display: none; }
 
     /* Right-click menu on a document tab, mounted on the viewer root and placed at the cursor by JS. */
     .${r} .scribe-tab-menu {
@@ -5279,6 +5305,46 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-mode-banner-save:disabled:hover { background: none; }
     .${r} .scribe-mode-banner-tools { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex: none; }
     .${r} .scribe-mode-banner-tools + .scribe-mode-banner-exit { margin-left: 0; }
+    .${r} .scribe-mode-banner-doc { flex: 0 0 auto; max-width: 240px; font-size: 12.5px; color: var(--scribe-ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .${r} .scribe-mode-banner-fold {
+      margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: none; border-radius: 6px;
+      background: transparent; font: inherit; font-size: 12px; font-weight: 600; color: var(--scribe-ink-2); cursor: pointer; white-space: nowrap;
+    }
+    .${r} .scribe-mode-banner-fold:hover, .${r} .scribe-mode-banner-fold.active { background: var(--scribe-active); }
+    .${r} .scribe-mode-banner-fold svg { width: 16px; height: 16px; display: block; }
+    .${r} .scribe-mode-banner-fold.icon-only .scribe-mode-banner-fold-label { display: none; }
+    .${r} .scribe-mode-banner-fold + .scribe-mode-banner-exit { margin-left: 0; }
+    .${r} .scribe-mode-banner-fold-menu {
+      position: absolute; top: calc(100% + 6px); right: 10px; z-index: 6; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      max-width: calc(100% - 20px); padding: 8px 10px; box-sizing: border-box; background: var(--scribe-surface); border: 1px solid var(--scribe-line);
+      border-radius: 8px; box-shadow: var(--scribe-menu-shadow);
+    }
+    .${r} .scribe-mode-banner-fold-menu[hidden] { display: none; }
+    .${r} .scribe-mode-banner-fold-menu .scribe-mode-banner-tools, .${r} .scribe-mode-banner-fold-menu .scribe-export-tools, .${r} .scribe-mode-banner-fold-menu .scribe-fs-pal { margin-left: 0; }
+    .${r} .scribe-mode-banner-nokbd kbd { display: none; }
+
+    .${r} .scribe-ask-scrim { position: absolute; inset: 0; z-index: 70; background: rgba(15, 18, 26, .42); display: flex; align-items: center; justify-content: center; }
+    .${r} .scribe-ask { width: min(430px, calc(100% - 32px)); box-sizing: border-box; padding: 16px; background: var(--scribe-surface); border: 1px solid var(--scribe-line); border-radius: 12px; box-shadow: var(--scribe-menu-shadow); color: var(--scribe-ink); font-size: 13px; line-height: 1.5; -webkit-user-select: text; user-select: text; }
+    .${r} .scribe-ask-ttl { font-size: 15px; font-weight: 650; margin-bottom: 10px; }
+    .${r} .scribe-ask-id { display: flex; gap: 10px; align-items: center; padding: 8px; border: 1px solid var(--scribe-line); border-radius: 8px; margin-bottom: 12px; }
+    .${r} .scribe-ask-id img, .${r} .scribe-ask-glyph { width: 38px; height: 50px; flex: none; box-sizing: border-box; border: 1px solid var(--scribe-line-strong); }
+    .${r} .scribe-ask-id img { object-fit: cover; object-position: top; background: #fff; }
+    .${r} .scribe-ask-glyph { display: flex; align-items: center; justify-content: center; background: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-canvas)); color: var(--scribe-ink-2); }
+    .${r} .scribe-ask-glyph svg { width: 24px; height: 24px; }
+    .${r} .scribe-ask-id .n { font-weight: 600; }
+    .${r} .scribe-ask .m { font-size: 12px; color: var(--scribe-ink-2); }
+    .${r} .scribe-ask-id .m { margin-top: 1px; }
+    .${r} .scribe-ask ul { margin: 8px 0; padding-left: 18px; }
+    .${r} .scribe-ask li { margin: 2px 0; }
+    .${r} .scribe-ask-note { font-size: 12px; color: var(--scribe-ink-2); margin-top: 8px; }
+    .${r} .scribe-ask-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+    .${r} .scribe-ask-foot .gap { flex: 1 1 auto; }
+    .${r} .scribe-ask-foot button { appearance: none; background: none; border: 1px solid var(--scribe-line-strong); border-radius: 7px; padding: 7px 14px; font: inherit; font-size: 13px; color: var(--scribe-ink); cursor: pointer; }
+    .${r} .scribe-ask-foot button:hover { background: var(--scribe-hover); }
+    .${r} .scribe-ask-foot button:focus { outline: 2px solid var(--scribe-accent-ring); outline-offset: 1px; }
+    .${r} .scribe-ask-foot button.quiet { border-color: transparent; color: var(--scribe-ink-2); }
+    .${r} .scribe-ask-foot button.primary { background: var(--scribe-accent); border-color: var(--scribe-accent); color: #fff; font-weight: 650; }
+    .${r} .scribe-ask-foot button.primary:hover { filter: brightness(.94); }
 
     /* The Fill & Sign palette hosted in the mode bar: the pill chrome comes off and the signature menu opens downward. */
     .${r} .scribe-mode-banner .scribe-fs-pal {
@@ -5449,6 +5515,8 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-mode-track-el .cr-icon { width: 17px; height: 17px; margin-top: -1px; }
     .${r} .scribe-mode-track-el .cr-btn-label { font-size: 13px; }
     .${r} .scribe-mode-track-chev { padding: 0 6px; }
+    .${r} .scribe-mode-track-side { align-self: center; margin-left: 4px; padding: 1px 5px; border: 1px solid var(--scribe-line-strong); border-radius: 4px; font-size: 10.5px; font-weight: 600; line-height: 1.2; color: var(--scribe-ink-3); white-space: nowrap; }
+    .${r} .scribe-mode-track-note { padding: 4px 8px 2px; font-size: 11.5px; color: var(--scribe-ink-2); white-space: nowrap; }
     /* Played when a mode is entered from the app menu rather than from the control itself. */
     .${r} .scribe-mode-track-el .cr-icon-button.scribe-mode-track-flash { animation: scribe-mode-flash 1.1s ease-out 1; }
     @keyframes scribe-mode-flash {

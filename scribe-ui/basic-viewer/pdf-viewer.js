@@ -37,9 +37,10 @@ import { createCommentsPanel, COMMENT_SVG } from '../js/controls/commentsPanel.j
 import {
   createHighlightTool, createDropZone, openDocumentFromFile, filesNamedForPdf, createRedactTool, createEditTextTool,
   createGraphicsEditTool, createFillSignTool, createEditPagesTool, createRecognizeTextTool, createExtractTablesTool, createInspectDocumentTool,
-  createProofreadTextTool, createCompareVersionsTool,
+  createProofreadTextTool, createCompareVersionsTool, docProofreadable, DOCUMENT_IMPORT_SOURCES,
 } from '../js/controls/tools.js';
 import { createExportTool, docHasWords } from '../js/controls/exportTool.js';
+import { createModeController } from '../js/controls/modes.js';
 import { longestChain } from '../../js/textDiff.js';
 import {
   diffMarksFor, applyDiffMarks, setDiffCurrent, goToChange, diffRunsFor,
@@ -54,8 +55,6 @@ import { readingsListDestroy } from '../js/viewerReadings.js';
 import { concatOutlines, outlineSplitSegments } from '../../js/objects/outlineObjects.js';
 import { selectOcrPages } from '../../js/pdf/ocrPageSelection.js';
 import { DEBUG_MENU } from '../devFlags.js';
-
-const DOCUMENT_IMPORT_SOURCES = new Set(['docx', 'md', 'text']);
 
 /**
  * The view-switch strip of a sidebar: one tab per view the sidebar offers.
@@ -257,6 +256,8 @@ const AUTO_FIT_MAX_RASTER_PX = 3500;
 
 /** Height of the mode bar (the strip carrying the active tool mode's identity, description, and controls), in px, matching its CSS. */
 const MODE_BANNER_HEIGHT = 40;
+/** The three dots on the mode bar's Tools button. */
+const MODE_BANNER_FOLD_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>';
 /**
  * Viewer-only hooks attached to a `ScribeDoc` by `openProvisional`.
  * @typedef {Object} ProvisionalDocHooks
@@ -729,8 +730,20 @@ class ScribePDFViewer {
      * @type {?{tab: Object, link: ?(() => void)}}
      */
     this._sideView = null;
-    /** The group the active mode started in. */
-    this._modeGroup = 0;
+    /** The controller of the tool modes. */
+    this._modes = createModeController(this);
+    /** Whether a full-pane library or portfolio view covers the document pane. */
+    this._modesCovered = false;
+    /** Whether `openDocAddress` is currently opening or activating a cited document. */
+    this._addressOpening = false;
+    /** How far the mode bar has shed to fit its row, from 0 for nothing to 6 with the key hints gone. */
+    this._modeBannerShed = 0;
+    /** @type {?{btn: HTMLButtonElement, menu: HTMLDivElement, close: () => void}} The mode bar's Tools button and the popover its folded tools move into. */
+    this._modeBannerFold = null;
+    /** @type {?HTMLDivElement} The question over the document while a session's exit waits for an answer. */
+    this._askScrim = null;
+    /** @type {?HTMLSpanElement} The Mode control's "Left" tag while the right half is active. */
+    this._modeTrackSideTag = null;
     /** @type {'scan'|'text'|'beside'} Proofread Text's view. */
     this._proofView = 'scan';
     /** The group the toolbar, the page box and the keys act on: 0 for the document's lane, 1 for the group to the right. */
@@ -865,14 +878,6 @@ class ScribePDFViewer {
     this._undoBtnElem = null;
     /** @type {?HTMLElement} Toolbar redo button, absent from read-only builds. */
     this._redoBtnElem = null;
-    /** @type {?HTMLElement} Mode the baseline below was captured for, so repeated syncs of one mode do not recapture it. */
-    this._modeSessionBtn = null;
-    /** @type {?Object} Document the baseline was captured on. */
-    this._modeSessionDoc = null;
-    /** @type {?MutationObserver} */
-    this._modeBtnObserver = null;
-    /** @type {number} Unified-history depth at mode entry, or -1 outside an editing-mode session. */
-    this._modeBaseline = -1;
     /** @type {?HTMLDivElement} The phone bottom dock, built on first phone-mode entry. */
     this._dockElem = null;
     /** @type {?ReturnType<typeof createCompanionStrip>} Persistent page filmstrip + scrubber above the dock (phone only). */
@@ -901,7 +906,7 @@ class ScribePDFViewer {
     /** @type {?{ic: HTMLSpanElement, nm: HTMLSpanElement, status: HTMLSpanElement, save: HTMLButtonElement, discard: HTMLButtonElement, done: HTMLButtonElement}} */
     this._dockModeParts = null;
     /**
-     * @type {?{ic: HTMLSpanElement, name: HTMLSpanElement, hint: HTMLSpanElement, done: HTMLButtonElement,
+     * @type {?{ic: HTMLSpanElement, name: HTMLSpanElement, doc: HTMLSpanElement, dot: HTMLSpanElement, hint: HTMLSpanElement, done: HTMLButtonElement,
      *   save: HTMLButtonElement, discard: HTMLButtonElement, exit: HTMLSpanElement}}
      */
     this._modeBannerParts = null;
@@ -1195,7 +1200,7 @@ class ScribePDFViewer {
       appMenu.menuWrap.append(open.openControls, print.printControls);
       // The Edit Text line editor types into a hidden input but keeps its own history, which `_doUndo` steps.
       const fieldOwnsUndo = () => {
-        if (this._activeViewer()._editTextLineEditor?.isOpen()) return false;
+        if (this.scribe._editTextLineEditor?.isOpen()) return false;
         const el = document.activeElement;
         return el instanceof HTMLElement && (el.isContentEditable || /^(INPUT|TEXTAREA)$/.test(el.tagName));
       };
@@ -1480,7 +1485,7 @@ class ScribePDFViewer {
     }
 
     // Selection-driven highlighting + comment marks (needs `scribe.elem`, so wired after init).
-    if (this._highlightTool) this._bindTool(this._highlightTool);
+    if (this._highlightTool) this._bindTool(this._highlightTool, { follows: true });
 
     // Backup mouseup listener on the document to clear selection state if mouseup happens outside the scroll container.
     const selectionResetMouseupHandler = () => {
@@ -1776,7 +1781,12 @@ class ScribePDFViewer {
 
     this.scribe._modeSelectionChanged = () => this._syncPhoneVerbBar();
     this.scribe._modeStatus = (text) => { if (this._dockModeParts) this._dockModeParts.status.textContent = text; };
-    this.scribe._editTextEditorOpenChanged = (open) => this._onPhoneLineEditorOpen(open);
+    this.scribe._editTextEditorOpenChanged = (open) => {
+      this._onPhoneLineEditorOpen(open);
+      this._syncUndoState();
+    };
+    this.scribe._editTextPendingChanged = () => this._syncUndoState();
+    this.scribe._editTextCommitLanded = () => this._renderTabs();
 
     // First viewer wins, so embedded pane viewers never steal the app-level error handler.
     if (!ScribePDFViewer._coreErrorsWired) {
@@ -1828,15 +1838,13 @@ class ScribePDFViewer {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       const t = e.target;
       if (t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
-      const activeBtn = (this._exclusiveToolBtns || []).find((b) => b.classList.contains('active') && b.isConnected);
-      if (activeBtn) {
+      if (this._modes.current()) {
         e.preventDefault();
-        activeBtn.click();
-      } else if (this._highlightTool?.isArmed()) {
+        this._modes.leave().catch(() => {});
+      } else if (this._highlightTool?.isArmed() || this._redactTool?.isArmed()) {
         e.preventDefault();
-        // Set directly, because a click on the marker highlights a standing selection in place of turning the tool off.
-        this._highlightTool.setArmed(false);
-        this._syncHighlightPrompt();
+        // Disarmed directly, because a click on either button first applies the tool to a standing selection.
+        this._disarmMarkers();
       }
     };
     this._teardownCallbacks.push(() => document.removeEventListener('keydown', onEscape));
@@ -1859,7 +1867,7 @@ class ScribePDFViewer {
         };
         this._redactTool = createRedactTool(this.scribe, this.pdfViewerElem, { onMark });
         this.scribe._onRedactMark = onMark;
-        this._bindTool(this._redactTool);
+        this._bindTool(this._redactTool, { follows: true });
       }
 
       // The right panel hosts the mode workspaces, so every editor gets it and only the automation content mounts behind the flag.
@@ -1923,9 +1931,8 @@ class ScribePDFViewer {
         // In the bar it is the resting value, and the capture handler below owns its clicks.
         view.addEventListener('click', () => {
           if (!more.contains(view)) return;
-          const active = (this._exclusiveToolBtns || []).find((b) => b.classList.contains('active'));
-          if (active) active.click();
-          else this._setModeTrackOpen(false);
+          this._setModeTrackOpen(false);
+          this._modes.leave().catch(() => {});
         });
         this._modeTrackViewBtn = view;
         // A user click anywhere on the bar control (the value or the chevron) toggles the list instead of triggering the value button's own action.
@@ -2052,28 +2059,29 @@ class ScribePDFViewer {
       if (this._compareTool) this._compareTool.toolbarElem.dataset.modeHint = 'Click a change on the page or in the list · Enter: next change';
       if (this._exportTool) this._exportTool.toolbarElem.dataset.modeHint = 'Pick a format to preview it \u00b7 scroll either side to move the other \u00b7 click a block\u2019s chip to set its role';
 
-      const exclusiveToolBtns = [this._redactTool?.toolbarElem, this._editTextTool?.toolbarElem, this._graphicsEditTool?.toolbarElem,
-        this._fillSignTool.toolbarElem, this._editPagesTool?.toolbarElem, this._recognizeTool?.toolbarElem, this._proofreadTool?.toolbarElem,
-        this._extractTablesTool?.toolbarElem, this._inspectTool?.toolbarElem, this._compareTool?.toolbarElem,
-        this._exportTool?.toolbarElem].filter((b) => !!b);
-      this._exclusiveToolBtns = exclusiveToolBtns;
-      // A tool that awaits before activating can mark its button active after the click listener below has synced the banner, so the banner follows the class itself.
-      // Without this the session's history baseline waits for the next sync from elsewhere, and an edit made before it counts as nothing to save.
-      if (typeof MutationObserver !== 'undefined') {
-        this._modeBtnObserver?.disconnect();
-        this._modeBtnObserver = new MutationObserver(() => this._syncModeBanner());
-        for (const btn of exclusiveToolBtns) this._modeBtnObserver.observe(btn, { attributes: true, attributeFilter: ['class'] });
-      }
-      for (const btn of exclusiveToolBtns) {
-        btn.addEventListener('click', () => {
-          if (btn.classList.contains('active')) {
-            for (const other of exclusiveToolBtns) {
-              if (other !== btn && other.classList.contains('active')) other.click();
-            }
-          }
-          this._syncModeBanner();
+      // Registered in the order the Mode control lists them.
+      if (this._editTextTool) {
+        this._modes.register('editText', {
+          tool: this._editTextTool, kind: 'edit', waits: true, saves: true,
         });
       }
+      if (this._graphicsEditTool) {
+        this._modes.register('graphicsEdit', {
+          tool: this._graphicsEditTool, kind: 'edit', waits: true, saves: true,
+        });
+      }
+      this._modes.register('fillSign', { tool: this._fillSignTool, kind: 'edit' });
+      if (this._editPagesTool) this._modes.register('editPages', { tool: this._editPagesTool, kind: 'edit', saves: true });
+      if (this._recognizeTool) this._modes.register('recognize', { tool: this._recognizeTool, kind: 'stay' });
+      if (this._proofreadTool) this._modes.register('proofread', { tool: this._proofreadTool, kind: 'stay', waits: true });
+      if (this._extractTablesTool) this._modes.register('extractTables', { tool: this._extractTablesTool, kind: 'stay' });
+      if (this._inspectTool) this._modes.register('inspect', { tool: this._inspectTool, kind: 'stay' });
+      if (this._compareTool) {
+        this._modes.register('compare', {
+          tool: this._compareTool, kind: 'stay', waits: true, waitDocs: () => this._compareDocs(),
+        });
+      }
+      if (this._exportTool) this._modes.register('export', { tool: this._exportTool, kind: 'stay' });
 
       // Registered here, after the tools' own Escape listeners, which take the press first.
       document.addEventListener('keydown', onEscape);
@@ -2092,6 +2100,13 @@ class ScribePDFViewer {
       // A read-only viewer has no modes, so the listener serves its highlighter alone.
       document.addEventListener('keydown', onEscape);
     }
+    const onBeforeUnload = (/** @type {BeforeUnloadEvent} */ e) => {
+      if (!this._modes.dirtyTabs().length) return;
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    this._teardownCallbacks.push(() => window.removeEventListener('beforeunload', onBeforeUnload));
 
     // The library is Chromium-only (File System Access API) and dynamically imported so disabled or unsupported viewers never fetch its code or styles.
     if (library && typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
@@ -2240,7 +2255,10 @@ class ScribePDFViewer {
     // A tab's document is the tab's to close, as in `_closeTab`.
     // A document opened with `importFile` is the viewer's, which `_setDoc` closes.
     const tab = this._activeTab >= 0 ? this._tabs[this._activeTab] : null;
-    if (tab) tab.doc = doc;
+    if (tab) {
+      tab.doc = doc;
+      this._modes.rebase(tab);
+    }
     try {
       await this._setDoc(doc, Math.min(page, doc.inputData.pageCount - 1), !tab, tab ? false : undefined);
     } finally {
@@ -2309,11 +2327,7 @@ class ScribePDFViewer {
       console.error('The document could not be loaded:', err);
       hooks._loadFailed = true;
       this._showToast(`Couldn't load “${seed.name || 'this document'}” — the preview stays available.`);
-      if (this._modeViewer().doc === doc) {
-        this._extractTablesTool?.docChanged?.();
-        this._inspectTool?.docChanged?.();
-        this._exportTool?.docChanged?.();
-      }
+      this._modes.laneTextSettled(doc);
     });
     return this._openDocAsTab(doc, seed.name || 'Document', {
       ...fields, lastPage: seed.initialPage ?? 0, activate, group, preview, program, fitWidth, openAddress,
@@ -2335,14 +2349,14 @@ class ScribePDFViewer {
     const displaced = prev && prev !== doc ? prev : null;
     const terminatePrev = terminatePrevious ?? this._ownsDoc;
 
+    // Before the swap, so a content-editing mode commits into the document its edits were typed in.
+    if (prev !== doc) this._modes.laneDocChanging();
+    if (prev !== doc && this._activeGroup !== 1) this._disarmMarkers();
     this.doc = doc;
     this._ownsDoc = owns;
     this.scribe.doc = doc;
     this.resetSearch();
     for (const inst of this._libraryInstances) inst.docOpened({ keepSurface });
-    this._editTextTool?.docChanged?.(this.scribe);
-    this._graphicsEditTool?.docChanged?.(this.scribe);
-    if (this._modeGroup !== 1) this._exportTool?.docChanging?.();
 
     for (let i = 0; i < doc.inputData.pageCount; i++) {
       if (!doc.annotations.pages[i]) doc.annotations.pages[i] = [];
@@ -2429,9 +2443,7 @@ class ScribePDFViewer {
     }
 
     await this._syncSideViewDoc(doc);
-    this._extractTablesTool?.docChanged?.();
-    this._inspectTool?.docChanged?.();
-    this._exportTool?.docChanged?.();
+    this._modes.laneDocChanged();
 
     // Registered once per import, since a document can be attached many times before its deferred text lands.
     if (doc._textReadySettle && !this._textLandingWatched.has(doc.textReady)) {
@@ -2440,10 +2452,7 @@ class ScribePDFViewer {
         if (!(/** @type {typeof doc & ProvisionalDocHooks} */ (doc)).findMatches) syncDocRuns(doc).catch(() => {});
         if (this.doc !== doc) return;
         this.scribe.displayPage(this.scribe.state.cp.n, false, true);
-        // Deferred extraction is what detects layout tables, so the Extract Tables surfaces re-derive now.
-        this._extractTablesTool?.docChanged?.();
-        this._inspectTool?.docChanged?.();
-        this._exportTool?.docChanged?.();
+        this._modes.laneTextSettled(doc);
         // The desktop shell's menu state reads the document, so it refreshes once extraction lands.
         this._notifyMenuState();
         if (this._commentsPanel && this._thumbnailPanel) {
@@ -2480,6 +2489,8 @@ class ScribePDFViewer {
     if (!prev) return null;
     const terminatePrev = terminate ?? this._ownsDoc;
 
+    // Before the viewer lets go, so a content-editing mode commits into the document its edits were typed in.
+    this._modes.laneDocChanging();
     if (this._sideView) this._closeSideView();
     this.scribe.doc = new scribe.ScribeDoc(); // empty doc -> setter fires clear(): view cleared
     this.doc = null;
@@ -2695,6 +2706,7 @@ class ScribePDFViewer {
     if (fitWidth && tab.group === 1) tab.fitWidth = true;
     if (openAddress && tab.group === 1) tab.openAddress = openAddress;
     const prev = preview ? this._groupTabs(tab.group).find((t) => t.preview) : null;
+    if (prev) this._modes.carry(prev, tab);
     const act = this._activeTab >= 0 ? this._tabs[this._activeTab] : null;
     if (prev) this._tabs.splice(this._tabs.indexOf(prev), 0, tab);
     else this._tabs.push(tab);
@@ -3105,14 +3117,26 @@ class ScribePDFViewer {
   /**
    * Close tab `i`: terminate its document and, if it was active, activate the next tab
    * (or return to the empty drop-zone state when none remain).
+   * A session with unsaved edits is asked about first, unless `force` says the answer is already given.
    * @param {number} i
+   * @param {{force?: boolean}} [options]
+   * @returns {Promise<boolean>} Whether the tab closed.
    */
-  _closeTab(i) {
-    if (i < 0 || i >= this._tabs.length) return;
-    const removed = this._tabs[i];
+  async _closeTab(i, { force = false } = {}) {
+    if (i < 0 || i >= this._tabs.length) return false;
+    let removed = this._tabs[i];
     if (removed.group === 1) {
       this._closeGroupTab(removed);
-      return;
+      return true;
+    }
+    if (!force && this._modes.dirty(removed)) {
+      const answer = await this._askSession([removed], 'close');
+      if (answer === 'cancel' || !(await this._modes.settleTab(removed, answer))) return false;
+      i = this._tabs.indexOf(removed);
+      if (i < 0) return false;
+      removed = this._tabs[i];
+    } else if (removed.mode) {
+      this._modes.endTab(removed);
     }
     const wasActive = i === this._activeTab;
     const pos = this._groupTabs(0).indexOf(removed);
@@ -3130,10 +3154,11 @@ class ScribePDFViewer {
       if (this._rightGroup) {
         if (this._groupTabs(1).length) this._adoptGroupTabs().catch(() => {});
         else this._closeGroup();
-        if (this._tabs.length) return;
+        if (this._tabs.length) return true;
       }
+      this._modes.laneEmptied();
       (this._returnSurface && this._libraryInstances.includes(this._returnSurface) ? this._returnSurface : this._libraryInstances[0])?.emptied();
-      return;
+      return true;
     }
     if (wasActive) {
       // The removed tab is gone. Clear the active marker so `_activateTab` doesn't save a page into it.
@@ -3144,6 +3169,25 @@ class ScribePDFViewer {
       if (i < this._activeTab) this._activeTab -= 1;
       this._renderTabs();
     }
+    return true;
+  }
+
+  /**
+   * Close several lane tabs, asking once for every session with unsaved edits among them.
+   * @param {Array<Object>} tabs - In closing order.
+   * @returns {Promise<boolean>} Whether the tabs closed.
+   */
+  async _closeTabs(tabs) {
+    const dirty = tabs.filter((t) => this._modes.dirty(t));
+    if (dirty.length) {
+      const answer = await this._askSession(dirty, 'close');
+      if (answer === 'cancel' || !(await this._settleClose(dirty, answer))) return false;
+    }
+    for (const t of tabs) {
+      const i = this._tabs.indexOf(t);
+      if (i >= 0) await this._closeTab(i, { force: true });
+    }
+    return true;
   }
 
   /**
@@ -3166,42 +3210,47 @@ class ScribePDFViewer {
     let to = g ? this._openTarget(1 - fromGroup, { views: false }) : 0;
     this._setGroupNotice(null);
     let tab = this._tabs.find((t) => (t.group || 0) === to && t.libraryHash === address.hash) || null;
-    if (!tab) {
-      const across = this._tabs.find((t) => t.libraryHash === address.hash) || null;
-      if (across && this._viewerShowing(across.doc)) {
-        to = across.group || 0;
-        tab = across;
-      } else if (across) {
-        await this._moveTabToGroup(across, to, Infinity, { program: true });
-        tab = across;
-      }
-    }
     let changed = false;
-    if (!tab) {
-      for (const inst of this._libraryInstances) {
-        const got = inst.openByHash ? await inst.openByHash(address.hash, address.path, {
-          group: to, preview: true, program: true, pageN: address.pageIndex, fitWidth: to === 1, openAddress: uri,
-        }) : null;
-        if (got) {
-          tab = got.tab;
-          changed = got.changed;
-          break;
+    const notice = (/** @type {string} */ text, title = '') => { if (to === 1) this._setGroupNotice(text, title); else this._showToast(title || text); };
+    this._addressOpening = true;
+    try {
+      if (!tab) {
+        const across = this._tabs.find((t) => t.libraryHash === address.hash) || null;
+        if (across && this._viewerShowing(across.doc)) {
+          to = across.group || 0;
+          tab = across;
+        } else if (across) {
+          await this._moveTabToGroup(across, to, Infinity, { program: true });
+          tab = across;
         }
       }
-    }
-    if (this._rightGroup !== g) return;
-    const notice = (/** @type {string} */ text, title = '') => { if (to === 1) this._setGroupNotice(text, title); else this._showToast(title || text); };
-    if (!tab) {
-      notice(`${label} · not open and not in the folder`);
-      return;
+      if (!tab) {
+        for (const inst of this._libraryInstances) {
+          const got = inst.openByHash ? await inst.openByHash(address.hash, address.path, {
+            group: to, preview: true, program: true, pageN: address.pageIndex, fitWidth: to === 1, openAddress: uri,
+          }) : null;
+          if (got) {
+            tab = got.tab;
+            changed = got.changed;
+            break;
+          }
+        }
+      }
+      if (this._rightGroup !== g) return;
+      if (!tab) {
+        notice(`${label} · not open and not in the folder`);
+        return;
+      }
+      if (to === 1) {
+        tab.openAddress = uri;
+        await this._activateGroupTab(tab);
+      } else {
+        await this._activateTab(this._tabs.indexOf(tab));
+      }
+    } finally {
+      this._addressOpening = false;
     }
     const toViewer = to === 1 ? g.viewer : this.scribe;
-    if (to === 1) {
-      tab.openAddress = uri;
-      await this._activateGroupTab(tab);
-    } else {
-      await this._activateTab(this._tabs.indexOf(tab));
-    }
     const { doc } = tab;
     await doc.textReady;
     if (this._rightGroup !== g || toViewer.doc !== doc) return;
@@ -3368,6 +3417,7 @@ class ScribePDFViewer {
     if (!g) return;
     // The toolbar's tools and any mode leave the group before its viewer goes.
     if (this._activeGroup === 1) this._setActiveGroup(0);
+    this._sideViewAppClose = true;
     for (const tab of this._groupTabs(1)) {
       this._removeTab(tab);
       // A view item shows the lane's document, which stays open with the lane.
@@ -3375,7 +3425,9 @@ class ScribePDFViewer {
       Promise.all(this._libraryInstances.map((inst) => inst.saveTabIfDirty(tab))).catch(() => {})
         .then(() => tab.doc.close().catch(() => {}));
     }
+    this._sideViewAppClose = false;
     this._rightGroup = null;
+    this._modes.rightGroupClosed();
     if (g.side.anim) cancelAnimationFrame(g.side.anim.raf);
     for (const key of SIDEBAR_VIEW_KEYS) groupPanelFor(g.side, key)?.destroy();
     g.viewer.destroy();
@@ -3394,8 +3446,10 @@ class ScribePDFViewer {
    * @param {string} view.icon - The mode's icon markup.
    * @param {(viewer: ScribeViewer) => (void|Promise<void>)} view.configure - Puts the group viewer in the second view once the document shows there.
    * @param {(viewer: ScribeViewer) => void} view.release - Undoes it whenever the group viewer leaves the second view.
-   * @param {() => void} [view.onClose] - Told once the item is gone, or at once when the view cannot open.
+   * @param {(reason: 'user'|'app') => void} [view.onClose] - Told once the item is gone, or at once when the view cannot open.
+   *   A reader's close of the item is 'user'.
    * @param {(doc: import('../../js/containers/scribeDoc.js').ScribeDoc) => boolean} [view.retarget] - Whether the view holds for a document the lane switched to.
+   * @param {boolean} [view.proofText] - The view is Proofread Text's Text only view.
    * @param {boolean} [view.pane] - The view shows its own element over the group viewer instead of the group viewer itself.
    *    Such a view mounts the element in `configure`, takes it down in `release`, and links its own scrolling.
    * @param {(n: number) => void} [view.goToPage] - Shows page `n` in a pane view, for the group sidebar's thumbnails.
@@ -3403,7 +3457,7 @@ class ScribePDFViewer {
    * @returns {Promise<?Object>} The item, or null when the view cannot open.
    */
   async _openSideView(view) {
-    if (!this.doc || this._phoneUi || !this._tabStrip || this._modeGroup === 1) {
+    if (!this.doc || this._phoneUi || !this._tabStrip) {
       if (this._sideView) this._closeSideView();
       view.onClose?.();
       return null;
@@ -3435,7 +3489,7 @@ class ScribePDFViewer {
       this._tabs.push(tab);
       this._removeTab(prev.tab);
       if (g.active === prev.tab) g.active = null;
-      prev.tab.view.onClose?.();
+      prev.tab.view.onClose?.('app');
     } else {
       this._tabs.push(tab);
     }
@@ -3465,8 +3519,13 @@ class ScribePDFViewer {
   _closeSideView() {
     const sv = this._sideView;
     if (!sv) return;
-    if (this._tabs.includes(sv.tab)) this._closeGroupTab(sv.tab);
-    else this._dropSideView(sv.tab);
+    this._sideViewAppClose = true;
+    try {
+      if (this._tabs.includes(sv.tab)) this._closeGroupTab(sv.tab);
+      else this._dropSideView(sv.tab);
+    } finally {
+      this._sideViewAppClose = false;
+    }
   }
 
   /**
@@ -3483,7 +3542,7 @@ class ScribePDFViewer {
     await tab.view.configure(v);
     if (this._rightGroup !== g || g.active !== tab || this._sideView !== sv) return;
     if (tab.view.pane) {
-      this._positionBanners();
+      if (this._modeBannerOn) this._relayout(); else this._positionBanners();
       return;
     }
     if (Math.abs(v.zoomLevel - lane.zoomLevel) > 1e-6) v.zoom(lane.zoomLevel / v.zoomLevel, v.getViewportCenter());
@@ -3491,7 +3550,7 @@ class ScribePDFViewer {
     v.scrollContainer.scrollTop = lane.scrollContainer.scrollTop;
     v.scrollContainer.scrollLeft = lane.scrollContainer.scrollLeft - margin(lane) + margin(v);
     sv.link = linkViewers(lane, v);
-    this._positionBanners();
+    if (this._modeBannerOn) this._relayout(); else this._positionBanners();
   }
 
   /** Take the group viewer out of the second view. */
@@ -3502,7 +3561,7 @@ class ScribePDFViewer {
     this._releaseReplaced();
     if (sv.link) { sv.link(); sv.link = null; }
     if (g.viewer.doc === sv.tab.doc) sv.tab.view.release(g.viewer);
-    this._positionBanners();
+    if (this._modeBannerOn) this._relayout(); else this._positionBanners();
   }
 
   /**
@@ -3514,7 +3573,7 @@ class ScribePDFViewer {
     if (!sv || sv.tab !== tab) return;
     this._hideSideView();
     this._sideView = null;
-    tab.view.onClose?.();
+    tab.view.onClose?.(this._sideViewAppClose ? 'app' : 'user');
   }
 
   /**
@@ -3754,15 +3813,6 @@ class ScribePDFViewer {
     const g = this._rightGroup;
     const next = n === 1 && g ? 1 : 0;
     const changed = next !== this._activeGroup;
-    // A mode is one document's session, so it ends on the group it ran in before the toolbar moves to the other.
-    // Closing the mode's second view can take the right group down and return the toolbar to the mode's group, which leaves the mode running.
-    if (changed && !this._sideView && !this._compare && this._modeGroup !== next) {
-      const modeBtn = (this._exclusiveToolBtns || []).find((b) => b.classList.contains('active'));
-      if (modeBtn) {
-        modeBtn.click();
-        this._syncModeBanner();
-      }
-    }
     this._activeGroup = next;
     this._tabStripElem?.classList.toggle('scribe-group-inactive', next === 1);
     if (g) g.strip.tabStripElem.classList.toggle('scribe-group-inactive', next === 0);
@@ -3786,21 +3836,18 @@ class ScribePDFViewer {
     return this._activeGroup === 1 && this._rightGroup ? this._rightGroup.viewer : this.scribe;
   }
 
-  /** The viewer the active mode runs on. */
-  _modeViewer() {
-    return this._modeGroup === 1 && this._rightGroup ? this._rightGroup.viewer : this.scribe;
-  }
-
   /**
    * @param {{installBehaviors: (viewer?: ScribeViewer) => (() => void)}} tool
    */
-  _bindTool(tool) {
-    this._toolBindings.push({ tool, teardown: tool.installBehaviors(this._activeViewer()) });
+  _bindTool(tool, { follows = false } = {}) {
+    this._toolBindings.push({ tool, follows, teardown: tool.installBehaviors(this._activeViewer()) });
   }
 
+  /** Rebind tools marked `follows` to the active viewer. */
   _rebindTools() {
     const viewer = this._activeViewer();
     for (const b of this._toolBindings) {
+      if (!b.follows) continue;
       b.teardown();
       b.teardown = b.tool.installBehaviors(viewer);
     }
@@ -3843,14 +3890,16 @@ class ScribePDFViewer {
   /**
    * The group an open aimed at `g` lands in.
    * It is the other group while `g` holds a pinned tab and the other does not, since a pinned tab keeps its group's view.
-   * A mode's second view counts as pinned unless `views` is false.
+   * A content-editing mode under way on the lane's active tab counts as a pin, and a mode's second view does unless `views` is false.
    * @param {number} g
    * @param {{views?: boolean}} [opts]
    * @returns {number}
    */
   _openTarget(g, { views = true } = {}) {
     if (!this._rightGroup) return 0;
-    const anchoredIn = (n) => this._tabs.some((t) => (t.group || 0) === n && t.anchored && (views || !t.view));
+    const active = this._activeTab >= 0 ? this._tabs[this._activeTab] : null;
+    const editing = !!active?.mode && this._modes.edits(active.mode) && this._modes.current() === active.mode;
+    const anchoredIn = (n) => this._tabs.some((t) => (t.group || 0) === n && (t.anchored || (editing && t === active)) && (views || !t.view));
     return anchoredIn(g) && !anchoredIn(1 - g) ? 1 - g : g;
   }
 
@@ -3950,7 +3999,7 @@ class ScribePDFViewer {
     await this._wakeTab(tab);
     if (this._rightGroup !== g || g.active !== tab) return;
     g.viewer.doc = tab.doc;
-    if (!tab.view && this._modeGroup === 1) this._exportTool?.docChanging?.();
+    if (this._activeGroup === 1) this._disarmMarkers();
     const pageIndex = Math.min(tab.lastPage || 0, Math.max(0, tab.doc.inputData.pageCount - 1));
     if (tab.fitWidth) {
       delete tab.fitWidth;
@@ -4004,11 +4053,7 @@ class ScribePDFViewer {
     // An edit mode's selection belongs to the viewer it is installed on, whichever group the mode runs in.
     this._editTextTool?.docChanged?.(g.viewer);
     this._graphicsEditTool?.docChanged?.(g.viewer);
-    if (this._modeGroup === 1) {
-      this._extractTablesTool?.docChanged?.();
-      this._inspectTool?.docChanged?.();
-      this._exportTool?.docChanged?.();
-    }
+    this._modes.pairChanged().catch(() => {});
     // Deferred text extraction can reveal comments and tables after the load.
     if (doc._textReadySettle && !this._groupTextLandingWatched.has(doc.textReady)) {
       this._groupTextLandingWatched.add(doc.textReady);
@@ -4111,6 +4156,15 @@ class ScribePDFViewer {
     // The lane's only document moved to the right would empty the lane, which closes and takes the document back, so there is nothing to do.
     if (to === 1 && tab.group !== 1 && this._groupTabs(0).length === 1) return;
     if (to === 1 && !this._rightGroup && !this._openGroup({ program })) return;
+    if (to === 1 && tab.group !== 1 && tab.mode) {
+      if (this._modes.dirty(tab)) {
+        const answer = await this._askSession([tab], 'leave');
+        if (answer === 'cancel' || !(await this._modes.settleTab(tab, answer))) return;
+      } else {
+        this._modes.endTab(tab);
+      }
+      if (!this._tabs.includes(tab)) return;
+    }
     const g = this._rightGroup;
     if (tab.group === to) {
       this._moveTabWithin(to, this._groupTabs(to).indexOf(tab), index);
@@ -4129,6 +4183,7 @@ class ScribePDFViewer {
           await this._activateTab(this._tabs.indexOf(rest[Math.min(pos, rest.length - 1)]), { keepSurface: true });
         } else {
           this.detachDoc({ terminate: false });
+          this._modes.laneEmptied();
           (this._returnSurface && this._libraryInstances.includes(this._returnSurface) ? this._returnSurface : this._libraryInstances[0])?.emptied();
         }
       }
@@ -4169,13 +4224,13 @@ class ScribePDFViewer {
         // Activate the survivor first, so closing the active tab never loads a document about to be closed too.
         const active = activeOf();
         if (active && active !== kept) await this._activateTab(indexOf(kept), { keepSurface: true });
-        for (const t of this._groupTabs(group).reverse()) if (t !== kept) this._closeTab(indexOf(t));
+        this._closeTabs(this._groupTabs(group).reverse().filter((t) => t !== kept)).catch(() => {});
       },
       onCloseAll: () => {
         // The active tab closes last, so closing it never attaches the next tab's document only to close it in turn.
         const active = activeOf();
-        for (const t of this._groupTabs(group).reverse()) if (t !== active) this._closeTab(indexOf(t));
-        if (active) this._closeTab(indexOf(active));
+        const rest = this._groupTabs(group).reverse().filter((t) => t !== active);
+        this._closeTabs(active ? [...rest, active] : rest).catch(() => {});
       },
       onMove: (/** @type {number} */ from, /** @type {number} */ to) => this._moveTabWithin(group, from, to),
       onCopyInto: (/** @type {number} */ from, /** @type {number} */ to) => { const t = tabAt(from); if (t) this._library?.copyTabIntoFolder?.(t, this._tabIndex(group, to)); },
@@ -4474,7 +4529,12 @@ class ScribePDFViewer {
     this._setTabStripVisible(!!g || this._tabs.length >= minTabs);
     const folder = this._library?.connected?.() ? this._library : null;
     const lane = this._groupTabs(0);
-    const active = this._activeTab >= 0 ? lane.indexOf(this._tabs[this._activeTab]) : -1;
+    const activeTab = this._activeTab >= 0 ? this._tabs[this._activeTab] : null;
+    const active = activeTab ? lane.indexOf(activeTab) : -1;
+    for (const t of lane) {
+      t.modeIcon = t.mode && t !== activeTab ? this._modes.iconOf(t.mode) : '';
+      t.unsaved = this._modes.dirty(t);
+    }
     if (this._tabStrip) this._tabStrip.render(lane, active, { grouped: !!folder, inGroup: (t) => !!folder?.ownsTab?.(t) });
     if (g) {
       const side = this._groupTabs(1);
@@ -4555,7 +4615,7 @@ class ScribePDFViewer {
 
   /**
    * Height of the fixed top bars (the toolbar and the tab strip when visible), in px.
-   * Both banners are excluded: they float over the document area rather than reserving height.
+   * Both banners are excluded: the message banner floats over the document area, and the mode banner's band is reserved by the document's own top inset in `_relayout`.
    * @returns {number}
    */
   _topBarsHeight() {
@@ -4579,14 +4639,14 @@ class ScribePDFViewer {
     const top = this._topBarsHeight();
     const panelW = (!this._phoneUi && this._automatePanel?.isOpen()) ? this._automatePanel.width : 0;
     const g = this._rightGroup;
-    const spans = !!(this._sideView && g && g.active === this._sideView.tab) || !!this._compare;
-    const onGroup = (this._modeBannerBtn ? this._modeGroup === 1 : this._activeGroup === 1) && !!g && !!this._laneBox && !spans;
-    const bannerRight = `${panelW + (g && !onGroup && !spans ? this._groupW : 0)}px`;
-    const bannerLeft = `${onGroup ? this._laneBox.left + this._laneBox.width : this._columnWidth()}px`;
+    // The highlighter's prompt covers the lane alone, since its button opens Recognize Text on the left document.
+    const bannerLeft = `${this._columnWidth()}px`;
+    const bannerRight = `${panelW}px`;
+    const promptRight = `${panelW + (g ? this._groupW : 0)}px`;
     const modeBanners = [this._modeBanner, this._highlightPrompt].filter((el) => !!el);
     for (const el of modeBanners) {
       el.style.top = `${top}px`;
-      el.style.right = bannerRight;
+      el.style.right = el === this._highlightPrompt ? promptRight : bannerRight;
       el.style.left = bannerLeft;
     }
     if (this._banner) { this._banner.style.right = bannerRight; this._banner.style.left = bannerLeft; }
@@ -4599,7 +4659,8 @@ class ScribePDFViewer {
     // Edit Pages needs the reserve on desktop, since its selection checkboxes overhang the first row's top edge.
     const railModeH = (this._phoneUi || messageH > 0 || (this._editPagesTool && this._editPagesTool.isActive()))
       ? modeH : 0;
-    if (this._thumbnailPanel) this._thumbnailPanel.setTopInset(onGroup ? 0 : Math.max(0, railModeH + messageH - stripH));
+    if (this._thumbnailPanel) this._thumbnailPanel.setTopInset(Math.max(0, railModeH + messageH - stripH));
+    this._shedModeBanner();
   }
 
   /**
@@ -4831,10 +4892,10 @@ class ScribePDFViewer {
    * Show the prompt to recognize while the highlighter is on and the active document has no text for it to mark.
    */
   _syncHighlightPrompt() {
-    const { doc } = this._activeViewer();
+    const { doc } = this;
     // An empty viewer still holds a document object, so a document counts as open only when it has pages.
     let show = !!this._highlightTool?.isArmed() && !!this._recognizeTool && !this._phoneUi
-      && !(this._exclusiveToolBtns || []).some((b) => b.classList.contains('active') && b.dataset.modeHint)
+      && !this._modes.current()
       && !!doc && doc.pageMetrics.length > 0 && !this._frontSurface()
       && !(this._recognizeRun && this._recognizeRun.doc === doc);
     // A file's verdict arrives with its text, a moment after it opens.
@@ -4860,7 +4921,7 @@ class ScribePDFViewer {
       recognize.type = 'button';
       recognize.className = 'scribe-mode-banner-run';
       recognize.textContent = 'Recognize Text';
-      recognize.addEventListener('click', () => this._recognizeTool.toolbarElem.click());
+      recognize.addEventListener('click', () => { this._modes.pick('recognize').catch(() => {}); });
       prompt.append(text, recognize);
       this.pdfViewerElem.appendChild(prompt);
       this._highlightPrompt = prompt;
@@ -4872,23 +4933,29 @@ class ScribePDFViewer {
   }
 
   /**
-   * Reflect the active tool mode in the banner floating over the top of the document area: its name, hint, and Done.
+   * Reflect the active tool mode in the banner across the top of the document area: its name, hint, and Done.
    * The banner is hidden while no mode is on.
    */
   _syncModeBanner() {
     // This sync runs for every change of mode and of document, which is how the highlight prompt hears of either.
     this._syncHighlightPrompt();
-    // A tool with no hint (the unmounted Redact button) gets no banner, so the hint doubles as the banner-eligibility test.
-    const activeBtn = (this._exclusiveToolBtns || []).find((b) => b.classList.contains('active') && b.dataset.modeHint) || null;
+    const activeBtn = this._modes.activeBtn();
     if (this._automatePanel) this._automatePanel.syncMode(activeBtn ? activeBtn.ariaLabel : null);
     // The root class lets the stylesheet lift the companion strip above the Fill & Sign bar.
     // That bar changes the bottom inset, so the document lays out again when it comes or goes.
     const fsBarOn = this._phoneUi && !!this._fillSignTool && activeBtn === this._fillSignTool.toolbarElem;
     this.pdfViewerElem.classList.toggle('scribe-fsbar-on', fsBarOn);
-    if (fsBarOn !== !!this._fsBarOn) {
-      this._fsBarOn = fsBarOn;
-      if (this.scribe.scrollContainer) this._relayout();
-    }
+    // The desktop mode banner reserves its band at the top of whichever lane(s) it covers rather than floating over them.
+    // Floating, it would cover the first page's top strip at every scroll position, and that strip can be what the mode is for (a web printout's URL header).
+    // The phone shows the mode in its dock instead, so no banner is shown there.
+    // Keep the 40 px band reserved while a full-pane view covers the tab's set-aside mode so toggling that view does not relayout pages.
+    const heldUnder = !activeBtn && this._modesCovered && !!this._modes.activeRecord()?.mode;
+    const modeBannerOn = (!!activeBtn || heldUnder) && !(this._phoneUi && this._dockModeRow);
+    const bannerMask = (modeBannerOn ? 3 : 0) | (modeBannerOn && !!this._rightGroup ? 4 : 0);
+    const needRelayout = fsBarOn !== !!this._fsBarOn || bannerMask !== (this._modeBannerMask || 0);
+    this._fsBarOn = fsBarOn;
+    this._modeBannerOn = modeBannerOn;
+    this._modeBannerMask = bannerMask;
     if (this._dockEditBtn) this._dockEditBtn.classList.toggle('active', !!activeBtn);
     if (!activeBtn) {
       if (this._modeBanner) this._modeBanner.style.display = 'none';
@@ -4897,22 +4964,21 @@ class ScribePDFViewer {
       this._recognizeDockUi?.remove();
       this._proofreadExtras?.remove();
       this._compareExtras?.remove();
-      this._modeViewer().proofFollow = null;
-      if (this._proofView !== 'scan') this._setProofView('scan');
+      this.scribe.proofFollow = null;
+      this._applyProofView('scan');
       this._proofreadHandoffElem?.remove();
       this._closeRecognizeSheet();
       // The palette returns to its floating home so the closed bar holds nothing.
       const idlePal = this._fillSignTool?.paletteElem();
       if (idlePal && idlePal.parentElement !== this.pdfViewerElem) this.pdfViewerElem.appendChild(idlePal);
       this._modeBannerBtn = null;
-      this._syncModeExitButtons(null);
+      this._syncModeExitButtons();
       if (this._modeTrackWrap) this._syncModeTrackValue();
       this._syncPhoneVerbBar();
-      this._positionBanners();
+      if (needRelayout && this.scribe.scrollContainer) this._relayout();
+      else this._positionBanners();
       return;
     }
-    // Recorded only as a mode starts, because a mode with its second view open keeps running when the active group changes.
-    if (this._modeBannerBtn !== activeBtn) this._modeGroup = this._activeGroup;
     // On the phone the dock is the mode's bar, so the top banner stays hidden.
     // A banner would put Done in the top-right corner, out of one-handed reach.
     if (this._phoneUi && this._dockModeRow) {
@@ -4941,12 +5007,14 @@ class ScribePDFViewer {
         this._recognizeDockUi?.remove();
         this._closeRecognizeSheet();
       }
-      this._syncModeExitButtons(activeBtn);
+      this._syncModeExitButtons();
       if (this._modeTrackWrap) this._syncModeTrackValue();
       this._syncPhoneVerbBar();
-      this._positionBanners();
+      if (needRelayout && this.scribe.scrollContainer) this._relayout();
+      else this._positionBanners();
       return;
     }
+    if (needRelayout && this.scribe.scrollContainer) this._relayout();
     if (this._dockElem) this._dockElem.classList.remove('scribe-mode-on');
     if (!this._modeBanner || !this._modeBannerParts) {
       const banner = document.createElement('div');
@@ -4955,6 +5023,8 @@ class ScribePDFViewer {
       ic.className = 'scribe-mode-banner-ic';
       const name = document.createElement('span');
       name.className = 'scribe-mode-banner-name';
+      const docName = document.createElement('span');
+      docName.className = 'scribe-mode-banner-doc';
       const dot = document.createElement('span');
       dot.className = 'scribe-mode-banner-dot';
       dot.textContent = '·';
@@ -4964,37 +5034,42 @@ class ScribePDFViewer {
       done.type = 'button';
       done.className = 'scribe-mode-banner-done';
       done.append('Done', Object.assign(document.createElement('kbd'), { textContent: 'Esc' }));
-      done.addEventListener('click', () => { if (this._modeBannerBtn) this._modeBannerBtn.click(); });
-      // Esc still exits keeping edits, so its chip rides Save rather than the more conventional Discard.
+      done.addEventListener('click', () => { this._modes.leave().catch(() => {}); });
       const save = document.createElement('button');
       save.type = 'button';
       save.className = 'scribe-mode-banner-done scribe-mode-banner-save';
-      save.append('Save', Object.assign(document.createElement('kbd'), { textContent: 'Esc' }));
-      save.addEventListener('click', () => { if (!save.disabled && this._modeBannerBtn) this._modeBannerBtn.click(); });
+      save.textContent = 'Save';
+      save.addEventListener('click', () => { if (!save.disabled) this._modes.save().catch(() => {}); });
       const discard = document.createElement('button');
       discard.type = 'button';
       discard.className = 'scribe-mode-banner-done scribe-mode-banner-discard';
       discard.textContent = 'Discard';
-      discard.addEventListener('click', () => this._discardModeSession());
+      discard.addEventListener('click', () => { this._modes.discard().catch(() => {}); });
       const exit = document.createElement('span');
       exit.className = 'scribe-mode-banner-exit';
       exit.append(save, discard, done);
-      banner.append(ic, name, dot, hint, exit);
+      banner.append(ic, name, docName, dot, hint, exit);
       this.pdfViewerElem.appendChild(banner);
       this._modeBanner = banner;
       this._modeBannerParts = {
-        ic, name, hint, done, save, discard, exit,
+        ic, name, doc: docName, dot, hint, done, save, discard, exit,
       };
     }
     this._modeBannerBtn = activeBtn;
     this._modeBannerParts.ic.innerHTML = activeBtn.querySelector('.cr-icon')?.innerHTML || '';
     this._modeBannerParts.name.textContent = activeBtn.ariaLabel;
+    const otherShown = !!this._rightGroup?.active && !this._rightGroup.active.view && !(this._compareTool && activeBtn === this._compareTool.toolbarElem);
+    const laneName = otherShown && this._activeTab >= 0 ? (this._tabs[this._activeTab]?.name || '') : '';
+    this._modeBannerParts.doc.textContent = laneName ? `\u00b7 ${laneName}` : '';
+    this._modeBannerParts.doc.style.display = laneName ? '' : 'none';
     this._modeBannerParts.hint.textContent = activeBtn.dataset.modeHint ?? '';
     this._modeBannerParts.hint.classList.remove('scribe-mode-banner-hint-armed');
 
     // The lines above just wrote the mode's own hint, so an armed tool's instruction has to be put back.
     if (this._inspectTool && activeBtn === this._inspectTool.toolbarElem) this._setToolHint(this._inspectTool);
     if (this._extractTablesTool && activeBtn === this._extractTablesTool.toolbarElem) this._setToolHint(this._extractTablesTool);
+    const proofNote = this._proofreadTool && activeBtn === this._proofreadTool.toolbarElem ? this._proofreadTool.hintText() : null;
+    if (proofNote) this._modeBannerParts.hint.textContent = proofNote;
 
     // Fill & Sign's placement palette belongs to the bar: it mounts before Done while its mode is active.
     // The phone layout has no bar, so there the palette keeps its floating pill above the dock.
@@ -5009,7 +5084,7 @@ class ScribePDFViewer {
     }
 
     // Edit Text's style cluster (bold, italic, text color) mounts before Save / Discard while its mode runs on the desktop; the phone's verb bar carries the same.
-    const tsTools = this._editTextTool ? this._activeViewer()._editTextBannerTools : null;
+    const tsTools = this._editTextTool ? this.scribe._editTextBannerTools : null;
     if (tsTools) {
       if (activeBtn === this._editTextTool.toolbarElem && !this._phoneUi) {
         if (tsTools.parentElement !== this._modeBanner) this._modeBanner.insertBefore(tsTools, this._modeBannerParts.exit);
@@ -5021,7 +5096,7 @@ class ScribePDFViewer {
     const xtSeg = this._extractTablesTool ? this._extractTablesTool.viewSegElem() : null;
     if (xtSeg) {
       if (activeBtn === this._extractTablesTool.toolbarElem) {
-        if (xtSeg.parentElement !== this._modeBanner) this._modeBanner.insertBefore(xtSeg, this._modeBannerParts.name.nextSibling);
+        if (xtSeg.parentElement !== this._modeBanner) this._modeBanner.insertBefore(xtSeg, this._modeBannerParts.doc.nextSibling);
       } else {
         xtSeg.remove();
       }
@@ -5031,7 +5106,7 @@ class ScribePDFViewer {
       const xSeg = this._exportTool.viewSegElem();
       const xTools = this._exportTool.toolsElem();
       if (activeBtn === this._exportTool.toolbarElem) {
-        if (xSeg.parentElement !== this._modeBanner) this._modeBanner.insertBefore(xSeg, this._modeBannerParts.name.nextSibling);
+        if (xSeg.parentElement !== this._modeBanner) this._modeBanner.insertBefore(xSeg, this._modeBannerParts.doc.nextSibling);
         if (xTools.parentElement !== this._modeBanner) this._modeBanner.insertBefore(xTools, this._modeBannerParts.exit);
       } else {
         xSeg.remove();
@@ -5066,17 +5141,17 @@ class ScribePDFViewer {
       this._recognizeExtras.remove();
     }
 
-    if (this._proofreadTool && activeBtn === this._proofreadTool.toolbarElem) {
+    if (this._proofreadTool && activeBtn === this._proofreadTool.toolbarElem && !proofNote) {
       this._ensureProofreadExtras();
       if (this._proofreadExtras.parentElement !== this._modeBanner) this._modeBanner.insertBefore(this._proofreadExtras, this._modeBannerParts.exit);
       this._syncProofreadRow();
       // The switch keeps its state across exits, but the stepping hook is armed only while the mode is on.
       this._setProofFollow(this._proofFollow);
-      this._setProofView(this._proofView);
+      this._applyProofView(this._proofView);
     } else {
       this._proofreadExtras?.remove();
-      this._modeViewer().proofFollow = null;
-      if (this._proofView !== 'scan') this._setProofView('scan');
+      this.scribe.proofFollow = null;
+      this._applyProofView('scan');
     }
 
     if (this._compareTool && activeBtn === this._compareTool.toolbarElem) {
@@ -5088,7 +5163,7 @@ class ScribePDFViewer {
     }
 
     this._modeBanner.style.display = 'flex';
-    this._syncModeExitButtons(activeBtn);
+    this._syncModeExitButtons();
     if (this._modeTrackWrap) this._syncModeTrackValue();
     this._syncPhoneVerbBar();
     this._positionBanners();
@@ -5105,7 +5180,7 @@ class ScribePDFViewer {
   async _startCompare() {
     const [docA, docB] = this._compareDocs();
     const g = this._rightGroup;
-    if (!docA || !docB || !g) { this._compareTool?.close(); return; }
+    if (!docA || !docB || !g) { this._modes.endActive('compare'); return; }
     /**
      * @type {{docA: Object, docB: Object, diff: ?import('../../js/textDiff.js').TextDiff, cur: number, link: boolean, suspendLink: boolean,
      *   chip: ?HTMLElement, unlink: ?(() => void), marksA: ?Map<number, Object>, marksB: ?Map<number, Object>}}
@@ -5121,7 +5196,7 @@ class ScribePDFViewer {
     if (this._compare !== state) return;
     const diff = await docA.diffText(docB).catch((err) => { console.error('Compare Versions failed:', err); return null; });
     if (this._compare !== state) return;
-    if (!diff) { this._compareTool?.close(); return; }
+    if (!diff) { this._modes.endActive('compare'); return; }
     state.diff = diff;
     const style = getComputedStyle(this.pdfViewerElem);
     const colors = { removed: style.getPropertyValue('--scribe-diff-removed').trim() || '#d1493d', added: style.getPropertyValue('--scribe-diff-added').trim() || '#2e8b57' };
@@ -5410,7 +5485,9 @@ class ScribePDFViewer {
     if (!this._compareExtras || !this._compareExtras.isConnected) return;
     const count = this._compareCountElem;
     const total = state?.diff ? state.diff.changes.length : null;
-    if (count) count.textContent = total == null ? 'Comparing…' : (state && state.cur ? `${state.cur} of ${total}` : `${total} change${total === 1 ? '' : 's'}`);
+    let text = 'Comparing…';
+    if (total != null) text = state && state.cur ? `${state.cur} of ${total}` : `${total}${this._modeBannerShed >= 2 ? '' : ` change${total === 1 ? '' : 's'}`}`;
+    if (count) count.textContent = text;
     const steps = this._compareExtras.querySelectorAll('.scribe-proof-step');
     const none = !total;
     for (const el of steps) {
@@ -5467,6 +5544,8 @@ class ScribePDFViewer {
     followSwitch.className = 'scribe-app-menu-switch';
     const followLabel = document.createElement('span');
     followLabel.textContent = 'Zoom to each word';
+    followLabel.dataset.long = 'Zoom to each word';
+    followLabel.dataset.short = '';
     follow.append(followSwitch, followLabel);
     follow.addEventListener('mousedown', (e) => e.preventDefault());
     follow.addEventListener('click', () => this._setProofFollow(!this._proofFollow));
@@ -5477,12 +5556,18 @@ class ScribePDFViewer {
     });
     const seg = document.createElement('span');
     seg.className = 'scribe-proof-viewseg';
-    /** @param {string} label @param {'scan'|'text'|'beside'} key */
-    const segButton = (label, key) => {
+    /**
+     * @param {string} label
+     * @param {'scan'|'text'|'beside'} key
+     * @param {string} short - The label when the bar's row does not fit.
+     */
+    const segButton = (label, key, short) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'scribe-proof-viewbtn';
       b.textContent = label;
+      b.dataset.long = label;
+      b.dataset.short = short;
       b.addEventListener('mousedown', (e) => e.preventDefault());
       b.addEventListener('click', () => {
         if (key === 'beside' && this._proofView === 'beside') this._raiseSideView();
@@ -5491,7 +5576,7 @@ class ScribePDFViewer {
       seg.appendChild(b);
       return b;
     };
-    this._proofSegBtns = [segButton('Scan + text', 'scan'), segButton('Text only', 'text'), segButton('Side by side', 'beside')];
+    this._proofSegBtns = [segButton('Scan + text', 'scan', 'Scan'), segButton('Text only', 'text', 'Text'), segButton('Side by side', 'beside', 'Beside')];
     this._proofFollowElem = follow;
     tools.append(follow, seg, stepButton('Previous word to check', PROOF_PREV_SVG, -1), count, stepButton('Next word to check', PROOF_NEXT_SVG, 1));
     this._proofreadExtras = tools;
@@ -5513,17 +5598,21 @@ class ScribePDFViewer {
     }
     const count = this._proofreadCountElem;
     if (!count) return;
+    const short = this._modeBannerShed >= 2;
+    const suffix = short ? '' : ' to check';
     // The widest reading for this many digits, pinned as the box's width, so the chevrons and the switch hold still as the text changes.
     // The pin only grows: a count falling below a power of ten would otherwise shift the row once.
-    const widest = `${total} of ${total} to check`;
+    const widest = `${total} of ${total}${suffix}`;
     if (widest !== this._proofreadCountWidest) {
+      if (short !== this._proofreadCountShort) count.style.minWidth = '';
+      this._proofreadCountShort = short;
       this._proofreadCountWidest = widest;
       count.textContent = widest;
       const w = Math.ceil(count.getBoundingClientRect().width);
       const pinned = parseFloat(count.style.minWidth) || 0;
       if (w > pinned) count.style.minWidth = `${w}px`;
     }
-    count.textContent = pos > 0 ? `${pos} of ${total} to check` : `${total} to check`;
+    count.textContent = pos > 0 ? `${pos} of ${total}${suffix}` : `${total}${suffix}`;
   }
 
   /**
@@ -5538,7 +5627,7 @@ class ScribePDFViewer {
       this._proofFollowElem.ariaChecked = this._proofFollow ? 'true' : 'false';
     }
     const inMode = !!this._proofreadTool?.isActive();
-    const sv = this._modeViewer();
+    const sv = this.scribe;
     sv.proofFollow = this._proofFollow && inMode ? (kw, travel) => this._followProofWord(kw, travel) : null;
     if (!this._proofFollow || !inMode) return;
     const selected = sv.CanvasSelection.getUiWords();
@@ -5551,7 +5640,7 @@ class ScribePDFViewer {
    * @param {number} travel - The way the selection moved: 1 down, -1 up, 0 none.
    */
   _followProofWord(kw, travel) {
-    const sv = this._activeViewer();
+    const sv = this.scribe;
     const sc = sv.scrollContainer;
     if (!sc) return;
     const fit = sv._contentWidth > 0 ? sc.clientWidth / sv._contentWidth : sv.zoomLevel;
@@ -5568,11 +5657,19 @@ class ScribePDFViewer {
    * @param {'scan'|'text'|'beside'} next
    */
   _setProofView(next) {
-    if (next === 'beside' && (this._phoneUi || this._modeGroup === 1)) return;
-    const sv = this._modeViewer();
-    const prev = this._proofView;
+    if (next === 'beside' && this._phoneUi) return;
     this._proofView = next;
-    if (prev === 'beside' && next !== 'beside' && this._sideView) this._closeSideView();
+    this._applyProofView(next);
+  }
+
+  /**
+   * Put the page in a Proofread Text view without recording it as the reader's choice.
+   * @param {'scan'|'text'|'beside'} next
+   */
+  _applyProofView(next) {
+    const sv = this.scribe;
+    if (!sv.elem) return;
+    if (next !== 'beside' && this._sideView?.tab.view.proofText) this._closeSideView();
     const textOnly = next === 'text';
     sv.elem.classList.toggle('scribe-proof-textonly', textOnly);
     sv.proofTextOnly = textOnly;
@@ -5587,6 +5684,7 @@ class ScribePDFViewer {
       this._openSideView({
         label: 'Text only',
         icon,
+        proofText: true,
         configure: async (v) => {
           v.state.displayMode = 'proof';
           v.proofTextOnly = true;
@@ -5616,13 +5714,12 @@ class ScribePDFViewer {
           v.proofTextOnly = false;
           v.elem.classList.remove('scribe-proof-textonly');
         },
-        onClose: () => {
-          if (this._proofView !== 'beside') return;
+        onClose: (reason) => {
+          if (reason !== 'user' || this._proofView !== 'beside') return;
           this._proofView = 'scan';
           this._syncProofSeg();
         },
-        // The mode decides for itself whether a document the lane switches to can be proofread, and closes with the view when it cannot.
-        retarget: () => true,
+        retarget: (doc) => docProofreadable(doc),
       });
     }
     this._syncProofSeg();
@@ -5632,7 +5729,7 @@ class ScribePDFViewer {
   _syncProofSeg() {
     if (!this._proofSegBtns) return;
     const keys = ['scan', 'text', 'beside'];
-    const canBeside = !this._phoneUi && this._modeGroup !== 1;
+    const canBeside = !this._phoneUi;
     this._proofSegBtns.forEach((b, i) => {
       b.classList.toggle('on', keys[i] === this._proofView);
       if (i !== 2) return;
@@ -5651,8 +5748,7 @@ class ScribePDFViewer {
     btn.textContent = 'Proofread Text';
     btn.addEventListener('mousedown', (e) => e.preventDefault());
     btn.addEventListener('click', () => {
-      const tool = this._proofreadTool?.toolbarElem;
-      if (tool && !tool.classList.contains('disabled')) tool.click();
+      if (!this._proofreadTool?.toolbarElem.classList.contains('disabled')) this._modes.pick('proofread').catch(() => {});
     });
     this._proofreadHandoffElem = btn;
   }
@@ -5916,7 +6012,7 @@ class ScribePDFViewer {
    */
   _syncRecognizeRow() {
     if (!this._recognizeExtras) return;
-    const { doc } = this._activeViewer();
+    const { doc } = this;
     const opt = this.scribe.opt;
     const run = this._recognizeRun && this._recognizeRun.doc === doc ? this._recognizeRun : null;
     const ui = this._recognizeDockParts;
@@ -6166,7 +6262,7 @@ class ScribePDFViewer {
 
   /** @param {boolean} revert - Lift the preview the picker left on the line. */
   _closePhoneColorSheet(revert) {
-    if (revert) this._activeViewer()._editTextPreviewColor?.(null);
+    if (revert) this.scribe._editTextPreviewColor?.(null);
     const sheet = this._colorSheetElem;
     if (!sheet) return;
     sheet.classList.remove('open', 'dragging');
@@ -6300,7 +6396,7 @@ class ScribePDFViewer {
     const { doc } = sv;
     const ed = sv._editTextLineEditor;
     const session = !!ed?.isOpen();
-    const canUndo = session ? ed.canUndo() : !!(doc && doc.canUndo);
+    const canUndo = session ? ed.canUndo() : !!(doc && doc.docHistory.undoStack.length > sv.undoFloor);
     const canRedo = session ? ed.canRedo() : !!(doc && doc.canRedo);
     if (this._undoBtnElem) this._undoBtnElem.classList.toggle('disabled', !canUndo);
     if (this._redoBtnElem) this._redoBtnElem.classList.toggle('disabled', !canRedo);
@@ -6309,11 +6405,11 @@ class ScribePDFViewer {
       this._vbarParts.redo.disabled = !canRedo;
     }
     if (this._fsUndoBtn) this._fsUndoBtn.classList.toggle('disabled', !canUndo);
-    // Save measures the mode's document, which is the active viewer's unless a second view has moved the active viewer.
-    const modeDoc = this._modeViewer().doc;
-    const dirty = !!modeDoc && this._modeBaseline >= 0 && modeDoc.docHistory.undoStack.length !== this._modeBaseline;
+    const record = this._modes.activeRecord();
+    const dirty = this._modes.dirty(record);
     if (this._dockModeParts?.save) this._dockModeParts.save.disabled = !dirty;
     if (this._modeBannerParts?.save) this._modeBannerParts.save.disabled = !dirty;
+    if (record && this._tabs.includes(record) && !!record.unsaved !== dirty) this._renderTabs();
     // Every edit and selection change passes through here, so the proofreading count follows them.
     this._syncProofreadRow();
   }
@@ -6335,22 +6431,9 @@ class ScribePDFViewer {
     });
   }
 
-  /**
-   * Swap the mode row and banner's exit buttons between Done and Save/Discard.
-   * Entering a mode captures the history baseline its dirty state is measured against.
-   * @param {?HTMLElement} activeBtn
-   */
-  _syncModeExitButtons(activeBtn) {
-    // The session belongs to the mode's viewer, not the active one, because a press into the right group during Side by side moves the active viewer and leaves the mode running.
-    const { doc } = this._modeViewer();
-    if (activeBtn !== this._modeSessionBtn || doc !== this._modeSessionDoc) {
-      this._modeSessionBtn = activeBtn;
-      this._modeSessionDoc = activeBtn ? doc : null;
-      this._modeBaseline = activeBtn && doc ? doc.docHistory.undoStack.length : -1;
-    }
-    const sessionExit = !!activeBtn
-      && (activeBtn === this._editTextTool?.toolbarElem || activeBtn === this._graphicsEditTool?.toolbarElem
-        || activeBtn === this._editPagesTool?.toolbarElem);
+  /** Swap the mode row and banner's exit buttons between Done and Save/Discard. */
+  _syncModeExitButtons() {
+    const sessionExit = this._modes.sessionSaves();
     for (const parts of [this._dockModeParts, this._modeBannerParts]) {
       if (!parts || !parts.save) continue;
       parts.save.style.display = sessionExit ? '' : 'none';
@@ -6360,34 +6443,125 @@ class ScribePDFViewer {
     this._syncUndoState();
   }
 
+  /** Disarm the highlight marker and Redact, whose armed state belongs to the document they were armed over. */
+  _disarmMarkers() {
+    if (!this._highlightTool?.isArmed() && !this._redactTool?.isArmed()) return;
+    this._highlightTool?.setArmed(false);
+    this._redactTool?.setArmed(false);
+    this._syncHighlightPrompt();
+  }
+
   /**
-   * Discard the active editing-mode session.
-   * The document history unwinds to the depth captured at mode entry, then the mode exits.
+   * Build the mode bar's Tools button and the popover the tools move into when the row cannot fit them.
+   * @returns {NonNullable<ScribePDFViewer['_modeBannerFold']>}
    */
-  _discardModeSession() {
-    const sv = this._modeViewer();
-    const ed = sv._editTextLineEditor;
-    if (ed?.isOpen()) ed.revert();
-    const { doc } = sv;
-    if (doc && this._modeBaseline >= 0) {
-      const stack = doc.docHistory.undoStack;
-      // A page op's viewer-level undo rebuilds every page, so a session of page ops alone rebuilds once, on the last undo.
-      // A text or graphics edit refreshes just its own pages, so a session holding one unwinds every step at the viewer level.
-      const pagesOnly = stack.slice(this._modeBaseline).every((e) => e.surface === 'page');
-      let guard = 200;
-      while (stack.length > this._modeBaseline && guard > 0) {
-        guard -= 1;
-        const viewerStep = !pagesOnly || stack.length === this._modeBaseline + 1;
-        if (!(viewerStep ? sv.undo() : doc.undo())) break;
-      }
-      // The depth sits below the baseline when the session undid edits made before it began.
-      while (stack.length < this._modeBaseline && guard > 0) {
-        guard -= 1;
-        if (!sv.redo()) break;
-      }
+  _ensureModeBannerFold() {
+    if (this._modeBannerFold) return this._modeBannerFold;
+    const banner = /** @type {HTMLDivElement} */ (this._modeBanner);
+    const parts = /** @type {NonNullable<ScribePDFViewer['_modeBannerParts']>} */ (this._modeBannerParts);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    // The line editor's press rule ignores the class, so a press here does not commit the open line.
+    btn.className = 'scribe-mode-banner-fold scribe-edit-text-tools';
+    btn.title = 'Tools';
+    btn.style.display = 'none';
+    const ic = document.createElement('span');
+    ic.innerHTML = MODE_BANNER_FOLD_SVG;
+    const label = document.createElement('span');
+    label.className = 'scribe-mode-banner-fold-label';
+    label.textContent = 'Tools';
+    btn.append(ic, label);
+    const menu = document.createElement('div');
+    menu.className = 'scribe-mode-banner-fold-menu scribe-edit-text-tools';
+    menu.hidden = true;
+    const onPress = (/** @type {PointerEvent} */ e) => {
+      if (e.target instanceof Node && (menu.contains(e.target) || btn.contains(e.target))) return;
+      close();
+    };
+    const onKey = (/** @type {KeyboardEvent} */ e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    };
+    const close = () => {
+      if (menu.hidden) return;
+      menu.hidden = true;
+      btn.classList.remove('active');
+      document.removeEventListener('pointerdown', onPress, true);
+      document.removeEventListener('keydown', onKey, true);
+    };
+    btn.addEventListener('click', () => {
+      if (!menu.hidden) { close(); return; }
+      menu.hidden = false;
+      btn.classList.add('active');
+      document.addEventListener('pointerdown', onPress, true);
+      document.addEventListener('keydown', onKey, true);
+    });
+    banner.insertBefore(btn, parts.exit);
+    banner.appendChild(menu);
+    this._teardownCallbacks.push(close);
+    this._modeBannerFold = { btn, menu, close };
+    return this._modeBannerFold;
+  }
+
+  /** Progressive-fit pass that sheds mode-banner items until the row fits its width. */
+  _shedModeBanner() {
+    const banner = this._modeBanner;
+    const parts = this._modeBannerParts;
+    if (!banner || !parts || banner.style.display === 'none') { this._modeBannerShed = 0; return; }
+    const fold = this._ensureModeBannerFold();
+    const fixed = new Set([parts.ic, parts.name, parts.doc, parts.dot, parts.hint, parts.exit, fold.btn, fold.menu]);
+    const wasShort = this._modeBannerShed >= 2;
+    fold.close();
+    for (const el of /** @type {HTMLElement[]} */ ([...fold.menu.children])) {
+      banner.insertBefore(el, el.dataset.bannerSlot === 'head' ? parts.dot : parts.exit);
+      delete el.dataset.bannerSlot;
     }
-    if (this._modeBannerBtn) this._modeBannerBtn.click();
-    this._syncUndoState();
+    fold.btn.style.display = 'none';
+    fold.btn.classList.remove('icon-only');
+    banner.classList.remove('scribe-mode-banner-nokbd');
+    const showHint = (/** @type {boolean} */ on) => {
+      parts.hint.style.display = on ? '' : 'none';
+      parts.dot.style.display = on ? '' : 'none';
+    };
+    const setLabels = (/** @type {boolean} */ short) => {
+      for (const el of /** @type {NodeListOf<HTMLElement>} */ (banner.querySelectorAll('[data-short]'))) {
+        const text = short ? el.dataset.short : el.dataset.long;
+        el.textContent = text ?? '';
+        if (el.dataset.short === '') el.style.display = text ? '' : 'none';
+      }
+      this._modeBannerShed = short ? 2 : 0;
+      this._syncProofreadRow();
+      this._syncCompareRow();
+    };
+    showHint(true);
+    if (wasShort) setLabels(false);
+    parts.doc.style.display = parts.doc.textContent ? '' : 'none';
+    this._modeBannerShed = 0;
+    const fits = () => banner.scrollWidth <= banner.clientWidth + 0.5;
+    if (fits() && parts.hint.scrollWidth <= parts.hint.clientWidth + 0.5) return;
+    showHint(false);
+    this._modeBannerShed = 1;
+    if (fits()) return;
+    setLabels(true);
+    if (fits()) return;
+    const tools = /** @type {HTMLElement[]} */ ([...banner.children]).filter((el) => !fixed.has(el));
+    for (const el of tools) {
+      el.dataset.bannerSlot = el.compareDocumentPosition(parts.dot) & Node.DOCUMENT_POSITION_FOLLOWING ? 'head' : 'tail';
+      fold.menu.appendChild(el);
+    }
+    fold.btn.style.display = tools.length ? '' : 'none';
+    this._modeBannerShed = 3;
+    if (fits()) return;
+    parts.doc.style.display = 'none';
+    this._modeBannerShed = 4;
+    if (fits()) return;
+    fold.btn.classList.add('icon-only');
+    this._modeBannerShed = 5;
+    if (fits()) return;
+    banner.classList.add('scribe-mode-banner-nokbd');
+    this._modeBannerShed = 6;
   }
 
   /**
@@ -6539,10 +6713,17 @@ class ScribePDFViewer {
       if (panel && !this._phoneUi) panel.panelElem.style.left = `${colW}px`;
     }
     // Both overlay tracks are positioned against the full-width container, so each is moved to the document's edge by hand.
-    if (this._vScrollTrack) this._vScrollTrack.style.right = `${rightW + groupW}px`;
+    const topInset = this._modeBannerOn ? MODE_BANNER_HEIGHT : 0;
+    const groupTopInset = this._modeBannerOn && group ? MODE_BANNER_HEIGHT : 0;
+    this._modeBannerMask = (this._modeBannerOn ? 1 : 0) | (topInset ? 2 : 0) | (groupTopInset ? 4 : 0);
+    if (this._vScrollTrack) {
+      this._vScrollTrack.style.right = `${rightW + groupW}px`;
+      this._vScrollTrack.style.top = `${topInset}px`;
+    }
     if (this._hScrollTrack) this._hScrollTrack.style.left = `${colW + inset}px`;
     this.scribe.scrollContainer.style.marginLeft = `${colW + inset}px`;
-    this.scribe.resize(areaW - groupW, areaH);
+    this.scribe.scrollContainer.style.marginTop = `${topInset}px`;
+    this.scribe.resize(areaW - groupW, areaH - topInset);
     if (this._tabStripElem) {
       this._tabStripElem.style.marginLeft = colW ? `${colW}px` : '';
       this._tabStripElem.style.width = group ? `${inset + areaW - groupW}px` : (colW ? `${this._width - colW}px` : '');
@@ -6555,11 +6736,12 @@ class ScribePDFViewer {
       const band = this._tabStripVisible ? TAB_STRIP_HEIGHT + 1 : 0;
       const groupTop = top - band;
       const noticeH = group.notice.style.display === 'none' ? 0 : GROUP_NOTICE_HEIGHT;
+      group.strip.tabStripElem.style.marginBottom = groupTopInset ? `${groupTopInset}px` : '';
       Object.assign(group.el.style, {
         left: `${left}px`, top: `${groupTop}px`, width: `${groupW}px`, height: `${areaH + band}px`,
       });
       Object.assign(group.sash.style, { left: `${left}px`, top: `${groupTop}px`, height: `${areaH + band}px` });
-      layoutGroupSidebar(group, groupW, Math.max(1, areaH + band - TAB_STRIP_HEIGHT - 1 - noticeH));
+      layoutGroupSidebar(group, groupW, Math.max(1, areaH + band - TAB_STRIP_HEIGHT - 1 - groupTopInset - noticeH));
     }
     for (const inst of this._libraryInstances) inst.positionSurface?.();
     if (this.dropZone && group) this.dropZone.style.width = `${colW + inset + areaW - groupW - 6}px`;
@@ -6584,12 +6766,13 @@ class ScribePDFViewer {
    * switch to it in place when the other view is open, or close the sidebar when `key` is already the open view.
    * @param {'thumbnails'|'bookmarks'|'comments'} key
    */
-  _requestSidebar(key) {
+  async _requestSidebar(key) {
     if (!this._panelFor(key)) return;
     const prev = this._activeSidebar;
     const next = prev === key ? null : key; // clicking the open view closes the sidebar
     if (next === prev) return;
-    if (prev === 'thumbnails' && this._editPagesTool?.isActive()) this._editPagesTool.toolbarElem.click();
+    if (prev === 'thumbnails' && this._editPagesTool?.isActive() && !(await this._modes.leave())) return;
+    if (this._activeSidebar !== prev) return;
     this._activeSidebar = next;
     for (const k of SIDEBAR_VIEW_KEYS) this._panelFor(k)?.toggleElem.classList.toggle('active', next === k);
     this._transitionSidebar(prev, next);
@@ -6905,12 +7088,21 @@ class ScribePDFViewer {
     const view = this._modeTrackViewBtn;
     if (!wrap || !track || !row1 || !more || !chev || !view) return;
     this._setModeTrackOpen(false);
-    const btns = (this._exclusiveToolBtns || []).filter((b) => b.isConnected);
+    const btns = this._modes.buttons().filter((b) => b.isConnected);
     const active = btns.find((b) => b.classList.contains('active')) || null;
     // Pull everything back to row one before wiping the old rows, so no button node is discarded with them.
     for (const b of btns) row1.insertBefore(b, chev);
     row1.insertBefore(view, chev);
     more.textContent = '';
+    if (!this._modeTrackSideTag) {
+      const tag = document.createElement('span');
+      tag.className = 'scribe-mode-track-side';
+      tag.textContent = 'Left';
+      this._modeTrackSideTag = tag;
+    }
+    const sideTag = this._modeTrackSideTag;
+    sideTag.remove();
+    const onLeft = !!active && !!this._rightGroup && this._activeGroup === 1 && !(this._compareTool && active === this._compareTool.toolbarElem);
     // Measure every candidate as the lone value, out of flow so a tight bar cannot squeeze the sample.
     const candidates = [view, ...btns];
     wrap.style.width = '';
@@ -6926,6 +7118,11 @@ class ScribePDFViewer {
       b.style.display = 'none';
     }
     for (const b of candidates) b.style.display = '';
+    if (this._rightGroup) {
+      row1.insertBefore(sideTag, chev);
+      width += Math.ceil(sideTag.getBoundingClientRect().width) + 4;
+      sideTag.remove();
+    }
     const height = track.offsetHeight;
     track.style.position = '';
     track.style.visibility = '';
@@ -6941,6 +7138,13 @@ class ScribePDFViewer {
       rowDiv.appendChild(el);
       more.appendChild(rowDiv);
     };
+    if (onLeft && active) active.after(sideTag);
+    if (onLeft) {
+      const note = document.createElement('div');
+      note.className = 'scribe-mode-track-note';
+      note.textContent = 'Modes act on the left document';
+      more.appendChild(note);
+    }
     if (active) listRow(view);
     for (const b of btns) {
       if (b !== active) listRow(b);
@@ -7005,7 +7209,12 @@ class ScribePDFViewer {
 
   /** React to a surface covering the document or leaving it. */
   _syncFrontSurface() {
-    if (this._frontSurface()) {
+    const front = !!this._frontSurface();
+    if (front !== this._modesCovered) {
+      this._modesCovered = front;
+      this._modes.covered(front);
+    }
+    if (front) {
       if (this._keyboardScopeBehindSurface === null) this._keyboardScopeBehindSurface = this.scribe.opt.keyboardScope;
       this.scribe.opt.keyboardScope = 'off';
     } else if (this._keyboardScopeBehindSurface !== null) {
@@ -7291,8 +7500,9 @@ class ScribePDFViewer {
       else this._closeInspectSheet();
       this._inspectTool.docChanged();
     }
-    if (phone && this._extractTablesTool?.isActive()) this._extractTablesTool.close();
-    if (phone && this._exportTool?.isActive()) this._exportTool.close();
+    // The marker tools have no control in the phone UI, so they disarm with the switch.
+    if (phone) this._disarmMarkers();
+    this._modes.phoneUiChanged(phone);
     // A mode can be running through the flip, so its bar moves between the banner and the dock.
     this._syncModeBanner();
     this.scribe._editTextRefreshFrames?.();
@@ -7405,17 +7615,17 @@ class ScribePDFViewer {
     mdone.type = 'button';
     mdone.className = 'scribe-dock-mode-done';
     mdone.textContent = 'Done';
-    mdone.addEventListener('click', () => { if (this._modeBannerBtn) this._modeBannerBtn.click(); });
+    mdone.addEventListener('click', () => { this._modes.leave().catch(() => {}); });
     const msave = document.createElement('button');
     msave.type = 'button';
     msave.className = 'scribe-dock-mode-save';
     msave.textContent = 'Save';
-    msave.addEventListener('click', () => { if (!msave.disabled && this._modeBannerBtn) this._modeBannerBtn.click(); });
+    msave.addEventListener('click', () => { if (!msave.disabled) this._modes.save().catch(() => {}); });
     const mdiscard = document.createElement('button');
     mdiscard.type = 'button';
     mdiscard.className = 'scribe-dock-mode-discard';
     mdiscard.textContent = 'Discard';
-    mdiscard.addEventListener('click', () => this._discardModeSession());
+    mdiscard.addEventListener('click', () => { this._modes.discard().catch(() => {}); });
     modeRow.append(mic, mnm, mstatus, msave, mdiscard, mdone);
     dock.appendChild(modeRow);
     this._dockModeRow = modeRow;
@@ -7822,7 +8032,7 @@ class ScribePDFViewer {
       },
       // While a mode is on, the dock hides the Panels button, so a dismissed inspector could not be reopened.
       onDismiss: () => {
-        if (this._inspectTool?.isActive()) this._inspectTool.toolbarElem.click();
+        if (this._inspectTool?.isActive()) this._modes.leave().catch(() => {});
         this._closeSheet();
       },
       onSettle: () => {
@@ -8031,6 +8241,7 @@ class ScribePDFViewer {
     const armed = tool.hintText();
     this._modeBannerParts.hint.textContent = armed ?? tool.toolbarElem.dataset.modeHint ?? '';
     this._modeBannerParts.hint.classList.toggle('scribe-mode-banner-hint-armed', !!armed);
+    this._shedModeBanner();
   }
 
   /** The app-menu row's act: enter the mode as the drop-down would, then flash the control that took the change. */
@@ -8317,27 +8528,240 @@ class ScribePDFViewer {
     }
   }
 
-  /** Disable the controls that need a document while none is loaded or a surface covers it. */
-  _syncDocGatedControls() {
-    const { doc } = this._activeViewer();
-    // An empty viewer still holds a document object, so a document counts as open only when it has pages.
-    const disabled = !doc || doc.pageMetrics.length === 0 || !!this._frontSurface();
-    if (disabled && this._fillSignTool?.isOpen()) this._fillSignTool.close();
-    if (disabled && this._editPagesTool?.isActive()) this._editPagesTool.close();
-    if (disabled && this._recognizeTool?.isActive()) this._recognizeTool.close();
-    if (disabled && this._extractTablesTool?.isActive()) this._extractTablesTool.close();
-    if (disabled && this._inspectTool?.isActive()) this._inspectTool.close();
-    // The sidebar toggle acts on the active group, so it follows that group's document.
-    const sideToggle = this._sidebarToggleElem;
-    if (sideToggle) {
-      const g = this._rightGroup;
-      const sideDisabled = this._activeGroup === 1 && g ? !g.active : disabled;
-      sideToggle.classList.toggle('disabled', sideDisabled);
-      sideToggle.ariaDisabled = sideDisabled ? 'true' : 'false';
-      sideToggle.tabIndex = sideDisabled ? -1 : 0;
+  /**
+   * Write a tab's sidecar now, as Save does, past the hold the checkpoint keeps while a session is dirty.
+   * @param {Object} tab
+   */
+  async _flushSession(tab) {
+    await Promise.all(this._libraryInstances.map((inst) => inst.saveTabIfDirty(tab, { lift: true })));
+  }
+
+  /**
+   * Ask before the window closes while sessions hold unsaved edits.
+   * @returns {Promise<boolean>} Whether the close may go on.
+   */
+  async confirmClose() {
+    const dirty = this._modes.dirtyTabs();
+    if (!dirty.length) return true;
+    const answer = await this._askSession(dirty, 'close');
+    if (answer === 'cancel') return false;
+    return this._settleClose(dirty, answer);
+  }
+
+  /**
+   * Apply a close's answer to several sessions.
+   * @param {Array<Object>} tabs
+   * @param {'save'|'discard'} answer
+   * @returns {Promise<boolean>} Whether every session ended, so the close may go on.
+   */
+  async _settleClose(tabs, answer) {
+    for (const t of tabs) {
+      const inFolder = this._libraryInstances.some((inst) => inst.ownsTab?.(t));
+      if (!(await this._modes.settleTab(t, answer === 'save' && !inFolder ? 'discard' : answer))) return false;
     }
+    return true;
+  }
+
+  /**
+   * Prompt for what to do with unsaved session edits before leaving a mode, closing tabs, or running a bulk library operation.
+   * @param {Array<Object>} tabs - The lane tabs whose sessions are dirty.
+   * @param {'leave'|'close'} kind - Whether the documents stay open afterwards.
+   * @returns {Promise<'save'|'discard'|'cancel'>} Chosen action (`'save'` keeps in-memory edits when the tab has no backing store).
+   */
+  _askSession(tabs, kind) {
+    if (!tabs.length) return Promise.resolve('save');
+    if (this._askScrim) return Promise.resolve('cancel');
+    return new Promise((resolve) => {
+      const inFolder = (/** @type {Object} */ t) => this._libraryInstances.some((inst) => inst.ownsTab?.(t));
+      const allInFolder = tabs.every(inFolder);
+      const label = (/** @type {Object} */ t) => this._modes.labelOf(t.mode);
+      const edits = (/** @type {Object} */ t) => { const n = this._modes.editsOf(t); return `${n} edit${n === 1 ? '' : 's'}`; };
+      const el = (/** @type {string} */ tag, /** @type {string} */ cls, /** @type {string} */ text = '') => {
+        const e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text) e.textContent = text;
+        return e;
+      };
+      const opener = /** @type {?HTMLElement} */ (document.activeElement);
+      const scrim = /** @type {HTMLDivElement} */ (el('div', 'scribe-ask-scrim'));
+      const dlg = el('div', 'scribe-ask');
+      dlg.setAttribute('role', 'dialog');
+      dlg.setAttribute('aria-modal', 'true');
+      const ttl = el('div', 'scribe-ask-ttl');
+      ttl.id = 'scribe-ask-title';
+      dlg.setAttribute('aria-labelledby', ttl.id);
+      const body = el('div', '');
+      const note = el('div', 'scribe-ask-note');
+      const foot = el('div', 'scribe-ask-foot');
+      /** @param {Object} t */
+      const identity = (t) => {
+        const row = el('div', 'scribe-ask-id');
+        const url = this._libraryInstances.find((inst) => inst.ownsTab?.(t))?.coverUrlFor?.(t.libraryHash);
+        if (url) {
+          const img = /** @type {HTMLImageElement} */ (el('img', ''));
+          img.src = url;
+          img.alt = '';
+          row.appendChild(img);
+        } else {
+          const glyph = el('span', 'scribe-ask-glyph');
+          glyph.innerHTML = '<svg viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+            + '<path d="M5.5 2.5h7l4 4v13h-11z"/><path d="M12.5 2.5v4h4M8 11h6M8 14.5h6"/></svg>';
+          row.appendChild(glyph);
+        }
+        const text = el('div', '');
+        text.append(el('div', 'n', t.name), el('div', 'm', `${label(t)} \u00b7 ${edits(t)} since you began`));
+        row.appendChild(text);
+        return row;
+      };
+      /** @type {Array<{act: 'save'|'discard'|'cancel', text: string, cls: string, focus?: boolean}>} */
+      let buttons;
+      const destructiveClose = kind === 'close' && !allInFolder;
+      if (tabs.length === 1) {
+        const t = tabs[0];
+        if (destructiveClose) {
+          ttl.textContent = 'Close without keeping your changes?';
+          body.textContent = `This document is not in a folder, so closing it discards the ${edits(t)} you made in ${label(t)}. Export it first to keep them.`;
+          buttons = [
+            {
+              act: 'cancel', text: 'Cancel', cls: '', focus: true,
+            },
+            { act: 'discard', text: 'Close and discard', cls: '' },
+          ];
+        } else if (allInFolder) {
+          ttl.textContent = 'Save your changes?';
+          body.append(identity(t), el('div', '', 'Save keeps the edits in your folder. Discard returns the document to its saved copy.'));
+          note.textContent = kind === 'close' ? 'Cancel keeps the document open.' : 'Cancel keeps editing.';
+          buttons = [
+            { act: 'discard', text: 'Discard', cls: 'quiet' },
+            { act: 'cancel', text: 'Cancel', cls: '' },
+            {
+              act: 'save', text: 'Save', cls: 'primary', focus: true,
+            },
+          ];
+        } else {
+          ttl.textContent = 'Keep your changes?';
+          body.append(identity(t), el('div', '', `Keep leaves the edits in the open document. Discard undoes the ${edits(t)} you made in ${label(t)}.`));
+          note.textContent = 'Cancel keeps editing.';
+          buttons = [
+            { act: 'discard', text: 'Discard', cls: 'quiet' },
+            { act: 'cancel', text: 'Cancel', cls: '' },
+            {
+              act: 'save', text: 'Keep', cls: 'primary', focus: true,
+            },
+          ];
+        }
+      } else {
+        const mixed = destructiveClose && tabs.some(inFolder);
+        if (mixed) ttl.textContent = `Close ${tabs.length} documents with unsaved changes?`;
+        else ttl.textContent = destructiveClose ? 'Close without keeping your changes?' : `Save changes to ${tabs.length} documents?`;
+        body.appendChild(el('div', '', 'These documents have edits that are not saved:'));
+        const list = el('ul', '');
+        for (const t of tabs) {
+          const li = el('li', '', `${t.name} `);
+          let tail = `\u00b7 ${label(t)} \u00b7 ${edits(t)}`;
+          if (mixed) tail += inFolder(t) ? ' \u00b7 Save and close keeps it in your folder' : ' \u00b7 not in a folder, so its edits are lost';
+          else if (!inFolder(t)) tail += ' \u00b7 not in a folder';
+          li.appendChild(el('span', 'm', tail));
+          list.appendChild(li);
+        }
+        body.appendChild(list);
+        if (mixed) {
+          note.textContent = 'Cancel and export the documents outside a folder first to keep their edits.';
+          buttons = [
+            { act: 'discard', text: 'Close and discard', cls: 'quiet' },
+            { act: 'cancel', text: 'Cancel', cls: '' },
+            {
+              act: 'save', text: 'Save and close', cls: 'primary', focus: true,
+            },
+          ];
+        } else if (destructiveClose) {
+          note.textContent = 'Documents outside a folder keep their edits only through Export. Cancel to export them first.';
+          buttons = [
+            {
+              act: 'cancel', text: 'Cancel', cls: '', focus: true,
+            },
+            { act: 'discard', text: 'Close and discard', cls: '' },
+          ];
+        } else {
+          note.textContent = 'Discard all returns each document to its saved copy. Cancel keeps everything open.';
+          buttons = [
+            { act: 'discard', text: 'Discard all', cls: 'quiet' },
+            { act: 'cancel', text: 'Cancel', cls: '' },
+            {
+              act: 'save', text: 'Save all', cls: 'primary', focus: true,
+            },
+          ];
+        }
+      }
+      /** @type {HTMLButtonElement[]} */
+      const btns = [];
+      /** @type {?HTMLButtonElement} */
+      let first = null;
+      /** @param {'save'|'discard'|'cancel'} answer */
+      const close = (answer) => {
+        if (this._askScrim !== scrim) return;
+        this._askScrim = null;
+        scrim.remove();
+        document.removeEventListener('keydown', onKey, true);
+        if (answer === 'cancel' && opener?.isConnected) opener.focus({ preventScroll: true });
+        resolve(answer);
+      };
+      const onKey = (/** @type {KeyboardEvent} */ e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          close('cancel');
+        } else if (e.key === 'Tab') {
+          e.preventDefault();
+          const at = btns.indexOf(/** @type {HTMLButtonElement} */ (document.activeElement));
+          btns[(at + (e.shiftKey ? -1 : 1) + btns.length) % btns.length]?.focus();
+        }
+      };
+      for (const b of buttons) {
+        const btn = /** @type {HTMLButtonElement} */ (el('button', b.cls, b.text));
+        btn.type = 'button';
+        btn.addEventListener('click', () => close(b.act));
+        if (b.act === 'discard' && buttons.length === 3) foot.append(btn, el('span', 'gap'));
+        else foot.appendChild(btn);
+        btns.push(btn);
+        if (b.focus) first = btn;
+      }
+      dlg.append(ttl, body);
+      if (note.textContent) dlg.appendChild(note);
+      dlg.appendChild(foot);
+      scrim.appendChild(dlg);
+      this.pdfViewerElem.appendChild(scrim);
+      this._askScrim = scrim;
+      document.addEventListener('keydown', onKey, true);
+      scrim.addEventListener('pointerdown', (e) => { if (e.target === scrim) close('cancel'); });
+      (first || btns[0]).focus();
+    });
+  }
+
+  /** Dim controls that require an open document when none is loaded or a covering view is in front. */
+  _syncDocGatedControls() {
+    const { doc } = this;
+    const activeDoc = this._activeViewer().doc;
+    const front = !!this._frontSurface();
+    // An empty viewer still holds a document object, so a document counts as open only when it has pages.
+    const disabled = !doc || doc.pageMetrics.length === 0 || front;
+    const activeDisabled = !activeDoc || activeDoc.pageMetrics.length === 0 || front;
+    const running = this._modes.activeBtn();
+    /**
+     * Set the disabled state and focusability of `el`.
+     * @param {?HTMLElement} el
+     * @param {boolean} off
+     */
+    const dim = (el, off) => {
+      if (!el) return;
+      el.classList.toggle('disabled', off);
+      el.ariaDisabled = off ? 'true' : 'false';
+      el.tabIndex = off ? -1 : 0;
+    };
+    const g = this._rightGroup;
+    dim(this._sidebarToggleElem, this._activeGroup === 1 && g ? !g.active : activeDisabled);
+    dim(this._searchBar?.searchElem ?? null, activeDisabled);
     for (const el of [
-      this._searchBar?.searchElem,
       this._twoPageBtn,
       this._thumbnailPanel?.toggleElem,
       this._bookmarksPanel?.toggleElem,
@@ -8357,20 +8781,9 @@ class ScribePDFViewer {
       this._coverToggleItem,
       this._modeTrackViewBtn,
       this._modeTrackChev,
-    ]) {
-      if (!el) continue;
-      el.classList.toggle('disabled', disabled);
-      el.ariaDisabled = disabled ? 'true' : 'false';
-      el.tabIndex = disabled ? -1 : 0;
-    }
+    ]) dim(el ?? null, disabled && el !== running);
 
-    const fieldsItem = this._fieldsToggleItem;
-    if (fieldsItem) {
-      const hasFields = !disabled && docHasFormFields(doc);
-      fieldsItem.classList.toggle('disabled', !hasFields);
-      fieldsItem.ariaDisabled = !hasFields ? 'true' : 'false';
-      fieldsItem.tabIndex = !hasFields ? -1 : 0;
-    }
+    dim(this._fieldsToggleItem, disabled || !docHasFormFields(doc));
 
     const arriving = !!doc && !!(/** @type {typeof doc & ProvisionalDocHooks} */ (doc))._textArriving;
     // Deferred text extraction can add visible native text after load, so the load path re-syncs on textReady.
@@ -8380,48 +8793,21 @@ class ScribePDFViewer {
         const counts = doc.pageStore.pageCounts(n);
         return !!counts && counts.textSource === 'pdf' && counts.nativeWords > 0;
       }));
-      if (!editable && editBtn.classList.contains('active')) editBtn.click();
-      editBtn.classList.toggle('disabled', !editable);
-      editBtn.ariaDisabled = !editable ? 'true' : 'false';
-      editBtn.tabIndex = !editable ? -1 : 0;
+      dim(editBtn, !editable && editBtn !== running);
     }
     const proofBtn = this._proofreadTool?.toolbarElem;
-    if (proofBtn) {
-      const proofreadable = !disabled && (arriving || doc.pageMetrics.some((pm, n) => {
-        const counts = doc.pageStore.pageCounts(n);
-        return !!counts && !DOCUMENT_IMPORT_SOURCES.has(counts.textSource) && counts.words > counts.nativeWords;
-      }));
-      // The exit goes through the tool, not the button's click, so a row the gate has already disabled still leaves the mode.
-      if (!proofreadable && this._proofreadTool.isActive()) this._proofreadTool.close();
-      proofBtn.classList.toggle('disabled', !proofreadable);
-      proofBtn.ariaDisabled = !proofreadable ? 'true' : 'false';
-      proofBtn.tabIndex = !proofreadable ? -1 : 0;
-    }
+    if (proofBtn) dim(proofBtn, (disabled || !docProofreadable(doc)) && proofBtn !== running);
     const cmpBtn = this._compareTool?.toolbarElem;
     if (cmpBtn) {
       const [docA, docB] = this._compareDocs();
       const sideShown = !!(this._sideView && this._rightGroup && this._rightGroup.active === this._sideView.tab);
-      const comparable = !this._frontSurface() && !this._phoneUi && !!this._rightGroup && !sideShown && docHasWords(docA) && docHasWords(docB);
-      if (this._compare && (this._compare.docA !== docA || this._compare.docB !== docB)) this._compareTool.close();
-      else if (!comparable && this._compareTool.isActive()) this._compareTool.close();
+      const comparable = !front && !this._phoneUi && !!this._rightGroup && !sideShown && docHasWords(docA) && docHasWords(docB);
       cmpBtn.dataset.tip = comparable ? 'Compare Versions' : !this._rightGroup || !docB || sideShown ? 'Open the other draft on the right to compare' : 'Both drafts need text to compare';
-      cmpBtn.classList.toggle('disabled', !comparable);
-      cmpBtn.ariaDisabled = !comparable ? 'true' : 'false';
-      cmpBtn.tabIndex = !comparable ? -1 : 0;
+      dim(cmpBtn, !comparable && cmpBtn !== running);
       this._compareMenuRow?.classList.toggle('disabled', !comparable);
     }
     const exportBtn = this._exportTool?.toolbarElem;
-    if (exportBtn) {
-      const exportable = !disabled && !this._phoneUi;
-      // The running mode is judged on its own viewer's document.
-      // With the preview's half active, the active viewer holds the PDF preview, which is blank while it rebuilds.
-      const modeDoc = this._modeViewer().doc;
-      const modeHolds = !!modeDoc && modeDoc.pageMetrics.length > 0 && !this._phoneUi && !this._frontSurface();
-      if (!modeHolds && this._exportTool.isActive()) this._exportTool.close();
-      exportBtn.classList.toggle('disabled', !exportable);
-      exportBtn.ariaDisabled = !exportable ? 'true' : 'false';
-      exportBtn.tabIndex = !exportable ? -1 : 0;
-    }
+    if (exportBtn) dim(exportBtn, (disabled || this._phoneUi) && exportBtn !== running);
     const graphicsBtn = this._graphicsEditTool?.toolbarElem;
     if (graphicsBtn) {
       // The area cap matches the tool's picker, so near-full-page graphics, which it never selects, do not enable the button.
@@ -8436,12 +8822,8 @@ class ScribePDFViewer {
       } else {
         graphicsBtn.dataset.modeHint = 'Click or drag to select images and shapes · Delete or right-click removes them';
       }
-      if (!hasGraphics && graphicsBtn.classList.contains('active')) graphicsBtn.click();
-      graphicsBtn.classList.toggle('disabled', !hasGraphics);
-      graphicsBtn.ariaDisabled = !hasGraphics ? 'true' : 'false';
-      graphicsBtn.tabIndex = !hasGraphics ? -1 : 0;
+      dim(graphicsBtn, !hasGraphics && graphicsBtn !== running);
     }
-    // The closes above can end a mode without a button click, so refresh the banner here too.
     this._syncModeBanner();
     this._notifyMenuState();
   }
@@ -8470,8 +8852,6 @@ class ScribePDFViewer {
       this._tierIdleTimer = null;
     }
     this._lease = null;
-    this._modeBtnObserver?.disconnect();
-    this._modeBtnObserver = null;
     this._destroyed = true;
     for (const inst of this._libraryInstances) {
       // Flush unsaved library sidecars while the docs are still alive.
@@ -8779,10 +9159,10 @@ class ScribePDFViewer {
 
   /**
    * Pages a Recognize Text run would send to the engine, or 0 when there is none.
-   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} [doc] - The active viewer's document when omitted.
+   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} [doc] - The lane's document when omitted.
    * @returns {number}
    */
-  _deepOcrPageCount(doc = this._activeViewer().doc) {
+  _deepOcrPageCount(doc = this.doc) {
     if (!doc || doc.pageMetrics.length === 0) return 0;
     if (doc._textReadySettle) return 0;
     const { pageStats, pageCount, pdfType } = doc.inputData;
@@ -8802,7 +9182,7 @@ class ScribePDFViewer {
    * @returns {boolean}
    */
   _recognizeAlreadyRan() {
-    const { doc } = this._activeViewer();
+    const { doc } = this;
     return !!doc && doc.pageMetrics.length > 0 && this._recognizeRuns.get(doc) === this._recognizeRunSig();
   }
 
@@ -8876,7 +9256,7 @@ class ScribePDFViewer {
    * A cancel is honored until the last page lands, and puts the document back as it was.
    */
   async _recognizeAll() {
-    const { doc } = this._activeViewer();
+    const { doc } = this;
     if (!doc || doc.pageMetrics.length === 0 || this._recognizeRun) return;
     const runSig = this._recognizeRunSig();
     const controller = new AbortController();
