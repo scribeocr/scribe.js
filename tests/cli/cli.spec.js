@@ -3,6 +3,7 @@ import {
 } from 'vitest';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
+import path from 'node:path';
 import scribe from '../../scribe.js';
 import {
   checkCLI, confCLI, detectPDFTypeCLI, extractCLI, overlayCLI, renderCLI, subsetCLI,
@@ -516,17 +517,17 @@ describe('Details CLI commands.', () => {
   it('init --beside writes an empty details file beside the documents, and a subfolder cannot become a second root', async () => {
     await detailsInitCLI(rootDir, { beside: true });
     expect(errors, 'init succeeds').toBe('');
-    expect(output, 'init reports the root and the file').toBe(`Initialized: ${realRoot()}\nDetails beside the documents: ${realRoot()}/.scribe/docs/details.json\n`);
+    expect(output, 'init reports the root and the file').toBe(`Initialized: ${realRoot()}\nDetails beside the documents: ${path.join(realRoot(), '.scribe', 'docs', 'details.json')}\n`);
     expect([readDetails().fields.map((f) => f.key), readDetails().docs], 'the file holds the starter fields and no record').toEqual([STARTER_KEYS, {}]);
     await detailsInitCLI(`${rootDir}/a`, {});
-    expect(errors, 'a subfolder of a root is refused as a root of its own').toBe(`${realRoot()}/a is inside ${realRoot()}, which already keeps the details of every document under it.\n`);
+    expect(errors, 'a subfolder of a root is refused as a root of its own').toBe(`${path.join(realRoot(), 'a')} is inside ${realRoot()}, which already keeps the details of every document under it.\n`);
     expect(process.exitCode).toBe(1);
   });
 
   it('set records fields that get reads back, parsing names and extending the type\'s choices, and refuses a value a field cannot hold', async () => {
     await detailsSetCLI(rootDir, `${rootDir}/a/complaint_1.pdf`, ['title=Complaint', 'authors=Doe, Jane; org:Acme Corp', 'date=2024-07', 'type=Court filing', 'tags+=civil']);
     expect(errors, 'set succeeds').toBe('');
-    expect(output, 'set reports the document by its key and the file written').toBe(`Set 5 fields on a/complaint_1.pdf (${realRoot()}/.scribe/docs/details.json).\n`);
+    expect(output, 'set reports the document by its key and the file written').toBe(`Set 5 fields on a/complaint_1.pdf (${path.join(realRoot(), '.scribe', 'docs', 'details.json')}).\n`);
     output = '';
     await detailsGetCLI(rootDir, 'a/complaint_1.pdf');
     expect(JSON.parse(output), 'get reads the record back, a comma splitting a person\'s name and org: marking an organization').toEqual({ root: realRoot(), key: 'a/complaint_1.pdf', details: complaint });
