@@ -47,7 +47,8 @@ export function syncFillText(doc, n, row, prevBbox) {
     if (prevBbox) noted.swept.push({ ...prevBbox });
     doc._liftsOwed.fillText.set(row, noted);
   }
-  const pageObj = doc.getPage(n);
+  // Load detail before splicing page.lines, since decodeDetailRecord matches words by position.
+  const pageObj = doc.getPage(n, { detail: true });
   if (!pageObj) return;
 
   const pad = 2;

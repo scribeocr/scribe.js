@@ -12,13 +12,14 @@ import { assignParagraphs } from './reflowPars.js';
  * @returns {string}
  */
 export function buildStructuredPageText(doc, pageIdx, { parAnnots, footnoteAnnots }) {
-  const pageObj = doc.getPage(pageIdx);
+  const pageObj = doc.pageStore.readOnlyPage(pageIdx);
   if (!pageObj || pageObj.lines.length === 0) return '';
 
   const hasPars = pageObj.pars && pageObj.pars.length > 0;
   if (!hasPars && parAnnots) {
     const angle = doc.pageMetrics[pageIdx]?.angle || 0;
-    assignParagraphs(pageObj, angle);
+    // Assigning paragraphs changes the page, so only this branch takes it for editing.
+    assignParagraphs(/** @type {OcrPage} */ (doc.getPage(pageIdx)), angle);
   }
 
   let out = '';

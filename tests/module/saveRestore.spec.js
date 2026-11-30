@@ -149,7 +149,10 @@ describe('Check .scribe export function.', () => {
       const edgeDetailed = doc.getPage(0, { layer: 'edge values', detail: true });
       const changed = doc.getPage(1);
       changed.lines[0].words[0].text += '*';
+      doc.getPage(2);
+      const editedBits = doc.pageStore.nativeBits(1);
       doc.getPage(0);
+      const uneditedBits = doc.pageStore.nativeBits(2);
       const changedReread = doc.getPage(1);
       const changedRereadText = changedReread.lines[0].words[0].text;
       changedReread.lines[0].words[0].text = '-2-';
@@ -174,6 +177,8 @@ describe('Check .scribe export function.', () => {
       expect([changedReread === changed, changedRereadText],
         'a word changed in place on a page from doc.getPage keeps the change after the page leaves memory and is rebuilt')
         .toStrictEqual([false, '-2-*']);
+      expect(uneditedBits && Array.from(uneditedBits), 'a page from doc.getPage that was not edited lost its native-text flags when it left memory').toEqual(Array(317).fill(1));
+      expect(editedBits && Array.from(editedBits), 'a page from doc.getPage with one word changed lost its native-text flags when it left memory').toEqual(Array(255).fill(1));
     }
 
     const regionPage = doc.layoutRegions.pages[0];
@@ -518,6 +523,16 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     for (let i = 0; i < Math.max(togetherLines.length, fromOcrLines.length); i++) {
       diffValues(togetherLines[i] ? JSON.parse(togetherLines[i]) : undefined, fromOcrLines[i] ? JSON.parse(fromOcrLines[i]) : undefined, i === 0 ? 'header' : `page ${i - 1}`, fromSaved.ocrFileChanged);
     }
+    fromOcr.getPage(1);
+    fromSaved.readChangesText = (await writeSavedDoc(fromOcr)).textChanged;
+    const undonePage = fromOcr.getPage(2);
+    fromOcr.editWords([undonePage], 'Edited word', () => { undonePage.lines[0].words[0].text = 'EDITED'; });
+    fromOcr.undo();
+    fromSaved.undoneEditChangesText = (await writeSavedDoc(fromOcr)).textChanged;
+    fromSaved.undoneWord = fromOcr.getPage(2).lines[0].words[0].text;
+    fromOcr.resolveCitation('3');
+    fromOcr.resolveDocAddress('scribe-doc://0123456789abcdef/2?cite=3');
+    fromSaved.lookupChangesText = (await writeSavedDoc(fromOcr)).textChanged;
     await fromOcr.close();
 
     await filing.close();
@@ -551,6 +566,13 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
 
   test('A PDF and its OCR file opened from their saved files save the file the two save when opened together', () => {
     expect(fromSaved.ocrFileChanged, 'values differ between a PDF opened with its OCR file and the same pair opened from their saved files').toEqual([]);
+  });
+
+  test('A read, an undone edit and a citation lookup leave a document opened from its saved files with no text to save', () => {
+    expect(fromSaved.readChangesText, 'a page read through doc.getPage and not edited was reported as changed text at the next save').toBe(false);
+    expect([fromSaved.undoneEditChangesText, fromSaved.undoneWord], 'a word edit that was undone was reported as changed text at the next save, or the word was not put back')
+      .toEqual([false, 'Case']);
+    expect(fromSaved.lookupChangesText, 'a citation lookup and an address lookup were reported as changed text at the next save').toBe(false);
   });
 
   test('An export waiting on a document that is closed while its text is read is rejected', () => {

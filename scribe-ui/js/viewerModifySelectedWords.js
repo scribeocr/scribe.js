@@ -19,8 +19,7 @@ export function deleteSelectedWord(viewer) {
     selectedObjects[i].destroy();
   }
 
-  const pages = Object.keys(selectedIds).map((n) => _viewer.doc.getPage(Number(n)));
-  _viewer.doc.editWords(pages, selectedN === 1 ? 'Deleted word' : 'Deleted words', () => {
+  _viewer.doc.editWords(Object.keys(selectedIds).map(Number), selectedN === 1 ? 'Deleted word' : 'Deleted words', () => {
     for (const [n, ids] of Object.entries(selectedIds)) {
       scribe.utils.ocr.deletePageWords(_viewer.doc.getPage(Number(n)), ids);
     }

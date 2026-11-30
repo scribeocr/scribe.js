@@ -1626,10 +1626,16 @@ describe('Check native text line deletion and replacement survive .scribe persis
   let strays;
   let standardObj;
   let sessionObj;
+  /** @type {string} */
+  let fillPageEdit;
 
   beforeAll(async () => {
     scribe.ScribeDoc.defaults.usePDFText.native.main = true;
     const srcDoc = await scribe.openDocument([`${ASSETS_PATH}/Iris (plant) - Wikipedia_123.pdf`]);
+    // Call addFillText before later steps load page 2's detail, or the unloaded-detail path goes untested.
+    srcDoc.addFillText(2, {
+      x: 300, y: 300, contents: 'A typed note', fontSize: 40,
+    });
     const target = srcDoc.getPage(0).lines.find((line) => lineText(line) === 'Three Iris varieties are used in the Iris flower data set');
     await srcDoc.replaceTextLine(target, 'Several Iris varieties are used in the Iris flower data set');
     await srcDoc.deleteTextLines([srcDoc.getPage(0).lines[21]]);
@@ -1688,6 +1694,8 @@ describe('Check native text line deletion and replacement survive .scribe persis
     const lineA = srcDoc.getPage(0).lines.find((line) => lineText(line).includes('junos'));
     await srcDoc.deleteTextLines([lineA]);
     const noCharsScribeData = await srcDoc.exportData('scribe', { scribeSession: true, includeCharBoxesScribe: false });
+    const fillPageLine = srcDoc.getPage(2).lines.find((line) => lineText(line) === 'aril. [12]');
+    fillPageEdit = await srcDoc.replaceTextLine(fillPageLine, 'aril. [12] X').then((res) => (res && !('refused' in res) ? 'applied' : JSON.stringify(res)), (err) => err.message);
     await srcDoc.close();
     restoredDoc = await scribe.openDocument({ scribeFiles: [scribeData] });
     const pdfData = await restoredDoc.exportData('pdf');
@@ -1726,6 +1734,11 @@ describe('Check native text line deletion and replacement survive .scribe persis
     expect(sessionObj.session?.contentEdits?.[1]?.length, 'the image-delete record is missing from the session block').toBe(1);
     expect(sessionObj.session?.nativeText?.length, 'per-page native-text metadata is missing from the session block').toBe(3);
     expect(Object.keys(sessionObj.session?.nativeText?.[0] || {}).length, 'native-text entries were lost from the edited page\'s session block').toBe(228);
+  });
+
+  test('A page that fill text was placed on keeps its native text', () => {
+    expect(Object.keys(sessionObj.session?.nativeText?.[2] || {}).length, 'the page\'s native-text entries were lost from the session block once fill text was placed on it').toBe(452);
+    expect(fillPageEdit, 'a line the PDF itself draws could not be replaced on a page that fill text was placed on').toBe('applied');
   });
 
   test('Ground-truth process records survive the .scribe session round-trip and stay out of the standard file', () => {

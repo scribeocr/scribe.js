@@ -1626,22 +1626,28 @@ export class ScribeDoc {
   }
 
   /**
-   * Resolve a citation against the active layer.
+   * Resolve a citation against a text layer.
+   * Edits to the returned lines may be lost.
    * @param {string} text - A citation such as "34", "34:14" or "¶ 12".
+   * @param {Object} [options]
+   * @param {string} [options.layer] - Name of the text layer to resolve on, or the active layer when omitted.
    * @returns {ReturnType<typeof resolveCitationImpl>} The spans in page order.
    */
-  resolveCitation(text) {
-    return resolveCitationImpl(this.pageStore.pageList('active', true, true), text);
+  resolveCitation(text, options = {}) {
+    return resolveCitationImpl(this.pageStore.pageList(options.layer ?? 'active'), text);
   }
 
   /**
-   * Resolve a document address against the active layer.
+   * Resolve a document address against a text layer.
+   * Edits to the returned words may be lost.
    * @param {string} uri
+   * @param {Object} [options]
+   * @param {string} [options.layer] - Name of the text layer to resolve on, or the active layer when omitted.
    * @returns {?ReturnType<typeof resolveDocAddressImpl>} Null when `uri` is not an address.
    */
-  resolveDocAddress(uri) {
+  resolveDocAddress(uri, options = {}) {
     const address = parseDocAddress(uri);
-    return address ? resolveDocAddressImpl(this.pageStore.pageList('active', true, true), address) : null;
+    return address ? resolveDocAddressImpl(this.pageStore.pageList(options.layer ?? 'active'), address) : null;
   }
 
   /**

@@ -171,8 +171,11 @@ describe('Check paragraph detection with footnotes.', () => {
     expect(first.map((s) => [s.page, s.pageNum, s.paragraphs, s.lines.length, s.first, s.last, s.missing]),
       '¶ 1 is the report\'s first paragraph on physical page 2, not the survey answer numbered 1 on page 20 or footnote 1').toEqual([[2, '1', [1], 5, null, null, []]]);
     expect(opening(first[0], 0, 8), 'the span opens on the paragraph\'s marker line').toBe('1. I am Kent D. Van Liere. I');
+    expect(first[0].lineIndices, 'the span places the paragraph\'s five lines among the page\'s lines').toEqual([1, 2, 3, 4, 5]);
     const crossing = doc.resolveCitation('¶ 35');
     expect(crossing.map((s) => [s.page, s.paragraphs, s.lines.length]), '¶ 35 runs from the foot of page 19 onto page 20').toEqual([[19, [35], 4], [20, [35], 8]]);
+    expect(crossing.map((s) => s.lineIndices), 'each span of ¶ 35 places its lines on its own page, at the foot of one and the head of the next')
+      .toEqual([[19, 20, 21, 22], [1, 2, 3, 4, 5, 6, 7, 8]]);
     expect(opening(crossing[1], 0, 8), 'the page-20 lines are the continuation, past the footnote and the page number').toBe('her earlier conclusion that the items purchased by');
     const listed = doc.resolveCitation('¶ 15');
     expect(listed.map((s) => [s.page, s.paragraphs, s.lines.length]), '¶ 15 includes its lettered list on the next page').toEqual([[6, [15], 6], [7, [15], 13]]);

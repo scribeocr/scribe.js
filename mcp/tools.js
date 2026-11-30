@@ -354,7 +354,7 @@ async function extractDocumentText({
   } else {
     for (let p = start; p < pageCount; p++) {
       const ocrCurrent = [];
-      ocrCurrent[p] = doc.getPage(p);
+      ocrCurrent[p] = doc.pageStore.readOnlyPage(p);
       const pageText = writeText({
         ocrCurrent,
         pageArr: [p],
@@ -659,7 +659,7 @@ async function defineTablesHandler({
   }
 
   const doc = currentDoc;
-  const tablesPage = scribe.createTablesFromText(page, tables, doc.getPage(page));
+  const tablesPage = scribe.createTablesFromText(page, tables, doc.pageStore.readOnlyPage(page));
   doc.layoutDataTables.pages[page] = tablesPage;
   return { page, tablesCreated: tables.length, totalRows: tables.reduce((sum, t) => sum + (t.rows?.length || 0), 0) };
 }
@@ -685,13 +685,13 @@ async function extractTablesHandler({
   const result = {};
 
   if (page != null) {
-    result.tables = scribe.extractTextFromTables(doc.getPage(page), doc.layoutDataTables.pages[page]);
+    result.tables = scribe.extractTextFromTables(doc.pageStore.readOnlyPage(page), doc.layoutDataTables.pages[page]);
     result.page = page;
   } else {
     // Return tables for all pages
     result.pages = {};
     for (let p = 0; p < pageCount; p++) {
-      const tables = scribe.extractTextFromTables(doc.getPage(p), doc.layoutDataTables.pages[p]);
+      const tables = scribe.extractTextFromTables(doc.pageStore.readOnlyPage(p), doc.layoutDataTables.pages[p]);
       if (tables.length > 0) result.pages[p] = tables;
     }
   }

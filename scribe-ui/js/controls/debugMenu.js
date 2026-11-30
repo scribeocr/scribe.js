@@ -281,7 +281,7 @@ export function installDebugMenu(appMenu, viewer, openFiles, host) {
     /** @type {Array<{page: number, line: number}>} */
     const slots = [];
     for (let n = 0; n < doc.pageStore.slotCount() && slots.length < recipes.length; n++) {
-      const pageObj = doc.getPage(n);
+      const pageObj = doc.pageStore.readOnlyPage(n);
       if (!pageObj || pageObj.lines.length < 2) continue;
       for (let k = 0; k < 3 && 1 + k * 4 < pageObj.lines.length && slots.length < recipes.length; k++) slots.push({ page: n, line: 1 + k * 4 });
     }

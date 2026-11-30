@@ -65,7 +65,7 @@ function requirePage(doc, page) {
   if (!Number.isInteger(page) || page < 0 || page >= doc.pageMetrics.length) {
     return { error: `Page ${page} is out of range; the document has ${doc.pageMetrics.length} pages (0-based).` };
   }
-  const pageObj = doc.getPage(page);
+  const pageObj = doc.pageStore.readOnlyPage(page);
   if (!pageObj || pageObj.lines.length === 0) return { error: `Page ${page} has no text layer to work with.` };
   return { pageObj };
 }

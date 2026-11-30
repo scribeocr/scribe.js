@@ -898,7 +898,7 @@ function putReadings(p, rd, text) {
 /**
  * Encode a page without character boxes into an uncompressed page record.
  * @param {OcrPage} page
- * @param {?Record<string, NativeTextWord>} [nativeText] - Native-text entries keyed by word ID, used to record per-word native and uneditable header bits.
+ * @param {?Record<string, {uneditable?: boolean}>|Uint8Array} [nativeText] - Native-text entries keyed by word ID, or per-word 2-bit flags in reading order.
  * @param {number} [pageFlags] - Non-negative integer stored in the record header.
  * @returns {Uint8Array} Caller-owned record bytes.
  */
@@ -1084,7 +1084,9 @@ export function encodePageRecord(page, nativeText = null, pageFlags = 0) {
       if (word.readings !== undefined) m |= W_READINGS;
       if (word.styleRuns !== undefined) m |= W_STYLE_RUNS;
       WM[k] = m;
-      if (nt) {
+      if (nt instanceof Uint8Array) {
+        B[bitsAt + (k >> 2)] |= (nt[k] & 3) << (2 * (k & 3));
+      } else if (nt) {
         const e = nt[id];
         if (e) B[bitsAt + (k >> 2)] |= (e.uneditable ? 3 : 1) << (2 * (k & 3));
       }

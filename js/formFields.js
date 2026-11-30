@@ -32,7 +32,8 @@ export function setFormValue(doc, name, value) {
       row.value = value === '' || (isToggle && value === 'Off') ? null : value;
       updated++;
 
-      const pageObj = doc.getPage(n);
+      // Load detail before splicing page.lines, since decodeDetailRecord matches words by position.
+      const pageObj = doc.getPage(n, { detail: true });
       if (!pageObj) continue;
 
       // The lifted-word id prefix is shared by every field, so the bbox test is what scopes removal to this widget.

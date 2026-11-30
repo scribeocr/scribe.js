@@ -9,6 +9,9 @@ import { median } from './utils/miscUtils.js';
  * @property {?number} last - Last cited line number present on this printed page.
  * @property {?Array<number>} paragraphs - The cited paragraph numbers with lines on this page.
  * @property {Array<import('./objects/ocrObjects.js').OcrLine>} lines - The lines of the cited rows or paragraphs.
+ *   On a document over `opt.pageBudget` a line may belong to a page object the document no longer holds, so place it by `lineIndices` or match it by `id`.
+ *   A held span keeps each line's `OcrPage` in memory.
+ * @property {Array<number>} lineIndices - Each line's 0-based index in its page's `lines` array.
  * @property {import('./objects/ocrObjects.js').bbox} bbox - Union of `lines` in page pixels, with a line taller than its row counted as the row's band.
  * @property {Array<number>} missing - Cited line numbers with no line on this printed page, or cited paragraph numbers no paragraph carries.
  */
@@ -67,7 +70,7 @@ export function parseCitation(text) {
 /**
  * Resolves a citation to the lines it names.
  * A printed page that appears twice yields one span per occurrence.
- * @param {Array<?import('./objects/ocrObjects.js').OcrPage>} pages - A layer's pages.
+ * @param {Array<?import('./objects/ocrObjects.js').OcrPage|undefined>} pages - A layer's pages.
  * @param {string} text
  * @returns {Array<CitationSpan>}
  */
@@ -85,13 +88,18 @@ export function resolveCitation(pages, text) {
       if (!pg) continue;
       /** @type {Array<import('./objects/ocrObjects.js').OcrLine>} */
       const lines = [];
+      /** @type {Array<number>} */
+      const lineIndices = [];
       /** @type {Set<number>} */
       const nums = new Set();
       for (const par of pg.pars || []) {
         if (par.parNum == null || !wanted.has(par.parNum)) continue;
         nums.add(par.parNum);
         found.add(par.parNum);
-        for (const l of par.lines) lines.push(l);
+        for (const l of par.lines) {
+          lines.push(l);
+          lineIndices.push(pg.lines.indexOf(l));
+        }
       }
       if (!lines.length) continue;
       const bbox = {
@@ -103,7 +111,7 @@ export function resolveCitation(pages, text) {
       }
       const labeled = lines.find((l) => l.pageNum != null) || pg.lines.find((l) => l.pageNum != null);
       spans.push({
-        page: n, pageNum: labeled ? String(labeled.pageNum) : null, first: null, last: null, paragraphs: [...nums].sort((a, b) => a - b), lines, bbox, missing: [],
+        page: n, pageNum: labeled ? String(labeled.pageNum) : null, first: null, last: null, paragraphs: [...nums].sort((a, b) => a - b), lines, lineIndices, bbox, missing: [],
       });
     }
     const missing = /** @type {Array<number>} */ (c.paragraphs).filter((k) => !found.has(k));
@@ -112,28 +120,31 @@ export function resolveCitation(pages, text) {
   }
   const cPage = /** @type {number} */ (c.page);
   const cEndPage = /** @type {number} */ (c.endPage);
-  /** @type {Array<{page: number, pageNum: string, num: number, lines: Array<import('./objects/ocrObjects.js').OcrLine>}>} */
+  /** @type {Array<{page: number, pageNum: string, num: number, dims: dims, lines: Array<import('./objects/ocrObjects.js').OcrLine>, lineIndices: Array<number>}>} */
   const printed = [];
   for (let n = 0; n < pages.length; n++) {
     const pg = pages[n];
     if (!pg) continue;
     const byLabel = new Map();
-    for (const line of pg.lines) {
+    for (let i = 0; i < pg.lines.length; i++) {
+      const line = pg.lines[i];
       if (line.pageNum == null) continue;
       const key = String(line.pageNum);
       let entry = byLabel.get(key);
-      if (!entry) {
-        entry = {
-          page: n, pageNum: key, num: /^\d+$/.test(key) ? parseInt(key, 10) : NaN, lines: [],
-        };
+      if (entry === undefined) {
+        const num = /^\d+$/.test(key) ? parseInt(key, 10) : NaN;
+        entry = num >= cPage && num <= cEndPage ? {
+          page: n, pageNum: key, num, dims: pg.dims, lines: [], lineIndices: [],
+        } : null;
         byLabel.set(key, entry);
-        printed.push(entry);
+        if (entry) printed.push(entry);
       }
+      if (!entry) continue;
       entry.lines.push(line);
+      entry.lineIndices.push(i);
     }
   }
   for (const p of printed) {
-    if (Number.isNaN(p.num) || p.num < cPage || p.num > cEndPage) continue;
     // An OCR engine can draw one line box across two rows.
     /** @type {Map<number, number>} */
     const rowCy = new Map();
@@ -162,7 +173,7 @@ export function resolveCitation(pages, text) {
       }
       const q = bboxToPageSpace({
         left: b.left, top, right: b.right, bottom,
-      }, l.orientation, pages[p.page].dims);
+      }, l.orientation, p.dims);
       bbox.left = Math.min(bbox.left, q.left); bbox.top = Math.min(bbox.top, q.top); bbox.right = Math.max(bbox.right, q.right); bbox.bottom = Math.max(bbox.bottom, q.bottom);
     };
     if (c.line == null) {
@@ -171,13 +182,30 @@ export function resolveCitation(pages, text) {
       for (const l of lines) grow(l);
       const nums = numbered.map((l) => /** @type {number} */(l.lineNum));
       spans.push({
-        page: p.page, pageNum: p.pageNum, first: nums.length ? Math.min(...nums) : null, last: nums.length ? Math.max(...nums) : null, paragraphs: null, lines, bbox, missing: [],
+        page: p.page,
+        pageNum: p.pageNum,
+        first: nums.length ? Math.min(...nums) : null,
+        last: nums.length ? Math.max(...nums) : null,
+        paragraphs: null,
+        lines,
+        lineIndices: numbered.length ? p.lineIndices.filter((at, k) => p.lines[k].lineNum != null) : p.lineIndices,
+        bbox,
+        missing: [],
       });
       continue;
     }
     const lo = p.num === cPage ? c.line : 1;
     const hi = p.num === cEndPage ? (c.endLine != null ? c.endLine : c.line) : Infinity;
-    const lines = p.lines.filter((l) => l.lineNum != null && l.lineNum >= lo && l.lineNum <= hi);
+    /** @type {Array<import('./objects/ocrObjects.js').OcrLine>} */
+    const lines = [];
+    /** @type {Array<number>} */
+    const lineIndices = [];
+    for (let k = 0; k < p.lines.length; k++) {
+      const l = p.lines[k];
+      if (l.lineNum == null || l.lineNum < lo || l.lineNum > hi) continue;
+      lines.push(l);
+      lineIndices.push(p.lineIndices[k]);
+    }
     if (!lines.length) continue;
     const present = new Set(lines.map((l) => l.lineNum));
     const missing = [];
@@ -185,7 +213,7 @@ export function resolveCitation(pages, text) {
     for (const l of lines) grow(l);
     const nums = [...present].map(Number);
     spans.push({
-      page: p.page, pageNum: p.pageNum, first: Math.min(...nums), last: Math.max(...nums), paragraphs: null, lines, bbox, missing,
+      page: p.page, pageNum: p.pageNum, first: Math.min(...nums), last: Math.max(...nums), paragraphs: null, lines, lineIndices, bbox, missing,
     });
   }
   return spans;

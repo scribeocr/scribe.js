@@ -49,6 +49,7 @@ describe('one-up native transcript', () => {
       left: 300, top: 239, right: 2183, bottom: 279,
     });
     expect(spans[0].missing, 'no cited row is missing').toEqual([]);
+    expect(spans[0].lineIndices, 'the span places its number line and its text line among the page\'s lines').toEqual([0, 27]);
     const blank = doc.resolveCitation('43:25');
     expect([blank[0].page, texts(blank[0])], 'a blank last row is its number alone').toEqual([7, ['25']]);
   });
@@ -58,6 +59,7 @@ describe('one-up native transcript', () => {
     expect(range.length, 'one span for a range on one page').toBe(1);
     expect([range[0].page, range[0].first, range[0].last, range[0].lines.length], 'rows 10 to 12 of page 40, six lines').toEqual([4, 10, 12, 6]);
     expect(texts(range[0]), 'the three numbers and the three rows\' text').toEqual(['10', '11', '12', 'MY BIRTHDAY THAT DAY, SO --', 'THE COURT: YOUR BIRTHDAY?', 'MR. FOSTER: YES.']);
+    expect(range[0].lineIndices, 'the span places the three numbers and the three rows\' text among the page\'s lines, which are not neighbors').toEqual([9, 10, 11, 36, 37, 38]);
     const whole = doc.resolveCitation('36');
     expect([whole[0].page, whole[0].first, whole[0].last, whole[0].lines.length], 'a bare page number names its 25 rows').toEqual([0, 1, 25, 50]);
   });
@@ -151,6 +153,7 @@ describe('four-up native transcript', () => {
     const range = doc.resolveCitation('19:14-16');
     expect([range[0].page, texts(range[0])], 'rows 14 to 16 of page 19, the lower left quadrant of the third sheet')
       .toEqual([2, ['14', '15', '16', 'fascia incident or issue?', 'A No.', 'Q Was that handled by Mr. Welsh?']]);
+    expect(range[0].lineIndices, 'the span places the rows of one quadrant among the lines of the whole sheet').toEqual([38, 39, 40, 141, 143, 145]);
     expect(doc.resolveCitation('26:1'), 'page 26 is not in the document').toEqual([]);
   });
 
@@ -183,6 +186,14 @@ describe('scanned transcript with an imported Textract layer', () => {
     const last = doc.resolveCitation('64:25');
     expect([last[0].page, texts(last[0])], 'row 25 of page 64').toEqual([4, ['personal money.', '25']]);
     expect(doc.resolveCitation('65:1'), 'page 65 is not in the document').toEqual([]);
+    expect(doc.layers, 'the document holds the Textract layer and the PDF\'s own layer').toEqual(['User Upload', 'pdf']);
+    expect(doc.resolveCitation('62:1', { layer: 'pdf' }), 'a lookup on the PDF\'s own layer finds a row that only the Textract layer numbers').toEqual([]);
+    const named = doc.resolveCitation('62:1', { layer: 'User Upload' });
+    expect([named[0].page, named[0].lineIndices, texts(named[0])], 'a lookup on the Textract layer by name finds row 1 of page 62 where the active layer has it')
+      .toEqual([2, [5, 29], ['1', 'So, if Mr. Goldstein was playing poker at the end of 2016,']]);
+    const address = 'scribe-doc://0123456789abcdef/2?cite=62%3A1';
+    expect([doc.resolveDocAddress(address).state, doc.resolveDocAddress(address, { layer: 'pdf' }).state],
+      'an address resolves on the active layer, and reports a change on the PDF\'s own layer, which numbers no row').toEqual(['ok', 'changed']);
   });
 
   // A turned page stores its lines sideways in their own frame, so the span's box must be mapped back to the page.

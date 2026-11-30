@@ -20,6 +20,8 @@ import ocr from './objects/ocrObjects.js';
  * @property {number} pageIndex - The page the locator resolved on, or the address's page when nothing resolves.
  * @property {Array<OcrWord>} words - The cited words in page order.
  * It is empty for a page alone, for a citation that names a whole page, or when nothing resolves.
+ * On a document over `opt.pageBudget` a word may belong to a page object the document no longer holds, so match it by `id`.
+ * A held target keeps each word's `OcrPage` in memory.
  * @property {'ok'|'page'|'changed'} state - `ok` when the locator resolved, `page` for an address with no locator, `changed` when the locator no longer resolves.
  */
 
@@ -84,14 +86,17 @@ export function formatDocAddress(address) {
 /**
  * Resolve an address against a layer's pages.
  * A quote is matched as consecutive words on the address's page.
- * @param {Array<?OcrPage>} pages
+ * @param {Array<?OcrPage|undefined>} pages
  * @param {DocAddress} address
  * @returns {DocAddressTarget}
  */
 export function resolveDocAddress(pages, address) {
   if (address.cite) {
-    const spans = resolveCitation(pages, address.cite);
-    const span = spans.find((s) => s.page === address.pageIndex) || spans[0];
+    const ownPage = pages[address.pageIndex];
+    /** @type {Array<?OcrPage>} */
+    const own = [];
+    if (ownPage) own[address.pageIndex] = ownPage;
+    const span = (ownPage && resolveCitation(own, address.cite)[0]) || resolveCitation(pages, address.cite)[0];
     if (!span) return { pageIndex: address.pageIndex, words: [], state: 'changed' };
     if (parseCitation(address.cite)?.kind === 'page') return { pageIndex: span.page, words: [], state: 'ok' };
     return { pageIndex: span.page, words: span.lines.flatMap((l) => l.words), state: 'ok' };

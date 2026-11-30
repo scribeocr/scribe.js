@@ -29,6 +29,8 @@ import { inflate } from '../pdf/parsePdfUtils.js';
  * @property {boolean} detailed - Whether character boxes on `page` and `extras` from the detail record are loaded in memory.
  * @property {?HeldRecord} record - Cached page record while the page is unmodified, or null after a mutable read.
  * @property {?HeldRecord} detail - Cached detail record while valid, or null once detail is loaded on a modified page.
+ * @property {?HeldRecord} priorRecord - Cached page record retained when a mutable read clears `record`, or null otherwise.
+ * @property {?HeldRecord} priorDetail - Cached detail record retained when `detail` is cleared without `detailOrder`, or null otherwise.
  * @property {boolean} clean - Whether the cached records match the in-memory page so eviction needs no re-encoding.
  * @property {?PageExtras} extras - Loaded PDF extras while detail is in memory, or null when absent, unloaded, or borrowed.
  * @property {?Int32Array} detailOrder - Per-word index into `detail` when words moved after `detail` was written, or null when in order.
@@ -214,9 +216,40 @@ function loadDetail(entry, onlyMissing) {
 }
 
 /**
+ * Report whether two byte arrays hold the same bytes.
+ * @param {Uint8Array} a
+ * @param {Uint8Array} b
+ * @returns {boolean}
+ */
+function sameBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Read a page's word counts from the head of its uncompressed page record.
+ * @param {Uint8Array} raw
+ * @returns {?PageCounts} Null when a `pdf` page record lacks native-text flags.
+ */
+function headCounts(raw) {
+  const head = readPageRecordExtras(raw);
+  if (!head.wordBits && head.textSource === 'pdf') return null;
+  let nativeWords = 0;
+  if (head.wordBits) {
+    for (let k = 0; k < head.wordBits.length; k++) nativeWords += head.wordBits[k] & 1;
+  }
+  return { words: head.words, nativeWords, textSource: head.textSource };
+}
+
+/**
  * Encode uncompressed records for a modified in-memory entry.
  * @param {PageEntry} entry
- * @returns {{record: Uint8Array, detail: ?Uint8Array, flags: number}} `detail` is null when the detail record is not loaded in memory, leaving `entry.detail` valid as-is.
+ * @returns {{record: Uint8Array, detail: ?Uint8Array, flags: number, sameRecord: boolean, sameDetail: boolean}}
+ *   `detail` is null when the detail record is not loaded in memory, leaving `entry.detail` valid as-is.
+ *   `sameRecord` and `sameDetail` tell whether `record` and `detail` hold the bytes of `entry.priorRecord` and `entry.priorDetail`.
  */
 function encodeEntry(entry) {
   const page = /** @type {OcrPage} */ (entry.page);
@@ -224,10 +257,36 @@ function encodeEntry(entry) {
   const nativeText = entry.detailed && entry.extras ? entry.extras.nativeText : null;
   const fillShapes = entry.detailed && entry.extras ? entry.extras.fillShapes : null;
   const flags = entry.detailed ? fillShapeFlags(page, fillShapes) : entry.flags;
+  const prior = entry.priorRecord;
+  const priorRaw = prior ? (prior.deflated ? inflateRecord(prior.bytes) : prior.bytes) : null;
+  let record;
+  if (nativeText || !priorRaw) {
+    record = encodePageRecord(page, nativeText, flags);
+  } else {
+    // Flags are matched by word position, which is right unless a word was added, removed or moved.
+    const { wordBits } = readPageRecordExtras(priorRaw);
+    record = encodePageRecord(page, wordBits, flags);
+    if (wordBits && !sameBytes(record, priorRaw)) {
+      /** @type {Record<string, {uneditable: boolean}>} */
+      const flagsById = {};
+      let k = 0;
+      for (const line of decodePageRecord(priorRaw).lines) {
+        for (const word of line.words) {
+          if (wordBits[k] & 1) flagsById[word.id] = { uneditable: (wordBits[k] & 2) !== 0 };
+          k++;
+        }
+      }
+      record = encodePageRecord(page, flagsById, flags);
+    }
+  }
+  const detail = entry.detailed ? encodeDetailRecord(page, nativeText, fillShapes) : null;
+  const priorDetail = detail ? entry.priorDetail : null;
   return {
-    record: encodePageRecord(page, nativeText, flags),
-    detail: entry.detailed ? encodeDetailRecord(page, nativeText, fillShapes) : null,
+    record,
+    detail,
     flags,
+    sameRecord: !!priorRaw && sameBytes(record, priorRaw),
+    sameDetail: !!detail && !!priorDetail && sameBytes(detail, priorDetail.deflated ? inflateRecord(priorDetail.bytes) : priorDetail.bytes),
   };
 }
 
@@ -244,8 +303,8 @@ function snapshotOf(entry) {
   }
   const made = encodeEntry(entry);
   return {
-    record: holdRecord(made.record),
-    detail: made.detail ? holdRecord(made.detail) : entry.detail,
+    record: made.sameRecord ? /** @type {HeldRecord} */ (entry.priorRecord) : holdRecord(made.record),
+    detail: made.detail ? (made.sameDetail ? entry.priorDetail : holdRecord(made.detail)) : entry.detail,
     order: made.detail ? null : entry.detailOrder,
     flags: made.flags,
     counts: null,
@@ -264,6 +323,8 @@ function entryFor(snap) {
     detailed: false,
     record: snap.record,
     detail: snap.detail,
+    priorRecord: null,
+    priorDetail: null,
     clean: true,
     extras: null,
     detailOrder: snap.order,
@@ -305,11 +366,13 @@ function list(entry) {
       const made = encodeEntry(old);
       old.flags = made.flags;
       if (made.detail) {
-        old.detail = holdRecord(made.detail);
+        old.detail = made.sameDetail ? old.priorDetail : holdRecord(made.detail);
         old.detailOrder = null;
       }
-      old.record = holdRecord(made.record);
+      old.record = made.sameRecord ? old.priorRecord : holdRecord(made.record);
     }
+    old.priorRecord = null;
+    old.priorDetail = null;
     old.page = null;
     old.detailed = false;
     old.extras = null;
@@ -411,8 +474,12 @@ export class PageStore {
     if (mutable) entry.clean = false;
     if (!entry.clean) {
       entry.counts = null;
+      if (entry.record) entry.priorRecord = entry.record;
       entry.record = null;
-      if (entry.detailed) entry.detail = null;
+      if (entry.detailed) {
+        if (entry.detail) entry.priorDetail = entry.detailOrder ? null : entry.detail;
+        entry.detail = null;
+      }
     }
     if (this.#holds === 0) list(entry);
     else unlist(entry);
@@ -461,13 +528,12 @@ export class PageStore {
   }
 
   /**
-   * Return an array view of a layer's pages that loads each page when indexed.
+   * Return an array view of a layer's pages that loads each page for read-only access when indexed.
    * @param {string} [layer]
    * @param {boolean} [detail] - Whether to load character boxes onto each page's words.
-   * @param {boolean} [mutable] - Whether the caller may mutate the returned pages.
    * @returns {Array<?OcrPage|undefined>}
    */
-  pageList(layer = 'active', detail = false, mutable = false) {
+  pageList(layer = 'active', detail = false) {
     const slots = this.#slots(layer) || [];
     return new Proxy(/** @type {Array<?OcrPage|undefined>} */ ([]), {
       get: (target, prop, receiver) => {
@@ -475,7 +541,7 @@ export class PageStore {
         if (typeof prop === 'string' && /^\d+$/.test(prop)) {
           const entry = slots[Number(prop)];
           if (!entry) return entry;
-          this.#load(entry, Number(prop), detail, mutable);
+          this.#load(entry, Number(prop), detail, false);
           return entry.page;
         }
         return Reflect.get(target, prop, receiver);
@@ -533,15 +599,8 @@ export class PageStore {
     if (!entry) return null;
     if (entry.counts) return entry.counts;
     if (entry.record) {
-      const head = readPageRecordExtras(entry.record.deflated ? inflateRecord(entry.record.bytes) : entry.record.bytes);
-      if (head.wordBits || head.textSource !== 'pdf') {
-        let nativeWords = 0;
-        if (head.wordBits) {
-          for (let k = 0; k < head.wordBits.length; k++) nativeWords += head.wordBits[k] & 1;
-        }
-        entry.counts = { words: head.words, nativeWords, textSource: head.textSource };
-        return entry.counts;
-      }
+      entry.counts = headCounts(entry.record.deflated ? inflateRecord(entry.record.bytes) : entry.record.bytes);
+      if (entry.counts) return entry.counts;
     }
     this.#load(entry, n, false, false);
     const page = /** @type {OcrPage} */ (entry.page);
@@ -600,6 +659,7 @@ export class PageStore {
   /**
    * Return a page's records, flags, and word counts for saving.
    * Modified pages are encoded on the spot and stay marked modified.
+   * A modified page whose encoded bytes are unchanged returns its prior `HeldRecord` objects.
    * @param {number} n
    * @param {string} [layer]
    * @returns {?{record: HeldRecord, detail: ?HeldRecord, order: ?Int32Array, flags: number, counts: PageCounts}} Null when the layer holds no page at `n`.
@@ -608,16 +668,24 @@ export class PageStore {
   recordsOf(n, layer = 'active') {
     const entry = this.#slots(layer)?.[n];
     if (!entry) return null;
-    const counts = /** @type {PageCounts} */ (this.pageCounts(n, layer));
     if (entry.clean) {
+      const counts = /** @type {PageCounts} */ (this.pageCounts(n, layer));
       return {
         record: /** @type {HeldRecord} */ (entry.record), detail: entry.detail, order: entry.detailOrder, flags: entry.flags, counts,
       };
     }
-    const made = encodeEntry(entry);
+    let made = encodeEntry(entry);
+    const prior = entry.priorRecord;
+    // entry.record is null here, so this.pageCounts would load detail on an unchanged pdf page.
+    let counts = made.sameRecord && prior ? headCounts(prior.deflated ? inflateRecord(prior.bytes) : prior.bytes) : null;
+    if (!counts) {
+      counts = /** @type {PageCounts} */ (this.pageCounts(n, layer));
+      // Counting may have loaded the page's detail, which changes what is encoded.
+      made = encodeEntry(entry);
+    }
     return {
-      record: { bytes: made.record, deflated: false },
-      detail: made.detail ? { bytes: made.detail, deflated: false } : entry.detail,
+      record: made.sameRecord ? /** @type {HeldRecord} */ (entry.priorRecord) : { bytes: made.record, deflated: false },
+      detail: made.detail ? (made.sameDetail ? entry.priorDetail : { bytes: made.detail, deflated: false }) : entry.detail,
       order: made.detail ? null : entry.detailOrder,
       flags: made.flags,
       counts,
@@ -643,7 +711,20 @@ export class PageStore {
    */
   static snapshotOfPage(page, extras = null) {
     return snapshotOf({
-      page, detailed: true, record: null, detail: null, clean: false, extras, detailOrder: null, flags: 0, words: 0, pins: 0, counts: null, borrowed: false,
+      page,
+      detailed: true,
+      record: null,
+      detail: null,
+      priorRecord: null,
+      priorDetail: null,
+      clean: false,
+      extras,
+      detailOrder: null,
+      flags: 0,
+      words: 0,
+      pins: 0,
+      counts: null,
+      borrowed: false,
     });
   }
 
@@ -664,6 +745,8 @@ export class PageStore {
     entry.extras = null;
     entry.record = snap.record;
     entry.detail = snap.detail;
+    entry.priorRecord = null;
+    entry.priorDetail = null;
     entry.detailOrder = snap.order;
     entry.flags = snap.flags;
     entry.counts = snap.counts;
@@ -734,6 +817,8 @@ export class PageStore {
       if (entry.page) entryOf.delete(entry.page);
       // Clear entry.page so unpinning a removed entry later cannot re-add it to the droppable LRU set.
       entry.page = null;
+      entry.priorRecord = null;
+      entry.priorDetail = null;
     }
     return leaving;
   }
@@ -934,7 +1019,20 @@ export class PageStore {
     let entry = entryOf.get(page);
     if (!entry) {
       entry = {
-        page, detailed: true, record: null, detail: null, clean: false, extras: null, detailOrder: null, flags: 0, words: 0, pins: 0, counts: null, borrowed: false,
+        page,
+        detailed: true,
+        record: null,
+        detail: null,
+        priorRecord: null,
+        priorDetail: null,
+        clean: false,
+        extras: null,
+        detailOrder: null,
+        flags: 0,
+        words: 0,
+        pins: 0,
+        counts: null,
+        borrowed: false,
       };
       entryOf.set(page, entry);
     }
@@ -978,7 +1076,11 @@ export class PageStore {
   }
 
   clear() {
-    this.stopCounting();
+    for (const entry of this.#entries()) {
+      unlist(entry);
+      entry.priorRecord = null;
+      entry.priorDetail = null;
+    }
     this.#layers = {};
     this.#active = null;
     this.#pinned = new Map();

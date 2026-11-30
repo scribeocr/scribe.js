@@ -779,7 +779,7 @@ export async function importFiles(doc, files, options = {}) {
         pdfTextExtracted = true;
         const normText = (/** @type {string} */ s) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
         const pdfTexts = Array.from({ length: pageCountImage }, (_, i) => {
-          const page = doc.getPage(i, { layer: 'pdf' });
+          const page = doc.pageStore.readOnlyPage(i, 'pdf');
           return page ? normText(ocr.getPageText(page)) : '';
         });
         ocrTexts = ocrRawAll.map((str) => {
@@ -1134,7 +1134,7 @@ export async function importFiles(doc, files, options = {}) {
     if (pagesWithoutOcr?.length && doc.images.pdfDims300) {
       const ratios = [];
       for (let n = 0; n < doc.inputData.pageCount; n++) {
-        const width = doc.getPage(n)?.dims?.width;
+        const width = doc.pageStore.readOnlyPage(n)?.dims?.width;
         if (width && doc.images.pdfDims300[n]?.width) ratios.push(width / doc.images.pdfDims300[n].width);
       }
       ratios.sort((a, b) => a - b);
