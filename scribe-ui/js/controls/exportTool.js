@@ -1,5 +1,6 @@
 import scribeLib from '../../../scribe.js';
 import { ARTICLE_RULES, writeHtmlFragment } from '../../../js/export/writeHtml.js';
+import { pagesWithRedactionsApplied, paintRedactionsOntoImage } from '../../../js/export/export.js';
 import { docxFontEntry } from '../../../js/export/writeDocx.js';
 import { parIsFurniture } from '../../../js/objects/ocrObjects.js';
 import { bboxToPageSpace } from '../../../js/addHighlights.js';
@@ -809,16 +810,19 @@ export function createExportTool(app) {
       const slot = placed.get(n);
       // A page the preview has moved away from since this loop began is left undrawn.
       if (!slot || (nearPages && !nearPages.has(n))) continue;
+      const applied = await pagesWithRedactionsApplied(doc, { pageArr: [n], layer: 'active', detail: () => true });
       /** @type {Array<import('../../../js/objects/imageObjects.js').ImageWrapper>|undefined} */
       let images;
       if (withImages) {
         images = [];
-        images[n] = await pageImage(doc, n);
+        const image = await pageImage(doc, n);
+        const marks = applied.rectsByPage.get(n);
+        images[n] = marks ? await paintRedactionsOntoImage(image, marks, doc.pageMetrics[n].dims, doc.pageMetrics[n].angle || 0) : image;
       }
       if (gen !== renderRun) return;
       if (nearPages && !nearPages.has(n)) continue;
       const frag = writeHtmlFragment({
-        ocrPages: doc.pageStore.pageList('active', true), images, annotations: doc.annotations.pages, pageArr: [n], docFonts: doc.fonts, pageMetrics: doc.pageMetrics, displayMode, parIds: true,
+        ocrPages: applied.pages, images, annotations: applied.annotations, pageArr: [n], docFonts: doc.fonts, pageMetrics: doc.pageMetrics, displayMode, parIds: true,
       });
       if (!paneStyle.textContent) paneStyle.textContent = frag.style + PANE_RULES + (format().surface === 'pages' ? BOXES_RULES : '');
       const tpl = document.createElement('template');
@@ -957,15 +961,17 @@ export function createExportTool(app) {
         shown = all.slice(lo, hi + 1);
         previewPages = shown;
       }
+      const applied = await pagesWithRedactionsApplied(doc, { pageArr: shown, layer: 'active', detail: () => true });
+      if (gen !== renderRun) return;
       /** @type {Array<OcrPage|undefined>} */
       const shownPages = [];
-      for (const n of shown) shownPages[n] = doc.pageStore.readOnlyPage(n, 'active', true) || undefined;
+      for (const n of shown) shownPages[n] = applied.pages[n] || undefined;
       let body;
       if (surface === 'document') {
         const frag = writeHtmlFragment({
           ocrPages: /** @type {Array<OcrPage>} */ (shownPages),
           layoutPageArr: doc.layoutDataTables.pages,
-          annotations: doc.annotations.pages,
+          annotations: applied.annotations,
           pageArr: shown,
           docFonts: doc.fonts,
           pageMetrics: doc.pageMetrics,

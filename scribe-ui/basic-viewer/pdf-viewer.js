@@ -49,6 +49,7 @@ import { filesFromDropEvent } from '../js/dragAndDrop.js';
 import { IOS_WEBKIT } from '../js/viewerImageCache.js';
 import { IS_MAC, shortcutLabel } from '../js/platform.js';
 import { mergePdfs } from '../../js/export/pdf/mergePdfs.js';
+import { STRUCT_TREE_REMOVED_WARNING } from '../../js/export/pdf/subsetPdf.js';
 import { readingsListDestroy } from '../js/viewerReadings.js';
 import { concatOutlines, outlineSplitSegments } from '../../js/objects/outlineObjects.js';
 import { selectOcrPages } from '../../js/pdf/ocrPageSelection.js';
@@ -8637,21 +8638,28 @@ class ScribePDFViewer {
           return;
         }
         exportItem.classList.add('busy');
+        const { doc } = this;
+        const priorWarningHandler = doc.warningHandler;
+        let tagsRemoved = false;
+        doc.warningHandler = (warning) => {
+          if (warning.message === STRUCT_TREE_REMOVED_WARNING) tagsRemoved = true;
+          priorWarningHandler(warning);
+        };
         try {
-          // The export itself applies the marks, so the toast is the honest cue right when it happens.
-          // Never a modal: applying the user's own marks is the expected outcome, not something to confirm.
           const redactGroups = new Set();
-          for (const pageAnnots of this.doc.annotations.pages) {
+          for (const pageAnnots of doc.annotations.pages) {
             for (const a of pageAnnots || []) if (a.type === 'redact') redactGroups.add(a.groupId);
           }
+          await doc.download('pdf', this._baseName(), { displayMode: 'invis', addOverlay: true });
           if (redactGroups.size > 0) {
-            this._showToast(`Applying ${redactGroups.size} redaction${redactGroups.size === 1 ? '' : 's'} — the marked content is removed from the exported PDF.`);
+            this._showToast(`Applied ${redactGroups.size} redaction${redactGroups.size === 1 ? '' : 's'} — the marked content is removed from the exported PDF.${
+              tagsRemoved ? ' Its accessibility tags are removed too, since they can hold page text.' : ''}`);
           }
-          await this.doc.download('pdf', this._baseName(), { displayMode: 'invis', addOverlay: true });
         } catch (err) {
           console.error('Export failed:', err);
           this._showToast('Couldn’t export the PDF. Please try again.');
         } finally {
+          doc.warningHandler = priorWarningHandler;
           exportItem.classList.remove('busy');
         }
       };

@@ -1,4 +1,5 @@
 import scribe from '../../../scribe.js';
+import { pagesWithRedactionsApplied } from '../../../js/export/export.js';
 import {
   pulseTable, linkTables, linkTableSet, unlinkTable, unlinkTableSet, unlinkChain, renderLayoutBoxes, applyTablePreview, setChainsExcluded,
 } from '../viewerLayout.js';
@@ -1020,7 +1021,8 @@ export async function buildTablesWorkbook(doc, params) {
   /** @type {Array<{name: string, rows: Array<Array<string|TableCellRich>>, range: XlsxTableRange, columnWidths?: Array<number>}>} */
   const harvested = [];
   const scopeSet = new Set(scope);
-  const chains = scribe.extractDocTableChains(doc.pageStore.pageList(), doc.layoutDataTables.pages, { cellFormats: params?.formatting });
+  const { pages } = await pagesWithRedactionsApplied(doc, { pageArr: scope, layer: 'active', detail: () => false });
+  const chains = scribe.extractDocTableChains(pages, doc.layoutDataTables.pages, { cellFormats: params?.formatting });
   for (const chain of chains) {
     if (doc.tableExport.excluded[chain.fragments[0].table.id]) continue;
     const frags = chain.fragments.filter((f) => scopeSet.has(f.n));

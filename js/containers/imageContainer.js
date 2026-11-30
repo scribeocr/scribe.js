@@ -729,6 +729,35 @@ export class ImageStore {
     });
   };
 
+  /** @type {Map<number, { key: string, report: Promise<?import('../pdf/pdfCore.js').PageRedactionWalk> }>} */
+  #redactionReports = new Map();
+
+  /**
+   * What a PDF export removes from display slot `n` for the page's redaction marks.
+   * Mark indices in the report index into the page's `redact` annotations in order.
+   * @param {number} n - Page number
+   * @returns {Promise<?import('../pdf/pdfCore.js').PageRedactionWalk>} Null when the page has no marks or is not from a PDF.
+   */
+  getRedactionReport = (n) => {
+    const marks = (this.#doc.annotations?.pages?.[n] || []).filter((a) => a.type === 'redact').map((a) => a.bbox);
+    const dpi = this.#parseDpi(n);
+    const pm = this.#pageMetrics[n];
+    const records = this.#doc.contentEdits?.pages?.[n] || [];
+    // Keep synchronous so cache hits return the exact Promise instance that callers key WeakMaps on.
+    const key = marks.length === 0 || !dpi ? '' : JSON.stringify([pm.sourceId ?? null, pm.sourcePageN ?? n, marks, records]);
+    const held = this.#redactionReports.get(n);
+    if (held && held.key === key) return held.report;
+    const report = !key ? Promise.resolve(null) : (async () => {
+      const scheduler = await this.resolveSource(pm).getScheduler();
+      return scheduler.getPdfRedactionReport({
+        pageIndex: pm.sourcePageN ?? n, dpi, records, marks, dims: pm.dims,
+      });
+    })();
+    this.#redactionReports.set(n, { key, report });
+    report.catch(() => { if (this.#redactionReports.get(n)?.report === report) this.#redactionReports.delete(n); });
+    return report;
+  };
+
   /**
    * The glyphs of a line of display slot `n` as a replacement would draw them, for the editor's preview.
    * @param {number} n - Page number
@@ -1476,6 +1505,7 @@ export class ImageStore {
     this.#editFontResolved.clear();
     this.#type3HashCache.clear();
     this.#type3HashResolved.clear();
+    this.#redactionReports.clear();
     this.#keepByViewer.clear();
     this.#viewerRasters.clear();
     this.#thumbCache = null;

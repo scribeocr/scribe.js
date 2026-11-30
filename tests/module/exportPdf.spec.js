@@ -1314,6 +1314,10 @@ describe('Redaction marks are applied destructively on export.', () => {
   let redactDoc;
   /** @type {string} */
   let redactTxt;
+  /** @type {string} */
+  let redactHtml;
+  /** @type {Awaited<ReturnType<import('../../js/containers/scribeDoc.js').ScribeDoc['images']['getRedactionReport']>>} */
+  let redactReport;
   /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
   let redactReimportDoc;
   /** @type {Uint8Array} */
@@ -1327,6 +1331,14 @@ describe('Redaction marks are applied destructively on export.', () => {
     redactDoc = await scribe.openDocument([`${ASSETS_PATH}/academic_article_1.pdf`]);
     const res = redactDoc.addRedactions([{ page: 0, text: 'misrepresentation' }]);
     expect(res.marksAdded, 'quote-mode redaction marks the unique target word').toBe(1);
+    const wordMark = res.groups[0].bbox;
+    redactDoc.addLinks([{
+      page: 0,
+      bbox: {
+        left: wordMark.left - 200, top: wordMark.top, right: wordMark.right + 400, bottom: wordMark.bottom,
+      },
+      uri: 'https://example.com/across-the-mark',
+    }]);
     // The replacement must end inside the page, because glyphs past the page edge parse as nothing and the replacement would be refused.
     const editLine = redactDoc.getPage(0).lines.find((line) => line.words.map((w) => w.text).join(' ')
       .startsWith('latory enforcement action.'));
@@ -1354,6 +1366,8 @@ describe('Redaction marks are applied destructively on export.', () => {
       === 'whistleblower awards, raising questions about the usefulness of whistleblow-');
     await redactDoc.deleteTextLines([deleteLine]);
     redactTxt = /** @type {string} */ (await redactDoc.exportData('txt'));
+    redactHtml = /** @type {string} */ (await redactDoc.exportData('html'));
+    redactReport = await redactDoc.images.getRedactionReport(0);
     const pdfBuf = /** @type {ArrayBuffer} */ (await redactDoc.exportData('pdf', { displayMode: 'invis', addOverlay: true }));
     redactPdfBytes = new Uint8Array(pdfBuf);
     redactReimportDoc = await scribe.openDocument({ pdfFiles: [pdfBuf] });
@@ -1363,6 +1377,23 @@ describe('Redaction marks are applied destructively on export.', () => {
   test('the marked word is removed from the txt export and its neighbors survive', () => {
     expect(redactTxt.includes('misrepresentation'), 'redacted word must not reach the txt export').toBe(false);
     expect(redactTxt.includes('cial since the passage of the Sarbanes-Oxley Act of'), 'words around the redacted word must survive').toBe(true);
+  });
+
+  test('the text export and the report of each mark lose the same characters as the exported PDF', () => {
+    const pdfLines = redactReimportDoc.getPage(0).lines.map((line) => line.words.map((w) => w.text).join(' '));
+    expect(pdfLines.includes('200'), 'the exported PDF must keep "200" alone of the line under the marked word').toBe(true);
+    expect(pdfLines.includes('exploit variation in consequences to SEC and DOJ enforcement w'), 'the exported PDF must keep "w" alone of "with and" under the marked box').toBe(true);
+    expect(redactTxt.includes('the Sarbanes-Oxley Act of 200 (Karpoff, Lee, and Martin'), 'the txt export kept characters the PDF export removes under the marked word').toBe(true);
+    expect(redactTxt.includes('SEC and DOJ enforcement w without whistleblower'), 'the txt export kept characters the PDF export removes under the marked box').toBe(true);
+    expect(redactReport.words.map((w) => [w.removedText.join(''), w.removedBy[0]]), 'the report must list every character the PDF export removes, under the mark that takes it')
+      .toEqual([['misrepresentation', [0]], ['2', [0]], ['(hereafter,', [0]], ['SOX)', [0]], ['REDLEAK', [1]], ['ith', [1]], ['and', [1]]]);
+  });
+
+  test('a link over a mark is dropped from the HTML export as it is from the PDF export', () => {
+    expect(redactHtml.includes('across-the-mark'), 'a link whose box a mark overlaps reached the HTML export').toBe(false);
+    let raw = '';
+    for (let i = 0; i < redactPdfBytes.length; i++) raw += String.fromCharCode(redactPdfBytes[i]);
+    expect(raw.includes('across-the-mark'), 'a link whose box a mark overlaps reached the PDF export').toBe(false);
   });
 
   test('the marked word is not extractable from the exported PDF', () => {

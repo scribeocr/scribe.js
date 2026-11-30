@@ -78,6 +78,13 @@ export class PdfScheduler {
   getPdfLineState = (args) => this.scheduler.addJob('getPdfLineState', args);
 
   /**
+   * What a PDF export removes from a page for its redaction marks.
+   * @param {Parameters<PdfCore['redactionReport']>[0]} args
+   * @returns {ReturnType<PdfCore['redactionReport']>}
+   */
+  getPdfRedactionReport = (args) => this.scheduler.addJob('getPdfRedactionReport', args);
+
+  /**
    * The glyphs of a line as a replacement would draw them, for the editor's preview.
    * @param {{ pageIndex: number, dpi: number, records: ?Array<ContentEdit>, req: import('./pdf/textPatch.js').TextEditRequest }} args
    */
@@ -239,6 +246,12 @@ export class PdfSchedulerInProcess {
    * @param {{ pageIndex: number, dpi: number, records: ?Array<ContentEdit>, words: Array<TextEditWordSpec> }} args
    */
   getPdfLineState = (args) => this.#core.getLineState(args);
+
+  /**
+   * What a PDF export removes from a page for its redaction marks.
+   * @param {Parameters<PdfCore['redactionReport']>[0]} args
+   */
+  getPdfRedactionReport = (args) => this.#core.redactionReport(args);
 
   /**
    * The glyphs of a line as a replacement would draw them, for the editor's preview.

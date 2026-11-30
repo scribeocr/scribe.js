@@ -6,11 +6,14 @@ import {
 } from './fonts/parsePdfFonts.js';
 import { parseAttachments } from './parseAttachments.js';
 import { parseOutline } from './parseOutline.js';
-import ocr from '../objects/ocrObjects.js';
+import ocr, { bboxToPageSpace } from '../objects/ocrObjects.js';
 import {
   colorToRgb, executeRewrittenOperator, parseSinglePage, rgbToHex, liftPageAnnotations, pageGeometry, readLayoutDocInputs, layoutPdfChunk,
 } from './parsePdfDoc.js';
 import { findXrefOffset, getPageObjects, parseXref } from './parsePdfUtils.js';
+import {
+  pageRectToContentRect, pagePointToContentPoint, mapImageDelete, mapPathDelete,
+} from './pageGeometry.js';
 import { resolveNumArray } from './pdfPrimitives.js';
 import {
   charStateKey, codesForText, drawnPen, editsFromPlans, fontCodeTable, glyphCopies, glyphVisible, locateWords, planTextEdit, rewriteShowOperator, segmentAt,
@@ -380,6 +383,182 @@ export class PdfCore {
       ];
     }
     return { words, hide };
+  }
+
+  /**
+   * What a PDF export removes from one page for its redaction marks.
+   * A mark index points into the request's `marks`.
+   * @typedef {Object} PageRedactionWalk
+   * @property {boolean} sameStream - Whether the export walk and parser read identical page stream text.
+   *   Each entry in `words` has an empty `removed` array when false.
+   * @property {Array<{ text: string, bbox: bbox, penX: Array<number>, baselineY: number, removed: Array<number>, removedText: Array<string>, removedBy: Array<Array<number>> }>} words
+   *   Each word that loses a character or lies under a mark, as the parser read it and in the order the parser read the page's lines.
+   *   `removed` holds the indices of the characters it loses, `removedText` their text, and `removedBy` the marks that take each.
+   * @property {number} glyphs - Glyphs removed.
+   * @property {number} glyphsUnmatched - Removed glyphs the parser holds no glyph for, such as a control code that maps to no character.
+   * @property {Array<{ marks: Array<number> }>} paths - Paths removed whole.
+   * @property {Array<{ marks: Array<number> }>} shadings - Shadings removed whole.
+   * @property {Array<{ marks: Array<number>, objNum: number, whole: ?('mask'|'no-rect'|'degenerate'|'unreadable'|'decode') }>} images
+   *   Image objects a mark touches.
+   *   `whole` is null when pixel-scrubbed, or the reason the image is replaced whole.
+   * @property {Array<{ marks: Array<number> }>} inlineImages - Inline images removed whole.
+   * @property {?string} error - The message of the error an export of the page throws, or null.
+   */
+
+  /**
+   * Report what a PDF export removes from a page for its redaction marks without decoding images or writing output objects.
+   * Unlike an export that writes a replacement text overlay, this walk does not pre-strip invisible (`Tr 3`) text.
+   * @param {{ pageIndex: number, dpi: number, records: ?Array<ContentEdit>, marks: Array<bbox>, dims: dims }} args
+   *   `marks` are in the page-pixel frame of `dims`, and `dpi` is the resolution the page's words were parsed at.
+   * @returns {Promise<PageRedactionWalk>}
+   */
+  async redactionReport({
+    pageIndex, dpi, records, marks, dims,
+  }) {
+    const { glyphOpMap, pageObj } = await this.#opMappedPage(pageIndex, dpi, records);
+    const objCache = /** @type {ObjectCache} */ (this.#objCache);
+    const page = /** @type {ReturnType<typeof getPageObjects>} */ (this.#pages)[pageIndex];
+    const box = page.cropBox || page.mediaBox || [0, 0, 612, 792];
+    const rotate = page.rotate || 0;
+    /** @type {Array<[number, number, number, number]>} */
+    const rects = [];
+    /** @type {Array<number>} */
+    const rectMarks = [];
+    for (let i = 0; i < marks.length; i++) {
+      const rect = pageRectToContentRect(marks[i], dims, box, rotate);
+      if (rect) {
+        rects.push(rect);
+        rectMarks.push(i);
+      }
+    }
+    /** @type {PageRedactionWalk} */
+    const out = {
+      sameStream: false,
+      words: [],
+      glyphs: 0,
+      glyphsUnmatched: 0,
+      paths: [],
+      shadings: [],
+      images: [],
+      inlineImages: [],
+      error: null,
+    };
+    if (rects.length === 0) return out;
+
+    const recs = (records || []).filter((r) => r);
+    const imageDeletes = recs.filter((r) => r.type === 'deleteImage').map((r) => mapImageDelete(/** @type {ImageEditDelete} */ (r), dims, box, rotate)).filter((g) => g);
+    const pathDeletes = recs.filter((r) => r.type === 'deletePath').map((r) => mapPathDelete(/** @type {PathEditDelete} */ (r), dims, box, rotate)).filter((g) => g);
+    const textPatches = /** @type {Array<TextPatch>} */ (recs.filter((r) => r.type === 'patchText'));
+    // Lazy import so the page rewriter stays out of a load that never exports or redacts.
+    const { parseExistingContents, rewriteContentsStripAndConvert } = await import('../export/pdf/pdfPageRewrite.js');
+    const { createConversionState } = await import('../export/pdf/convertTextRegionsToPaths.js');
+    let walk;
+    try {
+      walk = await rewriteContentsStripAndConvert({
+        existingContentsRefs: parseExistingContents(page.objText, objCache),
+        pageObjText: page.objText,
+        bboxes: null,
+        conversionState: createConversionState(),
+        objCache,
+        allocObjNum: () => 0,
+        pushObj: () => {},
+        humanReadable: false,
+        redactBboxes: rects,
+        imageDeletes: imageDeletes.length > 0 ? imageDeletes : null,
+        pathDeletes: pathDeletes.length > 0 ? pathDeletes : null,
+        textPatches: textPatches.length > 0 ? textPatches : null,
+        stripInvisibleText: false,
+        reportOnly: true,
+      });
+    } catch (e) {
+      out.error = e instanceof Error ? e.message : String(e);
+      return out;
+    }
+
+    out.sameStream = glyphOpMap.streams.length > 0 && glyphOpMap.streams[0].text === walk.walkedText;
+    /** @type {Map<string, Array<PositionedChar>>} */
+    const byPlace = new Map();
+    /** @type {Map<string, Array<PositionedChar>>} */
+    const byShow = new Map();
+    if (out.sameStream) {
+      for (const g of glyphOpMap.glyphs) {
+        if (!g._src) continue;
+        const op = glyphOpMap.ops[g._src.op];
+        const show = `${op.stream.kind === 'page' ? '' : op.stream.path}|${op.tokIdx}`;
+        const place = `${show}|${g._src.elem}|${g._src.byte}`;
+        const atPlace = byPlace.get(place);
+        if (atPlace) atPlace.push(g);
+        else byPlace.set(place, [g]);
+        const inShow = byShow.get(show);
+        if (inShow) inShow.push(g);
+        else byShow.set(show, [g]);
+      }
+    }
+    /** @type {Map<PositionedChar, Set<number>>} */
+    const removedBy = new Map();
+    for (const r of walk.removed || []) {
+      const markIdx = r.rects.map((ri) => rectMarks[ri]);
+      if (r.kind === 'path') {
+        out.paths.push({ marks: markIdx });
+      } else if (r.kind === 'shading') {
+        out.shadings.push({ marks: markIdx });
+      } else if (r.kind === 'inlineImage') {
+        out.inlineImages.push({ marks: markIdx });
+      } else if (r.kind === 'image') {
+        out.images.push({ marks: markIdx, objNum: r.objNum, whole: r.whole });
+      } else {
+        let hit = r.kind === 'show' ? byShow.get(`${r.stream}|${r.tok}`) : byPlace.get(`${r.stream}|${r.tok}|${r.elem}|${r.byte}`);
+        if (r.kind === 'glyph') {
+          out.glyphs++;
+          if (!hit) out.glyphsUnmatched++;
+          // When a Form XObject is drawn multiple times on a page, its placements share stream offsets and are disambiguated by nearest glyph origin.
+          if (hit && hit.length > 1) {
+            let best = hit[0];
+            let bestDist = Infinity;
+            for (const g of hit) {
+              const px = g.orientation === 1 ? dims.width - g.y : g.orientation === 2 ? dims.width - g.x : g.orientation === 3 ? g.y : g.x;
+              const py = g.orientation === 1 ? g.x : g.orientation === 2 ? dims.height - g.y : g.orientation === 3 ? dims.height - g.x : g.y;
+              const [cx, cy] = pagePointToContentPoint(px, py, dims, box, rotate);
+              const dist = Math.hypot(cx - r.x, cy - r.y);
+              if (dist < bestDist) {
+                bestDist = dist;
+                best = g;
+              }
+            }
+            hit = [best];
+          }
+        }
+        for (const g of hit || []) {
+          let by = removedBy.get(g);
+          if (!by) {
+            by = new Set();
+            removedBy.set(g, by);
+          }
+          for (const m of markIdx) by.add(m);
+        }
+      }
+    }
+
+    for (const line of pageObj.lines) {
+      for (const word of line.words) {
+        const chars = glyphOpMap.words.get(word.id);
+        if (!chars) continue;
+        const removed = chars.flatMap((c, i) => (removedBy.has(c) ? [i] : []));
+        // Include PDF words whose word bbox overlaps a mark even when `removed` is empty, so `pagesWithRedactionsApplied` does not mistake them for non-PDF words and drop them whole.
+        const wordBox = bboxToPageSpace(word.bbox, line.orientation, dims);
+        if (removed.length === 0 && !marks.some((m) => wordBox.left < m.right && wordBox.right > m.left && wordBox.top < m.bottom && wordBox.bottom > m.top)) continue;
+        out.words.push({
+          text: word.text,
+          bbox: word.bbox,
+          penX: chars.map((c) => Math.round(c.x * 1000) / 1000),
+          baselineY: Math.round(chars[0].y * 1000) / 1000,
+          removed,
+          removedText: removed.map((i) => word.chars?.[i]?.text ?? chars[i].text),
+          removedBy: removed.map((i) => [...(removedBy.get(chars[i]) || [])].sort((a, b) => a - b)),
+        });
+      }
+    }
+    return out;
   }
 
   /**

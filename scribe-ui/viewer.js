@@ -25,7 +25,9 @@ import {
   annotMatchesWord, applyHighlight, removeHighlight, modifyHighlightComment, updateHighlightGroupOutline,
 } from './js/viewerHighlights.js';
 import { renderPageNotes, placePageNotes } from './js/viewerNotes.js';
-import { renderPageRedactions, updateRedactTab, hideRedactTabSoon } from './js/viewerRedactions.js';
+import {
+  renderPageRedactions, updateRedactTab, hideRedactTabSoon, syncRedactPreviews,
+} from './js/viewerRedactions.js';
 import { renderPageFormFields } from './js/viewerFormFields.js';
 import { renderPageFillItems, selectedFillItem, deselectFillItem } from './js/viewerFillSign.js';
 import { ensureLayerStyleSheet } from './js/viewerLayerStyles.js';
@@ -431,6 +433,8 @@ export class ScribeViewer {
      * @type {?{el: HTMLSpanElement, n: number, groupId: string, left: number, top: number, hideT: number, pinned: boolean, on: boolean}}
      */
     this._redactTab = null;
+    /** Whether visible marked pages show their exported-PDF preview. */
+    this._redactPreviewOn = false;
     /** @type {Array<number>} */
     this.textGroupsRenderIndices = [];
     /** @type {Array<number>} */
@@ -808,6 +812,7 @@ export class ScribeViewer {
     this._itemGroups.length = 0;
     this._redactTabGroups.length = 0;
     this._redactTab = null;
+    this._redactPreviewOn = false;
     this.overlayGroupsRenderIndices.length = 0;
     this._selectGroups.length = 0;
     this._wordObjMaps.length = 0;
@@ -2426,6 +2431,7 @@ export class ScribeViewer {
         }
         this.updateCurrentPage(speed);
         this._updateScrollTextHide(speed);
+        if (this._redactPreviewOn) syncRedactPreviews(this);
       });
     });
 
@@ -3499,7 +3505,8 @@ export class ScribeViewer {
   getRedactTabGroup(n) {
     if (!this._redactTabGroups[n]) {
       const group = this.createGroup(n);
-      group.style.zIndex = '2';
+      // Clears .scribe-redact-export and .scribe-redact-export-failed (z-index:4).
+      group.style.zIndex = '5';
       group.style.pointerEvents = 'none';
       group.classList.add('scribe-layer-redact-tab');
       this._redactTabGroups[n] = group;

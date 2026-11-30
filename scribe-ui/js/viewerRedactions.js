@@ -1,6 +1,7 @@
 // Create, render, hit-test, and delete `type:'redact'` annotations.
 // A mark is content slated for true removal at export: every export deletes the marked text, vector glyphs, and image pixels rather than covering them.
 // In the viewer and `.scribe` saves the mark stays reviewable and deletable.
+import scribe from '../../scribe.js';
 import { bboxToPageSpace } from '../../js/addHighlights.js';
 
 // The pin uses heavier strokes than the app's 24-grid 1.6px icon set, which turns to mush at this tab's 11px box.
@@ -51,9 +52,10 @@ function redactionCovers(viewer, n, b) {
  * Words an existing mark already covers are skipped, so re-marking the same text never stacks duplicate rects.
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {Array<OcrWord>} words
+ * @param {boolean} [refreshPanels=true] - Refresh the comments panel and Redactions workspace.
  * @returns {{added: number, groupId: ?string}} Marks added, and the group they were staged under (null when nothing was added).
  */
-export function redactWords(viewer, words) {
+export function redactWords(viewer, words, refreshPanels = true) {
   if (!words || words.length === 0) return { added: 0, groupId: null };
   const newWords = words.filter((word) => {
     const page = word.line.page;
@@ -96,9 +98,10 @@ export function redactWords(viewer, words) {
     viewer.renderRedactions(n);
     viewer.annotationsEdited(n);
   }
-  // Redaction marks are listed in the comments panel like highlights, so a new one must reach it too.
-  if (viewer._rebuildCommentsPanel) viewer._rebuildCommentsPanel();
-  viewer._automatePanel?.refreshRedactions?.();
+  if (refreshPanels) {
+    if (viewer._rebuildCommentsPanel) viewer._rebuildCommentsPanel();
+    viewer._automatePanel?.refreshRedactions?.();
+  }
   return { added, groupId };
 }
 
@@ -142,8 +145,9 @@ export function redactRegion(viewer, n, box) {
  * The whole group goes at once because a partially-deleted redaction is never wanted, whereas highlight groups delete per-page.
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {string} groupId
+ * @param {boolean} [refreshPanels=true] - Refresh the comments panel and Redactions workspace.
  */
-export function removeRedactionGroup(viewer, groupId) {
+export function removeRedactionGroup(viewer, groupId, refreshPanels = true) {
   let removed = false;
   const undoSnap = viewer.doc.docHistory.snapshotAnnots(viewer.doc.annotations, null);
   for (let n = 0; n < viewer.doc.annotations.pages.length; n++) {
@@ -158,8 +162,8 @@ export function removeRedactionGroup(viewer, groupId) {
     }
   }
   if (removed) viewer.doc.docHistory.recordAnnots(undoSnap, 'Removed redaction mark');
-  if (removed && viewer._rebuildCommentsPanel) viewer._rebuildCommentsPanel();
-  if (removed) viewer._automatePanel?.refreshRedactions?.();
+  if (removed && refreshPanels && viewer._rebuildCommentsPanel) viewer._rebuildCommentsPanel();
+  if (removed && refreshPanels) viewer._automatePanel?.refreshRedactions?.();
   if (removed && viewer._redactTab && viewer._redactTab.groupId === groupId) hideRedactTabNow(viewer);
 }
 
@@ -190,19 +194,96 @@ export function hitTestRedaction(viewer, clientX, clientY) {
 export function renderPageRedactions(viewer, n) {
   const group = viewer.getRedactionsGroup(n);
   if (!group) return;
-  const st = viewer._redactTab;
   group.replaceChildren();
   for (const annot of pageRedactions(viewer, n)) {
     const mark = document.createElement('div');
     mark.className = 'scribe-redact-mark';
     mark.dataset.groupId = annot.groupId;
-    // A rebuild must not drop an active export preview (e.g. a re-render while the tab is pinned).
-    if (st && st.on) mark.classList.add('scribe-redact-preview-on');
     mark.style.left = `${annot.bbox.left}px`;
     mark.style.top = `${annot.bbox.top}px`;
     mark.style.width = `${annot.bbox.right - annot.bbox.left}px`;
     mark.style.height = `${annot.bbox.bottom - annot.bbox.top}px`;
     group.appendChild(mark);
+  }
+  if (viewer._redactPreviewOn) syncRedactPreviews(viewer);
+}
+
+/**
+ * Rendered exported-PDF overlay state per page container while redaction preview is active.
+ * @type {WeakMap<HTMLDivElement, { key: string, canvas: ?HTMLCanvasElement, notice: ?HTMLDivElement, busy: boolean }>}
+ */
+const exportPreviews = new WeakMap();
+
+/**
+ * Render or clear per-page exported-PDF overlays for visible redacted pages.
+ * @param {import('../viewer.js').ScribeViewer} viewer
+ */
+export function syncRedactPreviews(viewer) {
+  const view = viewer.scrollContainer.getBoundingClientRect();
+  for (let n = 0; n < viewer.pageContainerArr.length; n++) {
+    const pc = viewer.pageContainerArr[n];
+    if (!pc) continue;
+    const held = exportPreviews.get(pc);
+    const marks = pageRedactions(viewer, n);
+    const box = pc.getBoundingClientRect();
+    if (!viewer._redactPreviewOn || marks.length === 0 || box.bottom <= view.top || box.top >= view.bottom || box.right <= view.left || box.left >= view.right) {
+      if (held) {
+        if (held.canvas) held.canvas.remove();
+        if (held.notice) held.notice.remove();
+        exportPreviews.delete(pc);
+      }
+      continue;
+    }
+    const key = JSON.stringify([marks.map((a) => a.bbox), viewer.doc.contentEdits.pages[n] || [], viewer.doc.pageMetrics[n].rotation || 0]);
+    if (held && (held.key === key || held.busy)) continue;
+    /** @type {{ key: string, canvas: ?HTMLCanvasElement, notice: ?HTMLDivElement, busy: boolean }} */
+    const entry = {
+      key, canvas: held ? held.canvas : null, notice: held ? held.notice : null, busy: true,
+    };
+    exportPreviews.set(pc, entry);
+    const { doc } = viewer;
+    (async () => {
+      const bytes = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { displayMode: 'invis', addOverlay: true, pageArr: [n] }));
+      const exported = await scribe.openDocument([new File([bytes], 'page.pdf', { type: 'application/pdf' })], { deferText: true, pdfWorkerN: 1 });
+      const canvas = document.createElement('canvas');
+      try {
+        const raster = await exported.images.renderViewerRaster(0, viewer.imageCache._maxSrcWidth(n), 'background');
+        const bitmap = raster.imageBitmap || await viewer.imageCache.imageStrToBitmap(raster.src);
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        /** @type {CanvasRenderingContext2D} */ (canvas.getContext('2d')).drawImage(bitmap, 0, 0);
+      } finally {
+        exported.close().catch(() => {});
+      }
+      if (exportPreviews.get(pc) !== entry || viewer.doc !== doc) return;
+      const disp = /** @type {dims} */ (viewer.getDisplayDims(n));
+      // Deskewed PDF pages rotate their viewer raster by -angle, while overlay PDF export keeps the source page angle.
+      const level = doc.inputData.pdfMode && scribe.ScribeDoc.defaults.autoRotate ? -(doc.pageMetrics[n].angle || 0) : 0;
+      canvas.className = 'scribe-redact-export';
+      Object.assign(canvas.style, {
+        left: '0', top: '0', width: `${disp.width}px`, height: `${disp.height}px`, transform: level ? `rotate(${level}deg)` : '',
+      });
+      if (entry.canvas) entry.canvas.remove();
+      if (entry.notice) entry.notice.remove();
+      entry.canvas = canvas;
+      entry.notice = null;
+      pc.appendChild(canvas);
+    })().catch((err) => {
+      console.error('Redaction export preview failed:', err);
+      if (exportPreviews.get(pc) !== entry || viewer.doc !== doc) return;
+      if (entry.canvas) entry.canvas.remove();
+      entry.canvas = null;
+      if (!entry.notice) {
+        entry.notice = document.createElement('div');
+        entry.notice.className = 'scribe-redact-export-failed';
+        entry.notice.textContent = 'The preview of this page could not be drawn.';
+        pc.appendChild(entry.notice);
+      }
+    }).finally(() => {
+      entry.busy = false;
+      // Re-sync in case marks or edits changed while `entry.busy` skipped updates.
+      if (exportPreviews.get(pc) === entry && viewer.doc === doc) syncRedactPreviews(viewer);
+    });
   }
 }
 
@@ -212,17 +293,15 @@ const TAB_FORGIVE_PX = 4;
 const TAB_LINGER_MS = 350;
 
 /**
- * Toggle the applied-black export preview on every rendered mark.
+ * Turn the export preview on or off.
  * Document-wide because it answers "what will the exported page look like", which only means something with every mark applied.
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {boolean} on
  */
 export function setRedactPreview(viewer, on) {
-  for (const group of viewer._redactGroups) {
-    if (!group) continue;
-    for (const mark of group.children) mark.classList.toggle('scribe-redact-preview-on', on);
-  }
+  viewer._redactPreviewOn = on;
   if (viewer._redactTab) viewer._redactTab.on = on;
+  syncRedactPreviews(viewer);
 }
 
 /**

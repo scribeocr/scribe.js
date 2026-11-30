@@ -450,6 +450,7 @@ export async function overlayPdfText({
         pathDeletes: pathDeleteByPage.get(i) || null,
         textPatches: textPatchesByPage.get(i) || null,
         editFontRefs: editFontRefsByPage.get(i) || null,
+        stripInvisibleText: true,
       });
       if (hasTextEdits || hasImageDeletes || hasPathDeletes) {
         for (const o of stripConvertResult.supersededContentObjNums || []) scrubObjNums.add(o);

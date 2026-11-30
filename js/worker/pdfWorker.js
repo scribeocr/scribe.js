@@ -188,6 +188,14 @@ export async function getPdfLineState(args) {
 }
 
 /**
+ * What a PDF export removes from a page for its redaction marks.
+ * @param {Parameters<typeof core.redactionReport>[0]} args
+ */
+export async function getPdfRedactionReport(args) {
+  return core.redactionReport(args);
+}
+
+/**
  * The glyphs of a line as a replacement would draw them, for the editor's preview.
  * @param {{ pageIndex: number, dpi: number, records: ?Array<ContentEdit>, req: import('../pdf/textPatch.js').TextEditRequest }} args
  */
@@ -248,6 +256,7 @@ if (parentPort) {
       getPdfFontBytes,
       getPdfType3GlyphHashes,
       getPdfLineState,
+      getPdfRedactionReport,
       previewPdfTextEdit,
       applyPdfTextEdit,
       getPdfEmbeddedFileBytes,

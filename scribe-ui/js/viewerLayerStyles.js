@@ -151,9 +151,10 @@ export function ensureLayerStyleSheet() {
     // Applied when the mark's comments-panel row is hovered (the panel-to-page half of the hover sync).
     // The hatch above lives in background-image, so background-color is free to add the fill without clobbering it.
     + '.scribe-redact-mark.scribe-redact-hover{background-color:rgba(209,73,61,.16)}'
-    // The export preview: the mark becomes the black box export will paint.
-    // Placed after the hover rule so this solid fill wins when both classes are set.
-    + '.scribe-redact-mark.scribe-redact-preview-on{background:#000;border-color:#000}'
+    // z-index:4 clears comment marks and notes (z-index:3) while staying under .scribe-layer-redact-tab (z-index:5).
+    + '.scribe-redact-export{position:absolute;z-index:4;pointer-events:none}'
+    + '.scribe-redact-export-failed{position:absolute;z-index:4;left:8px;top:8px;padding:4px 8px;border-radius:4px;pointer-events:none;'
+    + 'background:var(--scribe-danger,#d1493d);color:#fff;font:12px/1.4 Helvetica,Arial,sans-serif}'
     // The tab lives in the unblended tab layer (not the blended redaction layer) so its label stays opaque, and opts back into pointer events since that layer is pointer-events:none.
     + '.scribe-redact-tab{position:absolute;transform:translateY(-100%);pointer-events:auto;cursor:pointer;'
     + 'user-select:none;background:#d1493d;color:#fff;font-family:system-ui,-apple-system,sans-serif;'

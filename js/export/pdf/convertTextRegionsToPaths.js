@@ -1,5 +1,5 @@
 import {
-  getPageContentStreams, findFormXObjects, parseHiddenOCMCNames, isFormOCHidden,
+  getPageContentStreams, findFormXObjects, parseHiddenOCMCNames, isFormOCHidden, parseFormMatrix, parseFormBBox,
 } from '../../pdf/parsePdfUtils.js';
 import { parsePageImages, parseImageObject } from '../../pdf/parsePdfImages.js';
 import { _imageInfoToBitmap, _buildPngDataUrl } from '../../pdf/renderPdfPage.js';
@@ -8,7 +8,7 @@ import { ca } from '../../canvasAdapter.js';
 import { base64ToBytes } from '../../utils/imageUtils.js';
 import {
   bytesToLatin1, extractDict,
-  resolveNumArray, resolveNumValue, parseDictEntries, matMul, decodeTextCodes, mergeResources,
+  resolveNumValue, parseDictEntries, matMul, decodeTextCodes, mergeResources,
 } from '../../pdf/pdfPrimitives.js';
 import {
   tokenizeContentStream, serializeContentToken,
@@ -392,20 +392,29 @@ function operandHasBytes(operand) {
  * @param {{type: string, value: any}} operand
  * @param {string} op - 'Tj' | 'TJ' | "'" | '"' (the last two flatten like Tj)
  * @param {ReadonlyArray<{bytes: number, low: number, high: number}> | null} codespaceRanges
- * @returns {Array<{type: 'code', value: number, numBytes: number} | {type: 'spacer', value: number}>}
+ * @returns {Array<{type: 'code', value: number, numBytes: number, elem: number, byte: number} | {type: 'spacer', value: number}>}
+ *   `elem` is the string's index in a `TJ` array (`0` for other show ops) and `byte` is the code's byte offset in that string.
  */
 function flattenTextOperandTyped(operand, op, codespaceRanges) {
-  /** @type {Array<{type: 'code', value: number, numBytes: number} | {type: 'spacer', value: number}>} */
+  /** @type {Array<{type: 'code', value: number, numBytes: number, elem: number, byte: number} | {type: 'spacer', value: number}>} */
   const out = [];
-  /** @param {string} bytes */
-  const consumeBytes = (bytes) => {
+  /**
+   * @param {string} bytes
+   * @param {number} elem
+   */
+  const consumeBytes = (bytes, elem) => {
+    let byte = 0;
     for (const { charCode, numBytes } of decodeTextCodes(bytes, codespaceRanges, 1)) {
-      out.push({ type: 'code', value: charCode, numBytes });
+      out.push({
+        type: 'code', value: charCode, numBytes, elem, byte,
+      });
+      byte += numBytes;
     }
   };
   if (op === 'TJ') {
     if (operand.type !== 'array') return out;
-    for (const elem of operand.value) {
+    for (let ei = 0; ei < operand.value.length; ei++) {
+      const elem = operand.value[ei];
       if (elem.type === 'number') {
         out.push({ type: 'spacer', value: elem.value });
       } else if (elem.type === 'hexstring') {
@@ -413,9 +422,9 @@ function flattenTextOperandTyped(operand, op, codespaceRanges) {
         for (let j = 0; j + 1 < elem.value.length; j += 2) {
           bytes += String.fromCharCode(parseInt(elem.value.substr(j, 2), 16));
         }
-        consumeBytes(bytes);
+        consumeBytes(bytes, ei);
       } else if (elem.type === 'string') {
-        consumeBytes(elem.value);
+        consumeBytes(elem.value, ei);
       }
     }
   } else if (operand.type === 'hexstring') {
@@ -423,9 +432,9 @@ function flattenTextOperandTyped(operand, op, codespaceRanges) {
     for (let j = 0; j + 1 < operand.value.length; j += 2) {
       bytes += String.fromCharCode(parseInt(operand.value.substr(j, 2), 16));
     }
-    consumeBytes(bytes);
+    consumeBytes(bytes, 0);
   } else if (operand.type === 'string') {
-    consumeBytes(operand.value);
+    consumeBytes(operand.value, 0);
   }
   return out;
 }
@@ -443,11 +452,24 @@ function codeToHex(code, numBytes) {
 
 /**
  * @typedef {{ name: string, alias: string | null, formObjNum: number, ctm: number[],
- *   lw: number | null, dashActive: boolean, ml: number | null,
+ *   lw: number | null, dashActive: boolean, ml: number | null, clip: ?Array<number>,
  *   textState: {tc: number, tw: number, tz: number, tl: number, tr: number, ts: number} }} FormInvocation
  */
 
-/** @typedef {{ alias: string, name: string, objNum: number, ctm: number[] }} ImageInvocation */
+/** @typedef {{ alias: string, name: string, objNum: number, ctm: number[], rects: Array<number> }} ImageInvocation */
+
+/**
+ * One piece of content removed from a stream by redaction rects.
+ * `rects` lists the indices of the rects that hit it, and `stream` is the Form XObject path (`''` on the page stream).
+ * `show` is an entire show operator in an unresolved font.
+ * `image` sets `whole` to the fallback reason when replaced outright instead of pixel-scrubbed.
+ * @typedef {{ kind: 'glyph', rects: Array<number>, fontNum: number, charCode: number, x: number, y: number, tok: number, elem: number, byte: number, stream?: string }
+ *   | { kind: 'show', rects: Array<number>, tok: number, stream?: string }
+ *   | { kind: 'path', rects: Array<number>, stream?: string }
+ *   | { kind: 'shading', rects: Array<number>, stream?: string }
+ *   | { kind: 'inlineImage', rects: Array<number>, stream?: string }
+ *   | { kind: 'image', rects: Array<number>, objNum: number, whole: ?('mask'|'no-rect'|'degenerate'|'unreadable'|'decode'), stream?: string }} RedactRemoval
+ */
 
 /**
  * Rewrite a page content stream replacing per-glyph text-show operations inside the supplied bboxes with inline outline fills (`q cm cm <ops> f Q`).
@@ -468,7 +490,7 @@ function codeToHex(code, numBytes) {
  *   initialLineWidth?: number | null, initialDashActive?: boolean, initialMiterLimit?: number | null,
  *   extGStates?: Map<string, {lw?: number, dash?: boolean, ml?: number}> | null,
  *   initialTextState?: {tc: number, tw: number, tz: number, tl: number, tr: number, ts: number} | null,
- *   hiddenOCMCNames?: Set<string> | null, humanReadable?: boolean }} [opts]
+ *   hiddenOCMCNames?: Set<string> | null, humanReadable?: boolean, initialClip?: Array<number> | null }} [opts]
  *   - `initialCtm`: starting CTM (defaults to identity).
  *     Used when recursing into a Form XObject so the form's content is hit-tested in page user space.
  *   - `parentXobjects`: in-scope Form XObject names -> objNum, used to identify Do calls that target a Form XObject for recursive conversion.
@@ -479,12 +501,13 @@ function codeToHex(code, numBytes) {
  *     A recursed form inherits its caller's state as recorded at the Do site, with null meaning unknown (Tr 1/2 shows then stay verbatim).
  *   - `extGStates`: in-scope /ExtGState name -> stroke-relevant params, applied by `gs` ops.
  *     An unknown name degrades the pen state to unknown.
+ *   - `initialClip`: enclosing page-space bounding box of the clip active at stream start, or null when unknown.
  * @returns {{ ok: true, text: string, changed: boolean,
  *   usedXobj: Map<string, {fontNum: number, glyphIndex: number,
  *     bbox: {xMin: number, yMin: number, xMax: number, yMax: number},
  *     formMatrix: number[], pathCommands: Array<any>,
  *     paintMode: string, evenOdd: boolean}>,
- *   skipped: Array<{fontNum: number, charCode: number, reason: string}>,
+ *   skipped: Array<{fontNum: number, charCode: number, reason: string}>, removed: Array<RedactRemoval>,
  *   formInvocations: Array<FormInvocation>, imageInvocations: Array<ImageInvocation>,
  *   verbatimImageNames: Set<string>, imageDeleteDroppedNames: Set<string>,
  *   imageDeleteKeptNames: Set<string>, imageDeleteDroppedObjNums: Set<number>, finalCtm: number[] }
@@ -524,6 +547,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
       changed: false,
       usedXobj: new Map(),
       skipped: [],
+      removed: [],
       formInvocations: [],
       imageInvocations: [],
       verbatimImageNames: new Set(),
@@ -569,6 +593,8 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
   let currentFontTag = null;
   let currentFontSize = 0;
   let ctm = initialCtm.slice();
+  /** @type {?Array<number>} */
+  let clipBox = opts.initialClip || null;
   // A null width or miter limit means unknown, not absent, so the defaults apply only to a missing option.
   /** @type {number | null} */
   let lw = opts.initialLineWidth === undefined ? 1 : opts.initialLineWidth;
@@ -601,6 +627,8 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
   const inlineBodyByTag = new Map();
   /** @type {Array<{fontNum: number, charCode: number, reason: string}>} */
   const skipped = [];
+  /** @type {Array<RedactRemoval>} */
+  const removed = [];
 
   /** @type {Array<FormInvocation>} */
   const formInvocations = [];
@@ -965,12 +993,13 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
   let pathBuf = [];
   let pathIsClip = false;
   let pathBboxKnown = true;
+  let pathWritten = false;
   // Command count under the parser's expansion, where `re` counts 5 and a shorthand curve counts 1.
   // A deletePath site carries the parser's count as an identity signal, so this one must match it.
   let pathCmdCount = 0;
   let pbx0 = Infinity; let pby0 = Infinity; let pbx1 = -Infinity; let pby1 = -Infinity;
   const resetPathBuf = () => {
-    pathBuf = []; pathIsClip = false; pathBboxKnown = true; pathCmdCount = 0;
+    pathBuf = []; pathIsClip = false; pathBboxKnown = true; pathWritten = false; pathCmdCount = 0;
     pbx0 = Infinity; pby0 = Infinity; pbx1 = -Infinity; pby1 = -Infinity;
   };
   const flushPathBufVerbatim = () => {
@@ -978,7 +1007,8 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
     resetPathBuf();
   };
 
-  for (const tok of tokens) {
+  for (let ti = 0; ti < tokens.length; ti++) {
+    const tok = tokens[ti];
     if (tok.type !== 'operator') {
       if (imageDeletes && tok.type === 'inlineImage') {
         let dropDelete = false;
@@ -1001,6 +1031,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         }
         if (redactBboxes.some((b) => ix0 < b[2] && ix1 > b[0] && iy0 < b[3] && iy1 > b[1])) {
           skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-dropped-inline-image' });
+          removed.push({ kind: 'inlineImage', rects: redactBboxes.flatMap((b, i) => (ix0 < b[2] && ix1 > b[0] && iy0 < b[3] && iy1 > b[1] ? [i] : [])) });
           changed = true;
           continue;
         }
@@ -1013,8 +1044,15 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
     // Bounce-flush before a paint-state change so the queued glyphs paint with their show-time state.
     if (inBT && pendingConverts.length > 0 && PAINT_STATE_OPS.has(op)) bounceFlushInBT();
 
-    // Vector-path redaction and path deletion run only outside BT, since paths are illegal inside a text object.
-    // A nonconforming in-BT path stays verbatim, and redaction's raster black box still covers it.
+    // Path operators are invalid inside a text object, so mark any open path state touched in BT as unmeasured.
+    if ((redactActive || pathDeletes) && inBT) {
+      if (PATH_CONSTRUCTION_OPS.has(op) || op === 'W' || op === 'W*') {
+        pathBboxKnown = false;
+        pathWritten = true;
+      } else if (PATH_PAINT_OPS.has(op)) {
+        resetPathBuf();
+      }
+    }
     if ((redactActive || pathDeletes) && !inBT) {
       if (PATH_CONSTRUCTION_OPS.has(op)) {
         const numsNeeded = op === 'c' ? 6 : (op === 'v' || op === 'y' || op === 're' ? 4 : (op === 'h' ? 0 : 2));
@@ -1059,26 +1097,38 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         const intersects = pathBboxKnown && redactActive
           && redactBboxes.some((b) => pbx0 < b[2] && pbx1 > b[0] && pby0 < b[3] && pby1 > b[1]);
         const closes = op === 's' || op === 'b' || op === 'b*';
+        const pathPending = pathBuf.length > 0 || pathWritten;
+        if (redactActive && pathIsClip && pathBboxKnown && pbx0 <= pbx1) {
+          clipBox = clipBox
+            ? [Math.max(clipBox[0], pbx0), Math.max(clipBox[1], pby0), Math.min(clipBox[2], pbx1), Math.min(clipBox[3], pby1)]
+            : [pbx0, pby0, pbx1, pby1];
+        }
         let deleteHit = false;
-        if (pathDeletes && pathBboxKnown && op !== 'n' && pathBuf.length > 0) {
+        if (pathDeletes && pathBboxKnown && op !== 'n' && pathPending) {
           const paint = (op === 'S' || op === 's') ? 's' : (op === 'f' || op === 'F' || op === 'f*') ? 'f' : 'fs';
           const commands = pathCmdCount + (closes ? 1 : 0);
           for (const g of pathDeletes) {
             if (pathDrawMatchesDelete([pbx0, pby0, pbx1, pby1], g, paint, commands)) { deleteHit = true; break; }
           }
         }
-        if (!pathBboxKnown && pathBuf.length > 0) {
-          // Keeping an unverifiable path is safe: redaction's raster box still covers the rect, and a missed path delete is visible and recoverable.
+        if (!pathBboxKnown && pathPending) {
           skipped.push({ fontNum: -1, charCode: -1, reason: redactActive ? 'redact-unverifiable-path' : 'path-delete-unverifiable-path' });
         }
-        if (op !== 'n' && !pathIsClip && (intersects || deleteHit) && pathBuf.length > 0) {
+        if (intersects && op !== 'n' && pathPending) {
+          const rects = [];
+          for (let i = 0; i < redactBboxes.length; i++) {
+            const b = redactBboxes[i];
+            if (pbx0 < b[2] && pbx1 > b[0] && pby0 < b[3] && pby1 > b[1]) rects.push(i);
+          }
+          removed.push({ kind: 'path', rects });
+        }
+        if (op !== 'n' && !pathIsClip && !pathWritten && (intersects || deleteHit) && pathBuf.length > 0) {
           resetPathBuf();
           operandBuf.length = 0;
           changed = true;
           continue;
         }
-        if (op !== 'n' && pathIsClip && deleteHit && pathBuf.length > 0) {
-          // Degrading the paint op to a no-paint op keeps the clip while the ink goes.
+        if (op !== 'n' && (pathIsClip || pathWritten) && (intersects || deleteHit) && pathPending) {
           // Close-variant paints close before painting, so `h` keeps the closed outline in the clip.
           flushPathBufVerbatim();
           out.push(closes ? 'h n\n' : 'n\n');
@@ -1091,8 +1141,25 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         continue;
       }
       if (pathBuf.length > 0) {
-        // A nonconforming stream can interleave other ops mid-path, so flush the buffer verbatim first.
-        flushPathBufVerbatim();
+        // Flush buffered segments without calling resetPathBuf so the accumulated bbox survives until the paint op.
+        for (const s of pathBuf) out.push(s);
+        pathBuf = [];
+        pathWritten = true;
+      }
+    }
+
+    // `sh` carries no coordinates of its own and fills the active clipping path.
+    if (redactActive && op === 'sh') {
+      const rects = [];
+      for (let i = 0; i < redactBboxes.length; i++) {
+        const b = redactBboxes[i];
+        if (!clipBox || (clipBox[0] < b[2] && clipBox[2] > b[0] && clipBox[1] < b[3] && clipBox[3] > b[1])) rects.push(i);
+      }
+      if (rects.length > 0) {
+        removed.push({ kind: 'shading', rects });
+        operandBuf.length = 0;
+        changed = true;
+        continue;
       }
     }
 
@@ -1101,7 +1168,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
       flushHeldDisp();
       flushPendingConverts();
       gsStack.push({
-        tc, tw, tz, tl, tr, ts, fontTag: currentFontTag, fontSize: currentFontSize, ctm: ctm.slice(), lw, dashActive, ml,
+        tc, tw, tz, tl, tr, ts, fontTag: currentFontTag, fontSize: currentFontSize, ctm: ctm.slice(), lw, dashActive, ml, clipBox,
       });
       emitPersistVerbatim(op);
       continue;
@@ -1123,6 +1190,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         lw = s.lw;
         dashActive = s.dashActive;
         ml = s.ml;
+        clipBox = s.clipBox;
       }
       emittedTl = tl;
       emitPersistVerbatim(op);
@@ -1382,7 +1450,11 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
               alias = `ScrRdI${redactFormAliases.size}`;
               redactFormAliases.set(key, alias);
               imageInvocations.push({
-                alias, name: nameTok.value, objNum: /** @type {number} */ (parentImages.get(nameTok.value)), ctm: ctm.slice(),
+                alias,
+                name: nameTok.value,
+                objNum: /** @type {number} */ (parentImages.get(nameTok.value)),
+                ctm: ctm.slice(),
+                rects: redactBboxes.flatMap((b, i) => (ix0 < b[2] && ix1 > b[0] && iy0 < b[3] && iy1 > b[1] ? [i] : [])),
               });
             }
             operandBuf[operandBuf.length - 1] = { type: 'name', value: alias };
@@ -1402,7 +1474,8 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
             // The same form placed at several CTMs may intersect a rect at only one placement, so recursing once per name would bake that placement's rewrite into all of them.
             let alias = null;
             if (textDropActive || imageDeletes || pathDeletes || formPatchActive) {
-              const key = `${nameTok.value}\u0000${ctm.join(' ')}`;
+              // Include `clipBox` because `sh` fills inside the form are kept or dropped based on the enclosing clip.
+              const key = `${nameTok.value}\u0000${ctm.join(' ')}${redactActive && clipBox ? `\u0000${clipBox.join(' ')}` : ''}`;
               alias = redactFormAliases.get(key);
               if (!alias) {
                 alias = `ScrRdF${redactFormAliases.size}`;
@@ -1419,6 +1492,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
               lw,
               dashActive,
               ml,
+              clip: clipBox,
               // Text state inherited by the form's content (section 9.3.1): a form that sets none of its own relies on these.
               // Leading (tl) is the one that bites: content breaking lines with T*/'/" collapses to one baseline without it.
               // Tm/Tlm are excluded (they reset at BT).
@@ -1577,6 +1651,11 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         if (hitRedact) {
           // No advance can be replayed without widths, but later absolute positioning (Tm/Td/TD/T*) re-anchors, so only same-object relative text drifts.
           skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-dropped-unresolved-font-show' });
+          removed.push({
+            kind: 'show',
+            tok: ti,
+            rects: redactBboxes.flatMap((b, i) => (originMat[4] >= b[0] - pad && originMat[4] <= b[2] + pad && originMat[5] >= b[1] - pad && originMat[5] <= b[3] + pad ? [i] : [])),
+          });
           changed = true;
           if (inBT) {
             if (op === "'" || op === '"') {
@@ -1675,6 +1754,17 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         // The redaction hit test never consults the resolver, so glyphs in unembedded or broken fonts still drop.
         const dropHit = redactActive && glyphEmBoxHitsRects(trm, advEm, !!binding.verticalMode, redactBboxes);
         if (dropHit) {
+          removed.push({
+            kind: 'glyph',
+            rects: redactBboxes.flatMap((b, i) => (glyphEmBoxHitsRects(trm, advEm, !!binding.verticalMode, [b]) ? [i] : [])),
+            fontNum: binding.fontNum,
+            charCode: code,
+            x: userX,
+            y: userY,
+            tok: ti,
+            elem: elem.elem,
+            byte: elem.byte,
+          });
           didConvert = true;
           outputElems.push({ kind: 'spacer', value: spacerForGlyphMimic(binding, code, numBytes) });
           anyConvert = true;
@@ -1916,6 +2006,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
     changed,
     usedXobj,
     skipped,
+    removed,
     formInvocations,
     imageInvocations,
     verbatimImageNames,
@@ -2671,20 +2762,26 @@ async function scrubImageXObject({
  * @param {Map<string, number>} params.aliasEntries - alias -> objNum entries (rides the formClones channel).
  * @param {Set<string>} params.droppedNames - original names to remove from the /XObject dict.
  * @param {Array<{fontNum: number, charCode: number, reason: string}>} params.skipped
+ * @param {Array<RedactRemoval>} params.removed - Receives one entry per image object touched.
+ * @param {string} params.stream - The path of the Form XObject that draws the images, or '' for the page stream.
+ * @param {boolean} params.reportOnly - Lists each image without decoding or replacing it.
  */
 async function applyImageRedactions({
   imageInvocations, verbatimImageNames, redactBboxes, state, objCache, allocObjNum, pushObj, humanReadable,
-  aliasEntries, droppedNames, skipped,
+  aliasEntries, droppedNames, skipped, removed, stream, reportOnly,
 }) {
-  /** @type {Map<number, {unitRects: Array<[number, number, number, number]>, aliases: Set<string>, degenerate: boolean}>} */
+  /** @type {Map<number, {unitRects: Array<[number, number, number, number]>, aliases: Set<string>, degenerate: boolean, rects: Set<number>}>} */
   const perObj = new Map();
   for (const inv of imageInvocations) {
     let rec = perObj.get(inv.objNum);
     if (!rec) {
-      rec = { unitRects: [], aliases: new Set(), degenerate: false };
+      rec = {
+        unitRects: [], aliases: new Set(), degenerate: false, rects: new Set(),
+      };
       perObj.set(inv.objNum, rec);
     }
     rec.aliases.add(inv.alias);
+    for (const i of inv.rects) rec.rects.add(i);
     const [a, b, c, d, e, f] = inv.ctm;
     const det = a * d - b * c;
     if (!Number.isFinite(det) || Math.abs(det) < 1e-12) {
@@ -2706,17 +2803,39 @@ async function applyImageRedactions({
     }
   }
   for (const [imgObjNum, rec] of perObj) {
-    const key = `${imgObjNum}|${rec.degenerate ? 'degenerate' : rec.unitRects.map((r) => r.map((v) => v.toFixed(4)).join(',')).sort().join(';')}`;
-    let scrubbed = state.imageScrubCache.get(key);
-    if (scrubbed == null) {
-      const res = await scrubImageXObject({
-        objNum: imgObjNum, unitRects: rec.degenerate ? null : rec.unitRects, objCache, allocObjNum, pushObj, humanReadable,
-      });
-      scrubbed = res.objNum;
-      if (res.fallback) skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-image-fallback-black' });
-      state.imageScrubCache.set(key, scrubbed);
+    /** @type {?('mask'|'no-rect'|'degenerate'|'unreadable'|'decode')} */
+    let whole = null;
+    try {
+      const objText = objCache.getObjectText(imgObjNum);
+      const info = objText ? parseImageObject(objText, imgObjNum, objCache) : null;
+      if (!info) whole = 'unreadable';
+      else if (info.imageMask) whole = 'mask';
+      else if (rec.degenerate) whole = 'degenerate';
+      else if (rec.unitRects.length === 0) whole = 'no-rect';
+    } catch {
+      whole = 'unreadable';
     }
-    for (const alias of rec.aliases) aliasEntries.set(alias, scrubbed);
+    if (reportOnly) {
+      if (whole) skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-image-fallback-black' });
+    } else {
+      const key = `${imgObjNum}|${rec.degenerate ? 'degenerate' : rec.unitRects.map((r) => r.map((v) => v.toFixed(4)).join(',')).sort().join(';')}`;
+      let scrubbed = state.imageScrubCache.get(key);
+      if (scrubbed == null) {
+        const res = await scrubImageXObject({
+          objNum: imgObjNum, unitRects: rec.degenerate ? null : rec.unitRects, objCache, allocObjNum, pushObj, humanReadable,
+        });
+        scrubbed = res.objNum;
+        if (res.fallback) {
+          skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-image-fallback-black' });
+          if (!whole) whole = 'decode';
+        }
+        state.imageScrubCache.set(key, scrubbed);
+      }
+      for (const alias of rec.aliases) aliasEntries.set(alias, scrubbed);
+    }
+    removed.push({
+      kind: 'image', rects: [...rec.rects].sort((a, b) => a - b), objNum: imgObjNum, whole, stream,
+    });
   }
   for (const inv of imageInvocations) {
     // Only drop an original name when NO placement kept it: a non-intersecting site still invokes the original by its source name.
@@ -2759,15 +2878,16 @@ async function applyImageRedactions({
  * @param {?Array<TextPatch>} [params.textPatches]
  * @param {string} [params.formPath]
  * @param {?Map<string, number>} [params.editFontRefs]
+ * @param {boolean} [params.reportOnly] - Record `skipped` and `removed` without cloning the form.
  * @returns {Promise<{ changed: boolean, cloneObjNum: number,
- *   skipped: Array<{fontNum: number, charCode: number, reason: string}>, deletedImageObjNums?: Set<number> }>}
+ *   skipped: Array<{fontNum: number, charCode: number, reason: string}>, removed: Array<RedactRemoval>, deletedImageObjNums?: Set<number> }>}
  */
 async function rewriteFormContentForRegions({
   formObjNum, ctm, parentFontsByTag, fontInfoByNum, resolver,
   bboxes, targetFontNums = null, state, objCache, allocObjNum, pushObj, humanReadable,
   parentResourcesText = null, initialLineWidth = null, initialDashActive = false, initialMiterLimit = null,
   initialTextState = null, redactBboxes = null, imageDeletes = null, pathDeletes = null,
-  textPatches = null, formPath = '', editFontRefs = null,
+  textPatches = null, formPath = '', editFontRefs = null, reportOnly = false, clip = null,
 }) {
   const redactActive = !!(redactBboxes && redactBboxes.length > 0);
   /** @type {TextPatchStream} */
@@ -2778,7 +2898,9 @@ async function rewriteFormContentForRegions({
   const imageDeleteActive = !!(imageDeletes && imageDeletes.length > 0);
   const pathDeleteActive = !!(pathDeletes && pathDeletes.length > 0);
   if (state.inProgress.has(formObjNum)) {
-    return { changed: false, cloneObjNum: formObjNum, skipped: [] };
+    return {
+      changed: false, cloneObjNum: formObjNum, skipped: [], removed: [],
+    };
   }
   state.inProgress.add(formObjNum);
   try {
@@ -2787,23 +2909,35 @@ async function rewriteFormContentForRegions({
       if (redactActive && !formObjText) throw new Error('Cannot apply redactions: a Form XObject could not be read.');
       if (editActive && !formObjText) throw new Error('Cannot apply text edits: a Form XObject could not be read.');
       if (pathDeleteActive && !formObjText) throw new Error('Cannot apply path deletions: a Form XObject could not be read.');
-      return { changed: false, cloneObjNum: formObjNum, skipped: [] };
+      return {
+        changed: false, cloneObjNum: formObjNum, skipped: [], removed: [],
+      };
     }
 
     // An OC-hidden form never paints, but its text still extracts, so redaction and text edits must recurse into it anyway.
     const offOCGs = typeof objCache.getOffOCGs === 'function' ? objCache.getOffOCGs() : new Set();
     if (offOCGs.size > 0 && isFormOCHidden(formObjText, offOCGs, objCache) && !redactActive && !editActive) {
-      return { changed: false, cloneObjNum: formObjNum, skipped: [] };
+      return {
+        changed: false, cloneObjNum: formObjNum, skipped: [], removed: [],
+      };
     }
 
     // Resources this form's content can see: its own when present, else what it inherits from the enclosing scope.
     // Nested forms inherit this same effective dict.
     const effectiveResources = resolveResourcesText(formObjText, objCache) || parentResourcesText;
 
-    let formMatrix = [1, 0, 0, 1, 0, 0];
-    const nums = resolveNumArray(formObjText, 'Matrix', objCache);
-    if (nums && nums.length === 6 && nums.every(Number.isFinite)) formMatrix = nums;
-    const effectiveCtm = matMul(formMatrix, ctm);
+    const effectiveCtm = matMul(parseFormMatrix(formObjText, objCache), ctm);
+    let initialClip = clip;
+    const formBBox = redactActive ? parseFormBBox(formObjText, objCache) : null;
+    if (formBBox) {
+      let x0 = Infinity; let y0 = Infinity; let x1 = -Infinity; let y1 = -Infinity;
+      for (const [x, y] of [[formBBox[0], formBBox[1]], [formBBox[2], formBBox[1]], [formBBox[0], formBBox[3]], [formBBox[2], formBBox[3]]]) {
+        const gx = x * effectiveCtm[0] + y * effectiveCtm[2] + effectiveCtm[4];
+        const gy = x * effectiveCtm[1] + y * effectiveCtm[3] + effectiveCtm[5];
+        x0 = Math.min(x0, gx); y0 = Math.min(y0, gy); x1 = Math.max(x1, gx); y1 = Math.max(y1, gy);
+      }
+      initialClip = initialClip ? [Math.max(initialClip[0], x0), Math.max(initialClip[1], y0), Math.min(initialClip[2], x1), Math.min(initialClip[3], y1)] : [x0, y0, x1, y1];
+    }
 
     let streamBytes;
     try { streamBytes = objCache.getStreamBytes(formObjNum); } catch { streamBytes = null; }
@@ -2811,7 +2945,9 @@ async function rewriteFormContentForRegions({
       if (redactActive) throw new Error('Cannot apply redactions: a Form XObject stream could not be read.');
       if (editActive) throw new Error('Cannot apply text edits: a Form XObject stream could not be read.');
       if (pathDeleteActive) throw new Error('Cannot apply path deletions: a Form XObject stream could not be read.');
-      return { changed: false, cloneObjNum: formObjNum, skipped: [] };
+      return {
+        changed: false, cloneObjNum: formObjNum, skipped: [], removed: [],
+      };
     }
     const streamText = formPatched ? applyTextPatchRecords(bytesToLatin1(streamBytes), textPatches, formStream).text : bytesToLatin1(streamBytes);
 
@@ -2827,7 +2963,7 @@ async function rewriteFormContentForRegions({
       // Pick up any broken-Type3 fonts this form introduces (shared set).
       if (targetFontNums) collectBrokenType3FontObjNums(fontInfoByNum, targetFontNums);
       // Load built-in symbol faces a form-local Dingbats/Symbol font needs.
-      await preloadSymbolSubstituteFonts(formFontInfos.values());
+      if (!reportOnly) await preloadSymbolSubstituteFonts(formFontInfos.values());
     }
 
     const formXobjectsByName = new Map();
@@ -2848,6 +2984,7 @@ async function rewriteFormContentForRegions({
 
     const smResult = rewritePageContentForRegions(streamText, fontsByTag, bboxes, resolver, {
       initialCtm: effectiveCtm,
+      initialClip,
       parentXobjects: formXobjectsByName,
       parentImages: formImagesByName,
       targetFontNums,
@@ -2869,12 +3006,16 @@ async function rewriteFormContentForRegions({
       if (editActive) throw new Error(`Cannot apply text edits: Form XObject rewrite failed (${smResult.reason}).`);
       if (imageDeleteActive) throw new Error(`Cannot apply image deletions: Form XObject rewrite failed (${smResult.reason}).`);
       if (pathDeleteActive) throw new Error(`Cannot apply path deletions: Form XObject rewrite failed (${smResult.reason}).`);
-      return { changed: false, cloneObjNum: formObjNum, skipped: [] };
+      return {
+        changed: false, cloneObjNum: formObjNum, skipped: [], removed: [],
+      };
     }
 
     /** @type {Map<string, number>} */
     const nestedFormClones = new Map();
     const skipped = smResult.skipped.slice();
+    const { removed } = smResult;
+    for (const r of removed) r.stream = formPath;
     /** @type {Set<number>} */
     const deletedImageObjNums = new Set();
     /** @type {?Set<string>} */
@@ -2889,6 +3030,7 @@ async function rewriteFormContentForRegions({
         const r = await rewriteFormContentForRegions({
           formObjNum: inv.formObjNum,
           ctm: inv.ctm,
+          clip: inv.clip,
           parentFontsByTag: fontsByTag,
           fontInfoByNum,
           resolver,
@@ -2900,6 +3042,7 @@ async function rewriteFormContentForRegions({
           textPatches,
           formPath: `${formPath}/${inv.name}`,
           editFontRefs,
+          reportOnly,
           state,
           objCache,
           allocObjNum,
@@ -2912,6 +3055,7 @@ async function rewriteFormContentForRegions({
           initialTextState: inv.textState,
         });
         if (r.skipped && r.skipped.length > 0) skipped.push(...r.skipped);
+        for (const x of r.removed) removed.push(x);
         if (r.deletedImageObjNums) for (const o of r.deletedImageObjNums) deletedImageObjNums.add(o);
         nestedFormClones.set(inv.alias, r.cloneObjNum);
       }
@@ -2932,6 +3076,9 @@ async function rewriteFormContentForRegions({
           aliasEntries: nestedFormClones,
           droppedNames: nestedRedactedNames,
           skipped,
+          removed,
+          stream: formPath,
+          reportOnly,
         });
       }
     } else {
@@ -2976,9 +3123,9 @@ async function rewriteFormContentForRegions({
       }
     }
 
-    if (!smResult.changed && nestedFormClones.size === 0 && !formPatched) {
+    if (reportOnly || (!smResult.changed && nestedFormClones.size === 0 && !formPatched)) {
       return {
-        changed: false, cloneObjNum: formObjNum, skipped, deletedImageObjNums,
+        changed: false, cloneObjNum: formObjNum, skipped, removed, deletedImageObjNums,
       };
     }
 
@@ -2991,7 +3138,7 @@ async function rewriteFormContentForRegions({
     const cached = state.formCloneByKey.get(dedupKey);
     if (cached != null) {
       return {
-        changed: true, cloneObjNum: cached, skipped, deletedImageObjNums,
+        changed: true, cloneObjNum: cached, skipped, removed, deletedImageObjNums,
       };
     }
     const cloneObjNum = allocObjNum();
@@ -3004,7 +3151,7 @@ async function rewriteFormContentForRegions({
     // The clone's own dict text is traced instead: it references the fonts/images/nested clones the content still needs.
     if ((redactActive || editActive || imageDeleteActive || pathDeleteActive) && Array.isArray(state.redactTraceTexts)) state.redactTraceTexts.push(dictExtras);
     return {
-      changed: true, cloneObjNum, skipped, deletedImageObjNums,
+      changed: true, cloneObjNum, skipped, removed, deletedImageObjNums,
     };
   } finally {
     state.inProgress.delete(formObjNum);
@@ -3030,15 +3177,19 @@ async function rewriteFormContentForRegions({
  * @param {?Array<{rect: [number, number, number, number], sites: Array<{rect: [number, number, number, number], paint: string, commands: number}>, tol: number}>} [params.pathDeletes]
  * @param {?Array<TextPatch>} [params.textPatches] - The page's records, whose page-stream edits the caller has already applied to `streamText`.
  * @param {?Map<string, number>} [params.editFontRefs]
+ * @param {boolean} [params.reportOnly] - Return `skipped` and `removed` without decoding images or writing objects.
+ *   Skips outline font loading, so callers must leave `bboxes` empty and `convertBrokenType3ToPaths` false.
  * @returns {Promise<{
  *   changed: false,
  *   skipped?: Array<{fontNum: number, charCode: number, reason: string}>,
+ *   removed?: Array<RedactRemoval>,
  * } | {
  *   changed: true,
  *   text: string,
  *   xobjEntries: Map<string, number>,
  *   formClones: Map<string, number>,
  *   skipped: Array<{fontNum: number, charCode: number, reason: string}>,
+ *   removed: Array<RedactRemoval>,
  *   redactedFormNames: Set<string> | null,
  *   deletedImageObjNums: Set<number>,
  *   deletedImageNames: Set<string>,
@@ -3046,7 +3197,7 @@ async function rewriteFormContentForRegions({
  */
 export async function convertSinglePageForRegions({
   streamText, pageObjText, bboxes, state, objCache, allocObjNum, pushObj, humanReadable,
-  convertBrokenType3ToPaths = false, redactBboxes = null, imageDeletes = null, pathDeletes = null, textPatches = null, editFontRefs = null,
+  convertBrokenType3ToPaths = false, redactBboxes = null, imageDeletes = null, pathDeletes = null, textPatches = null, editFontRefs = null, reportOnly = false,
 }) {
   const redactActive = !!(redactBboxes && redactBboxes.length > 0);
   const formPatchActive = !!textPatches && textPatches.some((r) => r.stream.kind === 'form');
@@ -3061,7 +3212,7 @@ export async function convertSinglePageForRegions({
   // Unembedded fonts convert via built-in substitute outlines (see the resolver).
   // If the built-ins cannot load (e.g. a bundler stripped the font assets),
   // substitution is silently unavailable and such runs keep the skip-tail behavior instead of failing the whole export.
-  await loadBuiltInFontsRaw().catch(() => {});
+  if (!reportOnly) await loadBuiltInFontsRaw().catch(() => {});
 
   /** @type {Map<string, any>} */
   let pageFontInfos;
@@ -3084,7 +3235,7 @@ export async function convertSinglePageForRegions({
   mergeContainerFonts(pageFontInfos, fontsByTag, fontInfoByNum, state);
   // Bring in the built-in symbol faces (Dingbats/StandardSymbolsPS) this page needs before building the synchronous resolver.
   // Form-introduced symbol fonts are covered by the matching preload in rewriteFormContentForRegions.
-  await preloadSymbolSubstituteFonts(fontInfoByNum.values());
+  if (!reportOnly) await preloadSymbolSubstituteFonts(fontInfoByNum.values());
 
   // Broken-Type3 target set is shared (by reference) with the form recursion,
   // so glyphs drawn inside Form XObjects are covered as each form's fonts are merged.
@@ -3143,6 +3294,8 @@ export async function convertSinglePageForRegions({
   /** @type {Map<string, number>} */
   const formClones = new Map();
   const skipped = smResult.skipped.slice();
+  const { removed } = smResult;
+  for (const r of removed) r.stream = '';
   /** @type {Set<number>} */
   const deletedImageObjNums = new Set();
   /** @type {Set<string>} */
@@ -3160,6 +3313,7 @@ export async function convertSinglePageForRegions({
       const r = await rewriteFormContentForRegions({
         formObjNum: inv.formObjNum,
         ctm: inv.ctm,
+        clip: inv.clip,
         parentFontsByTag: fontsByTag,
         fontInfoByNum,
         resolver,
@@ -3171,6 +3325,7 @@ export async function convertSinglePageForRegions({
         textPatches,
         formPath: inv.name,
         editFontRefs,
+        reportOnly,
         state,
         objCache,
         allocObjNum,
@@ -3183,6 +3338,7 @@ export async function convertSinglePageForRegions({
         initialTextState: inv.textState,
       });
       if (r.skipped && r.skipped.length > 0) skipped.push(...r.skipped);
+      for (const x of r.removed) removed.push(x);
       if (r.deletedImageObjNums) for (const o of r.deletedImageObjNums) deletedImageObjNums.add(o);
       formClones.set(inv.alias, r.cloneObjNum);
     }
@@ -3206,6 +3362,9 @@ export async function convertSinglePageForRegions({
         aliasEntries: formClones,
         droppedNames: redactedFormNames,
         skipped,
+        removed,
+        stream: '',
+        reportOnly,
       });
     }
   } else {
@@ -3253,7 +3412,7 @@ export async function convertSinglePageForRegions({
   const pageText = smResult.changed ? smResult.text : streamText;
 
   if (!smResult.changed && formClones.size === 0) {
-    return { changed: false, skipped };
+    return { changed: false, skipped, removed };
   }
 
   // Glyphs are inlined into the page text, so no per-glyph Form XObjects are emitted.
@@ -3266,6 +3425,7 @@ export async function convertSinglePageForRegions({
     xobjEntries,
     formClones,
     skipped,
+    removed,
     redactedFormNames,
     deletedImageObjNums,
     deletedImageNames,

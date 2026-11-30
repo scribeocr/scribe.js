@@ -146,6 +146,12 @@ export function buildRedactionsWorkspace(host, container) {
 
   const scanning = new Set();
 
+  /** Refresh the comments panel and Redactions workspace after a batch mark update. */
+  const refreshMarkPanels = () => {
+    if (viewer._rebuildCommentsPanel) viewer._rebuildCommentsPanel();
+    viewer._automatePanel?.refreshRedactions?.();
+  };
+
   /**
    * Marks and page spread a term's staged groups currently cover.
    * The count walks the annotations rather than `groupIds`, so marks deleted from the comments panel or by an undo drop out of it.
@@ -198,8 +204,9 @@ export function buildRedactionsWorkspace(host, container) {
 
   function deleteTerm(rec) {
     viewer.doc.docHistory.group('Removed redaction marks', () => {
-      for (const gid of rec.groupIds) removeRedactionGroup(viewer, gid);
+      for (const gid of rec.groupIds) removeRedactionGroup(viewer, gid, false);
     });
+    refreshMarkPanels();
     const terms = store().terms;
     const i = terms.indexOf(rec);
     if (i !== -1) terms.splice(i, 1);
@@ -234,16 +241,17 @@ export function buildRedactionsWorkspace(host, container) {
     const groupIds = [];
     let marks = 0;
     doc.docHistory.group(historyLabel, () => {
-      for (const gid of rec.groupIds) removeRedactionGroup(viewer, gid);
+      for (const gid of rec.groupIds) removeRedactionGroup(viewer, gid, false);
       for (const occ of found) {
         // One call per occurrence, so each occurrence stays its own deletable mark group.
-        const { added, groupId } = redactWords(viewer, occ);
+        const { added, groupId } = redactWords(viewer, occ, false);
         if (added > 0 && groupId) {
           marks += added;
           groupIds.push(groupId);
         }
       }
     });
+    refreshMarkPanels();
     rec.groupIds = groupIds;
     store().scannedAt = new Date().toISOString();
     return { occurrences: found.length, marks };
@@ -322,8 +330,9 @@ export function buildRedactionsWorkspace(host, container) {
       addItem('Rescan', false, () => runScan(rec, 'Updated redaction marks'));
       addItem('Remove marks', true, () => {
         viewer.doc.docHistory.group('Removed redaction marks', () => {
-          for (const gid of rec.groupIds) removeRedactionGroup(viewer, gid);
+          for (const gid of rec.groupIds) removeRedactionGroup(viewer, gid, false);
         });
+        refreshMarkPanels();
         rec.groupIds = [];
         rec.removed = true;
         render();

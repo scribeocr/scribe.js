@@ -65,8 +65,9 @@ function annotAnchor(annot) {
  * One row in the comments panel.
  * `top`/`left` are the anchor's page-space position, ordering rows within a page group.
  * `readOnly` rows are listed so they can be found and read, but carry no editable comment thread.
+ * `quotePending` marks a redaction row whose quote has not arrived yet.
  * @typedef {{pageIndex: number, kind: 'highlight'|'note'|'redact'|'mark', comment: string, author: string, createdAt: string,
- *   replies: AnnotationReply[], color: string, preview: string, groupId: ?string, readOnly: boolean,
+ *   replies: AnnotationReply[], color: string, preview: string, quotePending?: boolean, groupId: ?string, readOnly: boolean,
  *   annot: AnnotationHighlight | AnnotationText | AnnotationRedact | AnnotationShape | AnnotationFreeText | AnnotationStamp, top: number, left: number}} CommentRow
  */
 
@@ -199,6 +200,55 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
   }
 
   /**
+   * Resolved page redaction reports keyed by their in-flight report promise.
+   * @type {WeakMap<Promise<unknown>, ?import('../../../js/pdf/pdfCore.js').PageRedactionWalk>}
+   */
+  const settledReports = new WeakMap();
+  /** @type {WeakSet<Promise<unknown>>} */
+  const awaitedReports = new WeakSet();
+
+  /**
+   * Build the preview quote for a redaction mark group from the characters removed at export.
+   * @param {number} pageIndex
+   * @param {Array<AnnotationRedact>} groupAnns
+   * @returns {{ text: string, pending: boolean }} `pending` is true while the page's PDF redaction report is still resolving.
+   */
+  function redactQuote(pageIndex, groupAnns) {
+    const page = scribe.doc.pageStore.readOnlyPage(pageIndex);
+    if (!page || page.textSource !== 'pdf') return { text: quoteText(pageIndex, groupAnns), pending: false };
+    const pageMarks = /** @type {Array<AnnotationRedact>} */ ((annPages()[pageIndex] || []).filter((a) => a.type === 'redact'));
+    const asked = scribe.doc.images.getRedactionReport(pageIndex);
+    if (!settledReports.has(asked)) {
+      if (!awaitedReports.has(asked)) {
+        awaitedReports.add(asked);
+        const { doc } = scribe;
+        asked.catch(() => null).then((report) => {
+          settledReports.set(asked, report);
+          if (scribe.doc !== doc) return;
+          rows.forEach((row, i) => {
+            if (row.kind !== 'redact' || row.pageIndex !== pageIndex || !rowEls[i]) return;
+            const quote = redactQuote(pageIndex, pageMarks.filter((a) => a.groupId === row.groupId));
+            row.preview = quote.text;
+            row.quotePending = quote.pending;
+            const fresh = compact ? renderCompactRow(row) : renderRow(row, i);
+            fresh.classList.toggle('selected', rowEls[i].classList.contains('selected'));
+            rowEls[i].replaceWith(fresh);
+            rowEls[i] = fresh;
+          });
+        });
+      }
+      return { text: '', pending: true };
+    }
+    const report = settledReports.get(asked);
+    if (!report || !report.sameStream) return { text: quoteText(pageIndex, groupAnns), pending: false };
+    const marks = new Set(groupAnns.map((a) => pageMarks.indexOf(a)));
+    return {
+      text: report.words.map((w) => w.removedText.filter((t, k) => w.removedBy[k].some((m) => marks.has(m))).join('')).filter((part) => part).join(' '),
+      pending: false,
+    };
+  }
+
+  /**
    * Collect one row per highlight group and per freestanding note, across all pages.
    * @returns {CommentRow[]}
    */
@@ -234,13 +284,14 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
           const rKey = `redact|${a.groupId}`;
           if (seenGroups.has(rKey)) continue;
           seenGroups.add(rKey);
-          const groupAnns = anns.filter((x) => x.type === 'redact' && x.groupId === a.groupId);
+          const groupAnns = /** @type {Array<AnnotationRedact>} */ (anns.filter((x) => x.type === 'redact' && x.groupId === a.groupId));
           let top = Infinity;
           let left = Infinity;
           for (const g of groupAnns) {
             if (g.bbox.top < top) top = g.bbox.top;
             if (g.bbox.left < left) left = g.bbox.left;
           }
+          const quote = redactQuote(i, groupAnns);
           out.push({
             pageIndex: i,
             kind: 'redact',
@@ -250,7 +301,8 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
             createdAt: '',
             replies: [],
             color: '',
-            preview: quoteText(i, groupAnns),
+            preview: quote.text,
+            quotePending: quote.pending,
             groupId: a.groupId,
             annot: a,
             top: top === Infinity ? 0 : top,
@@ -491,7 +543,7 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
     const q = document.createElement('div');
     q.className = 'scribe-cmc-quote';
     const rowKind = row.kind === 'redact' ? 'redact' : ((row.annot && row.annot.type) || 'highlight');
-    q.textContent = row.preview || (rowKind === 'redact' ? 'Region on this page' : '');
+    q.textContent = row.preview || (rowKind === 'redact' && !row.quotePending ? 'Region on this page' : '');
     q.title = rowKind === 'underline' ? 'Underline'
       : (rowKind === 'strikeout' ? 'Strikethrough' : (rowKind === 'redact' ? 'Redaction' : 'Highlight'));
     if (rowKind === 'redact') {
@@ -1715,7 +1767,7 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
         } else if (rowKind === 'redact') {
           quote.classList.add('scribe-cm-qmark', 'scribe-cm-q-rd');
           // A region mark (drawn over a figure or scan) covers no words, so its quote falls back to a placeholder.
-          quote.textContent = row.preview || 'Region on this page';
+          quote.textContent = row.preview || (row.quotePending ? '' : 'Region on this page');
         } else {
           quote.textContent = row.preview;
           if (rowKind === 'underline') {

@@ -85,6 +85,7 @@ export async function initPdfWorker() {
     obj.getPdfFontBytes = wrap('getPdfFontBytes');
     obj.getPdfType3GlyphHashes = wrap('getPdfType3GlyphHashes');
     obj.getPdfLineState = wrap('getPdfLineState');
+    obj.getPdfRedactionReport = wrap('getPdfRedactionReport');
     obj.previewPdfTextEdit = wrap('previewPdfTextEdit');
     obj.applyPdfTextEdit = wrap('applyPdfTextEdit');
     obj.getPdfEmbeddedFileBytes = wrap('getPdfEmbeddedFileBytes');

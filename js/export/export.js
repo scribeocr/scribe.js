@@ -22,6 +22,8 @@ import ocr, { OcrPage, clonePage } from '../objects/ocrObjects.js';
 import { removeCircularRefsDataTables, removeCircularRefsRegions } from '../objects/layoutObjects.js';
 import { mayHaveBakedText, hasBrokenFontRun, isScanPage } from '../pdf/ocrPageSelection.js';
 import { bboxToPageSpace } from '../addHighlights.js';
+import { nativeTextForPage } from '../textEdits.js';
+import { splitOcrWord } from '../utils/ocrUtils.js';
 import { ImageWrapper, imageUtils } from '../objects/imageObjects.js';
 import { ca } from '../canvasAdapter.js';
 import { _buildPngDataUrl } from '../pdf/renderPdfPage.js';
@@ -91,7 +93,7 @@ import { _buildPngDataUrl } from '../pdf/renderPdfPage.js';
  * @param {number} pageAngle - The page's deskew angle in degrees (`pageMetrics.angle`).
  * @returns {Promise<ImageWrapper>}
  */
-async function paintRedactionsOntoImage(image, rects, pageDims, pageAngle) {
+export async function paintRedactionsOntoImage(image, rects, pageDims, pageAngle) {
   const drawable = image.imageBitmap || await ca.getImageBitmap(image.ensureSrc());
   const { width, height } = imageUtils.getDims(image);
   const canvas = await ca.createCanvas(width, height);
@@ -431,6 +433,135 @@ export function scribeEnvelope(doc, session, layerName) {
 }
 
 /**
+ * Build the redaction-filtered pages and annotations for exporting `doc`.
+ * Marked pages are cloned with redacted text and overlapping non-redact annotations removed, leaving `doc` unchanged.
+ *
+ * @param {ScribeDoc} doc
+ * @param {object} params
+ * @param {Array<number>} params.pageArr
+ * @param {string} params.layer - Text layer name, or `'active'`.
+ * @param {(n: number) => boolean} params.detail - Whether page `n` includes character boxes.
+ * @param {boolean} [params.reorder=false]
+ * @param {boolean} [params.applyMarks=true] - Pass `false` (e.g. for `.scribe`) to return `doc`'s pages and annotations unfiltered.
+ * @param {(n: number) => boolean} [params.wordsUnwritten] - True for pages whose OCR words will not be written to the output.
+ * @returns {Promise<{ rectsByPage: Map<number, Array<bbox>>, pages: Array<OcrPage>, annotations: Array<Array<Annotation>> }>}
+ *   `rectsByPage` maps each marked page index to its redaction boxes in page pixels.
+ */
+export async function pagesWithRedactionsApplied(doc, {
+  pageArr, layer, detail, reorder = false, applyMarks = true, wordsUnwritten = () => false,
+}) {
+  /** @type {Map<number, Array<bbox>>} */
+  const redactRectsByPage = new Map();
+  if (applyMarks) {
+    for (let i = 0; i < doc.annotations.pages.length; i++) {
+      const rects = (doc.annotations.pages[i] || []).filter((a) => a.type === 'redact').map((a) => a.bbox);
+      if (rects.length > 0) redactRectsByPage.set(i, rects);
+    }
+  }
+
+  const plainPages = doc.pageStore.pageList(layer, false);
+  const detailedPages = doc.pageStore.pageList(layer, true);
+
+  /** @type {Map<number, import('../pdf/pdfCore.js').PageRedactionWalk>} */
+  const redactReports = new Map();
+  await Promise.all(pageArr.filter((n) => redactRectsByPage.has(n) && plainPages[n]?.textSource === 'pdf' && !wordsUnwritten(n)).map(async (n) => {
+    const report = await doc.images.getRedactionReport(n);
+    if (report && report.sameStream) redactReports.set(n, report);
+  }));
+
+  const pages = lazyArray(plainPages.length, (n) => n in plainPages, (n) => {
+    const report = redactReports.get(n);
+    let page = (detail(n) || report ? detailedPages : plainPages)[n];
+    if (page && reorder) page = reorderOcrPage(page, doc.layoutRegions.pages[n]);
+    const rects = redactRectsByPage.get(n);
+    if (!page || !rects) return page;
+    const clone = clonePage(page);
+    const dropIds = [];
+    /** @type {Map<string, Array<import('../pdf/pdfCore.js').PageRedactionWalk['words'][number]>>} */
+    const reportWords = new Map();
+    for (const rw of report ? report.words : []) {
+      const key = `${rw.bbox.left},${rw.bbox.top},${rw.bbox.right},${rw.bbox.bottom}`;
+      const list = reportWords.get(key);
+      if (list) list.push(rw);
+      else reportWords.set(key, [rw]);
+    }
+    const nativeText = report ? nativeTextForPage(doc, page) : {};
+    for (const line of clone.lines) {
+      for (let wi = 0; wi < line.words.length; wi++) {
+        const word = line.words[wi];
+        const pens = nativeText[word.id]?.penX;
+        const rw = (reportWords.get(`${word.bbox.left},${word.bbox.top},${word.bbox.right},${word.bbox.bottom}`) || [])
+          .find((c) => !pens || (pens.length === c.penX.length && pens.every((x, i) => Math.abs(x - c.penX[i]) <= 0.0015)));
+        if (!rw) {
+          const b = bboxToPageSpace(word.bbox, line.orientation, clone.dims);
+          if (rects.some((r) => b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top)) dropIds.push(word.id);
+          continue;
+        }
+        if (rw.removed.length === 0) continue;
+        if (rw.removed.length === rw.penX.length || !word.chars || word.chars.length !== rw.penX.length || word.chars.map((c) => c.text).join('') !== word.text) {
+          dropIds.push(word.id);
+          continue;
+        }
+        const pieces = [];
+        let rest = word;
+        let offset = 0;
+        for (let start = 0; start < word.chars.length; start++) {
+          if (rw.removed.includes(start)) continue;
+          let end = start + 1;
+          while (end < word.chars.length && !rw.removed.includes(end)) end++;
+          if (start > offset) rest = splitOcrWord(rest, start - offset, doc.fonts).wordB;
+          let piece = rest;
+          if (end < word.chars.length) ({ wordA: piece, wordB: rest } = splitOcrWord(rest, end - start, doc.fonts));
+          // splitOcrWord slices word.text by char-array index, which misaligns when a ligature OcrChar holds multiple characters.
+          piece.text = piece.chars.map((c) => c.text).join('');
+          pieces.push(piece);
+          offset = end;
+          start = end;
+        }
+        line.words.splice(wi, 1, ...pieces);
+        wi += pieces.length - 1;
+      }
+    }
+    if (dropIds.length > 0) ocr.deletePageWords(clone, dropIds);
+    if (report && !detail(n)) for (const line of clone.lines) for (const word of line.words) word.chars = null;
+    return clone;
+  });
+
+  // Keep `redact` entries in `annotations` because the PDF writers read the mark boxes from there.
+  let annotations = doc.annotations.pages;
+  if (redactRectsByPage.size > 0) {
+    annotations = doc.annotations.pages.map((pageAnnots, i) => {
+      const rects = redactRectsByPage.get(i);
+      if (!rects || !pageAnnots || pageAnnots.length === 0) return pageAnnots || [];
+      return pageAnnots.filter((a) => {
+        if (a.type === 'redact') return true;
+        let b = null;
+        if (a.type === 'line') {
+          b = {
+            left: Math.min(a.points[0], a.points[2]),
+            top: Math.min(a.points[1], a.points[3]),
+            right: Math.max(a.points[0], a.points[2]),
+            bottom: Math.max(a.points[1], a.points[3]),
+          };
+        } else if (a.type === 'polygon' || a.type === 'polyline') {
+          const xs = a.vertices.filter((_, k) => k % 2 === 0);
+          const ys = a.vertices.filter((_, k) => k % 2 === 1);
+          b = {
+            left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys),
+          };
+        } else if (a.bbox) {
+          b = a.bbox;
+        }
+        if (!b) return true;
+        return !rects.some((r) => b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top);
+      });
+    });
+  }
+
+  return { rectsByPage: redactRectsByPage, pages, annotations };
+}
+
+/**
  * Export `doc` to `format` as sequential output chunks.
  * Yields `string` chunks for text formats and uncompressed `.scribe`, `Uint8Array` chunks for `docx`, `xlsx`, and compressed `.scribe`, and one `ArrayBuffer` for `pdf`.
  * @param {ScribeDoc} doc
@@ -485,78 +616,28 @@ async function* exportChunks(doc, format, options) {
   }
   const ocrLayerName = layerOption && layerOption !== 'active' ? layerOption : doc.pageStore.active;
 
-  // Every export except `.scribe` (which persists the marks unapplied) is built from redaction-filtered pages.
-  // Each marked page is cloned so the live document stays unmutated (marks stay editable), and words whose page-space bbox overlaps a mark are dropped.
-  // This filters every text output, including the PDF invisible OCR layer.
-  // The same rects drive the removal from PDF page streams and page rasters further down.
-  /** @type {Map<number, Array<bbox>>} */
-  const redactRectsByPage = new Map();
-  if (format !== 'scribe') {
-    for (let i = 0; i < doc.annotations.pages.length; i++) {
-      const rects = (doc.annotations.pages[i] || []).filter((a) => a.type === 'redact').map((a) => a.bbox);
-      if (rects.length > 0) redactRectsByPage.set(i, rects);
-    }
-  }
+  const insertInputPDF = format === 'pdf' && displayMode !== 'ebook' && doc.inputData.pdfMode && addOverlay;
+  const routeCategories = options.routePageCategories ?? (displayMode === 'invis');
+  // Category routing drops overlays on clean pages assuming their text is already embedded in the PDF, which is false when 'User Upload' came from an external OCR file.
+  // Require the 'pdf' layer alongside 'User Upload' so a .scribe restore (which also uses 'User Upload' without parsing the PDF) still routes normally.
+  const suppliedOcrLayer = doc.pageStore.has('pdf') && ocrLayerName === 'User Upload';
 
-  const plainPages = doc.pageStore.pageList(ocrLayerName ?? 'active', false);
-  const detailedPages = doc.pageStore.pageList(ocrLayerName ?? 'active', true);
-  const ocrDownload = lazyArray(plainPages.length, (n) => n in plainPages, (n) => {
+  const {
+    rectsByPage: redactRectsByPage, pages: ocrDownload, annotations: annotationsPagesExport,
+  } = await pagesWithRedactionsApplied(doc, {
+    pageArr,
+    layer: ocrLayerName ?? 'active',
     // Beyond `.scribe`, PDF and HTML exports need `word.chars` outside the `'pdf'` layer (where words may lack `style.size`) to size short or non-Latin lines.
     // Skewed pages also need `chars[0].bbox` to place PDF text lines when deskewing.
-    const detail = format === 'scribe' ? includeCharBoxesScribe
-      : (format === 'pdf' || format === 'html') && (ocrLayerName !== 'pdf' || Math.abs(doc.pageMetrics[n]?.angle || 0) > 0.05);
-    let page = (detail ? detailedPages : plainPages)[n];
-    if (page && format !== 'hocr' && enableLayout) page = reorderOcrPage(page, doc.layoutRegions.pages[n]);
-    const rects = redactRectsByPage.get(n);
-    if (!page || !rects) return page;
-    const clone = clonePage(page);
-    const dropIds = [];
-    for (const line of clone.lines) {
-      for (const word of line.words) {
-        const b = bboxToPageSpace(word.bbox, line.orientation, clone.dims);
-        if (rects.some((r) => b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top)) {
-          dropIds.push(word.id);
-        }
-      }
-    }
-    if (dropIds.length > 0) ocr.deletePageWords(clone, dropIds);
-    return clone;
+    detail: (n) => (format === 'scribe' ? includeCharBoxesScribe
+      : (format === 'pdf' || format === 'html') && (ocrLayerName !== 'pdf' || Math.abs(doc.pageMetrics[n]?.angle || 0) > 0.05)),
+    reorder: format !== 'hocr' && enableLayout,
+    applyMarks: format !== 'scribe',
+    // Mirrors the routed PDF overlay skip condition, where pages without session OCR write no text overlay.
+    wordsUnwritten: (n) => insertInputPDF && routeCategories && !convertDupSourceTextToPaths && !suppliedOcrLayer && !doc.inputData.ocrApplied?.[n],
   });
 
-  // Annotations overlapping a mark are dropped too: a highlight or note over redacted text leaks its location, and often its content via the comment.
-  // Redact marks themselves stay in the array; the PDF writers consume them for content removal and never emit them as annotations.
-  let annotationsPagesExport = doc.annotations.pages;
-  if (redactRectsByPage.size > 0) {
-    annotationsPagesExport = doc.annotations.pages.map((pageAnnots, i) => {
-      const rects = redactRectsByPage.get(i);
-      if (!rects || !pageAnnots || pageAnnots.length === 0) return pageAnnots || [];
-      return pageAnnots.filter((a) => {
-        if (a.type === 'redact') return true;
-        let b = null;
-        if (a.type === 'line') {
-          b = {
-            left: Math.min(a.points[0], a.points[2]),
-            top: Math.min(a.points[1], a.points[3]),
-            right: Math.max(a.points[0], a.points[2]),
-            bottom: Math.max(a.points[1], a.points[3]),
-          };
-        } else if (a.type === 'polygon' || a.type === 'polyline') {
-          const xs = a.vertices.filter((_, k) => k % 2 === 0);
-          const ys = a.vertices.filter((_, k) => k % 2 === 1);
-          b = {
-            left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys),
-          };
-        } else if (a.bbox) {
-          b = a.bbox;
-        }
-        if (!b) return true;
-        return !rects.some((r) => b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top);
-      });
-    });
-  }
-
   if (format === 'pdf') {
-    const insertInputPDF = displayMode !== 'ebook' && doc.inputData.pdfMode && addOverlay;
     if (convertDupSourceTextToPaths && !insertInputPDF) {
       console.warn('convertDupSourceTextToPaths is only applied when overlaying OCR text onto a PDF input '
         + "(requires a PDF input, addOverlay enabled, and displayMode other than 'ebook'); ignoring.");
@@ -747,10 +828,6 @@ async function* exportChunks(doc, format, options) {
           let convertBrokenType3 = displayMode !== 'annot';
           // convertDupSourceTextToPaths converts ALL text to paths by explicit request,
           // so it skips the category routing below entirely.
-          const routeCategories = options.routePageCategories ?? (displayMode === 'invis');
-          // Category routing drops overlays on clean pages assuming their text is already embedded in the PDF, which is false when 'User Upload' came from an external OCR file.
-          // Require the 'pdf' layer alongside 'User Upload' so a .scribe restore (which also uses 'User Upload' without parsing the PDF) still routes normally.
-          const suppliedOcrLayer = doc.pageStore.has('pdf') && ocrLayerName === 'User Upload';
           if (routeCategories && !convertDupSourceTextToPaths && !suppliedOcrLayer && pageStats && pageStats.length > 0
             && (overlayOcrArr.length === 0 || overlayOcrArr.length === pageStats.length)) {
             // Flattening turns the page's own text into paths, leaving the overlay as its only extractable text.
@@ -939,7 +1016,7 @@ async function* exportChunks(doc, format, options) {
       ocrPages: ocrDownload,
       images,
       layoutPageArr: doc.layoutDataTables.pages,
-      annotations: doc.annotations.pages,
+      annotations: annotationsPagesExport,
       pageArr,
       // HTML ignores `scribeDocDefaults.reflow` and writes the exact layout unless the caller sets `reflow`.
       reflowText: options.reflow ?? false,

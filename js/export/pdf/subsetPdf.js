@@ -46,6 +46,9 @@ import {
 import { createConversionState } from './convertTextRegionsToPaths.js';
 import { buildNameDests } from '../../pdf/parseOutline.js';
 
+/** Warning emitted when redaction or a text edit drops the PDF structure tree. */
+export const STRUCT_TREE_REMOVED_WARNING = 'Redaction removed the document structure tree (tagged-PDF accessibility data), which can embed page text.';
+
 /** @typedef {import('../../containers/fontContainer.js').DocFonts} DocFonts */
 
 /**
@@ -380,7 +383,7 @@ export async function rebuildPdfSubset({
     && catalogKeep.some((k) => k.name === 'StructTreeRoot' || k.name === 'MarkInfo')) {
     catalogKeep = catalogKeep.filter((k) => k.name !== 'StructTreeRoot' && k.name !== 'MarkInfo');
     if (typeof warningHandler === 'function') {
-      warningHandler('Redaction removed the document structure tree (tagged-PDF accessibility data), which can embed page text.');
+      warningHandler(STRUCT_TREE_REMOVED_WARNING);
     }
   }
 
@@ -619,6 +622,8 @@ export async function rebuildPdfSubset({
           pathDeletes: pathDeletes.get(i) || null,
           textPatches: textPatches.get(i) || null,
           editFontRefs: editFontRefsByPage?.get(i) || null,
+          // Preserve existing invisible OCR text on marked pages with no replacement overlay so redaction drops only the marked glyphs.
+          stripInvisibleText: !!hasText || !hasRedact,
         });
 
         // When broken-Type3 conversion is the only reason this page is here and nothing changed,

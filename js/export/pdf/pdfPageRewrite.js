@@ -74,7 +74,7 @@ export async function rewriteContentsStrippingInvisibleText(existingContentsRefs
 }
 
 /**
- * Strip invisible text and optionally convert per-glyph text inside the supplied user-space bboxes to vector paths via Form XObjects.
+ * Rewrite a page's content for an export.
  *
  * The returned `xobjEntries` and `formClones` must be merged into the page's /Resources/XObject dict.
  *
@@ -95,11 +95,15 @@ export async function rewriteContentsStrippingInvisibleText(existingContentsRefs
  *   A painted path is dropped when its hull falls inside an entry's rect and agrees with a site's extent, paint kind, and command count.
  * @param {?Array<TextPatch>} [params.textPatches]
  * @param {?Map<string, number>} [params.editFontRefs] - `/Tag` to font object of each substitute face the page's patches draw with.
+ * @param {boolean} params.stripInvisibleText - Whether to strip invisible (`Tr 3`) text before rewriting.
+ * @param {boolean} [params.reportOnly] - Return `skipped`, `removed`, and `walkedText` without writing stream objects.
  * @returns {Promise<{
  *   refs: string[],
  *   xobjEntries: Map<string, number>,
  *   formClones: Map<string, number>,
  *   skipped: Array<{fontNum: number, charCode: number, reason: string}>,
+ *   removed?: Array<import('./convertTextRegionsToPaths.js').RedactRemoval>,
+ *   walkedText?: string,
  *   redactedFormNames?: ?Set<string>,
  *   deletedImageObjNums?: Set<number>,
  *   deletedImageNames?: Set<string>,
@@ -109,7 +113,7 @@ export async function rewriteContentsStrippingInvisibleText(existingContentsRefs
 export async function rewriteContentsStripAndConvert({
   existingContentsRefs, pageObjText, bboxes, conversionState,
   objCache, allocObjNum, pushObj, humanReadable, convertBrokenType3ToPaths = false,
-  redactBboxes = null, imageDeletes = null, pathDeletes = null, textPatches = null, editFontRefs = null,
+  redactBboxes = null, imageDeletes = null, pathDeletes = null, textPatches = null, editFontRefs = null, stripInvisibleText, reportOnly = false,
 }) {
   /** @type {Map<string, number>} */
   const emptyXobj = new Map();
@@ -159,7 +163,7 @@ export async function rewriteContentsStripAndConvert({
   const pagePatched = textPatchesTarget(textPatches, { kind: 'page' });
   const formPatchActive = !!textPatches && textPatches.some((r) => r.stream.kind === 'form');
   const merged = patchPageContents(parts, textPatches).text;
-  const { text: strippedText, dropped } = stripText(merged, { mode: 'invisible' });
+  const { text: strippedText, dropped } = stripInvisibleText ? stripText(merged, { mode: 'invisible' }) : { text: merged, dropped: false };
 
   // Silently skipping the redaction or edit would ship the content the user removed.
   if (redactBboxes && redactBboxes.length > 0 && !conversionState) {
@@ -193,6 +197,8 @@ export async function rewriteContentsStripAndConvert({
   let deletedImageObjNums = new Set();
   /** @type {Set<string>} */
   let deletedImageNames = new Set();
+  /** @type {Array<import('./convertTextRegionsToPaths.js').RedactRemoval>} */
+  let removed = [];
 
   if (wantConvert) {
     const result = await convertSinglePageForRegions({
@@ -210,8 +216,10 @@ export async function rewriteContentsStripAndConvert({
       pathDeletes,
       textPatches,
       editFontRefs,
+      reportOnly,
     });
     if (result.skipped) skipped = result.skipped;
+    if (result.removed) removed = result.removed;
     if (result.changed) {
       workingText = result.text;
       xobjEntries = result.xobjEntries;
@@ -221,6 +229,12 @@ export async function rewriteContentsStripAndConvert({
       deletedImageNames = result.deletedImageNames;
       converted = true;
     }
+  }
+
+  if (reportOnly) {
+    return {
+      refs: existingContentsRefs, xobjEntries, formClones, skipped, removed, walkedText: strippedText,
+    };
   }
 
   if (!dropped && !converted && !pagePatched) {
