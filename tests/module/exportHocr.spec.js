@@ -15,10 +15,9 @@ scribe.opt.langPath = LANG_PATH;
  */
 const hocrView = (ocrArr) => ocrArr.map((page) => ({
   dims: page.dims,
-  pars: page.pars.map((par) => ({ id: par.id, lines: par.lines.map((line) => line.id) })),
+  pars: page.pars.map((par) => par.lines.map((line) => page.lines.indexOf(line))),
   lines: page.lines.map((line) => ({
-    id: line.id,
-    par: line.par ? line.par.id : null,
+    par: line.par ? page.pars.indexOf(line.par) : null,
     bbox: [line.bbox.left, line.bbox.top, line.bbox.right, line.bbox.bottom].map(Math.round),
     baseline: [Number(line.baseline[0].toFixed(6)), Math.round(line.baseline[1])],
     ascHeight: line.ascHeight === null ? null : Number(line.ascHeight.toFixed(3)),
@@ -59,6 +58,10 @@ const ocrSystem = (hocr) => hocr.match(/<meta name='ocr-system' content='([^']*)
 describe('Check .hocr export of a document from another format.', () => {
   test('Exporting to .hocr and reimporting should restore OCR data without modification', async () => {
     const doc = await scribe.openDocument([`${ASSETS_PATH}/scribe_test_pdf1.abbyy.xml`]);
+    const freshExport = /** @type {string} */ (await doc.exportData('hocr'));
+    const docAgain = await scribe.openDocument([`${ASSETS_PATH}/scribe_test_pdf1.abbyy.xml`]);
+    expect(await docAgain.exportData('hocr'), 'two imports of one file export different hOCR').toBe(freshExport);
+    await docAgain.close();
     // A drop cap's nested span once ended its line early on re-import.
     doc.getPage(0).lines[0].words[0].style.dropcap = true;
 
@@ -98,6 +101,12 @@ describe('Check .hocr export of a document from another format.', () => {
     const view1 = hocrView(docPages(doc));
 
     const hocrOutStr = /** @type {string} */ (await doc.exportData('hocr'));
+    const lineIds = lineOrder(hocrOutStr);
+    const parIds = [...hocrOutStr.matchAll(/class='ocr_par' id='([^']+)'/g)].map((m) => m[1]);
+    expect([lineIds.length, lineIds[0], lineIds[27], lineIds[28], lineIds[58]], 'the lines of a layer not from hOCR are not numbered by page position')
+      .toEqual([59, 'line_1_1', 'line_1_28', 'line_2_1', 'line_2_31']);
+    expect([parIds.length, parIds[0], parIds[19], parIds[20], parIds[27]], 'the paragraphs of a layer not from hOCR are not numbered by page position')
+      .toEqual([28, 'par_1_1', 'par_1_20', 'par_2_1', 'par_2_8']);
     const doc2 = await scribe.openDocument({ ocrFiles: [new TextEncoder().encode(hocrOutStr).buffer] });
 
     expect(hocrView(docPages(doc2)), 'words, lines, metrics or paragraphs changed across an hOCR export and re-import').toEqual(view1);
@@ -186,7 +195,7 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
     addedWord.conf = 100;
     addedLine.words = [addedWord];
     page().lines.splice(3, 0, addedLine);
-    addedOrder = page().lines.map((line) => line.id);
+    addedOrder = page().lines.map((line) => (line === addedLine ? 'line_1_15' : line.id));
     lineAdded = /** @type {string} */ (await doc.exportData('hocr'));
 
     scribe.utils.assignParagraphs(page(), 0);

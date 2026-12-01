@@ -45,8 +45,9 @@ export function* writeHocrChunks({
    * @param {OcrLine} line
    * @param {string} indent
    * @param {?string} parLang - The enclosing paragraph's language, or null for a line outside any paragraph.
+   * @param {string} lineId
    */
-  const writeLine = (line, indent, parLang) => {
+  const writeLine = (line, indent, parLang, lineId) => {
     let title = `bbox ${Math.round(line.bbox.left)} ${Math.round(line.bbox.top)} ${Math.round(line.bbox.right)} ${Math.round(line.bbox.bottom)}`;
     title += `; baseline ${round6(line.baseline[0])} ${Math.round(line.baseline[1])}`;
     // A line with only an x-height writes `x_ascenders 0`, which the importer reads as that case.
@@ -77,7 +78,7 @@ export function* writeHocrChunks({
       else if (w.style.dropcap) text = `<span class='ocr_dropcap'>${text}</span>`;
       words += `\n${indent} ${word}>${text}</span>`;
     }
-    return `<span class='ocr_line' id='${escAttr(line.id)}' title="${esc(title)}">${words}\n${indent}</span>`;
+    return `<span class='ocr_line' id='${escAttr(lineId)}' title="${esc(title)}">${words}\n${indent}</span>`;
   };
 
   /** @param {Array<OcrLine>} lines */
@@ -121,13 +122,10 @@ export function* writeHocrChunks({
 
     const src = sourceOf(i, pageObj);
 
+    // In-memory line and paragraph ids are random, so only an id the uploaded markup carries is written.
     /** @type {Set<string>} */
     const usedIds = new Set();
-    for (const par of pageObj.pars) usedIds.add(par.id);
-    for (const line of pageObj.lines) {
-      usedIds.add(line.id);
-      for (const w of line.words) usedIds.add(w.id);
-    }
+    for (const line of pageObj.lines) for (const w of line.words) usedIds.add(w.id);
     if (src) {
       for (const m of `${src.open}${src.template}`.matchAll(/\sid\s*=\s*["']([^"']*)["']/g)) usedIds.add(m[1]);
       for (const id of Object.keys(src.pars)) usedIds.add(id);
@@ -162,13 +160,15 @@ export function* writeHocrChunks({
       }
       for (const group of groups) {
         const par = group[0].par;
-        let parId = par ? par.id : newId('par');
-        if (emittedPars.has(parId)) parId = newId('par');
+        const parId = par && src && src.pars[par.id] && !emittedPars.has(par.id) ? par.id : newId('par');
         emittedPars.add(parId);
         const lang = dominantLang(group);
         out += `\n${indent}<div class='ocr_carea' id='${escAttr(newId('block'))}' title="${bboxUnion(group)}">`;
         out += `\n${indent} <p class='ocr_par' id='${escAttr(parId)}' lang='${escAttr(lang)}' title="${bboxUnion(group)}">`;
-        for (const line of group) out += `\n${indent}  ${writeLine(line, `${indent}  `, lang)}`;
+        for (const line of group) {
+          const lineId = src && src.lines[line.id] && !src.lines[line.id].dropped ? line.id : newId('line');
+          out += `\n${indent}  ${writeLine(line, `${indent}  `, lang, lineId)}`;
+        }
         out += `\n${indent} </p>\n${indent}</div>`;
       }
       return out;
@@ -235,13 +235,13 @@ export function* writeHocrChunks({
      */
     const emitLine = (line, indent, parLang, regionLines) => {
       const clean = isLineClean(line);
-      let out = clean ? src.lines[line.id].raw : writeLine(line, indent, parLang);
+      let out = clean ? src.lines[line.id].raw : writeLine(line, indent, parLang, src.lines[line.id] && !src.lines[line.id].dropped ? line.id : newId('line'));
       emitted.add(line.id);
       regionLines.push(line);
       let pristine = clean;
       for (const f of followers.get(line.id) || []) {
         if (emitted.has(f.id)) continue;
-        out += `\n${indent}${writeLine(f, indent, parLang)}`;
+        out += `\n${indent}${writeLine(f, indent, parLang, newId('line'))}`;
         emitted.add(f.id);
         regionLines.push(f);
         pristine = false;
@@ -284,7 +284,7 @@ export function* writeHocrChunks({
             const indent = lastIndent(out);
             for (const f of leading) {
               if (emitted.has(f.id)) continue;
-              out += `${writeLine(f, indent, parLang)}\n${indent}`;
+              out += `${writeLine(f, indent, parLang, newId('line'))}\n${indent}`;
               emitted.add(f.id);
               lines.push(f);
               pristine = false;
