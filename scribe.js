@@ -77,7 +77,9 @@ const openDocument = async (files, options) => {
     // Not awaited: the render critical path needs neither the general worker pool nor the built-in fonts,
     // and the background extraction awaits the fonts it needs itself, so gating init here would only delay first paint.
     // It still starts now to be warm for later verbs.
-    init({ font: true }).catch((err) => console.error(err));
+    init({ font: true }).catch((err) => {
+      if (err?.name !== 'WorkerTerminatedError') console.error(err);
+    });
   } else {
     await init({ font: true });
   }

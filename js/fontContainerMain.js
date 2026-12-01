@@ -11,6 +11,10 @@ import { gs } from './generalWorkerMain.js';
 
 /** @typedef {import('./containers/fontContainer.js').DocFonts} DocFonts */
 
+/**
+ * The built-in font load in flight, if any.
+ * @type {?{glyphSet: 'latin'|'all', promise: Promise<void>}}
+ */
 let loadBuiltInFontsRawInFlight = null;
 
 // Which built-in glyph set ('latin'|'all') is currently loaded into the process-wide `GlobalFonts.raw`.
@@ -24,29 +28,28 @@ let loadedGlyphSet = null;
  *    This parameter does not matter for Node.js, which loads a `.ttf` version of the `all` set, regardless of this option.
  */
 export async function loadBuiltInFontsRaw(glyphSet = 'latin') {
-  // Return early if the font set is already loaded, or a superset of the requested set is loaded.
-  if (GlobalFonts.raw && (loadedGlyphSet === glyphSet
-    || loadedGlyphSet === 'all' && glyphSet === 'latin')) {
-    // A worker pool started after this font load, or restarted after a terminate, never received these fonts.
-    if (gs.schedulerInner && !gs.loadedBuiltInFontsRawWorker) await syncBuiltInFontsToWorkers();
-    return;
-  }
-
-  // Coalesce with an in-flight call if it's loading the same or a superset.
-  // Without this, multiple concurrent calls to `loadBuiltInFontsRaw` (e.g. from `convertPageCallback` during multi-page import) can each trigger a full load.
+  // Checked before the loaded test below, since a load whose fonts are on the main thread may still be pushing them to the workers.
   if (loadBuiltInFontsRawInFlight
     && (loadBuiltInFontsRawInFlight.glyphSet === glyphSet
       || loadBuiltInFontsRawInFlight.glyphSet === 'all' && glyphSet === 'latin')) {
     return loadBuiltInFontsRawInFlight.promise;
   }
 
-  loadBuiltInFontsRawInFlight = {
-    glyphSet,
-    promise: loadBuiltInFontsRawInner(glyphSet).finally(() => {
-      loadBuiltInFontsRawInFlight = null;
-    }),
-  };
-  return loadBuiltInFontsRawInFlight.promise;
+  // Return early if the font set is already loaded, or a superset of the requested set is loaded.
+  if (GlobalFonts.raw && (loadedGlyphSet === glyphSet
+    || loadedGlyphSet === 'all' && glyphSet === 'latin')) {
+    // A worker pool started after this font load, or restarted after a terminate, never received these fonts.
+    // The test is on `schedulerReady` because Node's init assigns `schedulerInner` only after an awaited import.
+    if (gs.schedulerReady && !gs.loadedBuiltInFontsRawWorker) await syncBuiltInFontsToWorkers();
+    return;
+  }
+
+  const inFlight = { glyphSet, promise: /** @type {Promise<void>} */ (Promise.resolve()) };
+  inFlight.promise = loadBuiltInFontsRawInner(glyphSet).finally(() => {
+    if (loadBuiltInFontsRawInFlight === inFlight) loadBuiltInFontsRawInFlight = null;
+  });
+  loadBuiltInFontsRawInFlight = inFlight;
+  return inFlight.promise;
 }
 
 /**
@@ -253,23 +256,44 @@ async function loadBuiltInFontsRawInner(glyphSet) {
 }
 
 /**
+ * The push of the built-in fonts to the workers in flight, if any.
+ * @type {?{fonts: FontContainer, promise: Promise<void>}}
+ */
+let syncInFlight = null;
+
+/**
  * Push the process-wide built-in raw fonts (`GlobalFonts.raw`) to every worker.
  * These are shared across all documents, so they are stored globally in each worker (no `docId`).
+ * @returns {Promise<void>}
  */
-export async function syncBuiltInFontsToWorkers() {
-  if (!GlobalFonts.raw || !gs.schedulerInner) return;
+export function syncBuiltInFontsToWorkers() {
+  const fonts = GlobalFonts.raw;
+  if (!fonts) return Promise.resolve();
+  // A newer set, such as `all` loaded over `latin`, needs a push of its own.
+  if (syncInFlight && syncInFlight.fonts === fonts) return syncInFlight.promise;
 
-  const input = { opt: false, kind: 'raw', src: {} };
-  for (const [key, value] of Object.entries(GlobalFonts.raw)) {
-    if (!value || !value.normal) continue;
-    input.src[key] = { normal: value.normal.src };
-    if (value.italic) input.src[key].italic = value.italic.src;
-    if (value.bold) input.src[key].bold = value.bold.src;
-    if (value.boldItalic) input.src[key].boldItalic = value.boldItalic.src;
-  }
+  const sync = { fonts, promise: /** @type {Promise<void>} */ (Promise.resolve()) };
+  sync.promise = (async () => {
+    // A push during the pool's spawn would otherwise reach only the workers spawned so far and still mark the pool served.
+    await gs.schedulerReady;
+    if (!gs.schedulerInner) return;
 
-  await Promise.all(gs.schedulerInner.workers.map((worker) => worker.loadFontsWorker(input)));
-  gs.loadedBuiltInFontsRawWorker = true;
+    const input = { opt: false, kind: 'raw', src: {} };
+    for (const [key, value] of Object.entries(fonts)) {
+      if (!value || !value.normal) continue;
+      input.src[key] = { normal: value.normal.src };
+      if (value.italic) input.src[key].italic = value.italic.src;
+      if (value.bold) input.src[key].bold = value.bold.src;
+      if (value.boldItalic) input.src[key].boldItalic = value.boldItalic.src;
+    }
+
+    await Promise.all(gs.schedulerInner.workers.map((worker) => worker.loadFontsWorker(input)));
+    gs.loadedBuiltInFontsRawWorker = true;
+  })().finally(() => {
+    if (syncInFlight === sync) syncInFlight = null;
+  });
+  syncInFlight = sync;
+  return sync.promise;
 }
 
 let chiReadyRes;
