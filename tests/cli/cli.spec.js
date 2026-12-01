@@ -524,7 +524,7 @@ describe('Details CLI commands.', () => {
     expect(process.exitCode).toBe(1);
   });
 
-  it('set records fields that get reads back, parsing names and extending the type\'s choices, and refuses a value a field cannot hold', async () => {
+  it('set records fields that get reads back, parsing names and leaving the type\'s choices unchanged, and refuses a value a field cannot hold', async () => {
     await detailsSetCLI(rootDir, `${rootDir}/a/complaint_1.pdf`, ['title=Complaint', 'authors=Doe, Jane; org:Acme Corp', 'date=2024-07', 'type=Court filing', 'tags+=civil']);
     expect(errors, 'set succeeds').toBe('');
     expect(output, 'set reports the document by its key and the file written').toBe(`Set 5 fields on a/complaint_1.pdf (${path.join(realRoot(), '.scribe', 'docs', 'details.json')}).\n`);
@@ -533,8 +533,8 @@ describe('Details CLI commands.', () => {
     expect(JSON.parse(output), 'get reads the record back, a comma splitting a person\'s name and org: marking an organization').toEqual({ root: realRoot(), key: 'a/complaint_1.pdf', details: complaint });
     output = '';
     await detailsFieldsCLI(rootDir, { format: 'json' });
-    expect(JSON.parse(output).fields.find((f) => f.key === 'type').choices, 'a type outside the list joins it')
-      .toEqual(['Book', 'Book section', 'Journal article', 'Working paper', 'Government report', 'Industry report', 'Online article', 'Court opinion', 'Expert report', 'Court filing']);
+    expect(JSON.parse(output).fields.find((f) => f.key === 'type').choices, 'a type outside the list is recorded without joining the field\'s choices')
+      .toEqual(['Book', 'Book section', 'Journal article', 'Working paper', 'Government report', 'Industry report', 'Online article', 'Court opinion', 'Expert report']);
     await detailsSetCLI(rootDir, 'a/complaint_1.pdf', ['tags-=civil', 'tags+=state; appeal']);
     expect(readDetails().docs['a/complaint_1.pdf'].tags, '-= removes from a list and += adds to it, several values at once').toEqual(['state', 'appeal']);
     await detailsSetCLI(rootDir, 'a/complaint_1.pdf', ['date=July 2024']);
