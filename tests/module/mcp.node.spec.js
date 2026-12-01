@@ -119,7 +119,7 @@ describeNode('MCP tool: create_highlighted_pdf', () => {
         page: 0,
         groupId: 'hl-0',
         bbox: {
-          left: 299, top: 57, right: 2251, bottom: 473,
+          left: 299, top: 59.44, right: 2251, bottom: 467.88,
         },
       },
     ]);

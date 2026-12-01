@@ -52,6 +52,29 @@ export function pagePointToContentPoint(px, py, dims, box, rotate) {
 }
 
 /**
+ * Unrounded page dimensions in the PDF import pixel frame.
+ * Returns `dims` unchanged when `dims` does not come from that frame.
+ * @param {{width: number, height: number}} dims - Page dimensions in the page-pixel frame.
+ * @param {number[]} box - Effective page box (CropBox when present, else MediaBox).
+ * @param {number} rotate - Source PDF /Rotate (0/90/180/270).
+ * @returns {{width: number, height: number}}
+ */
+export function exactPageDims(dims, box, rotate) {
+  const contentW = Math.abs(box[2] - box[0]);
+  const contentH = Math.abs(box[3] - box[1]);
+  const rot = ((rotate % 360) + 360) % 360;
+  const visW = rot % 180 === 0 ? contentW : contentH;
+  const visH = rot % 180 === 0 ? contentH : contentW;
+  // The parse runs at 300 dpi, lowered on a page that would be wider than 3500 pixels (extractPDFText.js).
+  const width300 = Math.round(visW * 300 / 72);
+  const lowered = Math.min(width300, 3500) / width300;
+  // Multiplying before dividing keeps a page of a whole number of pixels at exactly that number.
+  const width = visW * 300 / 72 * lowered;
+  const height = visH * 300 / 72 * lowered;
+  return Math.abs(dims.width - width) <= 1 && Math.abs(dims.height - height) <= 1 ? { width, height } : dims;
+}
+
+/**
  * Map a deleteImage record into content user space for the strike test.
  * @param {ImageEditDelete} rec
  * @param {{width: number, height: number}} dims

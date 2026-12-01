@@ -283,9 +283,9 @@ export class UiText {
     this.highlightGapLeft = 0;
     this.highlightGapRight = 0;
     /**
-     * The fill rect this word's highlight run rendered into (set by `renderHighlights`, null when unhighlighted).
-     * Hover feedback lifts this band directly when the highlight has no group id.
-     * @type {?HTMLDivElement}
+     * The shape drawn for the highlight this word belongs to, or null when the word is not highlighted.
+     * Hover feedback lifts this shape directly when the highlight has no group id.
+     * @type {?SVGPathElement}
      */
     this.highlightRectElem = null;
 
@@ -300,8 +300,8 @@ export class UiText {
     this.markupGroupId = markupGroupId;
     this.markupComment = markupComment;
     /**
-     * The bar this word's line-markup run rendered into (set by `renderHighlights`, null when unmarked).
-     * @type {?HTMLDivElement}
+     * The shape drawn for the underline or strikeout this word belongs to, or null when the word carries none.
+     * @type {?SVGPathElement}
      */
     this.markupRectElem = null;
 

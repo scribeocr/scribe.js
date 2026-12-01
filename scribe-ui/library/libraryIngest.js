@@ -1,6 +1,7 @@
 import scribeLib from '../../scribe.js';
 import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
 import { selectOcrPages } from '../../js/pdf/ocrPageSelection.js';
+import { TEXT_MARKUP_ANNOT_TYPES } from '../../js/addHighlights.js';
 
 /**
  * @typedef {Object} LiveDoc
@@ -59,8 +60,10 @@ export const coverOf = async (doc) => {
   const editsHash = edits?.length ? await hashBytes(new TextEncoder().encode(JSON.stringify(edits)).buffer) : '';
   const stamps = doc.images.renderEdits(0)?.stamps;
   const stampsHash = stamps ? await hashBytes(new TextEncoder().encode(JSON.stringify(stamps)).buffer) : '';
+  const markup = (doc.annotations?.pages?.[0] || []).filter((a) => a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type));
+  const markupHash = markup.length ? await hashBytes(new TextEncoder().encode(JSON.stringify(markup)).buffer) : '';
   const ownPage = (pm?.sourceId ?? doc.images.primarySourceId) === doc.images.primarySourceId;
-  return `${ownPage ? '' : pm.sourceId}:${pm?.sourcePageN ?? 0}:${pm?.rotation || 0}:${editsHash}${stampsHash ? `:${stampsHash}` : ''}`;
+  return `${ownPage ? '' : pm.sourceId}:${pm?.sourcePageN ?? 0}:${pm?.rotation || 0}:${editsHash}${stampsHash ? `:${stampsHash}` : ''}${markupHash ? `:m${markupHash}` : ''}`;
 };
 
 /**
@@ -71,10 +74,17 @@ export const coverOf = async (doc) => {
 export const renderCover = async (doc) => {
   const pm = doc.pageMetrics[0];
   const rotation = pm?.rotation || 0;
-  if (!rotation) return doc.images.renderThumbnail(0, THUMB_WIDTH, 0.6, true, 'jpeg');
-  // A turned page is rendered lossless, so the JPEG encoding after the turn is its only lossy one.
   const sideways = rotation % 180 !== 0;
-  const page = await doc.images.renderThumbnail(0, sideways ? Math.round(THUMB_WIDTH * (pm.dims.width / pm.dims.height)) : THUMB_WIDTH, 1.0, true, 'webp');
+  const width = sideways ? Math.round(THUMB_WIDTH * (pm.dims.width / pm.dims.height)) : THUMB_WIDTH;
+  const width300 = doc.images.pdfDims300[0]?.width;
+  // `renderThumbnail` omits text markup, so PDF covers render via `renderPageImage`.
+  /** @param {'jpeg'|'webp'} format @param {number} quality @returns {Promise<?Blob>} */
+  const render = async (format, quality) => (width300
+    ? (await doc.images.renderPageImage(0, { dpi: 300 * (width / width300), format, quality })).blob ?? null
+    : doc.images.renderThumbnail(0, width, quality, true, format));
+  if (!rotation) return render('jpeg', 0.6);
+  // A turned page is rendered lossless, so the JPEG encoding after the turn is its only lossy one.
+  const page = await render('webp', 1.0);
   if (!page) return null;
   const bitmap = await createImageBitmap(page);
   const canvas = new OffscreenCanvas(sideways ? bitmap.height : bitmap.width, sideways ? bitmap.width : bitmap.height);

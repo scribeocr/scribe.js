@@ -7,9 +7,9 @@ import {
 
 import { ocrPageToPDFStream } from './writePdfText.js';
 import {
-  buildHighlightAnnotObjects, buildFreeTextAnnotObjects, buildShapeAnnotObjects, buildTextAnnotObjects, buildLinkAnnotObjects, consolidateAnnotations,
+  buildHighlightAnnotObjects, buildFreeTextAnnotObjects, buildShapeAnnotObjects, buildTextAnnotObjects, buildLinkAnnotObjects,
 } from './writePdfAnnots.js';
-import { SHAPE_ANNOT_TYPES, TEXT_MARKUP_ANNOT_TYPES } from '../../addHighlights.js';
+import { SHAPE_ANNOT_TYPES, TEXT_MARKUP_ANNOT_TYPES, upgradeTextMarkupRows } from '../../addHighlights.js';
 import { encodeStreamObject } from './writePdfStreams.js';
 import { buildInfoDictBody, patchFileId, FILE_ID_PLACEHOLDER } from './pdfObjectGraph.js';
 
@@ -180,7 +180,7 @@ export async function writePdf({
       // `type == null` is a legacy highlight (UI/consolidated annots omit `type`).
       // Never emit 'redact' as an annotation; its marks are applied destructively at export instead.
       pageAnnotations: [
-        ...consolidateAnnotations((annotationsPages?.[i] || []).filter((a) => a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type)), ocrArr?.[i]),
+        ...upgradeTextMarkupRows((annotationsPages?.[i] || []).filter((a) => a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type)), ocrArr?.[i], docFonts),
         ...(annotationsPages?.[i] || []).filter((a) => SHAPE_ANNOT_TYPES.has(a.type)),
         ...(annotationsPages?.[i] || []).filter((a) => a.type === 'freetext'),
         ...(annotationsPages?.[i] || []).filter((a) => a.type === 'text'),

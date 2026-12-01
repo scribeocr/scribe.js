@@ -7,7 +7,7 @@ import {
   addHighlights as addHighlightsImpl, addFreeText as addFreeTextImpl, clearHighlights as clearHighlightsImpl,
   addShapes as addShapesImpl, clearShapes as clearShapesImpl, addTextAnnots as addTextAnnotsImpl, clearTextAnnots as clearTextAnnotsImpl,
   addRedactions as addRedactionsImpl, removeRedactions as removeRedactionsImpl,
-  addLinks as addLinksImpl, removeLinks as removeLinksImpl,
+  addLinks as addLinksImpl, removeLinks as removeLinksImpl, liftedMarkupSources,
 } from '../addHighlights.js';
 import { resolveCitation as resolveCitationImpl } from '../resolveCitation.js';
 import { parseDocAddress, resolveDocAddress as resolveDocAddressImpl } from '../docAddress.js';
@@ -121,7 +121,7 @@ function densePageArrays(doc) {
   const arrs = [...uniqueLayers(doc.ocrRaw)];
   arrs.push(doc.pageMetrics, doc.layoutRegions.pages, doc.layoutDataTables.pages, doc.annotations.pages, doc.contentEdits.pages);
   arrs.push(/** @type {Array<unknown>} */ (looseOf.get(doc.nativeText.pages)), /** @type {Array<unknown>} */ (looseOf.get(doc.fillShapes.pages)));
-  arrs.push(doc.truth.pages, doc.hocrSource.pages, doc.stampSources.pages);
+  arrs.push(doc.truth.pages, doc.hocrSource.pages, doc.stampSources.pages, doc.markupSources.pages);
   if (Array.isArray(doc.vis)) arrs.push(doc.vis);
   if (Array.isArray(doc.ocrTiming)) arrs.push(doc.ocrTiming);
   if (Array.isArray(doc.convertPageWarn)) arrs.push(doc.convertPageWarn);
@@ -211,14 +211,18 @@ function snapshotPage(doc, i) {
   // Re-group the cloned highlight annotations so the copy's highlights form their own group.
   // Otherwise deleting the source's highlight (matched by group id) would also clear the copy's, and vice-versa.
   const annotations = cloneAt(doc.annotations.pages);
+  const groupIdMap = new Map();
   if (Array.isArray(annotations)) {
-    const groupIdMap = new Map();
     for (const annot of annotations) {
       if (!annot || annot.groupId == null) continue;
       if (!groupIdMap.has(annot.groupId)) groupIdMap.set(annot.groupId, getRandomAlphanum(10));
       annot.groupId = groupIdMap.get(annot.groupId);
     }
   }
+  // Remap `markupSources` group ids alongside the cloned rows so untouched markups on the copied page still match.
+  /** @type {?Array<{srcRef: number, row: AnnotationHighlight}>} */
+  const markupSources = cloneAt(doc.markupSources.pages) ?? null;
+  for (const source of markupSources || []) source.row.groupId = groupIdMap.get(source.row.groupId) ?? source.row.groupId;
 
   const contentEdits = cloneAt(doc.contentEdits.pages);
   if (Array.isArray(contentEdits)) {
@@ -276,6 +280,7 @@ function snapshotPage(doc, i) {
     nativeText: slots.pdf ? null : nativeText,
     fillShapes: slots.pdf ? null : (fillShapes ?? null),
     stampSources: cloneAt(doc.stampSources.pages) ?? null,
+    markupSources,
     truth,
     // A copy gets fresh line and paragraph ids, which the source markup's placeholders would no longer name.
     hocrSource: null,
@@ -1028,6 +1033,13 @@ export class ScribeDoc {
     this.stampSources = { pages: [] };
 
     /**
+     * Per page, the text markup the PDF parse lifted into `annotations`, each with its source object's number and its row as read.
+     * A render or export leaves a row that still equals its entry to the source object, which holds more than the row does.
+     * @type {{pages: Array<?Array<{srcRef: number, row: AnnotationHighlight}>>}}
+     */
+    this.markupSources = { pages: [] };
+
+    /**
      * Cross-page table links the automatic pass found plausible but would not make on its own.
      * In-memory only, recomputed at import and never serialized.
      * @type {Array<{n: number, prevN: number, tableId: string, prevTableId: string, reason: string}>}
@@ -1301,6 +1313,7 @@ export class ScribeDoc {
         values.set(this.contentEdits.pages, b.contentEdits ?? []);
         values.set(this.hocrSource.pages, b.hocrSource ?? null);
         values.set(this.stampSources.pages, b.stampSources ?? null);
+        values.set(this.markupSources.pages, b.markupSources ?? null);
         values.set(this.truth.pages, b.truth ?? null);
         if (Array.isArray(this.vis)) values.set(this.vis, b.vis);
         if (Array.isArray(this.ocrTiming)) values.set(this.ocrTiming, b.ocrTiming);
@@ -1538,6 +1551,7 @@ export class ScribeDoc {
     this.type3GlyphMappings.clear();
     this.fillShapes.pages.length = 0;
     this.stampSources.pages.length = 0;
+    this.markupSources.pages.length = 0;
     this.truth.pages.length = 0;
     this.assistantChats.chats.length = 0;
     this.redactions.terms.length = 0;
@@ -2070,7 +2084,7 @@ export class ScribeDoc {
    * The PDF's own annotations on page `n`, lifted from the file without a text parse.
    * Coordinates are in the page's pixel space at the dpi the text parse uses.
    * A page not backed by a PDF has none.
-   * The page's stamp annotations are also recorded in `stampSources`.
+   * The page's stamp annotations are also recorded in `stampSources`, and its text markup in `markupSources`.
    * @param {number} n
    * @returns {Promise<Array<Annotation>>}
    */
@@ -2081,6 +2095,7 @@ export class ScribeDoc {
     const scheduler = await this.images.resolveSource(pm).getScheduler();
     const annotations = await scheduler.parsePdfPageAnnotations({ pageIndex: pm.sourcePageN ?? n, dpi: 300 * Math.min(dims.width, 3500) / dims.width });
     this.stampSources.pages[n] = annotations.filter((a) => a.type === 'stamp').map((a) => ({ srcRef: a.srcRef, bbox: { ...a.bbox } }));
+    this.markupSources.pages[n] = liftedMarkupSources(annotations);
     return annotations;
   }
 

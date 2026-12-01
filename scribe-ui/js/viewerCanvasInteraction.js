@@ -1115,10 +1115,10 @@ const CAPTURE = { capture: true };
 const CAPTURE_PASSIVE = { capture: true, passive: true };
 
 /**
- * Ink-edge overlays marking the context menu's target highlight, one per fill band.
- * Separate full-opacity elements over the bands; a shadow on a band itself would inherit its fill opacity and wash out.
- * Appended to each band's layer group so page transforms apply and a highlight re-render sweeps them.
- * @type {HTMLDivElement[]}
+ * Ink-edge overlays marking the context menu's target highlight, one per drawn shape.
+ * Separate full-opacity elements sit over the shapes so the edge does not inherit their fill opacity.
+ * Appended beside each shape in its layer so page transforms apply and a highlight re-render sweeps them.
+ * @type {SVGGElement[]}
  */
 let inkEdgeElems = [];
 
@@ -1527,7 +1527,7 @@ export const showTouchCallout = (viewer, kind, kw = null, slot = 'highlight') =>
     show.delete = true;
     const groupId = slot === 'line' ? kw.markupGroupId : kw.highlightGroupId;
     const rectElem = slot === 'line' ? kw.markupRectElem : kw.highlightRectElem;
-    /** @type {HTMLDivElement[]} */
+    /** @type {SVGPathElement[]} */
     let bands = [];
     if (groupId) {
       for (const map of viewer._highlightRectsByGroup) {
@@ -1689,14 +1689,13 @@ export const contextMenuFunc = (viewer, event) => {
         // Painted bands stop at the glyphs, so hit-testing them would leave the leading between two rows of one highlight untargetable.
         targetObj = viewer.textSel.hitTestHighlight(event.clientX, event.clientY)?.kw ?? targetObj;
       } else {
-        // The DOM engine has no line index to hit-test.
-        const hitRect = (rectElem) => {
-          if (!rectElem) return false;
-          const r = rectElem.getBoundingClientRect();
-          return event.clientX >= r.left && event.clientX <= r.right && event.clientY >= r.top && event.clientY <= r.bottom;
-        };
+        // One shape spans every line of its markup, so its box would also take a click beside a short last line.
         for (const kw of viewer.getUiWords()) {
-          if (hitRect(kw.highlightRectElem) || hitRect(kw.markupRectElem)) {
+          const shape = kw.highlightRectElem || kw.markupRectElem;
+          const toShape = shape && shape.getScreenCTM();
+          if (!shape || !toShape) continue;
+          const at = new DOMPoint(event.clientX, event.clientY).matrixTransform(toShape.inverse());
+          if (shape.isPointInFill(at)) {
             targetObj = kw;
             break;
           }
@@ -2152,7 +2151,7 @@ const showMenuForEvent = (viewer, event, targetObj) => {
   if (targetObj instanceof UiOcrWord && (targetObj.highlightColor || targetObj.markupType)) {
     const groupId = contextMenuMarkupSlot === 'line' ? targetObj.markupGroupId : targetObj.highlightGroupId;
     const rectElem = contextMenuMarkupSlot === 'line' ? targetObj.markupRectElem : targetObj.highlightRectElem;
-    /** @type {HTMLDivElement[]} */
+    /** @type {SVGPathElement[]} */
     let bands = [];
     if (groupId) {
       for (const map of viewer._highlightRectsByGroup) {

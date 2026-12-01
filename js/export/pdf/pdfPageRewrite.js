@@ -1,12 +1,13 @@
 import {
   extractDict, bytesToLatin1, findTopLevelKeyIndex, parseTopLevelPairs,
-  resolveIntValue, resolveNumValue, resolveNumArray, resolveNameValue, resolveArrayValue, resolveDictValue,
+  resolveIntValue, resolveNumValue, resolveNumArray, resolveNameValue, resolveArrayValue, resolveDictValue, scopeDictKeys,
 } from '../../pdf/pdfPrimitives.js';
 import { stripText } from '../../pdf/contentStream.js';
 import { patchPageContents, textPatchesTarget } from '../../pdf/textPatch.js';
 import {
-  annotIsModelManaged, annotIsLiftedReply, linkAnnotIsLifted, popupRefsWithoutParent,
+  annotIsModelManaged, annotIsLiftedReply, linkAnnotIsLifted, popupRefsWithoutParent, resolveReplyRoot,
 } from '../../pdf/parsePdfAnnots.js';
+import { unchangedMarkupSources } from '../../addHighlights.js';
 import { encodeStreamObject } from './writePdfStreams.js';
 import { convertSinglePageForRegions } from './convertTextRegionsToPaths.js';
 import { textAnnotIconBox } from './writePdfAnnots.js';
@@ -437,14 +438,40 @@ function collectSourceAnnotRefs(pageObjText, objCache) {
 }
 
 /**
+ * Unchanged text-markup rows whose source PDF annotation still sits on the page, mapped to source object number.
+ * @param {Array<Annotation>} pageAnnotations
+ * @param {?Array<{srcRef: number, row: AnnotationHighlight}>|undefined} markupSources
+ * @param {string} pageObjText
+ * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
+ * @returns {Map<Annotation, number>}
+ */
+export function rowsLeftToSource(pageAnnotations, markupSources, pageObjText, objCache) {
+  const unchanged = unchangedMarkupSources(pageAnnotations, markupSources);
+  if (unchanged.size === 0) return unchanged;
+  const onPage = new Set(collectSourceAnnotRefs(pageObjText, objCache).map((ref) => parseInt(ref, 10)));
+  for (const [row, objNum] of unchanged) {
+    const annotText = onPage.has(objNum) ? objCache.getObjectText(objNum) : null;
+    if (!annotText || !/\/Subtype\s*\/(?:Highlight|Underline|StrikeOut)\b/.test(scopeDictKeys(annotText).keyText('Subtype'))) unchanged.delete(row);
+  }
+  return unchanged;
+}
+
+/**
  * True when the importer lifted this annotation into the editable model.
  * Export re-emits the lifted copy from there, so the source object must be dropped.
+ * @param {number} annotNum
  * @param {string} annotText
  * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
  * @param {?{ nameDests: Map<string, string>, objNumToIndex: Map<number, number> }} linkDestInfo - Null keeps every source /Link, for a caller with no lifted links to re-emit.
+ * @param {?Set<number>} keptMarkupObjNums - Source text-markup object numbers kept in place with their replies.
  * @returns {boolean}
  */
-function annotIsLifted(annotText, objCache, linkDestInfo) {
+function annotIsLifted(annotNum, annotText, objCache, linkDestInfo, keptMarkupObjNums) {
+  if (keptMarkupObjNums && keptMarkupObjNums.size > 0) {
+    if (keptMarkupObjNums.has(annotNum)) return false;
+    const root = resolveReplyRoot(annotText, objCache);
+    if (root && keptMarkupObjNums.has(root.rootRef)) return false;
+  }
   return annotIsModelManaged(annotText, objCache) || annotIsLiftedReply(annotText, objCache)
     || (!!linkDestInfo && linkAnnotIsLifted(annotText, objCache, linkDestInfo));
 }
@@ -454,13 +481,14 @@ function annotIsLifted(annotText, objCache, linkDestInfo) {
  * @param {string} pageObjText
  * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
  * @param {?{ nameDests: Map<string, string>, objNumToIndex: Map<number, number> }} linkDestInfo
+ * @param {?Set<number>} [keptMarkupObjNums=null] - Source text-markup annotations that stay in place.
  * @returns {boolean}
  */
-export function pageHasSourceAnnotsToDrop(pageObjText, objCache, linkDestInfo) {
+export function pageHasSourceAnnotsToDrop(pageObjText, objCache, linkDestInfo, keptMarkupObjNums = null) {
   const annotNums = collectSourceAnnotRefs(pageObjText, objCache).map((ref) => parseInt(ref, 10));
   const hasLifted = annotNums.some((num) => {
     const annotText = objCache.getObjectText(num);
-    return !!annotText && annotIsLifted(annotText, objCache, linkDestInfo);
+    return !!annotText && annotIsLifted(num, annotText, objCache, linkDestInfo, keptMarkupObjNums);
   });
   return hasLifted || popupRefsWithoutParent(annotNums, objCache).size > 0;
 }
@@ -490,11 +518,13 @@ export function pageHasSourceAnnotsToDrop(pageObjText, objCache, linkDestInfo) {
  *   since export re-emits them from the document's annotations through `extraAnnotRefs`.
  *   Null (a raw-bytes utility call with no lifted annotations to re-emit) keeps every source link verbatim.
  * @param {?Set<number>} [dropAnnotObjNums=null] - Source annotation object numbers to omit from /Annots (flattened form widgets).
+ * @param {?Set<number>} [keptMarkupObjNums=null] - Source text-markup annotations that stay in /Annots with the replies under them.
+ *   The caller leaves their rows out of `extraAnnotRefs`.
  */
 export function buildReplacementPageDict(
   objNum, originalObjText, newContentsArray, resourcesObjNum, parentObjNum = null,
   extraAnnotRefs = [], objCache = null, keptPageObjNums = null, userRotation = 0,
-  redactRects = null, linkDestInfo = null, dropAnnotObjNums = null,
+  redactRects = null, linkDestInfo = null, dropAnnotObjNums = null, keptMarkupObjNums = null,
 ) {
   let dictStr = `${objNum} 0 obj\n<<`;
   dictStr += '/Type/Page';
@@ -567,7 +597,7 @@ export function buildReplacementPageDict(
       const m = /^(\d+)\s+\d+\s+R$/.exec(ref);
       if (!m) return true;
       const annotText = objCache.getObjectText(Number(m[1]));
-      return !annotText || !annotIsLifted(annotText, objCache, linkDestInfo);
+      return !annotText || !annotIsLifted(Number(m[1]), annotText, objCache, linkDestInfo, keptMarkupObjNums);
     });
     // Run after every /Annots filter above so popups whose parent was redacted, flattened, or lifted are dropped too.
     const orphanPopups = popupRefsWithoutParent(sourceAnnotRefs.map((ref) => parseInt(ref, 10)), objCache);
@@ -664,7 +694,8 @@ export function overlayAnnotationBbox(annot, scaleX, scaleY, tx, ty, rotate = 0,
     const [ax, ay] = mapPt(annot.bbox.left, annot.bbox.top);
     out.bbox = textAnnotIconBox(ax, ay, (rotate + userRotation) % 360);
   }
-  if (annot.quads) out.quads = annot.quads.map(transformBbox);
+  // Corner by corner, so a quad's first edge still runs along its text on a /Rotate page.
+  if (annot.quadCorners) out.quadCorners = annot.quadCorners.map(transformFlat);
   if (annot.points) out.points = transformFlat(annot.points);
   if (annot.vertices) out.vertices = transformFlat(annot.vertices);
   // FreeText font size lives in the same pixel frame as the bbox,

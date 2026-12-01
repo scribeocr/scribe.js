@@ -801,18 +801,18 @@ describe('PDF internal link capture (econometrica_example.pdf).', () => {
 
   test('Undo and redo walk page, annotation, and content edits as one ordered history', () => {
     expect(cross.start, 'fixture drifted: expected 1 page, 3 link rows, 51 lines before the cross-surface edits').toEqual([1, 3, 51]);
-    expect(cross.afterEdits, 'the duplicate + highlights + line deletion did not land as expected').toEqual([2, 11, 50]);
-    expect(cross.afterUndo1, 'first undo must revert only the newest edit (the text deletion)').toEqual([2, 11, 51]);
+    expect(cross.afterEdits, 'the duplicate + highlights + line deletion did not land as expected').toEqual([2, 4, 50]);
+    expect(cross.afterUndo1, 'first undo must revert only the newest edit (the text deletion)').toEqual([2, 4, 51]);
     expect(cross.afterUndo2, 'second undo must remove the highlight rows while keeping the duplicated page').toEqual([2, 3, 51]);
     expect(cross.afterUndo3, 'third undo must remove the duplicated page, restoring the imported state').toEqual([1, 3, 51]);
-    expect(cross.afterRedos, 'redo x3 must re-apply all three edits in order').toEqual([2, 11, 50]);
+    expect(cross.afterRedos, 'redo x3 must re-apply all three edits in order').toEqual([2, 4, 50]);
     expect(cross.final, 'a second full unwind must restore the imported state exactly').toEqual([1, 3, 51]);
   });
 
   test('A grouped edit is undone and redone as one step', () => {
-    expect(cross.groupAfter, 'the grouped highlight additions did not land as expected').toEqual([1, 16, 51]);
+    expect(cross.groupAfter, 'the grouped highlight additions did not land as expected').toEqual([1, 5, 51]);
     expect(cross.groupUndone, 'one undo must remove everything the grouped edit added').toEqual([1, 3, 51]);
-    expect(cross.groupRedone, 'one redo must restore everything the grouped edit added').toEqual([1, 16, 51]);
+    expect(cross.groupRedone, 'one redo must restore everything the grouped edit added').toEqual([1, 5, 51]);
   });
 
   test('Lifted internal links survive a PDF export -> re-import round-trip', () => {

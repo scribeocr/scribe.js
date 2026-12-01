@@ -15,6 +15,7 @@ export const TEXT_ANNOT_ICON_PX = 24;
  * @property {'Highlight'|'Underline'|'StrikeOut'} subtype - PDF /Subtype: the text-markup kind.
  * @property {[number, number, number, number]} rect - /Rect in pts, bottom-left origin.
  * @property {number[]|null} quadPoints - /QuadPoints: flat array of 8*N floats, pts, bottom-left origin.
+ *   Each quad is listed as the text's upper left, upper right, lower left and lower right, whatever order the file used.
  * @property {[number, number, number]|null} color - /C normalized 0..1, or null if absent.
  * @property {number} opacity - /CA, defaults to 1 when absent.
  * @property {string} comment - /Contents text (UTF-16BE or PDFDocEncoding decoded), '' when absent.
@@ -131,7 +132,7 @@ const IRT_RE = /\/IRT\s+(\d+)\s+\d+\s+R/;
  * @param {import('./objectCache.js').ObjectCache} objCache
  * @returns {?{rootRef: number, rootText: string}}
  */
-function resolveReplyRoot(annotText, objCache) {
+export function resolveReplyRoot(annotText, objCache) {
   const annotKeys = scopeDictKeys(annotText);
   if (!/\/Subtype\s*\/Text\b/.test(annotKeys.keyText('Subtype'))) return null;
   // /RT /Group marks grouped markup, not a comment thread.
@@ -674,7 +675,29 @@ export function extractPdfAnnotations(objCache, pageObjText) {
     }
 
     const qpStr = resolveArrayValue(annotKeys.keyText('QuadPoints'), 'QuadPoints', objCache);
-    const quadPoints = qpStr ? qpStr.split(/\s+/).map(Number) : null;
+    // Writers list a quad's points in different orders: upper edge first, lower edge first, or around the perimeter.
+    // In each, text reads from the first point to the second (ISO 32000-2, 12.5.6.10).
+    /** @type {?number[]} */
+    let quadPoints = null;
+    if (qpStr) {
+      const raw = qpStr.split(/\s+/).map(Number);
+      quadPoints = [];
+      for (let qi = 0; qi + 7 < raw.length; qi += 8) {
+        const [x1, y1, x2, y2, x3, y3, x4, y4] = raw.slice(qi, qi + 8);
+        // Joined in sequence, the points cross between 2-3 and 4-1 when point 3 lies at point 1's end of the text, and do not when the quad is listed around its perimeter.
+        const side23 = (x3 - x2) * (y4 - y2) - (y3 - y2) * (x4 - x2);
+        const side23b = (x3 - x2) * (y1 - y2) - (y3 - y2) * (x1 - x2);
+        const side41 = (x1 - x4) * (y2 - y4) - (y1 - y4) * (x2 - x4);
+        const side41b = (x1 - x4) * (y3 - y4) - (y1 - y4) * (x3 - x4);
+        const crosses = side23 * side23b < 0 && side41 * side41b < 0;
+        const [ax, ay, bx, by] = crosses ? [x3, y3, x4, y4] : [x4, y4, x3, y3];
+        // Text is not mirrored, so the second edge lies above the first when it is to the left of the reading direction.
+        const above = (x2 - x1) * (ay - y1) - (y2 - y1) * (ax - x1);
+        if (!(Math.abs(above) + Math.abs((x2 - x1) * (by - y1) - (y2 - y1) * (bx - x1)) > 1e-6)) continue;
+        if (above > 0) quadPoints.push(ax, ay, bx, by, x1, y1, x2, y2);
+        else quadPoints.push(x1, y1, x2, y2, ax, ay, bx, by);
+      }
+    }
 
     const subtypeMatch = /\/Subtype\s*\/(Underline|StrikeOut)\b/.exec(subtypeText);
     const createdAtStr = parseAnnotPdfString(annotKeys, 'CreationDate', objCache);
@@ -814,19 +837,16 @@ export function pdfHighlightToAnnotation(raw, transform) {
   ];
   const bbox = bboxFromCorners(rectCorners);
 
-  // /QuadPoints — group into quads of 4 (x,y) points, transform each, compute bbox per quad.
-  /** @type {bbox[] | undefined} */
-  let quads;
-  if (raw.quadPoints && raw.quadPoints.length >= 8) {
-    quads = [];
+  /** @type {number[][]} */
+  const quadCorners = [];
+  if (raw.quadPoints) {
     for (let qi = 0; qi + 7 < raw.quadPoints.length; qi += 8) {
-      const corners = [
-        mapPoint(raw.quadPoints[qi], raw.quadPoints[qi + 1]),
-        mapPoint(raw.quadPoints[qi + 2], raw.quadPoints[qi + 3]),
-        mapPoint(raw.quadPoints[qi + 4], raw.quadPoints[qi + 5]),
-        mapPoint(raw.quadPoints[qi + 6], raw.quadPoints[qi + 7]),
-      ];
-      quads.push(bboxFromCorners(corners));
+      const quad = [];
+      for (let k = 0; k < 8; k += 2) {
+        const p = mapPoint(raw.quadPoints[qi + k], raw.quadPoints[qi + k + 1]);
+        quad.push(p.x, p.y);
+      }
+      quadCorners.push(quad);
     }
   }
 
@@ -845,7 +865,7 @@ export function pdfHighlightToAnnotation(raw, transform) {
   if (raw.author) annot.author = raw.author;
   if (raw.createdAt) annot.createdAt = raw.createdAt;
   if (raw.replies && raw.replies.length > 0) annot.replies = raw.replies;
-  if (quads && quads.length > 0) annot.quads = quads;
+  if (quadCorners.length > 0) annot.quadCorners = quadCorners;
   return annot;
 }
 

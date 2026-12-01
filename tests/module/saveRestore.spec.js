@@ -248,7 +248,7 @@ describe('Check .scribe export function.', () => {
     const wordMixedSeg = doc.getPage(0).lines[30].words[10];
     expect(wordMixedSeg.text, 'mixed-style word changed on segmented .scribe round-trip').toBe('Ltd.,');
     expect(wordMixedSeg.styleRuns, 'intra-word style runs lost on segmented .scribe round-trip').toEqual([{ i: 4, style: { italic: false } }]);
-    expect(doc.annotations.pages[0].length, 'highlight annotations lost on segmented .scribe round-trip').toBe(12);
+    expect(doc.annotations.pages[0].length, 'highlight annotation lost on segmented .scribe round-trip').toBe(1);
     expect(Object.values(doc.layoutRegions.pages[0].boxes).length, 'layout regions lost on segmented .scribe round-trip').toBe(2);
 
     await doc.clear();
@@ -545,7 +545,7 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
       sourcePages: [1, 0, 2, 3, 4],
       rotations: [0, 0, 0, 0, 90],
       pagesWithWords: 0,
-      annotations: [0, 14, 0, 0, 0],
+      annotations: [0, 3, 0, 0, 0],
       bookmarks: ['Added'],
     });
   });

@@ -1,28 +1,57 @@
 /* eslint-disable import/no-cycle */
 import { UiOcrWord } from './viewerWordObjects.js';
+import {
+  bboxToPageSpace, quadsOuterBox, textMarkupContainsPoint, textMarkupQuads,
+} from '../../js/addHighlights.js';
 
 /**
- * Checks if a word bbox is covered by an annotation of the requested markup kind.
- * Uses bbox containment as a pre-filter, then checks quads overlap if present.
+ * Whether a word belongs to a text markup of the requested kind.
  * @param {AnnotationHighlight} annot
- * @param {bbox} wb - Word bounding box
+ * @param {OcrWord} word
  * @param {('highlight'|'underline'|'strikeout'|'line')} [kind='highlight'] - Which markup kind counts as a match; 'line' matches underline or strikeout.
+ * @returns {boolean}
  */
-export function annotMatchesWord(annot, wb, kind = 'highlight') {
+export function annotMatchesWord(annot, word, kind = 'highlight') {
   // Gate on kind, not geometry alone: a redaction mark or other typed annot covering the word must not match as a highlight.
-  // A null type is a legacy highlight that the highlight branch accepts (UI and consolidated annots omit `type`).
+  // Viewer-created highlights omit `type`.
   if (kind === 'highlight') {
     if (annot.type != null && annot.type !== 'highlight') return false;
   } else if (kind === 'line') {
     if (annot.type !== 'underline' && annot.type !== 'strikeout') return false;
   } else if (annot.type !== kind) return false;
-  if (!(annot.bbox.left <= wb.left && annot.bbox.right >= wb.right
-    && annot.bbox.top <= wb.top && annot.bbox.bottom >= wb.bottom)) return false;
-  if (annot.quads) {
-    return annot.quads.some((quad) => quad.left < wb.right && quad.right > wb.left
-      && quad.top < wb.bottom && quad.bottom > wb.top);
+  const b = bboxToPageSpace(word.bbox, word.line.orientation, word.line.page.dims);
+  return textMarkupContainsPoint(annot, (b.left + b.right) / 2, (b.top + b.bottom) / 2);
+}
+
+/**
+ * SVG path data for a text markup in page pixels.
+ * @param {AnnotationHighlight} annot
+ * @param {number} minBar - Minimum bar thickness in page pixels.
+ * @returns {string}
+ */
+export function textMarkupPathData(annot, minBar) {
+  const quads = annot.quadCorners
+    || [[annot.bbox.left, annot.bbox.top, annot.bbox.right, annot.bbox.top, annot.bbox.left, annot.bbox.bottom, annot.bbox.right, annot.bbox.bottom]];
+  let d = '';
+  for (const q of quads) {
+    if (annot.type == null || annot.type === 'highlight') {
+      d += `M${q[0]} ${q[1]}L${q[2]} ${q[3]}L${q[6]} ${q[7]}L${q[4]} ${q[5]}Z`;
+      continue;
+    }
+    const at = annot.type === 'strikeout' ? 0.5 : 1;
+    const hx = q[4] - q[0];
+    const hy = q[5] - q[1];
+    const height = Math.hypot(hx, hy) || 1;
+    const half = Math.max(height * 0.07, minBar) / 2;
+    const ux = (hx / height) * half;
+    const uy = (hy / height) * half;
+    const lx = q[0] + hx * at;
+    const ly = q[1] + hy * at;
+    const rx = q[2] + (q[6] - q[2]) * at;
+    const ry = q[3] + (q[7] - q[3]) * at;
+    d += `M${lx - ux} ${ly - uy}L${rx - ux} ${ry - uy}L${rx + ux} ${ry + uy}L${lx + ux} ${ly + uy}Z`;
   }
-  return true;
+  return d;
 }
 
 /**
@@ -91,75 +120,118 @@ export function updateHighlightGroupOutline(viewer) {
 }
 
 /**
- * Recalculates highlight gap extensions for words on the same lines as the given words.
- * @param {import('../viewer.js').ScribeViewer} viewer
- * @param {Array<InstanceType<typeof UiOcrWord>>} changedWords
- */
-function updateHighlightGaps(viewer, changedWords) {
-  const allWords = viewer.getUiWords();
-  const affectedLineIds = new Set(changedWords.map((kw) => kw.word.line.id));
-  const lineWords = new Map();
-  for (const kw of allWords) {
-    if (!affectedLineIds.has(kw.word.line.id)) continue;
-    if (!lineWords.has(kw.word.line.id)) lineWords.set(kw.word.line.id, []);
-    lineWords.get(kw.word.line.id).push(kw);
-  }
-  for (const words of lineWords.values()) {
-    words.sort((a, b) => a.x() - b.x());
-    for (let i = 0; i < words.length; i++) {
-      const wc = words[i];
-      wc.highlightGapLeft = 0;
-      wc.highlightGapRight = 0;
-      if (!wc.highlightColor) continue;
-      if (i > 0 && words[i - 1].highlightColor) {
-        wc.highlightGapLeft = (wc.x() - (words[i - 1].x() + words[i - 1].width())) / 2;
-      }
-      if (i < words.length - 1 && words[i + 1].highlightColor) {
-        wc.highlightGapRight = (words[i + 1].x() - (wc.x() + wc.width())) / 2;
-      }
-    }
-  }
-}
-
-/**
- * Removes the highlight (or line-markup) and annotation data from the given words.
+ * Remove `selectedWords` from the highlights or line markups that cover them.
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {Array<InstanceType<typeof UiOcrWord>>} selectedWords
  * @param {('highlight'|'line')} [kind='highlight'] - Which markup slot to remove.
  */
 export function removeHighlight(viewer, selectedWords, kind = 'highlight') {
   if (!selectedWords || selectedWords.length === 0) return;
+  const label = kind === 'highlight' ? 'Removed highlight' : 'Removed markup';
+  const pageNs = [...new Set(selectedWords.map((kw) => kw.word.line.page.n))];
 
-  for (const kw of selectedWords) {
-    if (kind === 'highlight') {
-      kw.highlightColor = null;
-      kw.highlightOpacity = 1;
-    } else {
-      kw.markupType = null;
-      kw.markupColor = null;
-      kw.markupOpacity = 1;
+  viewer.doc.docHistory.group(label, () => {
+    for (const n of pageNs) {
+      const gone = new Set(selectedWords.filter((kw) => kw.word.line.page.n === n).map((kw) => kw.word));
+      const page = /** @type {OcrWord} */ (gone.values().next().value).line.page;
+      /** @type {Map<AnnotationHighlight, Array<Array<number>>>} */
+      const cuts = new Map();
+      for (const annot of /** @type {Array<AnnotationHighlight>} */ (viewer.doc.annotations.pages[n])) {
+        if (![...gone].some((word) => annotMatchesWord(annot, word, kind))) continue;
+        const quads = annot.quadCorners
+          || [[annot.bbox.left, annot.bbox.top, annot.bbox.right, annot.bbox.top, annot.bbox.left, annot.bbox.bottom, annot.bbox.right, annot.bbox.bottom]];
+        /** @type {Array<Array<number>>} */
+        const kept = [];
+        for (const q of quads) {
+          const dx = q[2] - q[0];
+          const dy = q[3] - q[1];
+          const ex = q[4] - q[0];
+          const ey = q[5] - q[1];
+          const length2 = dx * dx + dy * dy;
+          const height2 = ex * ex + ey * ey;
+          /** @param {OcrWord} word */
+          const spanOf = (word) => {
+            const b = bboxToPageSpace(word.bbox, word.line.orientation, page.dims);
+            const along = [[b.left, b.top], [b.right, b.top], [b.left, b.bottom], [b.right, b.bottom]]
+              .map(([x, y]) => ((x - q[0]) * dx + (y - q[1]) * dy) / length2);
+            return {
+              start: Math.min(...along), end: Math.max(...along), down: (((b.left + b.right) / 2 - q[0]) * ex + ((b.top + b.bottom) / 2 - q[1]) * ey) / height2,
+            };
+          };
+          // Third-party producers can split a word across multiple quads, so cut every quad in the word's band rather than only the quad holding its center.
+          /** @type {Array<[number, number]>} */
+          const cut = [];
+          for (const word of length2 > 0 && height2 > 0 ? gone : []) {
+            const span = spanOf(word);
+            if (span.down < 0 || span.down > 1) continue;
+            const i = word.line.words.indexOf(word);
+            const prev = word.line.words[i - 1];
+            const next = word.line.words[i + 1];
+            const from = prev ? (spanOf(prev).end + span.start) / 2 : span.start;
+            const to = next ? (span.end + spanOf(next).start) / 2 : span.end;
+            if (to > 0 && from < 1) cut.push([Math.max(0, from), Math.min(1, to)]);
+          }
+          if (cut.length === 0) {
+            kept.push(q);
+            continue;
+          }
+          const staying = [];
+          for (const line of page.lines) {
+            for (const word of line.words) {
+              if (!word.text || gone.has(word)) continue;
+              const span = spanOf(word);
+              if (span.down >= 0 && span.down <= 1) staying.push((span.start + span.end) / 2);
+            }
+          }
+          cut.sort((c1, c2) => c1[0] - c2[0]);
+          /** @type {Array<[number, number]>} */
+          const pieces = [];
+          let at = 0;
+          for (const [from, to] of cut) {
+            if (from > at) pieces.push([at, from]);
+            at = Math.max(at, to);
+          }
+          if (at < 1) pieces.push([at, 1]);
+          for (const [start, end] of pieces) {
+            // Drop any piece containing no surviving word center so quad overhang past a removed end word does not stay behind.
+            if (!staying.some((mid) => mid >= start && mid <= end)) continue;
+            kept.push([
+              q[0] + dx * start, q[1] + dy * start, q[0] + dx * end, q[1] + dy * end,
+              q[4] + (q[6] - q[4]) * start, q[5] + (q[7] - q[5]) * start, q[4] + (q[6] - q[4]) * end, q[5] + (q[7] - q[5]) * end,
+            ].map((v) => Math.round(v * 100) / 100));
+          }
+        }
+        cuts.set(annot, kept);
+      }
+
+      const stay = [...cuts.keys()].filter((annot) => /** @type {Array<Array<number>>} */ (cuts.get(annot)).length > 0);
+      viewer.doc.docHistory.recordAnnotFields(stay, ['quadCorners', 'bbox'], [n], label, () => {
+        for (const annot of stay) {
+          annot.quadCorners = /** @type {Array<Array<number>>} */ (cuts.get(annot));
+          annot.bbox = quadsOuterBox(annot.quadCorners);
+        }
+      });
+      if (stay.length < cuts.size) {
+        const undoSnap = viewer.doc.docHistory.snapshotAnnots(viewer.doc.annotations, [n]);
+        viewer.doc.annotations.pages[n] = viewer.doc.annotations.pages[n]
+          .filter((annot) => !cuts.has(/** @type {AnnotationHighlight} */ (annot)) || stay.includes(/** @type {AnnotationHighlight} */ (annot)));
+        viewer.doc.docHistory.recordAnnots(undoSnap, label);
+      }
     }
+  });
+
+  for (const n of pageNs) {
+    viewer.renderHighlights(n);
+    viewer.annotationsEdited(n);
   }
-  const undoSnap = viewer.doc.docHistory.snapshotAnnots(viewer.doc.annotations, [...new Set(selectedWords.map((kw) => kw.word.line.page.n))]);
-  for (const kw of selectedWords) {
-    const n = kw.word.line.page.n;
-    const wb = kw.word.bbox;
-    viewer.doc.annotations.pages[n] = viewer.doc.annotations.pages[n].filter(
-      (annot) => !annotMatchesWord(annot, wb, kind),
-    );
-  }
-  viewer.doc.docHistory.recordAnnots(undoSnap, kind === 'highlight' ? 'Removed highlight' : 'Removed markup');
-  if (kind === 'highlight') updateHighlightGaps(viewer, selectedWords);
   updateHighlightGroupOutline(viewer);
-  for (const p of new Set(selectedWords.map((kw) => kw.word.line.page.n))) {
-    viewer.renderHighlights(p);
-    viewer.annotationsEdited(p);
-  }
   UiOcrWord.updateUI();
+  if (viewer._rebuildCommentsPanel) viewer._rebuildCommentsPanel();
 }
 
 /**
- * Applies highlight (or underline/strikeout) color and annotation data to the given words.
+ * Add a highlight, underline, or strikeout over `selectedWords`.
+ * Words that already carry a markup of `kind` are skipped.
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {Array<InstanceType<typeof UiOcrWord>>} selectedWords
  * @param {string} color
@@ -169,94 +241,43 @@ export function removeHighlight(viewer, selectedWords, kind = 'highlight') {
 export function applyHighlight(viewer, selectedWords, color, opacity, kind = 'highlight') {
   if (!selectedWords || selectedWords.length === 0) return;
 
-  const pageWordsMap = new Map();
+  /** @type {Map<number, Array<OcrWord>>} */
+  const freshByPage = new Map();
   for (const kw of selectedWords) {
     const n = kw.word.line.page.n;
-    if (!pageWordsMap.has(n)) pageWordsMap.set(n, []);
-    pageWordsMap.get(n).push(kw);
+    if (viewer.doc.annotations.pages[n].some((annot) => annotMatchesWord(/** @type {AnnotationHighlight} */ (annot), kw.word, kind))) continue;
+    const words = freshByPage.get(n);
+    if (words) words.push(kw.word);
+    else freshByPage.set(n, [kw.word]);
   }
+  if (freshByPage.size === 0) return;
 
-  const anyNew = selectedWords.some((kw) => !viewer.doc.annotations.pages[kw.word.line.page.n].some(
-    (annot) => annotMatchesWord(annot, kw.word.bbox, kind),
-  ));
-  const label = `${anyNew ? 'Added' : 'Recolored'} ${kind}`;
+  const label = `Added ${kind}`;
   viewer.doc.docHistory.group(label, () => {
-    for (const [pageIndex, pageSelWords] of pageWordsMap) {
-      /** @type {Array<AnnotationHighlight>} */
-      const existingRows = [];
-      for (const kw of pageSelWords) {
-        const annot = viewer.doc.annotations.pages[pageIndex].find((a) => annotMatchesWord(a, kw.word.bbox, kind));
-        if (annot && !existingRows.includes(annot)) existingRows.push(annot);
-      }
-      viewer.doc.docHistory.recordAnnotFields(existingRows, ['color', 'opacity', 'groupId', 'comment'], [pageIndex], label, () => {
-        for (const kw of pageSelWords) {
-          const wb = kw.word.bbox;
-          const existingAnnot = viewer.doc.annotations.pages[pageIndex].find(
-            (annot) => annotMatchesWord(annot, wb, kind),
-          );
-          if (existingAnnot) {
-            existingAnnot.color = color;
-            existingAnnot.opacity = opacity;
-            if (!existingAnnot.groupId) {
-              existingAnnot.groupId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-              existingAnnot.comment = existingAnnot.comment || '';
-            }
-          }
-          if (kind === 'highlight') {
-            kw.highlightColor = color;
-            kw.highlightOpacity = opacity;
-          } else {
-            kw.markupType = kind;
-            kw.markupColor = color;
-            kw.markupOpacity = opacity;
-          }
-        }
-      });
-
-      const wordsWithoutAnnot = pageSelWords.filter((kw) => {
-        const wb = kw.word.bbox;
-        return !viewer.doc.annotations.pages[pageIndex].some(
-          (annot) => annotMatchesWord(annot, wb, kind),
-        );
-      });
-
-      if (wordsWithoutAnnot.length > 0) {
-        const undoSnap = viewer.doc.docHistory.snapshotAnnots(viewer.doc.annotations, [pageIndex]);
-        const groupId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        for (const kw of wordsWithoutAnnot) {
-          const wb = kw.word.bbox;
-          /** @type {AnnotationHighlight} */
-          const annot = {
-            bbox: {
-              left: wb.left, top: wb.top, right: wb.right, bottom: wb.bottom,
-            },
-            color,
-            opacity,
-            groupId,
-            comment: '',
-          };
-          // UI highlights stay type-less (legacy form); line markups are always explicit.
-          if (kind !== 'highlight') annot.type = kind;
-          viewer.doc.annotations.pages[pageIndex].push(annot);
-          if (kind === 'highlight') {
-            kw.highlightGroupId = groupId;
-            kw.highlightComment = '';
-          } else {
-            kw.markupGroupId = groupId;
-            kw.markupComment = '';
-          }
-        }
-        viewer.doc.docHistory.recordAnnots(undoSnap, label);
-      }
+    for (const [n, words] of freshByPage) {
+      const quadCorners = textMarkupQuads(words, viewer.doc.fonts);
+      if (quadCorners.length === 0) continue;
+      const undoSnap = viewer.doc.docHistory.snapshotAnnots(viewer.doc.annotations, [n]);
+      /** @type {AnnotationHighlight} */
+      const annot = {
+        bbox: quadsOuterBox(quadCorners),
+        color,
+        opacity,
+        groupId: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        comment: '',
+        quadCorners,
+      };
+      if (kind !== 'highlight') annot.type = kind;
+      viewer.doc.annotations.pages[n].push(annot);
+      viewer.doc.docHistory.recordAnnots(undoSnap, label);
     }
   });
 
-  if (kind === 'highlight') updateHighlightGaps(viewer, selectedWords);
-  updateHighlightGroupOutline(viewer);
-  for (const p of pageWordsMap.keys()) {
-    viewer.renderHighlights(p);
-    viewer.annotationsEdited(p);
+  for (const n of freshByPage.keys()) {
+    viewer.renderHighlights(n);
+    viewer.annotationsEdited(n);
   }
+  updateHighlightGroupOutline(viewer);
   UiOcrWord.updateUI();
   // Surface the new highlight in an open comments panel (it lists highlights with or without a comment).
   if (viewer._rebuildCommentsPanel) viewer._rebuildCommentsPanel();
@@ -271,45 +292,47 @@ export function applyHighlight(viewer, selectedWords, color, opacity, kind = 'hi
 function groupAnnotations(viewer, uiWord, kind = 'highlight') {
   const n = uiWord.word.line.page.n;
   const groupId = (kind === 'highlight' ? uiWord.highlightGroupId : uiWord.markupGroupId) || null;
-  const pageAnnotations = viewer.doc.annotations.pages[n] || [];
+  const pageAnnotations = /** @type {Array<AnnotationHighlight>} */ (viewer.doc.annotations.pages[n] || []);
   // Filter by kind here too: a highlight and an underline can share a groupId (`addHighlights` numbers groups per call), so a group edit must not cross kinds.
   const annots = groupId
     ? pageAnnotations.filter((annot) => annot.groupId === groupId
       && (kind === 'highlight' ? annot.type == null || annot.type === 'highlight' : annot.type === 'underline' || annot.type === 'strikeout'))
-    // A PDF-imported highlight can be group-less, so this branch falls back to bbox coverage.
-    : pageAnnotations.filter((annot) => annotMatchesWord(annot, uiWord.word.bbox, kind));
-  return { n, groupId, annots };
+    : pageAnnotations.filter((annot) => annotMatchesWord(annot, uiWord.word, kind));
+  return { n, annots };
 }
 
 /**
- * Build an inset-stroke overlay per fill band, marking a highlight as an open control's target.
- * @param {HTMLDivElement[]} bands
- * @returns {HTMLDivElement[]}
+ * Draw darkened ink-edge outlines around `bands` to mark an open control's target highlight.
+ * @param {Array<SVGGraphicsElement>} bands
+ * @returns {Array<SVGGElement>}
  */
 export function createInkEdges(bands) {
   const edges = [];
   for (const band of bands) {
-    const [r, g, b] = (band.style.background.match(/\d+/g) || []).map(Number);
-    if (r === undefined) continue;
-    // 60% highlight colour + 40% page ink (#1f2530): a darkened "ink" shade of the band's own colour.
+    const [r, g, b] = (band.getAttribute('fill') || band.getAttribute('stroke') || '').match(/[0-9a-f]{2}/gi)?.map((h) => parseInt(h, 16)) || [];
+    const box = band.getBBox();
+    const ctm = band.getScreenCTM();
+    if (r === undefined || !band.parentNode || !ctm) continue;
+    // 60% highlight color + 40% page ink (#1f2530): a darkened "ink" shade of the band's own color.
     const ink = `rgb(${Math.round(r * 0.6 + 31 * 0.4)}, ${Math.round(g * 0.6 + 37 * 0.4)}, ${Math.round(b * 0.6 + 48 * 0.4)})`;
-    // The band sits in the zoomed (possibly rotated) page layer, so divide the measured scale out of the stroke width to hold the edge at a constant 1.5px on screen.
-    const rect = band.getBoundingClientRect();
-    const diag = Math.hypot(band.offsetWidth, band.offsetHeight);
-    const scale = diag > 0 ? Math.hypot(rect.width, rect.height) / diag : 1;
-    // A separate full-opacity element, not a box-shadow on the band, which the band's fill opacity would wash out.
-    const edge = document.createElement('div');
-    edge.className = 'scribe-hl-ink-edge';
-    Object.assign(edge.style, {
-      position: 'absolute',
-      left: band.style.left,
-      top: band.style.top,
-      width: band.style.width,
-      height: band.style.height,
-      boxShadow: `inset 0 0 0 ${(1.5 / scale).toFixed(3)}px ${ink}`,
-      pointerEvents: 'none',
-    });
-    if (band.parentElement) band.parentElement.appendChild(edge);
+    // The shape sits in the zoomed (possibly rotated) page layer, so the measured scale is divided out to hold the edge at a constant 1.5px on screen.
+    const width = 1.5 / Math.hypot(ctm.a, ctm.b);
+    const edge = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    edge.setAttribute('class', 'scribe-hl-ink-edge');
+    const filterId = `scribe-hl-ink-${Math.random().toString(36).slice(2, 9)}`;
+    // Eroding the union alpha outlines only the outer perimeter, whereas stroking the path would also draw inner seams between overlapping quads.
+    // `userSpaceOnUse` pads in page pixels so thin underline and strikeout bars do not clip the filter under `objectBoundingBox` percentages.
+    edge.innerHTML = `<filter id="${filterId}" filterUnits="userSpaceOnUse" x="${box.x - 8}" y="${box.y - 8}" width="${box.width + 16}" height="${box.height + 16}"`
+      + ` color-interpolation-filters="sRGB"><feMorphology in="SourceAlpha" operator="erode" radius="${width.toFixed(3)}" result="inner"/>`
+      + '<feComposite in="SourceGraphic" in2="inner" operator="out"/></filter>';
+    const shape = /** @type {SVGGraphicsElement} */ (band.cloneNode(true));
+    shape.setAttribute('class', '');
+    shape.removeAttribute('style');
+    if (shape.getAttribute('fill') && shape.getAttribute('fill') !== 'none') shape.setAttribute('fill', ink);
+    if (shape.getAttribute('stroke')) shape.setAttribute('stroke', ink);
+    shape.setAttribute('filter', `url(#${filterId})`);
+    edge.appendChild(shape);
+    band.parentNode.appendChild(edge);
     edges.push(edge);
   }
   return edges;
@@ -324,36 +347,13 @@ export function createInkEdges(bands) {
 export function removeHighlightGroup(viewer, uiWord, kind = 'highlight') {
   if (!uiWord) return;
   if (kind === 'highlight' ? !uiWord.highlightColor : !uiWord.markupType) return;
-  const { n, groupId, annots } = groupAnnotations(viewer, uiWord, kind);
+  const { n, annots } = groupAnnotations(viewer, uiWord, kind);
   const undoSnap = viewer.doc.docHistory.snapshotAnnots(viewer.doc.annotations, [n]);
-  viewer.doc.annotations.pages[n] = (viewer.doc.annotations.pages[n] || []).filter((annot) => !annots.includes(annot));
+  viewer.doc.annotations.pages[n] = (viewer.doc.annotations.pages[n] || []).filter((annot) => !annots.includes(/** @type {AnnotationHighlight} */ (annot)));
   viewer.doc.docHistory.recordAnnots(undoSnap, kind === 'highlight' ? 'Removed highlight' : 'Removed markup');
 
-  for (const kw of viewer.getUiWords()) {
-    // A pasted copy of this page has identical word geometry, so without this page scope the bbox match below would also clear the copy's independent highlight.
-    if (kw.word.line.page.n !== n) continue;
-    const covered = kw === uiWord
-      || (groupId && (kind === 'highlight' ? kw.highlightGroupId : kw.markupGroupId) === groupId)
-      || annots.some((annot) => annotMatchesWord(annot, kw.word.bbox, kind));
-    if (!covered) continue;
-    if (kind === 'highlight') {
-      kw.highlightColor = null;
-      kw.highlightOpacity = 1;
-      kw.highlightGroupId = null;
-      kw.highlightComment = '';
-      kw.highlightGapLeft = 0;
-      kw.highlightGapRight = 0;
-    } else {
-      kw.markupType = null;
-      kw.markupColor = null;
-      kw.markupOpacity = 1;
-      kw.markupGroupId = null;
-      kw.markupComment = '';
-    }
-  }
-
-  updateHighlightGroupOutline(viewer);
   viewer.renderHighlights(n);
+  updateHighlightGroupOutline(viewer);
   viewer.annotationsEdited(n);
   UiOcrWord.updateUI();
   // Drop the deleted highlight's row from an open comments panel.
@@ -370,21 +370,10 @@ export function removeHighlightGroup(viewer, uiWord, kind = 'highlight') {
 export function recolorHighlightGroup(viewer, uiWord, color, kind = 'highlight') {
   if (!uiWord) return;
   if (kind === 'highlight' ? !uiWord.highlightColor : !uiWord.markupType) return;
-  const { n, groupId, annots } = groupAnnotations(viewer, uiWord, kind);
+  const { n, annots } = groupAnnotations(viewer, uiWord, kind);
   viewer.doc.docHistory.recordAnnotFields(annots, ['color'], [n], kind === 'highlight' ? 'Recolored highlight' : 'Recolored markup', () => {
     for (const annot of annots) annot.color = color;
   });
-
-  for (const kw of viewer.getUiWords()) {
-    // Page scope for the same reason as `removeHighlightGroup`: a pasted copy has identical word geometry.
-    if (kw.word.line.page.n !== n) continue;
-    const covered = kw === uiWord
-      || (groupId && (kind === 'highlight' ? kw.highlightGroupId : kw.markupGroupId) === groupId)
-      || annots.some((annot) => annotMatchesWord(annot, kw.word.bbox, kind));
-    if (!covered) continue;
-    if (kind === 'highlight') kw.highlightColor = color;
-    else kw.markupColor = color;
-  }
 
   viewer.renderHighlights(n);
   viewer.annotationsEdited(n);
@@ -404,15 +393,13 @@ export function recolorHighlightGroup(viewer, uiWord, color, kind = 'highlight')
 export function modifyHighlightComment(viewer, selectedWords, comment, kind = 'highlight') {
   if (!selectedWords || selectedWords.length === 0) return;
   const pageIndex = selectedWords[0].word.line.page.n;
-  const wb = selectedWords[0].word.bbox;
-  const matchingAnnot = viewer.doc.annotations.pages[pageIndex].find(
-    (annot) => annotMatchesWord(annot, wb, kind),
-  );
+  const pageAnnotations = /** @type {Array<AnnotationHighlight>} */ (viewer.doc.annotations.pages[pageIndex]);
+  const matchingAnnot = pageAnnotations.find((annot) => annotMatchesWord(annot, selectedWords[0].word, kind));
   if (!matchingAnnot || !matchingAnnot.groupId) return;
   const author = viewer.opt.commentAuthor || '';
   const now = new Date().toISOString();
   // A same-groupId annot of a different kind is a separate markup (`hl-0` recurs across `addHighlights` calls), so the edit must not leak onto it.
-  const rows = viewer.doc.annotations.pages[pageIndex].filter(
+  const rows = pageAnnotations.filter(
     (annot) => annot.groupId === matchingAnnot.groupId && (annot.type ?? 'highlight') === (matchingAnnot.type ?? 'highlight'),
   );
   viewer.doc.docHistory.recordAnnotFields(rows, ['comment', 'author', 'createdAt', 'replies'], [pageIndex], 'Edited comment', () => {
@@ -430,13 +417,7 @@ export function modifyHighlightComment(viewer, selectedWords, comment, kind = 'h
       }
     }
   });
-  for (const kw of viewer.getUiWords()) {
-    if (kind === 'highlight' && kw.highlightGroupId === matchingAnnot.groupId) {
-      kw.highlightComment = comment;
-    } else if (kind === 'line' && kw.markupGroupId === matchingAnnot.groupId) {
-      kw.markupComment = comment;
-    }
-  }
+  viewer._syncWordMarkups(pageIndex);
 }
 
 /**
@@ -449,18 +430,15 @@ export function modifyHighlightComment(viewer, selectedWords, comment, kind = 'h
  */
 export function setHighlightReplies(viewer, uiWord, replies, kind = 'highlight') {
   const pageIndex = uiWord.word.line.page.n;
-  const wb = uiWord.word.bbox;
-  const matchingAnnot = (viewer.doc.annotations.pages[pageIndex] || []).find(
-    (annot) => annotMatchesWord(annot, wb, kind),
-  );
+  const pageAnnotations = /** @type {Array<AnnotationHighlight>} */ (viewer.doc.annotations.pages[pageIndex] || []);
+  const matchingAnnot = pageAnnotations.find((annot) => annotMatchesWord(annot, uiWord.word, kind));
   if (!matchingAnnot || !matchingAnnot.groupId) return;
   // A same-groupId annot of another kind is a different markup, never part of this thread.
-  const rows = viewer.doc.annotations.pages[pageIndex].filter(
+  const rows = pageAnnotations.filter(
     (annot) => annot.groupId === matchingAnnot.groupId && (annot.type ?? 'highlight') === (matchingAnnot.type ?? 'highlight'),
   );
   viewer.doc.docHistory.recordAnnotFields(rows, ['replies'], [pageIndex], 'Edited comment', () => {
     for (const annot of rows) {
-      // Consumers read the thread off whichever annotation of the group they match first, so every member carries it.
       if (replies.length > 0) annot.replies = replies;
       else delete annot.replies;
     }

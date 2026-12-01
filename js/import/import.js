@@ -1,6 +1,7 @@
 import { opt } from '../containers/app.js';
 import { scribeDocDefaults } from '../containers/scribeDocDefaults.js';
 import { markFillTextRefs, syncFillText } from '../fillSign.js';
+import { upgradeTextMarkupRows } from '../addHighlights.js';
 import { setFormValue } from '../formFields.js';
 import {
   loadBuiltInFontsRaw,
@@ -411,7 +412,8 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
         if (a && a.type === 'stamp' && a.srcRef == null && typeof a.imageData === 'string') a.type = 'scribeFillSignImage';
       }
     }
-    doc.annotations.pages = scribeRestoreObj.annotations;
+    // Page words are not loaded yet during `docBlocks` restore, so upright `quads` convert here and per-word rows convert when read.
+    doc.annotations.pages = scribeRestoreObj.annotations.map((/** @type {?Array<Annotation>} */ rows) => (rows ? upgradeTextMarkupRows(rows, null, doc.fonts) : rows));
     doc.annotations.restored = true;
   }
   if (docBlocks && scribeRestoreObj.session) {
@@ -426,6 +428,9 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
           left, top, right, bottom,
         },
       })) : null));
+    }
+    if (Array.isArray(scribeRestoreObj.session.markupSources)) {
+      doc.markupSources.pages = scribeRestoreObj.session.markupSources.map((/** @type {?Array<[number, AnnotationHighlight]>} */ p) => (p ? p.map(([srcRef, row]) => ({ srcRef, row })) : null));
     }
     if (scribeRestoreObj.session.tableExport) {
       doc.tableExport.excluded = { ...(scribeRestoreObj.session.tableExport.excluded || {}) };

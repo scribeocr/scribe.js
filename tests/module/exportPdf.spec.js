@@ -10,6 +10,7 @@ import { writePdf } from '../../js/export/pdf/writePdf.js';
 import { imageUtils } from '../../js/objects/imageObjects.js';
 import { pageImagePlacements, pagePathPlacements } from '../../js/fillSign.js';
 import { getMetadata } from '../../js/pdf/metadata/metadataInspect.js';
+import { bboxToPageSpace } from '../../js/objects/ocrObjects.js';
 import { ca } from '../../js/canvasAdapter.js';
 import { renderPdfPage } from '../_renderPdfPage.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
@@ -33,6 +34,33 @@ const FREETEXT_SPEC = {
 };
 
 const isNode = typeof process !== 'undefined' && process.versions && process.versions.node;
+
+/**
+ * The words of `page` whose middle lies inside one of a text markup's quads, each as `line index:text`.
+ * @param {OcrPage} page
+ * @param {AnnotationHighlight} annot
+ */
+function wordsUnderMarkup(page, annot) {
+  /** @type {Array<string>} */
+  const found = [];
+  page.lines.forEach((line, li) => {
+    for (const word of line.words) {
+      const b = bboxToPageSpace(word.bbox, line.orientation, page.dims);
+      const x = (b.left + b.right) / 2;
+      const y = (b.top + b.bottom) / 2;
+      const inside = (annot.quadCorners || []).some((q) => {
+        const ring = [[q[0], q[1]], [q[2], q[3]], [q[6], q[7]], [q[4], q[5]]];
+        const sides = ring.map((p, k) => {
+          const next = ring[(k + 1) % 4];
+          return Math.sign((next[0] - p[0]) * (y - p[1]) - (next[1] - p[1]) * (x - p[0]));
+        });
+        return sides.every((v) => v === sides[0]) && sides[0] !== 0;
+      });
+      if (inside) found.push(`${li}:${word.text}`);
+    }
+  });
+  return found;
+}
 
 /** @param {string} pdfPath */
 async function readPdfBytes(pdfPath) {
@@ -315,10 +343,30 @@ describe('Check export for .pdf files.', () => {
 
     await doc.clear();
 
-    const encoder = new TextEncoder();
-    doc = await scribe.openDocument({ scribeFiles: [encoder.encode(scribeData).buffer] });
+    // A file written before a quad held four points carries each quad as an upright box under `quads`.
+    const olderFile = JSON.parse(/** @type {string} */ (scribeData));
+    olderFile.annotations[0].push({
+      type: 'strikeout',
+      bbox: {
+        left: 100, top: 500, right: 300, bottom: 540,
+      },
+      color: '#e53935',
+      opacity: 1,
+      groupId: 'test-export-3',
+      quads: [{
+        left: 100, top: 500, right: 300, bottom: 518,
+      }, {
+        left: 100, top: 522, right: 220, bottom: 540,
+      }],
+    });
 
-    expect(doc.annotations.pages[0].length, 'the highlight, the underline and the address link survive the .scribe round-trip').toBe(3);
+    const encoder = new TextEncoder();
+    doc = await scribe.openDocument({ scribeFiles: [encoder.encode(JSON.stringify(olderFile)).buffer] });
+
+    expect(doc.annotations.pages[0].length, 'the highlight, the underline, the address link and the older file\'s strikeout survive the .scribe round-trip').toBe(4);
+    expect(doc.annotations.pages[0][3].quadCorners, 'an older file\'s upright quads reopen as four points each: top left, top right, bottom left, bottom right')
+      .toEqual([[100, 500, 300, 500, 100, 518, 300, 518], [100, 522, 220, 522, 100, 540, 220, 540]]);
+    expect('quads' in doc.annotations.pages[0][3], 'the older upright boxes are not kept beside the points').toBe(false);
     expect(doc.annotations.pages[0][2].type, 'the address link keeps its type through the .scribe round-trip').toBe('link');
     expect(doc.annotations.pages[0][2].uri, 'the address link keeps its exact address through the .scribe round-trip')
       .toBe('scribe-doc://0123456789abcdef/4?q=THE+COURT%3A+YOUR+BIRTHDAY%3F&line=12');
@@ -339,11 +387,10 @@ describe('Check export for .pdf files.', () => {
   test('Highlight, FreeText, and shape annotations are preserved through PDF export and re-import', async () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/complaint_1.pdf`, `${ASSETS_PATH}/complaint_1.abbyy.xml`]);
     doc.addHighlights([{ page: 0, startLine: 0, endLine: 2 }]);
-    // addHighlights emits one entry per word; lines 0-2 of complaint_1.abbyy.xml have 41 words.
-    expect(doc.annotations.pages[0].length).toBe(41);
+    expect(doc.annotations.pages[0].length, 'addHighlights adds one annotation for the three lines and their 41 words').toBe(1);
 
     doc.addFreeText([FREETEXT_SPEC]);
-    expect(doc.annotations.pages[0].length).toBe(42);
+    expect(doc.annotations.pages[0].length).toBe(2);
 
     const shapeResult = doc.addShapes([
       {
@@ -374,7 +421,7 @@ describe('Check export for .pdf files.', () => {
       },
     ]);
     expect(shapeResult.shapesAdded).toBe(4);
-    expect(doc.annotations.pages[0].length).toBe(46);
+    expect(doc.annotations.pages[0].length).toBe(6);
 
     for (const a of doc.annotations.pages[0]) {
       if (!(a.type == null || a.type === 'highlight')) continue;
@@ -397,7 +444,7 @@ describe('Check export for .pdf files.', () => {
     }, {
       page: 1, x: 600, y: 700, comment: 'Second page note, put under a redaction mark below.',
     }]);
-    expect(doc.annotations.pages[0].length, 'the note annotation was added').toBe(47);
+    expect(doc.annotations.pages[0].length, 'the note annotation was added').toBe(7);
 
     // A FreeText annotation never writes an author of its own, so its reply thread is the only place that type can leak identity through a sanitized export.
     const ftAnnot = /** @type {AnnotationFreeText} */ (doc.annotations.pages[0].find((a) => a.type === 'freetext'));
@@ -419,7 +466,7 @@ describe('Check export for .pdf files.', () => {
       },
     ]);
     // Lines 3-4 have 13 + 19 words, and the quote matches the 8 words of line 5.
-    expect(doc.annotations.pages[0].length, 'the underline and strikeout emit one entry per word').toBe(87);
+    expect(doc.annotations.pages[0].length, 'the underline and the strikeout are one annotation each').toBe(9);
 
     // Exported before the malformed shape is injected below, so the skip-path warning count stays 1.
     const sanitizedBytes = await doc.exportData('pdf', { sanitize: true });
@@ -471,7 +518,7 @@ describe('Check export for .pdf files.', () => {
     expect(shapeText, 'the reply popup names the reply as its parent and sits beside the icon')
       .toContain(`${noteObjNum + 3} 0 obj\n<</Type /Annot /Subtype /Popup /Parent ${noteObjNum + 2} 0 R /Rect [144 552 324 672] /Open false /F 28>>`);
     expect(shapeText, 'a highlight reply sits in a 20 pt box at the highlight\'s top-left corner, as Acrobat places one')
-      .toContain('/Subtype /Text /Rect [71.75999999999999 758.32 91.75999999999999 778.32] /IRT ');
+      .toContain('/Subtype /Text /Rect [71.75999999999999 757.7344 91.75999999999999 777.7344] /IRT ');
 
     await doc.clear();
 
@@ -487,18 +534,18 @@ describe('Check export for .pdf files.', () => {
     // Export consolidates the per-word highlights into a single multi-quad
     // annotation spanning lines 0-2.
     expect(highlights.length).toBe(1);
-    expect(highlights[0].quads.length).toBe(3);
+    expect(highlights[0].quadCorners.length).toBe(3);
     expect(highlights[0].color).toBe('#ffe93b');
     expect(highlights[0].opacity).toBe(0.4);
 
     const underlines = all.filter((a) => a.type === 'underline');
     expect(underlines.length, 'the underline round-trips as one consolidated annotation, unmerged with the same-groupId highlight').toBe(1);
-    expect(underlines[0].quads.length, 'the underline keeps one quad per line (lines 3-4)').toBe(2);
+    expect(underlines[0].quadCorners.length, 'the underline keeps one quad per line (lines 3-4)').toBe(2);
     expect(underlines[0].color, 'the underline color round-trips').toBe('#81c784');
     expect(underlines[0].opacity, 'the underline defaults to full opacity').toBe(1);
     const strikeouts = all.filter((a) => a.type === 'strikeout');
     expect(strikeouts.length, 'the strikeout round-trips as one consolidated annotation').toBe(1);
-    expect(strikeouts[0].quads.length, 'the single-line strikeout quote keeps one quad').toBe(1);
+    expect(strikeouts[0].quadCorners.length, 'the single-line strikeout quote keeps one quad').toBe(1);
     expect(strikeouts[0].color, 'the strikeout color round-trips').toBe('#e53935');
     expect(strikeouts[0].opacity, 'the strikeout defaults to full opacity').toBe(1);
 
@@ -890,11 +937,31 @@ describe('Check export for .pdf files.', () => {
     // A single-word highlight consolidates to one annotation regardless, so the span must cover multiple words to catch the regression.
     doc.addHighlights([{ page: 0, startLine: 0, endLine: 2 }]);
     const markupCount = () => doc.annotations.pages[0].filter((a) => a.type !== 'link').length;
-    expect(markupCount(), 'addHighlights should emit one entry per native word for lines 0-2 (5 words)').toBe(5);
+    expect(markupCount(), 'addHighlights adds one annotation for lines 0-2 and their 5 words').toBe(1);
     doc.addHighlights([{
       page: 0, startLine: 3, markup: 'underline', color: '#81c784',
     }]);
-    expect(markupCount(), 'the underline emits one entry per native word for line 3 (2 words)').toBe(7);
+    expect(markupCount(), 'the underline of line 3 is a second annotation').toBe(2);
+
+    // Line 34 ends in a raised "[4]" whose box reaches one pixel into the line above, which the export once read as a word of that line being marked.
+    doc.addHighlights([{
+      page: 0, startLine: 34, markup: 'strikeout', color: '#e53935',
+    }]);
+    // Legacy per-word rows in one group over non-adjacent words once exported as separate annotations, duplicating comments and replies and dropping the author from every run but the last.
+    const [olderFirst, , olderThird] = doc.getPage(0).lines[33].words;
+    for (const word of [olderFirst, olderThird]) {
+      doc.annotations.pages[0].push({
+        type: 'strikeout',
+        bbox: { ...word.bbox },
+        color: '#7e57c2',
+        opacity: 1,
+        groupId: 'older-two-runs',
+        comment: 'Two runs, one markup.',
+        author: 'J. Rondo',
+        createdAt: '2026-07-06T09:00:00.000Z',
+        replies: [{ text: 'Seen.', author: 'M. Vahl', createdAt: '2026-07-07T11:00:00.000Z' }],
+      });
+    }
 
     doc.addLinks([
       {
@@ -944,10 +1011,18 @@ describe('Check export for .pdf files.', () => {
 
     const highlights = doc.annotations.pages.flatMap((p) => p || []).filter((a) => a.type === 'highlight');
     expect(highlights.length, 'multi-line highlight did not consolidate to one annotation (word-level leak from the empty overlay page)').toBe(1);
-    expect(highlights[0].quads.length, 'consolidated highlight lost its per-line quads (expected one per line, lines 0-2)').toBe(3);
+    expect(highlights[0].quadCorners.length, 'consolidated highlight lost its per-line quads (expected one per line, lines 0-2)').toBe(3);
     const underlines = doc.annotations.pages.flatMap((p) => p || []).filter((a) => a.type === 'underline');
     expect(underlines.length, 'the underline round-trips through the overlay path as one annotation, unmerged with the same-groupId highlight').toBe(1);
-    expect(underlines[0].quads.length, 'the single-line underline keeps one quad').toBe(1);
+    expect(underlines[0].quadCorners.length, 'the single-line underline keeps one quad').toBe(1);
+    const struck = /** @type {AnnotationHighlight} */ (doc.annotations.pages[0].find((a) => a.type === 'strikeout' && a.color === '#e53935'));
+    expect(wordsUnderMarkup(doc.getPage(0), struck), 'a strikeout of line 34 covers that line\'s six words and no word of the line above')
+      .toEqual(['34:example', '34:of', '34:linear', '34:discriminant', '34:analysis.', '34:[4]']);
+    const twoRuns = /** @type {Array<AnnotationHighlight>} */ (doc.annotations.pages[0].filter((a) => a.type === 'strikeout' && a.color === '#7e57c2'));
+    expect(twoRuns.length, 'two runs of one markup on a line are written as one annotation').toBe(1);
+    expect(wordsUnderMarkup(doc.getPage(0), twoRuns[0]), 'the markup covers its first and third words and not the word between them').toEqual(['33:multiple', '33:in']);
+    expect([twoRuns[0].comment, twoRuns[0].author, twoRuns[0].replies?.length], 'the markup\'s comment, author and one reply are written once, on the one annotation')
+      .toEqual(['Two runs, one markup.', 'J. Rondo', 1]);
 
     expect(linkCount(doc.annotations.pages), 'all 97 lifted source URI links plus the 3 added links survive the round-trip, un-duplicated').toBe(100);
     expect(
@@ -975,10 +1050,13 @@ describe('Check export for .pdf files.', () => {
     doc = await scribe.openDocument({ pdfFiles: [reExportedPdf] });
     const reHighlights = doc.annotations.pages.flatMap((p) => p || []).filter((a) => a.type === 'highlight');
     expect(reHighlights.length, 'highlight duplicated on re-export: it survives in both the source /Annots and the model').toBe(1);
-    expect(reHighlights[0].quads.length, 'consolidated highlight lost its per-line quads on the second round-trip').toBe(3);
+    expect(reHighlights[0].quadCorners.length, 'consolidated highlight lost its per-line quads on the second round-trip').toBe(3);
     const reUnderlines = doc.annotations.pages.flatMap((p) => p || []).filter((a) => a.type === 'underline');
     expect(reUnderlines.length, 'underline duplicated on re-export: it survives in both the source /Annots and the model').toBe(1);
-    expect(reUnderlines[0].quads.length, 'the underline lost its quad on the second round-trip').toBe(1);
+    expect(reUnderlines[0].quadCorners.length, 'the underline lost its quad on the second round-trip').toBe(1);
+    const reStruck = /** @type {AnnotationHighlight} */ (doc.annotations.pages[0].find((a) => a.type === 'strikeout' && a.color === '#e53935'));
+    expect(wordsUnderMarkup(doc.getPage(0), reStruck), 'a second save leaves the strikeout of line 34 over the same six words')
+      .toEqual(['34:example', '34:of', '34:linear', '34:discriminant', '34:analysis.', '34:[4]']);
     expect(linkCount(doc.annotations.pages), 'links duplicated or lost on re-export: each must survive as the lifted annotation only, with its source copy dropped').toBe(100);
 
     scribe.ScribeDoc.defaults.displayMode = 'invis';
@@ -1044,6 +1122,14 @@ describe('Check export for .pdf files.', () => {
     // Before the fix a byte-per-character read of the packet turned its "®" into "Â®".
     expect(/<pdf:Producer>([^<]*)</.exec(sourceMeta.xmp.catalog)?.[1], 'the XMP packet reads as text').toBe('Acrobat Distiller 3.0 for Power Macintosh; modified using iText® 5.1.0_SNAPSHOT ©2000-2011 1T3XT BVBA');
     expect(sourceMeta.xmp.catalogBytes, 'the packet’s size on disk is reported in bytes').toBe(3570);
+
+    // A drop cap once made the whole line's highlight as tall as the drop cap, so it covered the line below.
+    doc.addHighlights([{ page: 1, startLine: 3 }]);
+    const dropCapRow = /** @type {AnnotationHighlight} */ (doc.annotations.pages[1].at(-1));
+    expect(wordsUnderMarkup(doc.getPage(1), dropCapRow), 'a highlight of the drop-cap line covers that line\'s 13 words and none of the line below')
+      .toEqual(['3:I', '3:t', '3:has', '3:been', '3:25', '3:years', '3:since', '3:Intel', '3:introduced', '3:the', '3:world’s', '3:first', '3:microprocessor,']);
+    expect(dropCapRow.quadCorners?.length, 'the drop cap has a quad of its own beside the quad of its line').toBe(2);
+    doc.clearHighlights();
 
     const originals = docPages(doc);
     const pageBudget = scribe.opt.pageBudget;
@@ -1451,12 +1537,14 @@ describe('Check addHighlights and clearHighlights.', () => {
     expect(doc.getPage(0).lines.length).toBe(8);
   });
 
-  test('addHighlights with startLine/endLine creates one annotation per word on that line', async () => {
+  test('addHighlights with startLine/endLine creates one annotation for that line', async () => {
     const result = doc.addHighlights([{ page: 0, startLine: 0, endLine: 0 }]);
     expect(result.highlightsApplied).toBe(1);
     expect(result.totalLinesHighlighted).toBe(1);
     // Line 0 has 11 words: "This is a lot of 12 point text to test the"
-    expect(doc.annotations.pages[0].length).toBe(11);
+    expect(doc.annotations.pages[0].length, 'the 11 words of the line share one annotation').toBe(1);
+    expect(/** @type {AnnotationHighlight} */ (doc.annotations.pages[0][0]).quadCorners, 'the annotation holds one quad over the line, as tall as the highlight band')
+      .toEqual([[36, 92.96, 580, 92.96, 36, 119.84, 580, 119.84]]);
   });
 
   test('clearHighlights removes all programmatic highlights', async () => {
@@ -1468,7 +1556,7 @@ describe('Check addHighlights and clearHighlights.', () => {
     // "ocr code" matches 2 words on line 1
     const result = doc.addHighlights([{ page: 0, text: 'ocr code' }]);
     expect(result.highlightsApplied).toBe(1);
-    expect(doc.annotations.pages[0].length).toBe(2);
+    expect(doc.annotations.pages[0].length, 'the two matched words share one annotation').toBe(1);
     doc.clearHighlights();
   });
 
@@ -1483,11 +1571,11 @@ describe('Check addHighlights and clearHighlights.', () => {
     expect(result.groups[0].page).toBe(0);
     expect(result.groups[0].groupId).toBe('hl-0');
     expect(result.groups[0].bbox).toEqual({
-      left: 36, top: 92, right: 580, bottom: 122,
+      left: 36, top: 92.96, right: 580, bottom: 119.84,
     });
     expect(doc.getPage(0).dims.height).toBe(480);
     const fracY = result.groups[0].bbox.top / doc.getPage(0).dims.height;
-    expect(fracY).toBeCloseTo(0.1917, 4);
+    expect(fracY).toBeCloseTo(0.1937, 4);
   });
 
   test('addHighlights groups: quote-only mode reports the bbox of the matched words', async () => {
@@ -1496,7 +1584,7 @@ describe('Check addHighlights and clearHighlights.', () => {
     expect(result.groups.length).toBe(1);
     expect(result.groups[0].groupId).toBe('hl-0');
     expect(result.groups[0].bbox).toEqual({
-      left: 36, top: 126, right: 160, bottom: 150,
+      left: 36, top: 126.96, right: 160, bottom: 153.84,
     });
   });
 
@@ -1510,21 +1598,21 @@ describe('Check addHighlights and clearHighlights.', () => {
         page: 3,
         orientation: 3,
         expected: {
-          left: 92, top: 60, right: 122, bottom: 604,
+          left: 92.96, top: 60, right: 119.84, bottom: 604,
         },
       },
       {
         page: 6,
         orientation: 2,
         expected: {
-          left: 60, top: 358, right: 604, bottom: 388,
+          left: 60, top: 360.16, right: 604, bottom: 387.04,
         },
       },
       {
         page: 9,
         orientation: 1,
         expected: {
-          left: 358, top: 36, right: 388, bottom: 580,
+          left: 360.16, top: 36, right: 387.04, bottom: 580,
         },
       },
     ];
@@ -1615,7 +1703,7 @@ describe('Check intra-word style runs survive a visible-text PDF export -> impor
       left: Math.round(bbox.left), top: Math.round(bbox.top), right: Math.round(bbox.right), bottom: Math.round(bbox.bottom),
     };
     expect(bboxRounded, 'the highlight bbox scales with the page, landing at its 300-DPI position').toEqual({
-      left: 852, top: 301, right: 1698, bottom: 357,
+      left: 852, top: 310, right: 1698, bottom: 352,
     });
   });
 
@@ -2531,6 +2619,11 @@ describe('Check invisible text layer orientation on source pages with /Rotate.',
     doc.addTextAnnots([{
       page: 1, x: 900, y: 600, comment: 'Note on the rotated page.',
     }]);
+    doc.addHighlights([{
+      page: 1, text: 'on the Status', markup: 'underline', color: '#e53935',
+    }, {
+      page: 1, startLine: 99, color: '#4dd0e1',
+    }]);
     const out = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', {
       displayMode: 'invis', addOverlay: true, minPage: 1, maxPage: 1,
     }));
@@ -2584,6 +2677,22 @@ describe('Check invisible text layer orientation on source pages with /Rotate.',
     expect(txt.includes('/Subtype /Text /Rect [144 216 164 236]'), 'the icon box is 20 pt with the placed point at the corner that displays top-left').toBe(true);
     const note = reDoc.annotations.pages[0].find((a) => a.type === 'text');
     expect([Math.round(note.bbox.left), Math.round(note.bbox.top)], 'a note on a /Rotate page returns to the point it was placed at').toEqual([900, 600]);
+  });
+
+  // The export mapped a quad's box through the page's /Rotate and wrote that box's corners, so the quad's first edge ran across the text and a reader drew the underline down the line's left end.
+  test('An underline on a /Rotate page is written with its first edge along the text', () => {
+    const underline = /** @type {AnnotationHighlight} */ (reDoc.annotations.pages[0].find((a) => a.type === 'underline'));
+    const quad = underline.quadCorners?.[0] ?? [];
+    expect([Math.round(quad[2] - quad[0]), Math.round(quad[3] - quad[1])], 'the first edge of the underline\'s quad runs along "on the Status", left to right')
+      .toEqual([117, 0]);
+    expect([Math.round(quad[4] - quad[0]), Math.round(quad[5] - quad[1])], 'the quad\'s second edge lies one band height below its first').toEqual([0, 18]);
+  });
+
+  // A sideways line's boxes are held in the line's frame, and the export once compared them with rows held on the page, so the highlight was written over another part of the page.
+  test('A highlight of a sideways line is written over that line\'s words', () => {
+    const sideways = /** @type {AnnotationHighlight} */ (reDoc.annotations.pages[0].find((a) => a.type === 'highlight'));
+    expect(wordsUnderMarkup(reDoc.getPage(0), sideways), 'the highlight of the sideways margin line covers that line in the source text and in the invisible layer')
+      .toEqual(['1:SAN', '1:FRANCISCO:', '1:AN', '1:OVERVIEW', '247:SAN', '247:FRANCISCO:', '247:AN', '247:OVERVIEW']);
   });
 
   test('OCR text over a /Rotate source page imports in the display frame', async () => {

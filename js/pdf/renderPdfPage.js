@@ -14,7 +14,7 @@ import {
 import { parseDrawOps } from './parseDrawOps.js';
 import { applyTextPatchRecords, patchPageContents, textPatchesTarget } from './textPatch.js';
 import {
-  mapImageDelete, imageDrawMatchesDelete, mapPathDelete, pathDrawMatchesDelete, pageRectToContentRect,
+  mapImageDelete, imageDrawMatchesDelete, mapPathDelete, pathDrawMatchesDelete, pageRectToContentRect, pagePointToContentPoint, exactPageDims,
 } from './pageGeometry.js';
 
 /** @typedef {import('./objectCache.js').ObjectCache} ObjectCache */
@@ -4965,6 +4965,62 @@ async function renderSMaskToCanvas(smaskInfo, objCache, canvasWidth, canvasHeigh
 }
 
 /**
+ * Draw operations for a highlight, underline or strikeout painted from its quads.
+ * @param {'Highlight'|'Underline'|'StrikeOut'} subtype
+ * @param {string} color - CSS color.
+ * @param {number} opacity
+ * @param {Array<number[]>} quads - Eight numbers each in content user space: the text's upper left, upper right, lower left and lower right.
+ */
+function textMarkupDrawOps(subtype, color, opacity, quads) {
+  const pathOp = {
+    type: 'path',
+    ctm: [1, 0, 0, 1, 0, 0],
+    evenOdd: false,
+    fillColor: color,
+    lineCap: 0,
+    lineJoin: 0,
+    miterLimit: 10,
+    dashArray: [],
+    dashPhase: 0,
+  };
+  if (subtype === 'Underline' || subtype === 'StrikeOut') {
+    // A stroke uses Normal blend, because Multiply would vanish it over dark glyphs.
+    const t = subtype === 'StrikeOut' ? 0.5 : 0;
+    return quads.map((q) => ({
+      ...pathOp,
+      commands: [
+        { type: 'M', x: q[4] + (q[0] - q[4]) * t, y: q[5] + (q[1] - q[5]) * t },
+        { type: 'L', x: q[6] + (q[2] - q[6]) * t, y: q[7] + (q[3] - q[7]) * t },
+      ],
+      fill: false,
+      stroke: true,
+      strokeColor: color,
+      lineWidth: Math.max(Math.hypot(q[0] - q[4], q[1] - q[5]) * 0.07, 0.5),
+      fillAlpha: 0,
+      strokeAlpha: opacity,
+      blendMode: 'Normal',
+    }));
+  }
+  // All the quads fill as one path, so paper under two overlapping quads takes one coat of the color.
+  /** @type {PathCommand[]} */
+  const commands = [];
+  for (const q of quads) {
+    commands.push({ type: 'M', x: q[0], y: q[1] }, { type: 'L', x: q[2], y: q[3] }, { type: 'L', x: q[6], y: q[7] }, { type: 'L', x: q[4], y: q[5] }, { type: 'Z' });
+  }
+  return [{
+    ...pathOp,
+    commands,
+    fill: true,
+    stroke: false,
+    strokeColor: 'rgb(0,0,0)',
+    lineWidth: 0,
+    fillAlpha: opacity,
+    strokeAlpha: 0,
+    blendMode: 'Multiply',
+  }];
+}
+
+/**
  * Render a single PDF page to an image.
  *
  * @param {string} pageObjText - Raw text of the Page object
@@ -5233,21 +5289,41 @@ export async function renderPdfPageAsImage(
   }
   /** @type {Map<number, import('./parsePdfAnnots.js').PdfHighlightRaw>} */
   const highlightByRef = new Map(annotsParsed.highlights.map((h) => [h.objNum, h]));
-  const annotRefsRaw = [
-    ...annotsParsed.highlights.map((h) => h.objNum),
-    ...annotsParsed.passthroughRefs,
-  ];
+  /** @type {Array<number|AnnotationHighlight>} */
+  const markupItems = edits && edits.textMarkup && edits.dims
+    ? edits.textMarkup.map((entry) => (entry.srcRef != null && highlightByRef.has(entry.srcRef) ? entry.srcRef : entry.row))
+    : annotsParsed.highlights.map((h) => h.objNum);
   // Widget annotations paint on top of non-Widget markup annotations.
   const annotIsWidget = (ref) => {
     const t = objCache.getObjectText(ref);
     return t ? /\/Subtype\s*\/Widget\b/.test(scopeDictKeys(t).keyText('Subtype')) : false;
   };
   const annotRefs = [
-    ...annotRefsRaw.filter((r) => !annotIsWidget(r)),
-    ...annotRefsRaw.filter((r) => annotIsWidget(r)),
+    ...markupItems,
+    ...annotsParsed.passthroughRefs.filter((r) => !annotIsWidget(r)),
+    ...annotsParsed.passthroughRefs.filter((r) => annotIsWidget(r)),
   ];
   if (annotRefs.length > 0) {
+    // Rows hold page pixels, which map to content space through the page's unrounded size, as the export maps them.
+    const rowDims = edits && edits.textMarkup && edits.dims ? exactPageDims(edits.dims, mediaBox, rotate) : null;
     for (const annotRef of annotRefs) {
+      if (typeof annotRef !== 'number') {
+        if (!rowDims) continue;
+        const b = annotRef.bbox;
+        const quads = (annotRef.quadCorners || [[b.left, b.top, b.right, b.top, b.left, b.bottom, b.right, b.bottom]]).map((q) => {
+          const mapped = [];
+          for (let k = 0; k < 8; k += 2) mapped.push(...pagePointToContentPoint(q[k], q[k + 1], rowDims, mediaBox, rotate));
+          return mapped;
+        });
+        const rgb = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(annotRef.color || '');
+        drawOps.push(...textMarkupDrawOps(
+          annotRef.type === 'underline' ? 'Underline' : (annotRef.type === 'strikeout' ? 'StrikeOut' : 'Highlight'),
+          rgb ? `rgb(${parseInt(rgb[1], 16)},${parseInt(rgb[2], 16)},${parseInt(rgb[3], 16)})` : 'rgb(255,255,0)',
+          annotRef.opacity ?? 1,
+          quads,
+        ));
+        continue;
+      }
       const annotText = objCache.getObjectText(annotRef);
       if (!annotText) continue;
       const annotKeys = scopeDictKeys(annotText);
@@ -5288,6 +5364,7 @@ export async function renderPdfPageAsImage(
       if (flags & 1 || flags & 2 || flags & 32) continue; // Invisible (bit 1), Hidden (bit 2), NoView (bit 6)
 
       let apObjNum = null;
+      let apSynthesized = false;
       let apDictText = annotKeys.keyText('AP');
       const apIndirectMatch = /\/AP\s+(\d+)\s+\d+\s+R/.exec(annotKeys.keyText('AP'));
       if (apIndirectMatch) {
@@ -5421,6 +5498,7 @@ export async function renderPdfPageAsImage(
             const synthObjNum = 900000000 + annotRef;
             objCache.addSyntheticObject(synthObjNum, synthDict, new TextEncoder().encode(synthStream));
             apObjNum = synthObjNum;
+            apSynthesized = true;
           }
         } else if (resolvedFieldType === 'Btn') {
           // The /MK /CA caption names a ZapfDingbats glyph whose substitute rendering is unreliable, so a circle path draws the dot without a font.
@@ -5444,6 +5522,7 @@ export async function renderPdfPageAsImage(
             const dotObjNum = 900000000 + annotRef;
             objCache.addSyntheticObject(dotObjNum, dotDict, new TextEncoder().encode(dotStream));
             apObjNum = dotObjNum;
+            apSynthesized = true;
           }
         }
       }
@@ -5487,7 +5566,8 @@ export async function renderPdfPageAsImage(
           '', pageIndex, symbolFontTags, cidPUATags, extGStates, rawCharCodeTags,
           new Map(), 0, new Set(), cidCollisionMap,
         );
-        const annotCA = resolveNumValue(annotKeys.keyText('CA'), 'CA', objCache, 1);
+        // A file's own appearance stream sets its transparency itself, so /CA applies to an appearance built here alone (ISO 32000-2, Table 166).
+        const annotCA = apSynthesized ? resolveNumValue(annotKeys.keyText('CA'), 'CA', objCache, 1) : 1;
         for (const aOp of annotFlattened) {
           if (annotCA < 1) {
             aOp.fillAlpha = (aOp.fillAlpha ?? 1) * annotCA;
@@ -5496,73 +5576,20 @@ export async function renderPdfPageAsImage(
           drawOps.push(aOp);
         }
       } else {
-        // Text-markup annotations (Highlight/Underline/StrikeOut) with no /AP get a synthesized appearance from the pre-parsed quad points.
         const highlight = highlightByRef.get(annotRef);
         if (highlight) {
           const coords = highlight.quadPoints;
           if (coords) {
-            const hlColor = highlight.color
-              ? `rgb(${Math.round(highlight.color[0] * 255)},${Math.round(highlight.color[1] * 255)},${Math.round(highlight.color[2] * 255)})`
-              : 'rgb(255,255,0)';
-            for (let qi = 0; qi + 7 < coords.length; qi += 8) {
-              // QuadPoints order: upper-left, upper-right, lower-left, lower-right
-              if (highlight.subtype === 'Underline' || highlight.subtype === 'StrikeOut') {
-                // A stroke on the text (bottom edge, or midline for strikeout) uses Normal blend, because Multiply would vanish the stroke over dark glyphs.
-                const t = highlight.subtype === 'StrikeOut' ? 0.5 : 0;
-                const sx = coords[qi + 4] + (coords[qi] - coords[qi + 4]) * t;
-                const sy = coords[qi + 5] + (coords[qi + 1] - coords[qi + 5]) * t;
-                const ex = coords[qi + 6] + (coords[qi + 2] - coords[qi + 6]) * t;
-                const ey = coords[qi + 7] + (coords[qi + 3] - coords[qi + 7]) * t;
-                const quadHeight = Math.hypot(coords[qi] - coords[qi + 4], coords[qi + 1] - coords[qi + 5]);
-                drawOps.push({
-                  type: 'path',
-                  commands: [{ type: 'M', x: sx, y: sy }, { type: 'L', x: ex, y: ey }],
-                  ctm: [1, 0, 0, 1, 0, 0],
-                  fill: false,
-                  stroke: true,
-                  evenOdd: false,
-                  fillColor: hlColor,
-                  strokeColor: hlColor,
-                  lineWidth: Math.max(quadHeight * 0.07, 0.5),
-                  lineCap: 0,
-                  lineJoin: 0,
-                  miterLimit: 10,
-                  dashArray: [],
-                  dashPhase: 0,
-                  fillAlpha: 0,
-                  strokeAlpha: highlight.opacity,
-                  blendMode: 'Normal',
-                });
-                continue;
-              }
-              /** @type {PathCommand[]} */
-              const commands = [
-                { type: 'M', x: coords[qi], y: coords[qi + 1] },
-                { type: 'L', x: coords[qi + 2], y: coords[qi + 3] },
-                { type: 'L', x: coords[qi + 6], y: coords[qi + 7] },
-                { type: 'L', x: coords[qi + 4], y: coords[qi + 5] },
-                { type: 'Z' },
-              ];
-              drawOps.push({
-                type: 'path',
-                commands,
-                ctm: [1, 0, 0, 1, 0, 0],
-                fill: true,
-                stroke: false,
-                evenOdd: false,
-                fillColor: hlColor,
-                strokeColor: 'rgb(0,0,0)',
-                lineWidth: 0,
-                lineCap: 0,
-                lineJoin: 0,
-                miterLimit: 10,
-                dashArray: [],
-                dashPhase: 0,
-                fillAlpha: 1,
-                strokeAlpha: 0,
-                blendMode: 'Multiply',
-              });
-            }
+            const quads = [];
+            for (let qi = 0; qi + 7 < coords.length; qi += 8) quads.push(coords.slice(qi, qi + 8));
+            drawOps.push(...textMarkupDrawOps(
+              highlight.subtype,
+              highlight.color
+                ? `rgb(${Math.round(highlight.color[0] * 255)},${Math.round(highlight.color[1] * 255)},${Math.round(highlight.color[2] * 255)})`
+                : 'rgb(255,255,0)',
+              highlight.opacity,
+              quads,
+            ));
           }
           continue;
         }

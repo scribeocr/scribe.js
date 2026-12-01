@@ -732,7 +732,7 @@ export class TextSelection {
     /** @type {Array<?Object<string, HTMLDivElement>>} Handle layer groups, keyed by page then orientation. */
     this._handleGroups = [];
 
-    /** @type {?{wordId: string, rects: Array<HTMLDivElement>}} */
+    /** @type {?{wordId: string, rects: Array<SVGPathElement>}} */
     this._hlLift = null;
     /** @type {?number} */
     this._hoverRaf = null;
@@ -1623,7 +1623,7 @@ export class TextSelection {
         if (this._hlLift) for (const rect of this._hlLift.rects) rect.classList.remove('scribe-hl-hover');
         this._hlLift = null;
         if (hit) {
-          /** @type {Array<HTMLDivElement>} */
+          /** @type {Array<SVGPathElement>} */
           const rects = [];
           if (hit.groupId) {
             // A group can span pages (a selection highlighted across a page break), so gather every page's bands.

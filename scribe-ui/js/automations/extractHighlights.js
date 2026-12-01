@@ -14,7 +14,7 @@ function highlightText(viewer, pageIndex, groupAnns) {
   const words = [];
   for (const line of ocrPage.lines) {
     for (const word of line.words) {
-      if (groupAnns.some((a) => annotMatchesWord(a, word.bbox, 'highlight'))) words.push(word.text);
+      if (groupAnns.some((a) => annotMatchesWord(a, word, 'highlight'))) words.push(word.text);
     }
   }
   return words.join(' ');

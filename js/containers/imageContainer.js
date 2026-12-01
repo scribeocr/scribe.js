@@ -15,6 +15,7 @@ import {
 import { scribeDocDefaults } from './scribeDocDefaults.js';
 import { SKIPPED, laneOf, LANE_RANK } from '../../tess/TessScheduler.js';
 import { ca } from '../canvasAdapter.js';
+import { TEXT_MARKUP_ANNOT_TYPES, unchangedMarkupSources, upgradeTextMarkupRows } from '../addHighlights.js';
 
 /** @typedef {import('./scribeDoc.js').ScribeDoc} ScribeDoc */
 
@@ -465,12 +466,13 @@ export class ImageStore {
   };
 
   /**
-   * Content-edit payload for display slot `n`'s render jobs.
+   * The payload for display slot `n`'s render jobs.
    * @param {number} n - Page number
    * @param {boolean} forViewer - Whether the render serves the on-screen viewer, which shows the open line's ephemeral records.
+   * @param {boolean} [paintMarkup=false] - Include the page's text-markup annotations.
    * @returns {?RenderEdits}
    */
-  #editsForPage = (n, forViewer) => {
+  #editsForPage = (n, forViewer, paintMarkup = false) => {
     const records = (forViewer && this.#ephemeralRecords.get(n)) || this.#doc.contentEdits?.pages?.[n] || [];
     const dims = this.#pageMetrics[n]?.dims;
     if (!dims) return null;
@@ -494,15 +496,23 @@ export class ImageStore {
     for (const src of sources || []) {
       if (!stampRows.some((r) => r.srcRef === src.srcRef)) (stamps ||= []).push({ srcRef: src.srcRef, bbox: null });
     }
-    if (records.length === 0 && !stamps) return null;
     /** @type {RenderEdits} */
-    const edits = { records, dims: { width: dims.width, height: dims.height } };
+    const edits = { records, dims: { width: dims.width, height: dims.height }, textMarkup: [] };
     if (stamps) edits.stamps = stamps;
+    if (paintMarkup) {
+      const held = /** @type {Array<AnnotationHighlight>} */ ((this.#doc.annotations?.pages?.[n] || [])
+        .filter((a) => (a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type)) && 'color' in a && a.color));
+      const rows = /** @type {Array<AnnotationHighlight>} */ (upgradeTextMarkupRows(
+        held, held.some((a) => !a.quadCorners) ? this.#doc.pageStore?.readOnlyPage(n) ?? null : null, this.#doc.fonts,
+      ));
+      const unchanged = unchangedMarkupSources(rows, this.#doc.markupSources?.pages?.[n]);
+      edits.textMarkup = rows.map((row) => (unchanged.has(row) ? { row, srcRef: unchanged.get(row) } : { row }));
+    }
     return edits;
   };
 
   /**
-   * The content-edit payload a render of display slot `n` for OCR, export or a thumbnail applies, or null when the page has none.
+   * The payload a render of display slot `n` for OCR, export or a thumbnail applies, or null for a page without dimensions.
    * @param {number} n - Page number
    * @returns {?RenderEdits}
    */
@@ -557,7 +567,9 @@ export class ImageStore {
     const pm = this.#pageMetrics[n];
     const sourcePageN = pm?.sourcePageN ?? n;
     const ownPage = (pm?.sourceId ?? this.primarySourceId) === this.primarySourceId && sourcePageN >= 0;
-    const kept = this.#thumbCache && this.inputModes.pdf && this.pdfDims300[n] && ownPage && edits === null && !this.#ephemeralRecords.has(n);
+    // `edits.textMarkup` is `[]` on every non-image render because the rail overlays highlights in DOM, so only content edits or stamp annotation overrides disqualify caching.
+    const asSource = !edits || (edits.records.length === 0 && !edits.stamps);
+    const kept = this.#thumbCache && this.inputModes.pdf && this.pdfDims300[n] && ownPage && asSource && !this.#ephemeralRecords.has(n);
     return kept ? sourcePageN : -1;
   };
 
@@ -1392,6 +1404,7 @@ export class ImageStore {
 
   /**
    * Render a PDF-backed page to a standalone image at a chosen resolution and encoding.
+   * Includes the document's highlight, underline, and strikeout annotations.
    *
    * The render does not populate the full-resolution `native[]` cache.
    * It runs on the background lane, so it never delays an on-screen viewer render.
@@ -1419,7 +1432,7 @@ export class ImageStore {
       dpi: options.dpi ?? 300,
       outputFormat: options.format ?? 'png',
       quality: options.quality ?? 0.6,
-      edits: this.#editsForPage(n, false),
+      edits: this.#editsForPage(n, false, true),
     }, false);
     // Background-lane renders are never superseded, so a drop here means the scheduler is misbehaving.
     if (!result || result === SKIPPED) throw new Error(`renderPageImage: render for page ${n} was dropped.`);

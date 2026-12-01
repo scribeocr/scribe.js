@@ -22,8 +22,9 @@ import {
 import { getAllFileEntries } from './js/dragAndDrop.js';
 import { deleteSelectedLayoutDataTable, deleteSelectedLayoutRegion } from './js/viewerModifySelectedLayout.js';
 import {
-  annotMatchesWord, applyHighlight, removeHighlight, modifyHighlightComment, updateHighlightGroupOutline,
+  applyHighlight, removeHighlight, modifyHighlightComment, updateHighlightGroupOutline, textMarkupPathData,
 } from './js/viewerHighlights.js';
+import { bboxToPageSpace, textMarkupContainsPoint, upgradeTextMarkupRows } from '../js/addHighlights.js';
 import { renderPageNotes, placePageNotes } from './js/viewerNotes.js';
 import {
   renderPageRedactions, updateRedactTab, hideRedactTabSoon, syncRedactPreviews,
@@ -360,8 +361,8 @@ export class ScribeViewer {
      */
     this.onSelectionChange = null;
     /**
-     * Per-page maps from highlight group id to that group's fill rects, rebuilt with the fill layer, so hover feedback can lift every band of a group at once (including bands on other pages).
-     * @type {Array<Map<string, Array<HTMLDivElement>>>}
+     * Per-page maps from highlight group id to its rendered markup shapes.
+     * @type {Array<Map<string, Array<SVGPathElement>>>}
      */
     this._highlightRectsByGroup = [];
     /**
@@ -2452,7 +2453,7 @@ export class ScribeViewer {
     // Delegated rather than per-word so it tracks highlights applied or removed after the words were built.
     // The custom engine does this from geometry instead (`TextSelection._onHoverMove`), having no word elements to delegate to.
     if (!this.useCustomSelection) {
-      /** @type {?{wordEl: HTMLElement, rects: Array<HTMLDivElement>}} */
+      /** @type {?{wordEl: HTMLElement, rects: Array<SVGPathElement>}} */
       let hlLift = null;
       const clearHlLift = () => {
         if (!hlLift) return;
@@ -2469,7 +2470,7 @@ export class ScribeViewer {
         if (this.linkAt(event.clientX, event.clientY)) wordEl.style.cursor = 'pointer';
         const kw = /** @type {any} */ (wordEl)._scribeObj;
         if (!kw || !kw.highlightColor) return;
-        /** @type {Array<HTMLDivElement>} */
+        /** @type {Array<SVGPathElement>} */
         const rects = [];
         if (kw.highlightGroupId) {
           // A group can span pages (a selection highlighted across a page break), so gather bands from every page's map.
@@ -4013,17 +4014,12 @@ export class ScribeViewer {
 
     for (const lineObj of page.lines) {
       const angleAdjLine = imageRotated ? scribe.utils.ocr.calcLineStartAngleAdj(lineObj) : { x: 0, y: 0 };
-      /** @type {?UiOcrWord} */
-      let prevWordCanvas = null;
       for (const wordObj of lineObj.words) {
         if (!wordObj.text) continue;
         const angleAdjWord = imageRotated ? scribe.utils.ocr.calcWordAngleAdj(wordObj) : { x: 0, y: 0 };
         const visualBaseline = lineObj.bbox.bottom + lineObj.baseline[1] + angleAdjLine.y + angleAdjWord.y;
         const top = (wordObj.style.sup || wordObj.style.dropcap)
           ? wordObj.bbox.bottom + angleAdjLine.y + angleAdjWord.y : visualBaseline;
-
-        const annot = pageAnnotations.find((a) => annotMatchesWord(a, wordObj.bbox));
-        const lineAnnot = pageAnnotations.find((a) => annotMatchesWord(a, wordObj.bbox, 'line'));
 
         const wordCanvas = new UiOcrWord({
           visualLeft: wordObj.bbox.left + angleAdjLine.x + angleAdjWord.x,
@@ -4037,27 +4033,9 @@ export class ScribeViewer {
           diff: diffPage ? diffPage.sides.get(wordObj.id) || null : null,
           diffCurrent: !!diffPage && diffPage.current.has(wordObj.id),
           docLink: docLinkBoxes.some((b) => calcBoxOverlap(wordObj.bbox, b) >= 0.5),
-          highlightColor: annot ? annot.color : null,
-          highlightOpacity: annot ? annot.opacity : 1,
-          highlightGroupId: annot ? (annot.groupId || null) : null,
-          highlightComment: annot ? (annot.comment || '') : '',
-          markupType: lineAnnot ? /** @type {'underline'|'strikeout'} */ (lineAnnot.type) : null,
-          markupColor: lineAnnot ? lineAnnot.color : null,
-          markupOpacity: lineAnnot ? lineAnnot.opacity : 1,
-          markupGroupId: lineAnnot ? (lineAnnot.groupId || null) : null,
-          markupComment: lineAnnot ? (lineAnnot.comment || '') : '',
           viewer: this,
           dom: false,
         });
-
-        // Words of one highlight group split the gap between them so the group reads as one continuous band, not per-word rectangles.
-        if (wordCanvas.highlightColor && prevWordCanvas && prevWordCanvas.highlightColor
-          && wordCanvas.highlightGroupId && wordCanvas.highlightGroupId === prevWordCanvas.highlightGroupId) {
-          const gap = (wordCanvas.x() - (prevWordCanvas.x() + prevWordCanvas.width())) / 2;
-          wordCanvas.highlightGapLeft = gap;
-          prevWordCanvas.highlightGapRight = gap;
-        }
-        prevWordCanvas = wordCanvas;
         words.push(wordCanvas);
         byId.set(wordObj.id, wordCanvas);
       }
@@ -4065,6 +4043,7 @@ export class ScribeViewer {
 
     this._wordObjs[page.n] = words;
     this._wordObjMaps[page.n] = byId;
+    this._syncWordMarkups(page.n);
   }
 
   /**
@@ -4184,8 +4163,6 @@ export class ScribeViewer {
         ?? (() => {});
       let lineWordIdx = 0;
 
-      /** @type {UiOcrWord|null} */
-      let prevWordCanvas = null;
       for (const wordObj of lineObj.words) {
         if (!wordObj.text) continue;
 
@@ -4200,9 +4177,6 @@ export class ScribeViewer {
 
         const visualLeft = wordObj.bbox.left + angleAdjLine.x + angleAdjWord.x;
 
-        const annot = pageAnnotations.find((a) => annotMatchesWord(a, wordObj.bbox));
-        const lineAnnot = pageAnnotations.find((a) => annotMatchesWord(a, wordObj.bbox, 'line'));
-
         const wordCanvas = new UiOcrWord({
           visualLeft,
           yActual: top,
@@ -4216,26 +4190,10 @@ export class ScribeViewer {
           diff: diffPage ? diffPage.sides.get(wordObj.id) || null : null,
           diffCurrent: !!diffPage && diffPage.current.has(wordObj.id),
           docLink: docLinkBoxes.some((b) => calcBoxOverlap(wordObj.bbox, b) >= 0.5),
-          highlightColor: annot ? annot.color : null,
-          highlightOpacity: annot ? annot.opacity : 1,
-          highlightGroupId: annot ? (annot.groupId || null) : null,
-          highlightComment: annot ? (annot.comment || '') : '',
-          markupType: lineAnnot ? /** @type {'underline'|'strikeout'} */ (lineAnnot.type) : null,
-          markupColor: lineAnnot ? lineAnnot.color : null,
-          markupOpacity: lineAnnot ? lineAnnot.opacity : 1,
-          markupGroupId: lineAnnot ? (lineAnnot.groupId || null) : null,
-          markupComment: lineAnnot ? (lineAnnot.comment || '') : '',
           // Paint-only under the custom engine: the spans are display, never pointer targets.
           listening: !this.state.layoutMode && !this.useCustomSelection,
           viewer: this,
         });
-
-        if (wordCanvas.highlightColor && prevWordCanvas && prevWordCanvas.highlightColor
-          && wordCanvas.highlightGroupId && wordCanvas.highlightGroupId === prevWordCanvas.highlightGroupId) {
-          const gap = (wordCanvas.x() - (prevWordCanvas.x() + prevWordCanvas.width())) / 2;
-          wordCanvas.highlightGapLeft = gap;
-          prevWordCanvas.highlightGapRight = gap;
-        }
 
         // The filler before this word: from the band's left edge (or the previous word's middle) to this word's middle.
         // Splitting at word middles puts the band above and below each word-half under the filler whose caret is the nearer word boundary.
@@ -4249,7 +4207,6 @@ export class ScribeViewer {
         }
         lineWordIdx++;
 
-        prevWordCanvas = wordCanvas;
         lineDiv.appendChild(wordCanvas.el);
         this._wordObjs[page.n].push(wordCanvas);
       }
@@ -4291,10 +4248,55 @@ export class ScribeViewer {
   }
 
   /**
-   * Rebuild page `n`'s highlight fill and line-markup layer from the per-word state on `_wordObjs[n]`.
-   * Consecutive words on a line sharing the same highlight are merged into one rectangle,
-   * so a multi-word highlight is one seamless band rather than a row of per-word rectangles.
-   * Underline/strikeout runs merge the same way, drawn as one continuous bar per run.
+   * Set the highlight and line-markup state of page `n`'s words from the document's annotations.
+   * @param {number} n
+   * @returns {Array<{fill: (AnnotationHighlight|undefined), line: (AnnotationHighlight|undefined)}>} The markups each word's state came from, in the order of `_wordObjs[n]`.
+   */
+  _syncWordMarkups(n) {
+    const words = this._wordObjs[n];
+    if (!words || words.length === 0) return [];
+    const { page } = words[0].word.line;
+    this.doc.annotations.pages[n] = upgradeTextMarkupRows(this.doc.annotations.pages[n] || [], page, this.doc.fonts);
+    const rows = /** @type {Array<AnnotationHighlight>} */ (this.doc.annotations.pages[n]);
+    const fills = rows.filter((a) => a.type == null || a.type === 'highlight');
+    const lines = rows.filter((a) => a.type === 'underline' || a.type === 'strikeout');
+
+    const sources = words.map((kw) => {
+      const b = bboxToPageSpace(kw.word.bbox, kw.word.line.orientation, page.dims);
+      const x = (b.left + b.right) / 2;
+      const y = (b.top + b.bottom) / 2;
+      const fill = fills.find((a) => textMarkupContainsPoint(a, x, y));
+      const line = lines.find((a) => textMarkupContainsPoint(a, x, y));
+      kw.highlightColor = fill ? fill.color : null;
+      kw.highlightOpacity = fill ? fill.opacity : 1;
+      kw.highlightGroupId = fill ? (fill.groupId || null) : null;
+      kw.highlightComment = fill ? (fill.comment || '') : '';
+      kw.highlightGapLeft = 0;
+      kw.highlightGapRight = 0;
+      kw.markupType = line ? /** @type {'underline'|'strikeout'} */ (line.type) : null;
+      kw.markupColor = line ? line.color : null;
+      kw.markupOpacity = line ? line.opacity : 1;
+      kw.markupGroupId = line ? (line.groupId || null) : null;
+      kw.markupComment = line ? (line.comment || '') : '';
+      return { fill, line };
+    });
+
+    // Neighboring words of one highlight split the gap between them, which the outline of a selected highlight follows.
+    for (let i = 1; i < words.length; i++) {
+      const prev = words[i - 1];
+      const kw = words[i];
+      if (prev.word.line !== kw.word.line || !kw.highlightColor || !prev.highlightColor
+        || !kw.highlightGroupId || kw.highlightGroupId !== prev.highlightGroupId) continue;
+      const gap = (kw.x() - (prev.x() + prev.width())) / 2;
+      kw.highlightGapLeft = gap;
+      prev.highlightGapRight = gap;
+    }
+    return sources;
+  }
+
+  /**
+   * Rebuild page `n`'s highlight fill and line-markup layer from the document's annotations.
+   * Also syncs page `n`'s word markup state.
    * @param {number} n
    */
   renderHighlights(n) {
@@ -4305,183 +4307,93 @@ export class ScribeViewer {
     this._commentMarks[n] = [];
     this._highlightRectsByGroup[n] = new Map();
     if (this.onAnnotationsRendered) this.onAnnotationsRendered(n);
-    const words = this._wordObjs[n];
-    if (!words || words.length === 0) return;
-
-    /** @type {Map<string, Array<UiOcrWord>>} */
-    const lineMap = new Map();
+    const words = this._wordObjs[n] || [];
+    const sources = this._syncWordMarkups(n);
     for (const kw of words) {
       kw.highlightRectElem = null;
       kw.markupRectElem = null;
-      const lineId = kw.word.line.id;
-      let lineArr = lineMap.get(lineId);
-      if (!lineArr) { lineArr = []; lineMap.set(lineId, lineArr); }
-      lineArr.push(kw);
     }
+    const rows = /** @type {Array<AnnotationHighlight>} */ ((this.doc.annotations.pages[n] || [])
+      .filter((a) => (a.type == null || a.type === 'highlight' || a.type === 'underline' || a.type === 'strikeout') && 'color' in a && a.color));
+    const dims = this.doc.pageMetrics[n]?.dims;
+    if (rows.length === 0 || !dims) return;
 
     const pLeft0 = this._pageLeft(n);
     const pTop0 = this.getPageStop(n);
-    const toDispBox = (orient, l, t, r, b) => {
-      const a = this.localToContent(n, orient, l, t);
-      const c = this.localToContent(n, orient, r, b);
-      return {
-        left: Math.min(a.x, c.x) - pLeft0,
-        right: Math.max(a.x, c.x) - pLeft0,
-        top: Math.min(a.y, c.y) - pTop0,
-        bottom: Math.max(a.y, c.y) - pTop0,
+    // The word layer shows a skewed page's text turned back about the page's center by the page's angle.
+    // The quads lie on the page as scanned, so they are turned with it.
+    const angle = this.doc.pageMetrics[n].angle || 0;
+    const deskew = Math.abs(angle) > 0.05;
+    const cos = Math.cos(-angle * (Math.PI / 180));
+    const sin = Math.sin(-angle * (Math.PI / 180));
+    const toDispBox = (/** @type {Array<number>} */ q) => {
+      const box = {
+        left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity,
       };
+      for (let k = 0; k < 8; k += 2) {
+        const dx = q[k] - dims.width / 2;
+        const dy = q[k + 1] - dims.height / 2;
+        const c = this.localToContent(n, 0, deskew ? cos * dx - sin * dy + dims.width / 2 : q[k], deskew ? sin * dx + cos * dy + dims.height / 2 : q[k + 1]);
+        box.left = Math.min(box.left, c.x - pLeft0);
+        box.right = Math.max(box.right, c.x - pLeft0);
+        box.top = Math.min(box.top, c.y - pTop0);
+        box.bottom = Math.max(box.bottom, c.y - pTop0);
+      }
+      return box;
     };
 
     /** @type {Map<string, {groupId: string, slot: ('highlight'|'line'), runs: Array<{left: number, right: number, top: number, bottom: number}>, color: string, comment: string}>} */
     const markGroups = new Map();
-    const recordCommentRun = (slot, groupId, orient, l, t, r, b, color, comment) => {
-      const key = `${slot}:${groupId}`;
-      const box = toDispBox(orient, l, t, r, b);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', `${dims.width}`);
+    svg.setAttribute('height', `${dims.height}`);
+    Object.assign(svg.style, {
+      position: 'absolute', left: '0', top: '0', overflow: 'visible',
+    });
+    /** @type {SVGElement} */
+    let holder = svg;
+    if (deskew) {
+      holder = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      holder.setAttribute('transform', `rotate(${-angle} ${dims.width / 2} ${dims.height / 2})`);
+      svg.appendChild(holder);
+    }
+
+    /** @type {Map<AnnotationHighlight, SVGPathElement>} */
+    const shapes = new Map();
+    // One `<path>` per row gives overlapping quads a single coat of fill.
+    for (const annot of rows) {
+      const shape = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      // The shape's alpha lives in `opacity` via `--scribe-hl-o`, so the hover lift is one class toggle that scales it up without re-deriving the color.
+      shape.setAttribute('class', 'scribe-hl-band');
+      shape.setAttribute('d', textMarkupPathData(annot, 1));
+      shape.setAttribute('fill', annot.color);
+      shape.style.setProperty('--scribe-hl-o', `${annot.opacity}`);
+      holder.appendChild(shape);
+      shapes.set(annot, shape);
+      if (!annot.groupId) continue;
+      const groupShapes = this._highlightRectsByGroup[n].get(annot.groupId);
+      if (groupShapes) groupShapes.push(shape);
+      else this._highlightRectsByGroup[n].set(annot.groupId, [shape]);
+      if (!annot.comment) continue;
+      const slot = annot.type == null || annot.type === 'highlight' ? 'highlight' : 'line';
+      const key = `${slot}:${annot.groupId}`;
+      const runs = (annot.quadCorners
+        || [[annot.bbox.left, annot.bbox.top, annot.bbox.right, annot.bbox.top, annot.bbox.left, annot.bbox.bottom, annot.bbox.right, annot.bbox.bottom]]).map(toDispBox);
       const existing = markGroups.get(key);
-      if (existing) existing.runs.push(box);
+      if (existing) existing.runs.push(...runs);
       else {
         markGroups.set(key, {
-          groupId, slot, runs: [box], color, comment,
+          groupId: annot.groupId, slot, runs, color: annot.color, comment: annot.comment,
         });
       }
-    };
-
-    for (const lineWords of lineMap.values()) {
-      lineWords.sort((a, b) => a.x() - b.x());
-
-      /** @type {?{key: string, color: string, opacity: number, groupId: ?string, words: Array<UiOcrWord>, left: number, right: number, top: number, bottom: number, orientation: number}} */
-      let run = null;
-      const flush = () => {
-        if (!run) return;
-        const group = this.getHighlightGroup(n, run.orientation);
-        const rect = document.createElement('div');
-        const r = parseInt(run.color.slice(1, 3), 16);
-        const g = parseInt(run.color.slice(3, 5), 16);
-        const b = parseInt(run.color.slice(5, 7), 16);
-        // The band's alpha lives in `opacity` via `--scribe-hl-o` (not in an rgba background), so the hover lift is one class toggle that scales it up without re-deriving the colour.
-        rect.className = 'scribe-hl-band';
-        rect.style.setProperty('--scribe-hl-o', `${run.opacity}`);
-        Object.assign(rect.style, {
-          position: 'absolute',
-          left: `${run.left}px`,
-          top: `${run.top}px`,
-          width: `${run.right - run.left}px`,
-          height: `${run.bottom - run.top}px`,
-          background: `rgb(${r}, ${g}, ${b})`,
-          pointerEvents: 'none',
-        });
-        group.appendChild(rect);
-        for (const rkw of run.words) rkw.highlightRectElem = rect;
-        if (run.groupId) {
-          const arr = this._highlightRectsByGroup[n].get(run.groupId);
-          if (arr) arr.push(rect); else this._highlightRectsByGroup[n].set(run.groupId, [rect]);
-          if (run.words[0].highlightComment) {
-            recordCommentRun('highlight', run.groupId, run.orientation, run.left, run.top, run.right, run.bottom, run.color, run.words[0].highlightComment);
-          }
-        }
-        run = null;
-      };
-
-      /**
-       * @type {?{key: string, type: ('underline'|'strikeout'), color: string, opacity: number, groupId: ?string,
-       *   words: Array<UiOcrWord>, left: number, right: number, top: number, bottom: number, baseline: number, maxFs: number, orientation: number}}
-       */
-      let lineRun = null;
-      const flushLine = () => {
-        if (!lineRun) return;
-        const group = this.getHighlightGroup(n, lineRun.orientation);
-        const rect = document.createElement('div');
-        const r = parseInt(lineRun.color.slice(1, 3), 16);
-        const g = parseInt(lineRun.color.slice(3, 5), 16);
-        const b = parseInt(lineRun.color.slice(5, 7), 16);
-        // One continuous bar per run, spanning the word gaps like PDF /Underline and /StrikeOut, so no gap-splitting applies here.
-        const barHeight = Math.max(lineRun.maxFs * 0.06, 1);
-        const barCenter = lineRun.type === 'underline'
-          ? lineRun.baseline + lineRun.maxFs * 0.07
-          : lineRun.baseline - lineRun.maxFs * 0.25;
-        rect.className = 'scribe-hl-band';
-        rect.style.setProperty('--scribe-hl-o', `${lineRun.opacity}`);
-        Object.assign(rect.style, {
-          position: 'absolute',
-          left: `${lineRun.left}px`,
-          top: `${barCenter - barHeight / 2}px`,
-          width: `${lineRun.right - lineRun.left}px`,
-          height: `${barHeight}px`,
-          background: `rgb(${r}, ${g}, ${b})`,
-          pointerEvents: 'none',
-        });
-        group.appendChild(rect);
-        for (const rkw of lineRun.words) rkw.markupRectElem = rect;
-        if (lineRun.groupId) {
-          const arr = this._highlightRectsByGroup[n].get(lineRun.groupId);
-          if (arr) arr.push(rect); else this._highlightRectsByGroup[n].set(lineRun.groupId, [rect]);
-          if (lineRun.words[0].markupComment) {
-            recordCommentRun('line', lineRun.groupId, lineRun.orientation, lineRun.left, lineRun.top, lineRun.right, lineRun.bottom, lineRun.color, lineRun.words[0].markupComment);
-          }
-        }
-        lineRun = null;
-      };
-
-      for (const kw of lineWords) {
-        const left = kw.x() - (kw.word.visualCoords ? kw.leftSideBearing : 0);
-        const fs = kw.fontSize;
-        const wordBox = {
-          left,
-          right: left + kw.width(),
-          top: kw.y() - fs * 0.12,
-          bottom: kw.y() + fs * 0.72,
-        };
-
-        if (!kw.highlightColor) {
-          flush();
-        } else {
-          const key = `${kw.highlightColor}_${kw.highlightOpacity}_${kw.highlightGroupId || ''}`;
-          if (run && run.key === key) {
-            run.left = Math.min(run.left, wordBox.left);
-            run.right = Math.max(run.right, wordBox.right);
-            run.top = Math.min(run.top, wordBox.top);
-            run.bottom = Math.max(run.bottom, wordBox.bottom);
-            run.words.push(kw);
-          } else {
-            flush();
-            run = {
-              key, color: kw.highlightColor, opacity: kw.highlightOpacity, groupId: kw.highlightGroupId, words: [kw], orientation: kw.word.line.orientation, ...wordBox,
-            };
-          }
-        }
-
-        if (!kw.markupType || !kw.markupColor) {
-          flushLine();
-        } else {
-          const lineKey = `${kw.markupType}_${kw.markupColor}_${kw.markupOpacity}_${kw.markupGroupId || ''}`;
-          if (lineRun && lineRun.key === lineKey) {
-            lineRun.left = Math.min(lineRun.left, wordBox.left);
-            lineRun.right = Math.max(lineRun.right, wordBox.right);
-            lineRun.top = Math.min(lineRun.top, wordBox.top);
-            lineRun.bottom = Math.max(lineRun.bottom, wordBox.bottom);
-            lineRun.baseline = Math.max(lineRun.baseline, kw.y() + fs * 0.6);
-            lineRun.maxFs = Math.max(lineRun.maxFs, fs);
-            lineRun.words.push(kw);
-          } else {
-            flushLine();
-            lineRun = {
-              key: lineKey,
-              type: kw.markupType,
-              color: kw.markupColor,
-              opacity: kw.markupOpacity,
-              groupId: kw.markupGroupId,
-              words: [kw],
-              orientation: kw.word.line.orientation,
-              baseline: kw.y() + fs * 0.6,
-              maxFs: fs,
-              ...wordBox,
-            };
-          }
-        }
-      }
-      flush();
-      flushLine();
     }
+    this.getHighlightGroup(n, 0).appendChild(svg);
+
+    words.forEach((kw, i) => {
+      const { fill, line } = sources[i];
+      kw.highlightRectElem = (fill && shapes.get(fill)) || null;
+      kw.markupRectElem = (line && shapes.get(line)) || null;
+    });
 
     if (markGroups.size > 0) {
       const cmarkGroup = this.getCommentMarksGroup(n);

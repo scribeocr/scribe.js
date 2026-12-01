@@ -192,7 +192,7 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
           const b = bboxToPageSpace(word.bbox, line.orientation, ocrPage.dims);
           if (!groupAnns.some((a) => b.left < a.bbox.right && b.right > a.bbox.left
             && b.top < a.bbox.bottom && b.bottom > a.bbox.top)) continue;
-        } else if (!groupAnns.some((a) => annotMatchesWord(a, word.bbox, a.type || 'highlight'))) continue;
+        } else if (!groupAnns.some((a) => annotMatchesWord(a, word, a.type || 'highlight'))) continue;
         words.push(word.text);
       }
     }
@@ -420,12 +420,6 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
         }
       }
     });
-    if (row.groupId) {
-      for (const kw of scribe.getUiWords()) {
-        if (rowKind === 'highlight' && kw.highlightGroupId === row.groupId) kw.highlightComment = comment;
-        else if (rowKind !== 'highlight' && kw.markupGroupId === row.groupId) kw.markupComment = comment;
-      }
-    }
     refreshOnPage(row.pageIndex);
   }
 
@@ -461,23 +455,6 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
     const undoSnap = scribe.doc.docHistory.snapshotAnnots(scribe.doc.annotations, [row.pageIndex]);
     scribe.doc.annotations.pages[row.pageIndex] = page.filter((a) => !((a.type || 'highlight') === rowKind && match(a)));
     scribe.doc.docHistory.recordAnnots(undoSnap, rowKind === 'highlight' ? 'Removed highlight' : 'Removed markup');
-    for (const kw of scribe.getUiWords()) {
-      const covered = (row.groupId && (rowKind === 'highlight' ? kw.highlightGroupId : kw.markupGroupId) === row.groupId)
-        || (!row.groupId && annotMatchesWord(/** @type {AnnotationHighlight} */ (row.annot), kw.word.bbox, rowKind));
-      if (!covered) continue;
-      if (rowKind === 'highlight') {
-        kw.highlightColor = null;
-        kw.highlightOpacity = 1;
-        kw.highlightGroupId = null;
-        kw.highlightComment = '';
-      } else {
-        kw.markupType = null;
-        kw.markupColor = null;
-        kw.markupOpacity = 1;
-        kw.markupGroupId = null;
-        kw.markupComment = '';
-      }
-    }
     refreshOnPage(row.pageIndex);
   }
 
@@ -1920,7 +1897,7 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
     if (row.kind === 'highlight') {
       // Row->highlight half of the two-way hover sync: hovering the row lifts the highlight's fill bands in the viewer (when its page is rendered).
       // A group-less imported highlight has no group id, so its band is found through a covered word instead.
-      /** @type {Array<HTMLElement>} */
+      /** @type {Array<SVGPathElement>} */
       let litBands = [];
       /** @type {Array<HTMLElement>} */
       let litMarks = [];
@@ -1937,7 +1914,7 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
           }
         } else {
           const covered = scribe.getUiWords().find((kw) => kw.word.line.page.n === row.pageIndex
-            && kw.highlightRectElem && annotMatchesWord(/** @type {AnnotationHighlight} */ (row.annot), kw.word.bbox));
+            && kw.highlightRectElem && annotMatchesWord(/** @type {AnnotationHighlight} */ (row.annot), kw.word));
           if (covered && covered.highlightRectElem) litBands.push(covered.highlightRectElem);
         }
         for (const band of litBands) band.classList.add('scribe-hl-hover');
@@ -2268,7 +2245,7 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
       if (i < 0) {
         i = rows.findIndex((row) => row.kind === 'highlight'
           && row.pageIndex === target.word.line.page.n
-          && annotMatchesWord(/** @type {AnnotationHighlight} */ (row.annot), target.word.bbox, (row.annot && row.annot.type) || 'highlight'));
+          && annotMatchesWord(/** @type {AnnotationHighlight} */ (row.annot), target.word, (row.annot && row.annot.type) || 'highlight'));
       }
     } else {
       i = rows.findIndex((row) => row.kind === 'note' && row.annot === target);

@@ -77,14 +77,12 @@ export function buildHighlightAnnotObjects(annotations, startObjNum, outputDims,
       str += `<</Type /Annot /Subtype /${subtype}`;
       str += ` /Rect [${annot.bbox.left} ${pdfRectBottom} ${annot.bbox.right} ${pdfRectTop}]`;
 
-      // QuadPoints per line. If the annotation omits /quads we fall back to a
-      // single quad matching the bbox so viewers still paint something.
+      const quads = annot.quadCorners
+        || [[annot.bbox.left, annot.bbox.top, annot.bbox.right, annot.bbox.top, annot.bbox.left, annot.bbox.bottom, annot.bbox.right, annot.bbox.bottom]];
       let quadPoints = '';
-      const quads = annot.quads || [annot.bbox];
       for (const q of quads) {
-        const qTop = outputDims.height - q.top;
-        const qBottom = outputDims.height - q.bottom;
-        quadPoints += `${q.left} ${qTop} ${q.right} ${qTop} ${q.left} ${qBottom} ${q.right} ${qBottom} `;
+        // Three decimals of a point, so a quad read back from this file is written with the same numbers again.
+        for (let k = 0; k < 8; k += 2) quadPoints += `${Math.round(q[k] * 1000) / 1000} ${Math.round((outputDims.height - q[k + 1]) * 1000) / 1000} `;
       }
       str += ` /QuadPoints [${quadPoints.trim()}]`;
 
@@ -444,140 +442,4 @@ export function buildShapeAnnotObjects(annotations, startObjNum, outputDims, war
   }
 
   return { objectTexts, annotRefs };
-}
-
-/**
- * Consolidates highlight annotations by using the OCR line/word structure.
- *
- * @param {Array<AnnotationHighlight>} pageAnnotations
- * @param {OcrPage} [pageObj]
- * @returns {Array<AnnotationHighlight>}
- */
-export function consolidateAnnotations(pageAnnotations, pageObj) {
-  if (pageAnnotations.length === 0 || !pageObj || pageObj.lines.length === 0) return [];
-
-  // The type is part of the key because a groupId alone is not unique across markup types:
-  // addHighlights numbers groups per call, so `hl-0` recurs for a highlight and an underline alike.
-  const groups = {};
-  for (let i = 0; i < pageAnnotations.length; i++) {
-    const annot = pageAnnotations[i];
-    const key = `${annot.type || 'highlight'}|${annot.groupId || `style_${annot.color}_${annot.opacity}`}`;
-    if (!groups[key]) {
-      groups[key] = {
-        type: annot.type, color: annot.color, opacity: annot.opacity, comment: annot.comment || '', author: annot.author, createdAt: annot.createdAt, replies: annot.replies, annotations: [],
-      };
-    }
-    groups[key].annotations.push(annot);
-  }
-
-  const result = [];
-
-  for (const groupKey of Object.keys(groups)) {
-    const group = groups[groupKey];
-
-    // For each line in the page, find which word indices are highlighted by any annotation in this group.
-    /** @type {Map<number, Set<number>>} */
-    const highlightedWords = new Map();
-    for (let li = 0; li < pageObj.lines.length; li++) {
-      const line = pageObj.lines[li];
-      for (let wi = 0; wi < line.words.length; wi++) {
-        const word = line.words[wi];
-        for (let ai = 0; ai < group.annotations.length; ai++) {
-          const annot = group.annotations[ai];
-          // Check if the annotation bbox overlaps with the word bbox.
-          if (!(annot.bbox.left < word.bbox.right && annot.bbox.right > word.bbox.left
-            && annot.bbox.top < word.bbox.bottom && annot.bbox.bottom > word.bbox.top)) continue;
-          // If annotation has quads, require overlap with at least one quad.
-          if (annot.quads) {
-            const matchesQuad = annot.quads.some((quad) => quad.left < word.bbox.right && quad.right > word.bbox.left
-              && quad.top < word.bbox.bottom && quad.bottom > word.bbox.top);
-            if (!matchesQuad) continue;
-          }
-          if (!highlightedWords.has(li)) highlightedWords.set(li, new Set());
-          /** @type {Set<number>} */ (highlightedWords.get(li)).add(wi);
-          break;
-        }
-      }
-    }
-
-    if (highlightedWords.size === 0) continue;
-
-    // For each line with highlighted words, split into runs of consecutive word indices.
-    // Each run produces one quad bbox.
-    /** @type {Array<{lineIndex: number, bbox: bbox}>} */
-    const lineQuads = [];
-    const sortedLineIndices = [...highlightedWords.keys()].sort((a, b) => a - b);
-
-    for (const li of sortedLineIndices) {
-      const wordSet = /** @type {Set<number>} */ (highlightedWords.get(li));
-      const wordIndices = [...wordSet].sort((a, b) => a - b);
-      const line = pageObj.lines[li];
-
-      let runStart = 0;
-      for (let i = 1; i <= wordIndices.length; i++) {
-        if (i === wordIndices.length || wordIndices[i] !== wordIndices[i - 1] + 1) {
-          // End of a consecutive run: merge bboxes of words in this run.
-          let left = line.words[wordIndices[runStart]].bbox.left;
-          let top = line.words[wordIndices[runStart]].bbox.top;
-          let right = line.words[wordIndices[runStart]].bbox.right;
-          let bottom = line.words[wordIndices[runStart]].bbox.bottom;
-          for (let j = runStart + 1; j < i; j++) {
-            const wb = line.words[wordIndices[j]].bbox;
-            left = Math.min(left, wb.left);
-            top = Math.min(top, wb.top);
-            right = Math.max(right, wb.right);
-            bottom = Math.max(bottom, wb.bottom);
-          }
-          lineQuads.push({
-            lineIndex: li,
-            bbox: {
-              left, top, right, bottom,
-            },
-          });
-          runStart = i;
-        }
-      }
-    }
-
-    // Merge quads from consecutive lines into multi-quad annotations.
-    // Separate runs on the same line remain separate annotations.
-    let currentQuads = [{ ...lineQuads[0].bbox }];
-    let currentBbox = { ...lineQuads[0].bbox };
-    let prevLineIndex = lineQuads[0].lineIndex;
-
-    for (let i = 1; i < lineQuads.length; i++) {
-      const isNextLine = lineQuads[i].lineIndex === prevLineIndex + 1;
-      if (isNextLine) {
-        currentQuads.push({ ...lineQuads[i].bbox });
-        currentBbox.left = Math.min(currentBbox.left, lineQuads[i].bbox.left);
-        currentBbox.top = Math.min(currentBbox.top, lineQuads[i].bbox.top);
-        currentBbox.right = Math.max(currentBbox.right, lineQuads[i].bbox.right);
-        currentBbox.bottom = Math.max(currentBbox.bottom, lineQuads[i].bbox.bottom);
-      } else {
-        const consolidated = {
-          bbox: currentBbox, quads: currentQuads, color: group.color, opacity: group.opacity, comment: group.comment, replies: group.replies,
-        };
-        // Propagate `type` through consolidation, or the writer re-defaults underline/strikeout to /Highlight.
-        if (group.type) consolidated.type = group.type;
-        result.push(consolidated);
-        currentQuads = [{ ...lineQuads[i].bbox }];
-        currentBbox = { ...lineQuads[i].bbox };
-      }
-      prevLineIndex = lineQuads[i].lineIndex;
-    }
-    const consolidated = {
-      bbox: currentBbox,
-      quads: currentQuads,
-      color: group.color,
-      opacity: group.opacity,
-      comment: group.comment,
-      author: group.author,
-      createdAt: group.createdAt,
-      replies: group.replies,
-    };
-    if (group.type) consolidated.type = group.type;
-    result.push(consolidated);
-  }
-
-  return result;
 }

@@ -440,7 +440,7 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
     let cmtReplyOpen = false;
     /** Whether the open card came from the seed, for a first comment on a highlight just made. */
     let cmtFromSeed = false;
-    /** @type {Array<HTMLElement>} */
+    /** @type {Array<SVGGElement>} */
     let cmtEdges = [];
     /** @type {?HTMLElement} */
     let cmtEditEl = null;
@@ -1345,7 +1345,7 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
     let liveState = null;
     /** @type {?number} */
     let liveRaf = null;
-    /** @type {Array<HTMLElement>} */
+    /** @type {Array<SVGGElement>} */
     let liveEdges = [];
 
     /**
@@ -1510,7 +1510,7 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
       const view = (scribe.scrollContainer || editorHost).getBoundingClientRect();
       if (view.width < 40 || view.height < 40) return;
       let anchorWord = null;
-      /** @type {Array<HTMLDivElement>} */
+      /** @type {Array<SVGPathElement>} */
       let bands = [];
       for (const w of words) {
         if (!w.highlightColor || !w.highlightGroupId) continue;
@@ -1659,7 +1659,7 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
     let unrolledMarkEl = null;
     /** @type {?ReturnType<typeof setTimeout>} */
     let hoverExitTimer = null;
-    /** @type {Array<HTMLElement>} */
+    /** @type {Array<SVGPathElement>} */
     let pairedLitBands = [];
 
     const syncBubbleHoverState = () => {

@@ -268,7 +268,12 @@ declare global {
         createdAt?: string;
         /** Reply thread under the comment, oldest first. */
         replies?: AnnotationReply[];
-        quads?: bbox[];
+        /**
+         * The markup's quads on the page.
+         * Each is eight numbers: the x and y of the text's top left, top right, bottom left and bottom right.
+         * A row without them covers its `bbox` as one quad.
+         */
+        quadCorners?: number[][];
     };
 
     type AnnotationFreeText = {
@@ -558,6 +563,12 @@ declare global {
         dims: { width: number, height: number };
         /** Stamp annotation overrides by source object number: a replacement `bbox`, or `null` to omit from the raster. */
         stamps?: Array<{ srcRef: number, bbox: ?bbox }>;
+        /**
+         * Text-markup annotations painted in place of the source page's lifted highlights, underlines, and strikeouts.
+         * An entry with `srcRef` paints that source annotation when the page lists it, and otherwise paints `row` from its quads.
+         * Omitting `textMarkup` paints the source page's annotations, while `[]` paints none.
+         */
+        textMarkup?: Array<{ row: AnnotationHighlight, srcRef?: number }>;
     };
 
     /**
@@ -720,6 +731,8 @@ declare global {
         type3GlyphMappings?: Array<[string, string]>;
         /** Per page, the stamp annotations the PDF parse lifted, as `[srcRef, left, top, right, bottom]` with the box as read. */
         stampSources?: Array<Array<[number, number, number, number, number]> | null>;
+        /** Per page, the text markup the PDF parse lifted, as `[srcRef, row]` with the row as read. */
+        markupSources?: Array<Array<[number, AnnotationHighlight]> | null>;
         tableExport?: { excluded?: Record<string, true>; names?: Record<string, string> };
         truth?: Array<TruthPageRecord | null>;
         hocrSource?: { head: ?Array<string>; pages: Array<?HocrSourcePage> };

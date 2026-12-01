@@ -1,5 +1,6 @@
 import ocr, { bboxToPageSpace } from './objects/ocrObjects.js';
 import { calcBboxUnion } from './utils/miscUtils.js';
+import { calcWordFontSize } from './utils/fontUtils.js';
 import { TEXT_ANNOT_ICON_PX } from './pdf/parsePdfAnnots.js';
 
 /** @typedef {import('./containers/scribeDoc.js').ScribeDoc} ScribeDoc */
@@ -31,6 +32,8 @@ export { bboxToPageSpace };
  *   If `text` is also provided, narrows the first and last lines to the matching words.
  * - **Quote-only mode** (only `page` + `text`): searches the entire page for the quote
  *   and highlights the matching words.
+ *
+ * Each highlight is added as one annotation that holds its own quads.
  *
  * @param {ScribeDoc} doc
  * @param {Array<HighlightSpec>} highlights
@@ -69,6 +72,8 @@ export function addHighlights(doc, highlights) {
     const opacity = highlight.opacity ?? (markup === 'highlight' ? 0.4 : 1);
     const groupId = `${GROUP_PREFIX}${groupN++}`;
     const comment = highlight.comment || '';
+    /** @type {Array<OcrWord>} */
+    const markedWords = [];
 
     if (highlight.startLine != null) {
       const startLine = highlight.startLine;
@@ -108,26 +113,22 @@ export function addHighlights(doc, highlights) {
           }
         }
 
-        for (const word of wordsToHighlight) {
-          doc.annotations.pages[highlight.page].push({
-            type: markup, bbox: bboxToPageSpace(word.bbox, line.orientation, pageObj.dims), color, opacity, groupId, comment,
-          });
-        }
+        markedWords.push(...wordsToHighlight);
         totalLinesHighlighted++;
       }
     } else if (highlight.text) {
       const matchWords = ocr.getMatchingWords(highlight.text, pageObj);
-      for (const word of matchWords) {
-        doc.annotations.pages[highlight.page].push({
-          type: markup, bbox: bboxToPageSpace(word.bbox, word.line.orientation, pageObj.dims), color, opacity, groupId, comment,
-        });
-      }
+      markedWords.push(...matchWords);
       if (matchWords.length > 0) totalLinesHighlighted++;
     }
 
-    const added = doc.annotations.pages[highlight.page].filter((a) => a.type !== 'freetext' && a.groupId === groupId);
-    if (added.length > 0) {
-      groups.push({ page: highlight.page, groupId, bbox: calcBboxUnion(added.map((a) => a.bbox)) });
+    const quadCorners = textMarkupQuads(markedWords, doc.fonts);
+    if (quadCorners.length > 0) {
+      const bbox = quadsOuterBox(quadCorners);
+      doc.annotations.pages[highlight.page].push({
+        type: markup, bbox, color, opacity, groupId, comment, quadCorners,
+      });
+      groups.push({ page: highlight.page, groupId, bbox: { ...bbox } });
     }
 
     highlightsApplied++;
@@ -196,6 +197,238 @@ export function clearHighlights(doc) {
 
 /** Text-markup annotation type tags sharing the /QuadPoints pipeline. A missing `type` is a legacy highlight. */
 export const TEXT_MARKUP_ANNOT_TYPES = new Set(['highlight', 'underline', 'strikeout']);
+
+/**
+ * The upright box around a markup's quads.
+ * @param {Array<Array<number>>} quadCorners
+ * @returns {bbox}
+ */
+export function quadsOuterBox(quadCorners) {
+  const box = {
+    left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity,
+  };
+  for (const q of quadCorners) {
+    for (let k = 0; k < 8; k += 2) {
+      box.left = Math.min(box.left, q[k]);
+      box.right = Math.max(box.right, q[k]);
+      box.top = Math.min(box.top, q[k + 1]);
+      box.bottom = Math.max(box.bottom, q[k + 1]);
+    }
+  }
+  return box;
+}
+
+/**
+ * Page-space quads for a text markup over `words`.
+ * @param {Array<OcrWord>} words - Words of one page, in any order.
+ * @param {import('./containers/fontContainer.js').DocFonts} docFonts
+ * @returns {Array<Array<number>>} Eight numbers per quad: top-left, top-right, bottom-left, and bottom-right `(x, y)`.
+ */
+export function textMarkupQuads(words, docFonts) {
+  /** @type {Map<OcrLine, Array<OcrWord>>} */
+  const byLine = new Map();
+  for (const word of words) {
+    if (!word.text) continue;
+    const lineWords = byLine.get(word.line);
+    if (lineWords) lineWords.push(word);
+    else byLine.set(word.line, [word]);
+  }
+
+  /** @type {Array<Array<number>>} */
+  const quads = [];
+  for (const [line, lineWords] of byLine) {
+    const inLine = line.words.filter((w) => w.text);
+    const slope = line.baseline[0] || 0;
+    const norm = Math.hypot(1, slope);
+    const baselineAt = (/** @type {number} */ x) => line.bbox.bottom + line.baseline[1] + slope * (x - line.bbox.left);
+
+    const marked = lineWords.map((word) => {
+      const size = calcWordFontSize(word, docFonts);
+      const own = !!(word.style.sup || word.style.dropcap);
+      let up = 0.72 * size;
+      let down = 0.12 * size;
+      if (own) {
+        const font = docFonts.getWordFont(word);
+        const ownBaseline = word.bbox.bottom + (word.visualCoords ? 0 : (font.opentype.descender / font.opentype.unitsPerEm) * size);
+        const lineBaseline = baselineAt((word.bbox.left + word.bbox.right) / 2);
+        up = lineBaseline - (ownBaseline - 0.72 * size);
+        down = (ownBaseline + 0.12 * size) - lineBaseline;
+      }
+      return {
+        word, i: inLine.indexOf(word), own, up, down,
+      };
+    }).sort((a, b) => a.i - b.i);
+
+    const regular = marked.filter((m) => !m.own);
+    const lineUp = regular.length > 0 ? Math.max(...regular.map((m) => m.up)) : null;
+    const lineDown = regular.length > 0 ? Math.max(...regular.map((m) => m.down)) : null;
+
+    /** @type {Array<{left: number, right: number, up: number, down: number, first: number, last: number}>} */
+    const runs = [];
+    for (const m of marked) {
+      const up = m.own && lineUp !== null ? Math.max(m.up, lineUp) : (m.own ? m.up : /** @type {number} */ (lineUp));
+      const down = m.own && lineDown !== null ? Math.max(m.down, lineDown) : (m.own ? m.down : /** @type {number} */ (lineDown));
+      const prev = runs[runs.length - 1];
+      if (prev && m.i === prev.last + 1 && Math.abs(prev.up - up) < 0.01 && Math.abs(prev.down - down) < 0.01) {
+        prev.right = Math.max(prev.right, m.word.bbox.right);
+        prev.last = m.i;
+      } else {
+        let left = m.word.bbox.left;
+        if (prev && m.i === prev.last + 1) {
+          left = (prev.right + left) / 2;
+          prev.right = left;
+        }
+        runs.push({
+          left, right: m.word.bbox.right, up, down, first: m.i, last: m.i,
+        });
+      }
+    }
+
+    const { width, height } = line.page.dims;
+    for (const run of runs) {
+      const quad = [];
+      for (const [x, reach] of [[run.left, run.up], [run.right, run.up], [run.left, -run.down], [run.right, -run.down]]) {
+        const lx = x + reach * (slope / norm);
+        const ly = baselineAt(x) - reach / norm;
+        if (line.orientation === 1) quad.push(width - ly, lx);
+        else if (line.orientation === 2) quad.push(width - lx, height - ly);
+        else if (line.orientation === 3) quad.push(ly, height - lx);
+        else quad.push(lx, ly);
+      }
+      quads.push(quad.map((v) => Math.round(v * 100) / 100));
+    }
+  }
+  return quads;
+}
+
+/**
+ * Whether a page point lies inside a text markup.
+ * @param {AnnotationHighlight} annot
+ * @param {number} x
+ * @param {number} y
+ * @returns {boolean}
+ */
+export function textMarkupContainsPoint(annot, x, y) {
+  if (!annot.quadCorners) return x > annot.bbox.left && x < annot.bbox.right && y > annot.bbox.top && y < annot.bbox.bottom;
+  return annot.quadCorners.some((q) => {
+    const ring = [q[0], q[1], q[2], q[3], q[6], q[7], q[4], q[5]];
+    let side = 0;
+    for (let k = 0; k < 8; k += 2) {
+      const cross = (ring[(k + 2) % 8] - ring[k]) * (y - ring[k + 1]) - (ring[(k + 3) % 8] - ring[k + 1]) * (x - ring[k]);
+      if (cross === 0) return false;
+      if (side !== 0 && Math.sign(cross) !== side) return false;
+      side = Math.sign(cross);
+    }
+    return true;
+  });
+}
+
+/**
+ * Convert legacy text-markup rows into one `quadCorners` row per markup.
+ * @param {Array<Annotation>} rows
+ * @param {?OcrPage|undefined} pageWords - Without this or `docFonts`, per-word box rows are left unchanged.
+ * @param {?import('./containers/fontContainer.js').DocFonts|undefined} docFonts
+ * @returns {Array<Annotation>} `rows` itself when no row is upgraded.
+ */
+export function upgradeTextMarkupRows(rows, pageWords, docFonts) {
+  const page = docFonts ? pageWords : null;
+  const older = (/** @type {Annotation} */ a) => (a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type)) && !(/** @type {AnnotationHighlight} */ (a).quadCorners);
+  if (!rows.some((a) => older(a) && ('quads' in a || page))) return rows;
+
+  /** @type {Map<string, OcrWord>} */
+  const wordByBox = new Map();
+  if (page) {
+    for (const line of page.lines) {
+      for (const word of line.words) {
+        if (!word.text) continue;
+        // An older row from the viewer holds a word's box in its line's frame, and one from `addHighlights` holds it on the page.
+        const onPage = bboxToPageSpace(word.bbox, line.orientation, page.dims);
+        for (const b of [word.bbox, onPage]) wordByBox.set(`${b.left},${b.top},${b.right},${b.bottom}`, word);
+      }
+    }
+  }
+
+  /** @type {Array<Annotation>} */
+  const out = [];
+  /** @type {Map<string, {row: AnnotationHighlight, words: Set<OcrWord>, boxes: Array<Array<number>>}>} */
+  const groups = new Map();
+  for (const a of rows) {
+    if (!older(a)) {
+      out.push(a);
+      continue;
+    }
+    const annot = /** @type {AnnotationHighlight & {quads?: Array<bbox>}} */ (a);
+    if (annot.quads) {
+      const { quads, ...rest } = annot;
+      out.push({ ...rest, quadCorners: quads.map((q) => [q.left, q.top, q.right, q.top, q.left, q.bottom, q.right, q.bottom]) });
+      continue;
+    }
+    if (!page) {
+      out.push(a);
+      continue;
+    }
+    // Legacy `.scribe` files and caller-built rows can reuse `groupId` across markup types or colors.
+    const key = `${annot.type || 'highlight'}|${annot.groupId || ''}|${annot.color}|${annot.opacity}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { row: { ...annot }, words: new Set(), boxes: [] };
+      groups.set(key, group);
+      out.push(group.row);
+    }
+    for (const field of /** @type {const} */ (['comment', 'author', 'createdAt', 'replies'])) {
+      if (annot[field] && !group.row[field]) Object.assign(group.row, { [field]: annot[field] });
+    }
+    const b = annot.bbox;
+    const word = wordByBox.get(`${b.left},${b.top},${b.right},${b.bottom}`);
+    if (word) group.words.add(word);
+    else group.boxes.push([b.left, b.top, b.right, b.top, b.left, b.bottom, b.right, b.bottom]);
+  }
+  for (const group of groups.values()) {
+    group.row.quadCorners = [...textMarkupQuads([...group.words], /** @type {import('./containers/fontContainer.js').DocFonts} */ (docFonts)), ...group.boxes];
+    group.row.bbox = quadsOuterBox(group.row.quadCorners);
+  }
+  return out;
+}
+
+/**
+ * Snapshot lifted PDF text-markup rows alongside their source object numbers.
+ * @param {Array<Annotation>} lifted
+ * @returns {Array<{srcRef: number, row: AnnotationHighlight}>}
+ */
+export function liftedMarkupSources(lifted) {
+  /** @type {Array<{srcRef: number, row: AnnotationHighlight}>} */
+  const sources = [];
+  for (const a of lifted) {
+    if (!TEXT_MARKUP_ANNOT_TYPES.has(/** @type {string} */ (a.type))) continue;
+    const row = /** @type {AnnotationHighlight} */ (a);
+    // The parse names a lifted annotation's group after its page and its object (parsePdfDoc.js).
+    // The number is read from there and kept off the row, so a `.scribe` file names no object of the PDF outside its session block.
+    const objNum = /^_pdf_p\d+_a(\d+)$/.exec(row.groupId || '');
+    if (objNum) sources.push({ srcRef: Number(objNum[1]), row: structuredClone(row) });
+  }
+  return sources;
+}
+
+/**
+ * Text-markup rows on a page that still equal what was lifted from its PDF, mapped to source object number.
+ * @param {Array<Annotation>} rows
+ * @param {?Array<{srcRef: number, row: AnnotationHighlight}>|undefined} sources - The page's entry in `doc.markupSources`.
+ * @returns {Map<Annotation, number>}
+ */
+export function unchangedMarkupSources(rows, sources) {
+  /** @type {Map<Annotation, number>} */
+  const unchanged = new Map();
+  if (!sources || sources.length === 0) return unchanged;
+  const taken = new Set();
+  for (const row of rows) {
+    if (!('groupId' in row)) continue;
+    const source = sources.find((s) => s.row.groupId === row.groupId && !taken.has(s));
+    if (!source || JSON.stringify(row) !== JSON.stringify(source.row)) continue;
+    taken.add(source);
+    unchanged.set(row, source.srcRef);
+  }
+  return unchanged;
+}
 
 /** Annotation type tags emitted as vector shapes. */
 export const SHAPE_ANNOT_TYPES = new Set(['square', 'circle', 'line', 'polygon', 'polyline']);

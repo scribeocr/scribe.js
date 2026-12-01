@@ -2,6 +2,7 @@ import { scribeDocDefaults } from './containers/scribeDocDefaults.js';
 import { loadBuiltInFontsRaw, loadChiSimFont } from './fontContainerMain.js';
 import { addCircularRefsDataTables } from './objects/layoutObjects.js';
 import ocr from './objects/ocrObjects.js';
+import { liftedMarkupSources } from './addHighlights.js';
 import { determinePdfType, pageFillShapes, wordSignalsOf } from './pdf/parsePdfDoc.js';
 import { computeRequiresOCR, hasBrokenFontRun } from './pdf/ocrPageSelection.js';
 import { PdfSchedulerInProcess } from './pdfWorkerMain.js';
@@ -168,6 +169,7 @@ export async function extractInternalPDFText(doc, options = {}) {
           return true;
         });
         doc.stampSources.pages[i] = lifted.filter((a) => a.type === 'stamp').map((a) => ({ srcRef: a.srcRef, bbox: { ...a.bbox } }));
+        doc.markupSources.pages[i] = liftedMarkupSources(lifted);
         const existing = doc.annotations.pages[i];
         if (existing && existing.length) {
           doc.annotations.pages[i] = [...lifted, ...existing];

@@ -24,10 +24,10 @@ export const hashBytes = async (buf) => {
 export const RASTER_BUDGET_BYTES = 1.5 * 1024 * 1024 * 1024;
 
 /**
- * Version of the PDF renderer's page thumbnails.
- * Bump it when a change to PDF rendering changes how a thumbnail looks, so the thumbnails stored before the change are no longer read.
+ * Version of the PDF renderer's stored page pictures, which are the page thumbnails and the page rasters.
+ * Bump it when a change to PDF rendering changes how either looks, so the ones stored before the change are no longer read.
  */
-export const PAGE_THUMB_VERSION = 1;
+export const PAGE_THUMB_VERSION = 2;
 
 // Display names are always the file name, never PDF metadata.
 // Info Titles in the wild are word-processor template paths, "untitled", and similar junk.
@@ -1116,21 +1116,21 @@ export class LibraryStore {
    * @param {Blob} blob
    */
   async writePageRaster(hash, n, blob) {
-    await this.#writePageFile(hash, `${n}.webp`, blob);
+    await this.#writePageFile(hash, `r${PAGE_THUMB_VERSION}-${n}.webp`, blob);
   }
 
   /** @param {string} hash @param {number} n @returns {Promise<?Blob>} */
   async readPageRaster(hash, n) {
-    return this.#readPageFile(hash, `${n}.webp`);
+    return this.#readPageFile(hash, `r${PAGE_THUMB_VERSION}-${n}.webp`);
   }
 
   /**
-   * The pages of `hash` that have a stored raster, read once so a lookup for a page without one touches no file.
+   * The pages of `hash` that have a raster stored by this version of the renderer.
    * @param {string} hash
    * @returns {Promise<Set<number>>}
    */
   async listPageRasters(hash) {
-    return this.#listPageFiles(hash, /^(\d+)\.webp$/);
+    return this.#listPageFiles(hash, new RegExp(`^r${PAGE_THUMB_VERSION}-(\\d+)\\.webp$`));
   }
 
   /**
@@ -1603,8 +1603,9 @@ export class LibraryStore {
         if (fileHandle.kind !== 'file') continue;
         const { size } = await fileHandle.getFile();
         bytes += size;
-        const version = /^t(\d+)-\d+\.jpg$/.exec(name)?.[1];
-        if (version !== undefined && Number(version) !== PAGE_THUMB_VERSION) obsolete.push([name, size]);
+        // A raster stored before rasters carried a version is named by its page alone.
+        const version = /^(?:t|r)(\d+)-\d+\.(?:jpg|webp)$/.exec(name)?.[1];
+        if ((version !== undefined && Number(version) !== PAGE_THUMB_VERSION) || /^\d+\.webp$/.test(name)) obsolete.push([name, size]);
       }
       for (const [name, size] of obsolete) {
         try {

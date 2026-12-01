@@ -2,6 +2,7 @@
 // Both are positioned over the viewer and driven by the stage.
 import { makeIconButton } from './toolbar.js';
 import { installPageReorder, REORDER_SLIDE_MS } from './pageReorder.js';
+import { textMarkupPathData } from '../viewerHighlights.js';
 
 /**
  * @typedef {{thumbElem: HTMLDivElement, imgElem: HTMLImageElement, url: ?string, pending: boolean, pm?: ?object}} ThumbRow
@@ -673,35 +674,13 @@ export function createThumbnailPanel(scribe, {
       const overlayCss = rot % 180 === 90
         ? `top:50%;left:50%;width:${boxHeights[n]}px;height:${cellW}px;transform:translate(-50%, -50%) rotate(${rot}deg)`
         : (rot === 180 ? 'inset:0;transform:rotate(180deg)' : 'inset:0');
+      const markups = /** @type {Array<AnnotationHighlight>} */ (dims
+        ? annots.filter((a) => (a.type == null || a.type === 'highlight' || a.type === 'underline' || a.type === 'strikeout') && a.color && a.bbox) : []);
       /** @type {Array<{kind: string, color: string, opacity: number, left: number, right: number, top: number, bottom: number}>} */
       const runs = [];
-      if (dims) {
-        const sorted = annots
-          .filter((a) => (a.type == null || a.type === 'highlight' || a.type === 'underline' || a.type === 'strikeout') && a.color && a.bbox)
-          .sort((a, b) => (a.bbox.top - b.bbox.top) || (a.bbox.left - b.bbox.left));
-        for (const a of sorted) {
-          const h = a.bbox.bottom - a.bbox.top;
-          const mid = (a.bbox.top + a.bbox.bottom) / 2;
-          const kind = a.type || 'highlight';
-          // Merge adjacent same-colour same-kind markups on one line so a phrase reads as a single band, not per-word specks.
-          const run = runs.find((r) => r.color === a.color && r.kind === kind
-            && Math.abs((r.top + r.bottom) / 2 - mid) < h * 0.6
-            && a.bbox.left - r.right < h * 2 && r.left - a.bbox.right < h * 2);
-          if (run) {
-            run.left = Math.min(run.left, a.bbox.left);
-            run.right = Math.max(run.right, a.bbox.right);
-            run.top = Math.min(run.top, a.bbox.top);
-            run.bottom = Math.max(run.bottom, a.bbox.bottom);
-          } else {
-            runs.push({
-              kind, color: a.color, opacity: a.opacity ?? 0.5, left: a.bbox.left, right: a.bbox.right, top: a.bbox.top, bottom: a.bbox.bottom,
-            });
-          }
-        }
-      }
       if (dims && scribe.diffRuns) runs.push(...scribe.diffRuns(n));
       let hlElem = thumbElem.querySelector('.scribe-thumb-hl');
-      if (runs.length === 0) {
+      if (runs.length === 0 && markups.length === 0) {
         if (hlElem) hlElem.remove();
       } else {
         if (!hlElem) {
@@ -710,7 +689,21 @@ export function createThumbnailPanel(scribe, {
           box.appendChild(hlElem);
         }
         hlElem.style.cssText = overlayCss;
-        hlElem.replaceChildren(...runs.map((run) => {
+        const markupSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        if (dims) markupSvg.setAttribute('viewBox', `0 0 ${dims.width} ${dims.height}`);
+        markupSvg.setAttribute('preserveAspectRatio', 'none');
+        Object.assign(markupSvg.style, {
+          position: 'absolute', left: '0', top: '0', width: '100%', height: '100%',
+        });
+        for (const a of markups) {
+          const shape = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+          // A bar is held to one thumbnail pixel, since 0.07 of a line's height is less than that at this scale.
+          shape.setAttribute('d', textMarkupPathData(a, dims.width / (rot % 180 === 90 ? boxHeights[n] : cellW)));
+          shape.setAttribute('fill', a.color);
+          shape.setAttribute('opacity', `${a.opacity ?? 0.5}`);
+          markupSvg.appendChild(shape);
+        }
+        hlElem.replaceChildren(markupSvg, ...runs.map((run) => {
           const band = document.createElement('span');
           // The thin underline/strikeout bar can go sub-pixel at thumbnail scale, hence the 1px minHeight floor.
           let top = run.top;

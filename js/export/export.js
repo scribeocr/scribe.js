@@ -21,7 +21,7 @@ import { writeMarkdownChunks } from './writeMarkdown.js';
 import ocr, { OcrPage, clonePage } from '../objects/ocrObjects.js';
 import { removeCircularRefsDataTables, removeCircularRefsRegions } from '../objects/layoutObjects.js';
 import { mayHaveBakedText, hasBrokenFontRun, isScanPage } from '../pdf/ocrPageSelection.js';
-import { bboxToPageSpace } from '../addHighlights.js';
+import { bboxToPageSpace, upgradeTextMarkupRows } from '../addHighlights.js';
 import { nativeTextForPage } from '../textEdits.js';
 import { splitOcrWord } from '../utils/ocrUtils.js';
 import { ImageWrapper, imageUtils } from '../objects/imageObjects.js';
@@ -265,6 +265,7 @@ export function scribeSegmentHeader(envelope, pageCount) {
         contentEdits: envelope.session.contentEdits,
         fillText: envelope.session.fillText,
         stampSources: envelope.session.stampSources,
+        markupSources: envelope.session.markupSources,
         assistantChats: envelope.session.assistantChats,
         redactions: envelope.session.redactions,
         type3GlyphMappings: envelope.session.type3GlyphMappings,
@@ -372,7 +373,7 @@ export function scribeEnvelope(doc, session, layerName) {
     fontState: doc.fonts.state,
     layoutRegions: removeCircularRefsRegions(doc.layoutRegions.pages),
     layoutDataTables: removeCircularRefsDataTables(doc.layoutDataTables.pages),
-    annotations: doc.annotations.pages,
+    annotations: doc.annotations.pages.map((rows) => (rows ? upgradeTextMarkupRows(rows, null, doc.fonts) : rows)),
     pageRotations: (doc.pageMetrics || []).map((pm) => pm?.rotation || 0),
     outline: outlineWithoutIds(doc.outline || []),
     inputData: {
@@ -423,6 +424,10 @@ export function scribeEnvelope(doc, session, layerName) {
     if (doc.stampSources.pages.some((p) => p && p.length)) {
       envelope.session.stampSources = doc.stampSources.pages.map((p) => (p && p.length
         ? p.map((e) => /** @type {[number, number, number, number, number]} */ ([e.srcRef, e.bbox.left, e.bbox.top, e.bbox.right, e.bbox.bottom])) : null));
+    }
+    if (doc.markupSources.pages.some((p) => p && p.length)) {
+      envelope.session.markupSources = doc.markupSources.pages.map((p) => (p && p.length
+        ? p.map((e) => /** @type {[number, AnnotationHighlight]} */ ([e.srcRef, e.row])) : null));
     }
     if (doc.assistantChats.chats.length) envelope.session.assistantChats = doc.assistantChats.chats;
     if (doc.redactions.terms.length) envelope.session.redactions = doc.redactions;
@@ -713,12 +718,9 @@ async function* exportChunks(doc, format, options) {
             scaled.bbox.right *= scale;
             scaled.bbox.bottom *= scale;
           }
-          if ('quads' in scaled && scaled.quads) {
-            for (const q of scaled.quads) {
-              q.left *= scale;
-              q.top *= scale;
-              q.right *= scale;
-              q.bottom *= scale;
+          if ('quadCorners' in scaled && scaled.quadCorners) {
+            for (const q of scaled.quadCorners) {
+              for (let k = 0; k < q.length; k++) q[k] *= scale;
             }
           }
           if ('points' in scaled) {
@@ -753,6 +755,7 @@ async function* exportChunks(doc, format, options) {
           let pageStats = doc.inputData.pageStats;
           let ocrAppliedArr = doc.inputData.ocrApplied;
           let overlayStampSourcesPages = doc.stampSources.pages;
+          let overlayMarkupSourcesPages = doc.markupSources.pages;
           /** @type {?(srcRef: number, k: number) => number} */
           let srcRefRemap = null;
           // The base PDF is subset by source page number while the overlay arrays are indexed by display position.
@@ -791,7 +794,6 @@ async function* exportChunks(doc, format, options) {
                 /** @type {Array<Map<number, number>>} */
                 const objectMaps = [];
                 basePdfData = await mergePdfs(runBuffers, { outline: outlineForOutput, objectMaps });
-                // The merge renumbers every object, so a row that names an object of its source (a form field, a stamp annotation) is renumbered through the map of the run its page came in.
                 let run = 0;
                 const runOfPage = sourceIdArr.map((id, k) => (k > 0 && id !== sourceIdArr[k - 1] ? ++run : run));
                 srcRefRemap = (srcRef, k) => objectMaps[runOfPage[k]]?.get(srcRef) ?? -1;
@@ -806,6 +808,10 @@ async function* exportChunks(doc, format, options) {
               .map((a) => (remap && (a.type === 'field' || a.type === 'stamp') && a.srcRef != null ? { ...a, srcRef: remap(a.srcRef, k) } : a)));
             overlayStampSourcesPages = pageArr.map((i, k) => {
               const lifted = doc.stampSources.pages[i] || null;
+              return lifted && remap ? lifted.map((e) => ({ ...e, srcRef: remap(e.srcRef, k) })) : lifted;
+            });
+            overlayMarkupSourcesPages = pageArr.map((i, k) => {
+              const lifted = doc.markupSources.pages[i] || null;
               return lifted && remap ? lifted.map((e) => ({ ...e, srcRef: remap(e.srcRef, k) })) : lifted;
             });
             overlayContentEditsPages = pageArr.map((i) => doc.contentEdits.pages[i] || []);
@@ -872,6 +878,7 @@ async function* exportChunks(doc, format, options) {
             humanReadable: humanReadablePDF,
             annotationsPages: overlayAnnotationsPages,
             stampSourcesPages: overlayStampSourcesPages,
+            markupSourcesPages: overlayMarkupSourcesPages,
             contentEditsPages: overlayContentEditsPages,
             convertTextToPaths: convertDupSourceTextToPaths,
             convertFullPages,
