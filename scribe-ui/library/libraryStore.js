@@ -243,7 +243,9 @@ const sizeOfDir = async (dir, skip = new Set()) => {
   // @ts-ignore - entries() is missing from lib.dom's FileSystemDirectoryHandle.
   for await (const [name, handle] of dir.entries()) {
     if (skip.has(name)) continue;
-    total += handle.kind === 'directory' ? await sizeOfDir(handle) : (await handle.getFile()).size;
+    // An indexing run can replace or remove an entry between its listing and its read.
+    const size = handle.kind === 'directory' ? await sizeOfDir(handle).catch(nullIfAbsent) : (await handle.getFile().catch(nullIfAbsent))?.size;
+    total += size ?? 0;
   }
   return total;
 };
@@ -296,7 +298,12 @@ export const handleDocs = (dir) => ({
   remove: async (name) => { await dir.removeEntry(name).catch(nullIfAbsent); },
   list: async () => {
     const out = [];
-    for await (const [name, handle] of dir.entries()) if (handle.kind === 'file') out.push({ name, size: (await handle.getFile()).size });
+    for await (const [name, handle] of dir.entries()) {
+      if (handle.kind !== 'file') continue;
+      // A file can vanish between its listing and its read.
+      const file = await handle.getFile().catch(nullIfAbsent);
+      if (file) out.push({ name, size: file.size });
+    }
     return out;
   },
 });
@@ -1366,8 +1373,9 @@ export class LibraryStore {
 
   /** Delete the details of every document, in both docs directories. */
   async deleteDetails() {
-    for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await dir.remove(DETAILS_FILE);
-    await /** @type {DocDetails} */ (this.details).load();
+    await /** @type {DocDetails} */ (this.details).clear(async () => {
+      for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await dir.remove(DETAILS_FILE);
+    });
   }
 
   /**
@@ -1513,43 +1521,46 @@ export class LibraryStore {
     const to = beside ? await this.#besideDocs() : /** @type {DocsDir} */ (await LibraryStore.appDocs(this.id, true));
     // Reads find the files already moved, even when the move stops partway.
     this.otherDocsDir = to;
-    const names = (from ? await from.list() : []).map((file) => file.name);
-    const there = new Map((await to.list()).map((file) => [file.name, file.size]));
-    // A same-named file at the destination is a conflict unless it is empty or holds the same bytes, which a move that stopped partway leaves behind.
-    const waiting = [];
-    const copied = new Set();
-    /** Merged `details.json` text when both directories have one, with the moving copy's fields winning. @type {?string} */
-    let mergedDetails = null;
-    for (const name of names) {
-      if (!there.get(name)) continue;
-      const source = await /** @type {DocsDir} */ (from).read(name);
-      const dest = await to.read(name);
-      if (name === DETAILS_FILE) {
-        if (source && dest) mergedDetails = serializeDetails(mergeDetails(emptyDetails(), parseDetails(await source.text()), parseDetails(await dest.text())));
-        copied.add(name);
-        continue;
+    // The move takes its turn among the details session's reads and writes, so a save under way cannot land in the directory being emptied.
+    await /** @type {DocDetails} */ (this.details).inTurn(async () => {
+      const names = (from ? await from.list() : []).map((file) => file.name);
+      const there = new Map((await to.list()).map((file) => [file.name, file.size]));
+      // A same-named file at the destination is a conflict unless it is empty or holds the same bytes, which a move that stopped partway leaves behind.
+      const waiting = [];
+      const copied = new Set();
+      /** Merged `details.json` text when both directories have one, with the moving copy's fields winning. @type {?string} */
+      let mergedDetails = null;
+      for (const name of names) {
+        if (!there.get(name)) continue;
+        const source = await /** @type {DocsDir} */ (from).read(name);
+        const dest = await to.read(name);
+        if (name === DETAILS_FILE) {
+          if (source && dest) mergedDetails = serializeDetails(mergeDetails(emptyDetails(), parseDetails(await source.text()), parseDetails(await dest.text())));
+          copied.add(name);
+          continue;
+        }
+        if (source && dest && dest.size === source.size && (await hashBytes(await dest.arrayBuffer())) === (await hashBytes(await source.arrayBuffer()))) copied.add(name);
+        else waiting.push(name);
       }
-      if (source && dest && dest.size === source.size && (await hashBytes(await dest.arrayBuffer())) === (await hashBytes(await source.arrayBuffer()))) copied.add(name);
-      else waiting.push(name);
-    }
-    if (waiting.length) {
-      throw new Error(`${waiting.length} file${waiting.length === 1 ? '' : 's'} with the same name ${waiting.length === 1 ? 'is' : 'are'} already where the notes would go.`);
-    }
-    for (const name of names) {
-      if (name === DETAILS_FILE && mergedDetails) await to.write(name, new Blob([mergedDetails]));
-      const source = copied.has(name) ? null : await /** @type {DocsDir} */ (from).read(name);
-      if (source) await to.write(name, source);
-      // A source that cannot be removed stops the move here, so the setting never flips while files remain.
-      await /** @type {DocsDir} */ (from).remove(name);
-    }
-    this.docsDir = to;
-    this.otherDocsDir = from;
-    this.notesBeside = beside;
-    if (!beside && this.folderDataDir) {
-      // Only the docs directory goes, since other programs keep their own data in `.scribe`.
-      await this.folderDataDir.removeEntry('docs', { recursive: true }).catch(() => {});
-      this.otherDocsDir = null;
-    }
+      if (waiting.length) {
+        throw new Error(`${waiting.length} file${waiting.length === 1 ? '' : 's'} with the same name ${waiting.length === 1 ? 'is' : 'are'} already where the notes would go.`);
+      }
+      for (const name of names) {
+        if (name === DETAILS_FILE && mergedDetails) await to.write(name, new Blob([mergedDetails]));
+        const source = copied.has(name) ? null : await /** @type {DocsDir} */ (from).read(name);
+        if (source) await to.write(name, source);
+        // A source that cannot be removed stops the move here, so the setting never flips while files remain.
+        await /** @type {DocsDir} */ (from).remove(name);
+      }
+      this.docsDir = to;
+      this.otherDocsDir = from;
+      this.notesBeside = beside;
+      if (!beside && this.folderDataDir) {
+        // Only the docs directory goes, since other programs keep their own data in `.scribe`.
+        await this.folderDataDir.removeEntry('docs', { recursive: true }).catch(() => {});
+        this.otherDocsDir = null;
+      }
+    });
     await LibraryStore.updateRecord(this.root, { notesBeside: beside });
     await /** @type {DocDetails} */ (this.details).refresh().catch(() => {});
   }

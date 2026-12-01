@@ -70,6 +70,7 @@ const SLOT = {
   folderPlus16: { size: 16, paths: '<path d="M2.5 4.5a1 1 0 0 1 1-1h2l1 1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1Z"/><path d="M7.5 6.5v4M5.5 8.5h4"/>' },
   image16: { size: 16, paths: '<rect x="2.5" y="3.5" width="11" height="9" rx="1"/><circle cx="6" cy="6.5" r="1"/><path d="M2.5 10.5l3-2.5 2.5 2 2-1.5 3.5 2.5"/>' },
   import16: { size: 16, paths: '<path d="M7.5 2.5v7M4.5 6.5l3 3 3-3"/><path d="M2.5 10.5v1a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-1"/>' },
+  external16: { size: 16, paths: '<path d="M6.5 4.5h-2a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-2"/><path d="M9 3.5h3.5V7M12.5 3.5l-5 5"/>' },
 };
 
 /**

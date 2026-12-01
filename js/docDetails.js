@@ -300,7 +300,7 @@ export const valueToText = (field, value) => {
 /**
  * Set a field on a document's record, creating the record if needed.
  * A blank value removes the field.
- * New `choice` or `choices` values are appended to `field.choices`.
+ * A `choice` or `choices` value outside `field.choices` is accepted.
  * @param {DocDetailsData} data
  * @param {string} key
  * @param {string} fieldKey
@@ -314,12 +314,7 @@ export const setDetail = (data, key, fieldKey, value) => {
   const k = canonicalKey(key);
   const rec = data.docs[k] ?? (data.docs[k] = {});
   if (isBlankValue(value)) delete rec[fieldKey];
-  else {
-    rec[fieldKey] = value;
-    if (field.choices) {
-      for (const c of /** @type {string[]} */ (Array.isArray(value) ? value : [value])) if (!field.choices.includes(c)) field.choices.push(c);
-    }
-  }
+  else rec[fieldKey] = value;
 };
 
 const WHERE = /^([a-z][a-z0-9]*(?:-[a-z0-9]+)*)(!=|>=|<=|~=|=|>|<)(.*)$/s;
@@ -420,6 +415,9 @@ export const importRecords = (target, source, here) => {
  * In-memory `details.json` session for one root folder, merging concurrent external edits field by field on save.
  */
 export class DocDetails {
+  /** @type {Promise<unknown>} The read or write started last, which the next one waits for. */
+  #turn = Promise.resolve();
+
   /**
    * @param {{read: () => Promise<?string>, write: (text: string) => Promise<void>}} io
    */
@@ -432,6 +430,8 @@ export class DocDetails {
     /** Raw text last read from or written to storage. @type {?string} */
     this.text = null;
     this.loaded = false;
+    /** Called after the working copy changes, by an edit here or by a read that found the file changed. @type {?(() => void)} */
+    this.onChange = null;
   }
 
   /** Whether the session holds edits not yet written. */
@@ -447,50 +447,95 @@ export class DocDetails {
   /** The record of a document, or null. @param {string} key */
   record(key) { return this.data.docs[canonicalKey(key)] ?? null; }
 
+  /**
+   * Run a step that reads, writes or removes the file after every earlier step has finished.
+   * @template T
+   * @param {() => Promise<T>} step
+   * @returns {Promise<T>}
+   */
+  inTurn(step) {
+    const run = this.#turn.then(step);
+    this.#turn = run.catch(() => {});
+    return run;
+  }
+
   /** Read the file from storage, discarding any unsaved edits. */
-  async load() {
+  load() {
+    return this.inTurn(() => this.#load());
+  }
+
+  async #load() {
     const text = await this.io.read();
-    this.text = text;
-    this.base = text === null ? emptyDetails() : parseDetails(text);
-    this.data = structuredClone(this.base);
-    this.loaded = true;
+    try {
+      this.base = text === null ? emptyDetails() : parseDetails(text);
+      // Kept only once it parses, since a save takes this text for the copy it last merged with and would write over a file it could not read.
+      this.text = text;
+      this.loaded = true;
+    } finally {
+      this.data = structuredClone(this.base);
+      this.onChange?.();
+    }
+  }
+
+  /**
+   * Remove the file and start again from empty details, discarding any unsaved edits.
+   * @param {() => Promise<void>} remove
+   */
+  clear(remove) {
+    return this.inTurn(async () => {
+      await remove();
+      await this.#load();
+    });
   }
 
   /**
    * Re-read the file and merge any external changes while preserving unsaved local edits.
    * @returns {Promise<boolean>} Whether the file had changed since it was last read.
    */
-  async refresh() {
-    if (!this.loaded) { await this.load(); return true; }
+  refresh() {
+    return this.inTurn(() => this.#refresh());
+  }
+
+  async #refresh() {
     const text = await this.io.read();
-    if (text === this.text) return false;
+    if (this.loaded && text === this.text) return false;
     const theirs = text === null ? emptyDetails() : parseDetails(text);
     this.data = this.dirty ? mergeDetails(this.base, this.data, theirs) : structuredClone(theirs);
     this.base = theirs;
     this.text = text;
+    this.loaded = true;
+    this.onChange?.();
     return true;
   }
 
   /** @param {string} key @param {string} field @param {unknown} value */
   set(key, field, value) {
     setDetail(this.data, key, field, value);
+    this.onChange?.();
   }
 
   /**
    * Re-read storage, merge any concurrent external edits, and write pending changes if dirty.
    * @returns {Promise<boolean>} Whether a write happened.
    */
-  async save() {
-    if (!this.loaded) await this.load();
+  save() {
+    return this.inTurn(() => this.#save());
+  }
+
+  async #save() {
     if (!this.dirty) return false;
+    const sent = structuredClone(this.data);
     const text = await this.io.read();
     const theirs = text === null ? emptyDetails() : (text === this.text ? this.base : parseDetails(text));
-    const merged = mergeDetails(this.base, this.data, theirs);
+    const merged = mergeDetails(this.base, sent, theirs);
     const out = serializeDetails(merged);
     await this.io.write(out);
+    // An edit made while the file was being written stays on top of what was written.
+    this.data = mergeDetails(sent, this.data, merged);
     this.text = out;
     this.base = merged;
-    this.data = structuredClone(merged);
+    this.loaded = true;
+    this.onChange?.();
     return true;
   }
 
@@ -499,23 +544,25 @@ export class DocDetails {
    * @param {string} key
    * @param {{hash?: string, movedFrom?: string}} change
    */
-  async noteScan(key, { hash, movedFrom }) {
-    if (!this.loaded) await this.load();
-    const k = canonicalKey(key);
-    let changed = false;
-    if (movedFrom) {
-      const from = canonicalKey(movedFrom);
-      if (this.data.docs[from] && !this.data.docs[k]) {
-        this.data.docs[k] = this.data.docs[from];
-        delete this.data.docs[from];
+  noteScan(key, { hash, movedFrom }) {
+    return this.inTurn(async () => {
+      if (!this.loaded) await this.#refresh();
+      const k = canonicalKey(key);
+      let changed = false;
+      if (movedFrom) {
+        const from = canonicalKey(movedFrom);
+        if (this.data.docs[from] && !this.data.docs[k]) {
+          this.data.docs[k] = this.data.docs[from];
+          delete this.data.docs[from];
+          changed = true;
+        }
+      }
+      if (hash && this.data.docs[k] && this.data.docs[k].hash !== hash) {
+        this.data.docs[k].hash = hash;
         changed = true;
       }
-    }
-    if (hash && this.data.docs[k] && this.data.docs[k].hash !== hash) {
-      this.data.docs[k].hash = hash;
-      changed = true;
-    }
-    if (changed) await this.save();
+      if (changed) await this.#save();
+    });
   }
 
   /**
@@ -524,22 +571,24 @@ export class DocDetails {
    * @param {Array<[string, string]>} pairs - Old key to new key.
    * @returns {Promise<number>} How many records moved.
    */
-  async moveRecords(pairs) {
-    await this.refresh();
-    // Lift every record before placing any so chained or swapped pairs cannot overwrite one another.
-    /** @type {Array<[string, DetailRecord]>} */
-    const lifted = [];
-    for (const [from, to] of pairs) {
-      const f = canonicalKey(from);
-      const t = canonicalKey(to);
-      const rec = this.data.docs[f];
-      if (!rec || f === t) continue;
-      lifted.push([t, rec]);
-      delete this.data.docs[f];
-    }
-    for (const [to, rec] of lifted) this.data.docs[to] = { ...this.data.docs[to], ...rec };
-    if (lifted.length) await this.save();
-    return lifted.length;
+  moveRecords(pairs) {
+    return this.inTurn(async () => {
+      await this.#refresh();
+      // Lift every record before placing any so chained or swapped pairs cannot overwrite one another.
+      /** @type {Array<[string, DetailRecord]>} */
+      const lifted = [];
+      for (const [from, to] of pairs) {
+        const f = canonicalKey(from);
+        const t = canonicalKey(to);
+        const rec = this.data.docs[f];
+        if (!rec || f === t) continue;
+        lifted.push([t, rec]);
+        delete this.data.docs[f];
+      }
+      for (const [to, rec] of lifted) this.data.docs[to] = { ...this.data.docs[to], ...rec };
+      if (lifted.length) await this.#save();
+      return lifted.length;
+    });
   }
 
   /**
@@ -547,16 +596,18 @@ export class DocDetails {
    * @param {Map<string, string>} hashes - Hash by path key for present, unchanged indexed documents.
    * @returns {Promise<boolean>} Whether any record gained a hash.
    */
-  async fillHashes(hashes) {
-    if (!this.loaded) await this.load();
-    let changed = false;
-    for (const [key, hash] of hashes) {
-      const rec = this.data.docs[canonicalKey(key)];
-      if (!rec || rec.hash) continue;
-      rec.hash = hash;
-      changed = true;
-    }
-    if (changed) await this.save();
-    return changed;
+  fillHashes(hashes) {
+    return this.inTurn(async () => {
+      if (!this.loaded) await this.#refresh();
+      let changed = false;
+      for (const [key, hash] of hashes) {
+        const rec = this.data.docs[canonicalKey(key)];
+        if (!rec || rec.hash) continue;
+        rec.hash = hash;
+        changed = true;
+      }
+      if (changed) await this.#save();
+      return changed;
+    });
   }
 }

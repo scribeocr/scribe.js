@@ -27,6 +27,7 @@ import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
 import { createResultsView } from './libraryResultsView.js';
 import { FOLDER_FLY_MS, createDragReorder } from './libraryDragReorder.js';
 import { flyCopies } from '../js/controls/pageReorder.js';
+import { createDetailsSection } from './libraryDetailsSection.js';
 
 // eslint-disable-next-line max-len
 const FOLDER_TAB_SVG = '<svg viewBox="0 0 16 16" fill="currentColor" style="pointer-events:none;display:block;width:100%;height:100%;" aria-hidden="true"><path d="M1 4a1 1 0 0 1 1-1h3.59a1 1 0 0 1 .7.29L8 5h6a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"/></svg>';
@@ -92,6 +93,7 @@ const COLUMN_MAX_W = 480;
 const VIEW_STORAGE_KEY = 'scribe-library-view';
 const OTHERS_STORAGE_KEY = 'scribe-library-others';
 const COLS_STORAGE_KEY = 'scribe-library-cols';
+const DETAILS_STORAGE_KEY = 'scribe-library-details';
 /** Storage key for the id of the root folder that was open when the app last ran. */
 const OPEN_FOLDER_KEY = 'scribe-library-open-folder';
 const REVEAL_UNKNOWN_HINT = 'Available after the folder is picked again with Open Another Folder…';
@@ -502,6 +504,60 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-navs { display: inline-flex; align-items: center; gap: 2px; }
 .scribe-pdf-viewer .scribe-library-title { margin-left: 2px; padding: 0 6px; height: 28px; align-items: center; min-width: 0; }
 .scribe-pdf-viewer .scribe-library-title-name { font-size: 14px; font-weight: 600; color: var(--scribe-ink); white-space: nowrap; }
+/* Details section */
+.scribe-pdf-viewer .scribe-library-details { flex: 0 1 auto; display: flex; flex-direction: column; min-height: 28px; border-top: 1px solid var(--scribe-line); background: var(--scribe-canvas); }
+.scribe-pdf-viewer .scribe-library-details[hidden], .scribe-pdf-viewer .scribe-library-details [hidden] { display: none; }
+.scribe-pdf-viewer .scribe-library-details .who, .scribe-pdf-viewer .scribe-library-details .label, .scribe-pdf-viewer .scribe-library-details .value { -webkit-user-select: text; user-select: text; }
+.scribe-pdf-viewer .scribe-library-details .who { cursor: text; }
+.scribe-pdf-viewer .scribe-library-surface:has(> .scribe-library-details.open) > .scribe-library-body { min-height: 84px; }
+.scribe-pdf-viewer .scribe-library-details-head { flex: none; display: flex; align-items: center; height: 28px; padding: 0 6px 0 4px; }
+.scribe-pdf-viewer .scribe-library-details-toggle { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px 0 4px; border: none; border-radius: 5px; background: none; cursor: pointer; font: inherit; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--scribe-ink-2); }
+.scribe-pdf-viewer .scribe-library-details-toggle:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
+.scribe-pdf-viewer .scribe-library-details-toggle:focus-visible, .scribe-pdf-viewer .scribe-library-details .value:focus-visible, .scribe-pdf-viewer .scribe-library-details .open:focus-visible, .scribe-pdf-viewer .scribe-library-details .remove:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
+.scribe-pdf-viewer .scribe-library-details-toggle svg { transition: transform 180ms ease; }
+.scribe-pdf-viewer .scribe-library-details-toggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.scribe-pdf-viewer .scribe-library-details-body { flex: 0 1 auto; height: 268px; min-height: 0; overflow-y: auto; overflow-x: hidden; box-sizing: border-box; padding: 8px 8px 10px; border-top: 1px solid var(--scribe-line); background: var(--scribe-surface); font-size: 13px; color: var(--scribe-ink); }
+.scribe-pdf-viewer .scribe-library-details.landing .scribe-library-details-body { height: 196px; padding: 8px 14px 10px; }
+.scribe-pdf-viewer .scribe-library-details:not(.open) .scribe-library-details-body { height: 0; padding-top: 0; padding-bottom: 0; border-top-width: 0; overflow: hidden; visibility: hidden; }
+/* Scoped to .folding so switching between landing and column does not animate height. */
+.scribe-pdf-viewer .scribe-library-details.folding .scribe-library-details-body { transition: height 180ms ease, padding 180ms ease, border-top-width 180ms ease, visibility 0s; }
+.scribe-pdf-viewer .scribe-library-details.folding:not(.open) .scribe-library-details-body { transition: height 180ms ease, padding 180ms ease, border-top-width 180ms ease, visibility 0s 180ms; }
+@media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-details-body, .scribe-pdf-viewer .scribe-library-details-toggle svg { transition: none; } }
+.scribe-pdf-viewer .scribe-library-details-body::-webkit-scrollbar { width: 6px; }
+.scribe-pdf-viewer .scribe-library-details-body::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
+.scribe-pdf-viewer .scribe-library-details .none { padding: 22px 8px; color: var(--scribe-ink-3); text-align: center; }
+.scribe-pdf-viewer .scribe-library-details .who { padding: 0 6px 8px; margin-bottom: 2px; border-bottom: 1px solid var(--scribe-line); }
+.scribe-pdf-viewer .scribe-library-details .who .n { font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.scribe-pdf-viewer .scribe-library-details .who .m { margin-top: 2px; font-size: 12px; color: var(--scribe-ink-2); }
+.scribe-pdf-viewer .scribe-library-details .form { display: flex; flex-direction: column; }
+.scribe-pdf-viewer .scribe-library-details.landing .form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 28px; max-width: 860px; }
+.scribe-pdf-viewer .scribe-library-details .field { padding-top: 7px; min-width: 0; }
+.scribe-pdf-viewer .scribe-library-details .label { padding: 0 6px; font-size: 12px; color: var(--scribe-ink-2); }
+.scribe-pdf-viewer .scribe-library-details .line { display: flex; align-items: flex-start; gap: 2px; }
+.scribe-pdf-viewer .scribe-library-details .value { flex: 1 1 auto; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 0; min-height: 26px; box-sizing: border-box; padding: 4px 6px; margin-top: 1px; border-radius: 5px; line-height: 18px; overflow-wrap: anywhere; }
+.scribe-pdf-viewer .scribe-library-details .value[role="button"] { cursor: text; }
+.scribe-pdf-viewer .scribe-library-details .value[role="button"]:hover { background: var(--scribe-hover); }
+.scribe-pdf-viewer .scribe-library-details .value.empty, .scribe-pdf-viewer .scribe-library-details .mixed { color: var(--scribe-ink-3); }
+.scribe-pdf-viewer .scribe-library-details .field.names .value { flex-direction: column; align-items: flex-start; gap: 0; }
+.scribe-pdf-viewer .scribe-library-details .token { display: inline-flex; align-items: center; height: 18px; padding: 0 7px; box-sizing: border-box; border: 1px solid var(--scribe-line-strong); border-radius: 5px; background: var(--scribe-sunken); font-size: 12px; }
+.scribe-pdf-viewer .scribe-library-details .open { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; margin-top: 2px; border-radius: 5px; color: var(--scribe-ink-2); }
+.scribe-pdf-viewer .scribe-library-details .open:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
+.scribe-pdf-viewer .scribe-library-details .editor { flex: 1 1 auto; min-width: 0; margin-top: 1px; }
+.scribe-pdf-viewer .scribe-library-details .input { display: block; box-sizing: border-box; width: 100%; min-height: 26px; padding: 3px 5px; border: 1px solid var(--scribe-line-strong); border-radius: 5px; outline: none; background: var(--scribe-sunken); color: var(--scribe-ink); font: inherit; font-size: 13px; line-height: 18px; caret-color: var(--scribe-accent); resize: none; overflow: hidden; field-sizing: content; white-space: pre-wrap; overflow-wrap: anywhere; }
+.scribe-pdf-viewer .scribe-library-details .input:focus { border-color: var(--scribe-accent); }
+.scribe-pdf-viewer .scribe-library-details .input::placeholder { color: var(--scribe-ink-3); }
+.scribe-pdf-viewer .scribe-library-details .error { padding: 3px 6px 0; font-size: 12px; color: var(--scribe-danger); }
+.scribe-pdf-viewer .scribe-library-details .check { display: flex; align-items: center; gap: 7px; min-height: 26px; padding: 0 6px; cursor: pointer; }
+.scribe-pdf-viewer .scribe-library-details .check input { flex: none; margin: 0; accent-color: var(--scribe-accent); }
+/* Clears the column (z-index 30) and the sidebar (8) it hangs over. */
+.scribe-pdf-viewer .scribe-library-details-list { position: absolute; z-index: 31; max-height: 164px; overflow-y: auto; ${MENU_PLATE_CSS} }
+.scribe-pdf-viewer .scribe-library-details-list .row { display: flex; align-items: center; gap: 10px; padding: 4px 8px 4px 10px; border-radius: 4px; white-space: nowrap; cursor: pointer; }
+.scribe-pdf-viewer .scribe-library-details-list .row:hover, .scribe-pdf-viewer .scribe-library-details-list .row.hi { background: var(--scribe-hover); }
+.scribe-pdf-viewer .scribe-library-details-list .row .t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.scribe-pdf-viewer .scribe-library-details-list .row .t b { font-weight: 600; }
+.scribe-pdf-viewer .scribe-library-details-list .row svg { width: 14px; height: 14px; color: var(--scribe-accent); visibility: hidden; flex: none; }
+.scribe-pdf-viewer .scribe-library-details-list .row.on svg { visibility: visible; }
+.scribe-pdf-viewer .scribe-library-details-list .none { padding: 4px 10px; color: var(--scribe-ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .scribe-pdf-viewer .scribe-library-pathbar { display: flex; align-items: center; flex: none; box-sizing: border-box; height: 24px; padding: 0 10px; background: var(--scribe-surface); border-top: 1px solid var(--scribe-line); font-size: 12px; color: var(--scribe-ink-2); white-space: nowrap; overflow: hidden; }
 .scribe-pdf-viewer .scribe-library-pathitem { display: inline-flex; align-items: center; height: 20px; padding: 0 5px; border: none; border-radius: 4px; background: none; font: inherit; color: inherit; white-space: nowrap; cursor: pointer; }
 .scribe-pdf-viewer .scribe-library-pathitem:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
@@ -1416,7 +1472,41 @@ export function createLibraryInstance(viewer, opts) {
     // A desktop shell's window controls stay the end zone's last element, so the document library bar mounts before them.
     viewer.toolbarElemEnd.insertBefore(barControls, viewer.toolbarElemEnd.querySelector('.scribe-shell-corner'));
   }
-  surface.append(fileInput, imageInput, progressElem, searchInsideBtn, body, pathBar);
+  let detailsOpen = false;
+  if (persistPrefs) {
+    try {
+      detailsOpen = window.localStorage.getItem(DETAILS_STORAGE_KEY) === '1';
+    } catch { /* localStorage unavailable. */ }
+  }
+  const detailsSection = createDetailsSection({
+    menuHost: viewer.pdfViewerElem,
+    checkSvg: MENU_CHECK_SVG,
+    readOnly,
+    open: detailsOpen,
+    onToggle: (open) => {
+      if (!persistPrefs) return;
+      try {
+        window.localStorage.setItem(DETAILS_STORAGE_KEY, open ? '1' : '0');
+      } catch { /* localStorage unavailable. */ }
+    },
+    shown: () => !!store?.details && !!manifest && !storageOpen,
+    landing: () => form === 'full',
+    getDetails: () => store?.details ?? null,
+    getDocs: () => {
+      if (!manifest) return [];
+      const { docs } = manifest;
+      const picked = [...selectedPaths].filter((p) => docs[p]);
+      const tab = viewer._tabs[viewer._activeTab];
+      const front = ownsTab(tab) && tab.libraryRelPath && docs[tab.libraryRelPath] ? [tab.libraryRelPath] : [];
+      return (picked.length ? picked : front).map((relPath) => ({ relPath, entry: docs[relPath] }));
+    },
+    inManifest: (relPath) => !!manifest?.docs[relPath],
+    ensureWritable: async () => !store?.notesBeside || store.ensureWritable(),
+    rootName: () => store?.root.name ?? '',
+    fmtBytes,
+    showToast: (message) => viewer._showToast(message),
+  });
+  surface.append(fileInput, imageInput, progressElem, searchInsideBtn, body, detailsSection.elem, pathBar);
   viewer.pdfViewerElem.appendChild(surface);
   const finderBar = barControls && viewer.toolbarElem ? createFinderBar({
     bar: viewer.toolbarElem,
@@ -1821,6 +1911,8 @@ export function createLibraryInstance(viewer, opts) {
     if ((changed || endsStorage) && doRender && store && manifest) render({ revealSelection: changed });
     // A list built while the surface was hidden had no width to fit, so it is fitted before the surface's first paint.
     else if (!wasShown && surface.style.display !== 'none') listColsRefit?.();
+    // A tab switch changes the document in front, which the Details section describes when nothing is selected.
+    detailsSection.sync();
   };
 
   /**
@@ -2413,6 +2505,7 @@ export function createLibraryInstance(viewer, opts) {
         if (!manifest.docs[p] && !(p.endsWith('/') && dirSet.has(p.slice(0, -1))) && !(manifest.others ?? []).includes(p)) selectedPaths.delete(p);
       }
     }
+    detailsSection.sync();
     const entries = manifest ? Object.entries(manifest.docs) : [];
     const filter = filterText.trim().toLowerCase();
     const shown = entries.filter(([relPath]) => browseListed(relPath));
@@ -2743,6 +2836,7 @@ export function createLibraryInstance(viewer, opts) {
     for (const el of body.querySelectorAll('.scribe-library-card, .scribe-library-row')) {
       el.classList.toggle('selected', selectedPaths.has(/** @type {HTMLElement} */(el).dataset.relPath ?? ''));
     }
+    detailsSection.sync();
   };
 
   const SELECTION_KEEP_SELECTOR = '.scribe-library-card, .scribe-library-row, .scribe-library-lhead, button, input, select';
@@ -6933,7 +7027,10 @@ export function createLibraryInstance(viewer, opts) {
     dirHistAt = 0;
     try {
       await store.init();
-      manifest = await store.readManifest();
+      // The details are read before the first draw, where a restored tab already shows them.
+      // A file that cannot be read leaves them empty, and the root folder still opens.
+      [manifest] = await Promise.all([store.readManifest(), store.details?.refresh().catch(() => {})]);
+      if (store.details) store.details.onChange = () => detailsSection.dataChanged();
       await engine.open(isLibrary ? store.id : null);
     } catch (err) {
       // A folder that cannot be read must not stay half-open, with the bar and menus acting as if it were open.
@@ -8353,6 +8450,7 @@ export function createLibraryInstance(viewer, opts) {
       releaseFolderLock = null;
       closeCardMenu();
       ingest?.cancel();
+      detailsSection.destroy();
       resizeObserver.disconnect();
       fieldObserver.disconnect();
       barObserver.disconnect();
