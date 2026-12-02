@@ -359,8 +359,6 @@ export function createModeController(app) {
     /** Every mode's row, in the order the modes were registered. */
     buttons: () => [...entries.values()].map((e) => e.tool.toolbarElem),
     /** @param {string} key */
-    iconOf: (key) => entries.get(key)?.tool.toolbarElem.querySelector('.cr-icon')?.innerHTML ?? '',
-    /** @param {string} key */
     labelOf: (key) => entries.get(key)?.tool.toolbarElem.ariaLabel ?? key,
     /** Whether `key` names a content-editing mode. */
     edits: (key) => entries.get(key)?.kind === 'edit',

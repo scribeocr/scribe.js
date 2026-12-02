@@ -4531,10 +4531,7 @@ class ScribePDFViewer {
     const lane = this._groupTabs(0);
     const activeTab = this._activeTab >= 0 ? this._tabs[this._activeTab] : null;
     const active = activeTab ? lane.indexOf(activeTab) : -1;
-    for (const t of lane) {
-      t.modeIcon = t.mode && t !== activeTab ? this._modes.iconOf(t.mode) : '';
-      t.unsaved = this._modes.dirty(t);
-    }
+    for (const t of lane) t.unsaved = this._modes.dirty(t);
     if (this._tabStrip) this._tabStrip.render(lane, active, { grouped: !!folder, inGroup: (t) => !!folder?.ownsTab?.(t) });
     if (g) {
       const side = this._groupTabs(1);

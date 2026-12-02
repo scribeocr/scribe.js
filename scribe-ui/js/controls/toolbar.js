@@ -626,6 +626,20 @@ const AUTOSCROLL_SPEED = 6;
 const TAB_FADE_WIDTH = 24;
 
 /**
+ * A tab as the strip draws it.
+ * @typedef {Object} StripTab
+ * @property {string} name
+ * @property {boolean} [asleep]
+ * @property {boolean} [waking]
+ * @property {boolean} [preview] - Preview tab.
+ * @property {Object} [view] - A view item, a mode's second view of another tab's document.
+ * @property {string} [icon] - Markup drawn before the name.
+ * @property {string} [sub] - Text after the name of a view item alone in its strip.
+ * @property {boolean} [anchored] - Pinned tab.
+ * @property {boolean} [unsaved] - Whether the tab has unsaved edits.
+ */
+
+/**
  * Where a dragged tab would land: a region of the strip and a position among that region's other tabs.
  * @typedef {{region: 'group'|'loose', atIndex: number}} TabDrop
  */
@@ -689,8 +703,7 @@ const TAB_FADE_WIDTH = 24;
  *   Called on each move of a dragged tab and at its drop, to ask whether the pointer is over a drop target outside this strip.
  *   When it answers true to a `drop`, the owner applies the drop and the strip only restores its tabs.
  * @returns {{ tabStripElem: HTMLDivElement,
- *   render: (tabs: Array<{ name: string, asleep?: boolean, waking?: boolean, preview?: boolean, view?: Object, icon?: string, sub?: string, modeIcon?: string, unsaved?: boolean }>,
- *     activeIndex: number, group?: {grouped: boolean, inGroup: (tab: Object) => boolean}) => void,
+ *   render: (tabs: StripTab[], activeIndex: number, group?: {grouped: boolean, inGroup: (tab: Object) => boolean}) => void,
  *   addPinnedTab: (elem: HTMLElement) => void, removePinnedTab: (elem: HTMLElement) => void, setPinnedActive: (on: boolean) => void,
  *   showTabNote: (index: number, message: string, options?: {actionLabel?: string, onAction?: () => void}) => void }}
  */
@@ -751,8 +764,10 @@ export function createTabStrip({
   const prev = makePaddle(TAB_PREV_SVG, 'Scroll tabs left', -1);
   const next = makePaddle(TAB_NEXT_SVG, 'Scroll tabs right', 1);
   tabStripElem.append(prev.wrap, laneWrap, next.wrap);
+  /** @type {?HTMLDivElement} */
+  let actionsWrap = null;
   if (actions && actions.length) {
-    const actionsWrap = document.createElement('div');
+    actionsWrap = document.createElement('div');
     actionsWrap.className = 'scribe-tab-actions';
     actionsWrap.append(...actions);
     tabStripElem.appendChild(actionsWrap);
@@ -783,17 +798,12 @@ export function createTabStrip({
     next.paddle.ariaDisabled = String(!hiddenRight);
     fadeLeft.classList.toggle('on', hiddenLeft);
     fadeRight.classList.toggle('on', hiddenRight);
-    const laneRect = laneElem.getBoundingClientRect();
-    const groupRect = groupElem && groupElem.childElementCount > 0 ? groupElem.getBoundingClientRect() : null;
-    // An arrow carries the folder's bar only while folder tabs sit at its edge of the lane.
-    prev.wrap.classList.toggle('group-bridge', !!groupRect && groupRect.right > laneRect.left + 1);
-    next.wrap.classList.toggle('group-bridge', !!groupRect && groupRect.right > laneRect.right + 1);
   };
   laneElem.addEventListener('scroll', syncEdges, { passive: true });
 
   const syncOverflow = () => {
     // Measured against the room the tabs have without the arrows, so the arrows never keep themselves shown.
-    const room = tabStripElem.clientWidth - (pinnedWrap ? pinnedWrap.offsetWidth : 0);
+    const room = tabStripElem.clientWidth - (pinnedWrap ? pinnedWrap.offsetWidth : 0) - (actionsWrap ? actionsWrap.offsetWidth : 0);
     tabStripElem.classList.toggle('overflowing', laneElem.scrollWidth > room + 1);
     syncEdges();
   };
@@ -983,131 +993,173 @@ export function createTabStrip({
     setTimeout(() => document.addEventListener('pointerdown', onTabNoteOutside, true), 0);
   }
 
-  /** @type {?{tabs: Array<Object>, activeIndex: number, group: {grouped: boolean, inGroup: (tab: Object) => boolean}}} */
+  /** @type {?{tabs: StripTab[], activeIndex: number, group: {grouped: boolean, inGroup: (tab: Object) => boolean}, inGroup: boolean[]}} */
   let lastRender = null;
+  /** Whether the render under way answers a click on a tab. */
+  let revealNext = false;
+  /** @type {?[StripTab[], number, {grouped: boolean, inGroup: (tab: Object) => boolean}]} Render arguments held back by a press or drag. */
+  let pendingRender = null;
+  /** Whether a drag has moved the lane's tabs out of their rendered places. */
+  let laneDirty = false;
 
   /**
-   * Rebuild the tab elements from the current tab list.
-   * With `group`, the tabs `inGroup` admits sit first, in a group that continues the pinned folder tab, and the rest follow after a gap.
-   * A tab with `view` is a view item, a mode's second view of another tab's document.
-   * It is not dragged, its name is italic, `icon` draws before the name, and alone in the strip it is a wide header with `sub` after the name.
-   * @param {Array<{ name: string, asleep?: boolean, waking?: boolean, preview?: boolean, view?: Object, icon?: string, sub?: string, modeIcon?: string, unsaved?: boolean }>} tabs
-   *   `modeIcon` is the glyph of a mode the tab holds while another tab is active, and `unsaved` marks a session with edits not yet saved.
+   * Build the element of one tab.
+   * @param {StripTab} tab
+   * @param {number} i
+   * @param {number} count
+   * @param {boolean} active
+   * @returns {HTMLDivElement}
+   */
+  function buildTab(tab, i, count, active) {
+    const tabElem = document.createElement('div');
+    tabElem.className = active ? 'scribe-tab active' : 'scribe-tab';
+    if (tab.asleep) tabElem.classList.add('asleep');
+    if (tab.preview) {
+      tabElem.classList.add('preview');
+      tabElem.addEventListener('dblclick', () => { if (onKeep) onKeep(i); });
+    }
+    const wide = !!tab.view && count === 1;
+    if (tab.view) tabElem.classList.add('view');
+    if (wide) tabElem.classList.add('wide');
+    tabElem.title = tab.asleep && !tab.waking ? `${tab.name} — asleep to save memory` : (tab.sub ? `${tab.name} · ${tab.sub}` : tab.name);
+    tabElem.addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+      openTabMenu(event.clientX, event.clientY, i, tab.name, count);
+    });
+
+    if (tab.anchored) {
+      tabElem.classList.add('anchored');
+      const pin = document.createElement('span');
+      pin.className = 'scribe-tab-anchor';
+      pin.innerHTML = barIcon('pin');
+      tabElem.appendChild(pin);
+    }
+    if (tab.icon) {
+      const icon = document.createElement('span');
+      icon.className = 'scribe-tab-icon';
+      icon.innerHTML = tab.icon;
+      tabElem.appendChild(icon);
+    }
+    const name = document.createElement('span');
+    name.className = 'scribe-tab-name';
+    name.textContent = tab.name;
+    tabElem.appendChild(name);
+    if (wide && tab.sub) {
+      const sub = document.createElement('span');
+      sub.className = 'scribe-tab-sub';
+      sub.textContent = `· ${tab.sub}`;
+      tabElem.appendChild(sub);
+    }
+
+    if (tab.waking) {
+      const spin = document.createElement('span');
+      spin.className = 'scribe-tab-spin';
+      tabElem.appendChild(spin);
+    } else {
+      const close = document.createElement('span');
+      close.className = 'scribe-tab-close';
+      close.textContent = '×';
+      close.role = 'button';
+      close.ariaLabel = tab.unsaved ? `Close ${tab.name}, which has unsaved edits` : `Close ${tab.name}`;
+      if (tab.unsaved) close.classList.add('unsaved');
+      tabElem.appendChild(close);
+      // Stop the click reaching the tab, so closing it never also selects it.
+      close.addEventListener('click', (event) => {
+        event.stopPropagation();
+        onClose(i);
+      });
+    }
+
+    tabElem.addEventListener('click', () => {
+      if (suppressClick) return;
+      revealNext = true;
+      try {
+        onSelect(i);
+      } finally {
+        revealNext = false;
+      }
+    });
+    // A touch has no hover to bring the close control back from its unsaved dot, so a tap on the tab does, until a press elsewhere.
+    tabElem.addEventListener('pointerdown', (event) => {
+      if (event.pointerType !== 'touch' || tabElem.classList.contains('touched')) return;
+      tabElem.classList.add('touched');
+      const release = (/** @type {PointerEvent} */ e) => {
+        if (tabElem.contains(/** @type {Node} */ (e.target))) return;
+        tabElem.classList.remove('touched');
+        document.removeEventListener('pointerdown', release, true);
+      };
+      document.addEventListener('pointerdown', release, true);
+    });
+    if (!tab.view) tabElem.addEventListener('pointerdown', beginTabDrag);
+    tabElem.dataset.tabIndex = String(i);
+    return tabElem;
+  }
+
+  /**
+   * Draw the tab list.
+   * @param {StripTab[]} tabs
    * @param {number} activeIndex
    * @param {{grouped: boolean, inGroup: (tab: Object) => boolean}} [group]
    */
   function render(tabs, activeIndex, group = { grouped: false, inGroup: () => false }) {
-    if (drag) cancelDrag(false);
-    closeTabMenu();
-    closeTabNote();
-    lastRender = { tabs, activeIndex, group };
-    laneElem.textContent = '';
-    tabStripElem.classList.toggle('grouped', group.grouped);
-    groupElem = null;
-    gapElem = null;
-    let groupedN = 0;
-    if (group.grouped) {
-      groupElem = document.createElement('span');
-      groupElem.className = 'scribe-tab-group';
-      gapElem = document.createElement('span');
-      gapElem.className = 'scribe-tab-gap';
-      laneElem.append(groupElem, gapElem);
+    const inGroup = tabs.map((tab) => group.grouped && group.inGroup(tab));
+    const last = lastRender;
+    const structural = !last || last.tabs.length !== tabs.length || last.group.grouped !== group.grouped
+      || tabs.some((tab, i) => tab !== last.tabs[i] || inGroup[i] !== last.inGroup[i]);
+    const prevActive = last && last.activeIndex >= 0 ? last.tabs[last.activeIndex] : null;
+    const activeChanged = activeIndex >= 0 && tabs[activeIndex] !== prevActive;
+    const reveal = revealNext || activeChanged;
+    revealNext = false;
+    if (drag && !structural) {
+      pendingRender = [tabs, activeIndex, group];
+      return;
     }
-    tabs.forEach((tab, i) => {
-      const tabElem = document.createElement('div');
-      tabElem.className = i === activeIndex ? 'scribe-tab active' : 'scribe-tab';
-      if (tab.asleep) tabElem.classList.add('asleep');
-      if (tab.preview) {
-        tabElem.classList.add('preview');
-        tabElem.addEventListener('dblclick', () => { if (onKeep) onKeep(i); });
+    pendingRender = null;
+    lastRender = {
+      tabs: tabs.slice(), activeIndex, group, inGroup,
+    };
+    if (structural || laneDirty || activeChanged) {
+      closeTabMenu();
+      closeTabNote();
+    }
+    if (structural || laneDirty) {
+      if (drag) cancelDrag(false);
+      laneDirty = false;
+      laneElem.textContent = '';
+      tabStripElem.classList.toggle('grouped', group.grouped);
+      groupElem = null;
+      gapElem = null;
+      let groupedN = 0;
+      if (group.grouped) {
+        groupElem = document.createElement('span');
+        groupElem.className = 'scribe-tab-group';
+        gapElem = document.createElement('span');
+        gapElem.className = 'scribe-tab-gap';
+        laneElem.append(groupElem, gapElem);
       }
-      const wide = !!tab.view && tabs.length === 1;
-      if (tab.view) tabElem.classList.add('view');
-      if (wide) tabElem.classList.add('wide');
-      tabElem.title = tab.asleep && !tab.waking ? `${tab.name} — asleep to save memory` : (tab.sub ? `${tab.name} · ${tab.sub}` : tab.name);
-      tabElem.addEventListener('contextmenu', (event) => {
-        event.preventDefault();
-        openTabMenu(event.clientX, event.clientY, i, tab.name, tabs.length);
+      tabs.forEach((tab, i) => {
+        const tabElem = buildTab(tab, i, tabs.length, i === activeIndex);
+        if (inGroup[i]) {
+          /** @type {HTMLSpanElement} */ (groupElem).appendChild(tabElem);
+          groupedN += 1;
+        } else {
+          laneElem.appendChild(tabElem);
+        }
       });
-
-      if (tab.anchored) {
-        tabElem.classList.add('anchored');
-        const pin = document.createElement('span');
-        pin.className = 'scribe-tab-anchor';
-        pin.innerHTML = barIcon('pin');
-        tabElem.appendChild(pin);
+      if (group.grouped) {
+        /** @type {HTMLSpanElement} */ (gapElem).classList.toggle('empty', groupedN === 0 || groupedN === tabs.length);
+        /** @type {HTMLSpanElement} */ (groupElem).style.setProperty('--scribe-tab-group-n', String(groupedN));
       }
-      if (tab.modeIcon) {
-        const mode = document.createElement('span');
-        mode.className = 'scribe-tab-mode';
-        mode.innerHTML = tab.modeIcon;
-        tabElem.appendChild(mode);
-      }
-      if (tab.icon) {
-        const icon = document.createElement('span');
-        icon.className = 'scribe-tab-icon';
-        icon.innerHTML = tab.icon;
-        tabElem.appendChild(icon);
-      }
-      const name = document.createElement('span');
-      name.className = 'scribe-tab-name';
-      name.textContent = tab.name;
-      tabElem.appendChild(name);
-      if (wide && tab.sub) {
-        const sub = document.createElement('span');
-        sub.className = 'scribe-tab-sub';
-        sub.textContent = `· ${tab.sub}`;
-        tabElem.appendChild(sub);
-      }
-
-      if (tab.waking) {
-        const spin = document.createElement('span');
-        spin.className = 'scribe-tab-spin';
-        tabElem.appendChild(spin);
-      } else {
-        const close = document.createElement('span');
-        close.className = 'scribe-tab-close';
-        close.textContent = '×';
-        close.role = 'button';
-        close.ariaLabel = tab.unsaved ? `Close ${tab.name}, which has unsaved edits` : `Close ${tab.name}`;
-        if (tab.unsaved) close.classList.add('unsaved');
-        tabElem.appendChild(close);
-        // Stop the click reaching the tab, so closing it never also selects it.
-        close.addEventListener('click', (event) => {
-          event.stopPropagation();
-          onClose(i);
-        });
-      }
-
-      tabElem.addEventListener('click', () => {
-        if (suppressClick) return;
-        onSelect(i);
+    } else {
+      tabs.forEach((tab, i) => {
+        const shown = /** @type {HTMLElement} */ (laneElem.querySelector(`[data-tab-index="${i}"]`));
+        const fresh = buildTab(tab, i, tabs.length, i === activeIndex);
+        if (shown.classList.contains('touched')) fresh.classList.add('touched');
+        if (!shown.isEqualNode(fresh)) shown.replaceWith(fresh);
       });
-      // A touch has no hover to bring the close control back from its unsaved dot, so a tap on the tab does, until a press elsewhere.
-      tabElem.addEventListener('pointerdown', (event) => {
-        if (event.pointerType !== 'touch' || tabElem.classList.contains('touched')) return;
-        tabElem.classList.add('touched');
-        const release = (/** @type {PointerEvent} */ e) => {
-          if (tabElem.contains(/** @type {Node} */ (e.target))) return;
-          tabElem.classList.remove('touched');
-          document.removeEventListener('pointerdown', release, true);
-        };
-        document.addEventListener('pointerdown', release, true);
-      });
-      if (!tab.view) tabElem.addEventListener('pointerdown', beginTabDrag);
-      tabElem.dataset.tabIndex = String(i);
-      if (group.grouped && group.inGroup(tab)) {
-        /** @type {HTMLSpanElement} */ (groupElem).appendChild(tabElem);
-        groupedN += 1;
-      } else {
-        laneElem.appendChild(tabElem);
-      }
-    });
-    if (group.grouped) {
-      /** @type {HTMLSpanElement} */ (gapElem).classList.toggle('empty', groupedN === 0 || groupedN === tabs.length);
     }
     syncOverflow();
-    // The active tab scrolls fully into view, clear of the fades.
+    if (!reveal) return;
     const activeElem = laneElem.querySelector(`[data-tab-index="${activeIndex}"]`);
     if (activeElem && laneElem.clientWidth) {
       const tabElems = laneElem.querySelectorAll('.scribe-tab');
@@ -1186,6 +1238,7 @@ export function createTabStrip({
     removeDragListeners();
     if (!d.started) {
       drag = null;
+      if (pendingRender) renderAfterDrag();
       return;
     }
     if (onDragOutside && onDragOutside('drop', d.lastX, d.lastY, d.from)) {
@@ -1241,6 +1294,7 @@ export function createTabStrip({
     d.grabDX = d.startX - tabRect.left;
     d.contentW = laneElem.scrollWidth;
     const x0 = toLane(tabRect);
+    laneDirty = true;
     tabStripElem.classList.add('tab-drag');
     // The lane's content is about to leave the flow, so a sizer keeps its scroll extent and offset.
     laneElem.style.setProperty('--scribe-tab-drag-w', `${d.contentW}px`);
@@ -1384,6 +1438,12 @@ export function createTabStrip({
     window.removeEventListener('blur', onDragBlur);
   }
 
+  /** Draw the strip once a press or drag has ended. */
+  function renderAfterDrag() {
+    if (pendingRender) render(pendingRender[0], pendingRender[1], pendingRender[2]);
+    else if (lastRender) render(lastRender.tabs, lastRender.activeIndex, lastRender.group);
+  }
+
   /**
    * End the press or drag without applying it.
    * @param {boolean} rerender - Redraw the strip, which a render already under way does not need.
@@ -1393,10 +1453,13 @@ export function createTabStrip({
     if (!d) return;
     drag = null;
     removeDragListeners();
-    if (!d.started) return;
+    if (!d.started) {
+      if (pendingRender) renderAfterDrag();
+      return;
+    }
     if (onDragOutside) onDragOutside('cancel', d.lastX, d.lastY, d.from);
     endDragVisuals(d);
-    if (rerender && lastRender) render(lastRender.tabs, lastRender.activeIndex, lastRender.group);
+    if (rerender) renderAfterDrag();
   }
 
   /**
@@ -1418,7 +1481,7 @@ export function createTabStrip({
       else if (list.length) to = without(list[list.length - 1].index) + 1;
       else to = drop.region === 'group' ? 0 : (lastRender ? lastRender.tabs.length - 1 : 0);
       endDragVisuals(d);
-      if (lastRender) render(lastRender.tabs, lastRender.activeIndex, lastRender.group);
+      renderAfterDrag();
       if (d.crossing && onCopyInto) onCopyInto(d.from, to);
       else if (!d.crossing && onMove && to !== d.from) onMove(d.from, to);
     };
@@ -2804,6 +2867,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-app-menu-toggle.on .scribe-app-menu-switch::after { transform: translateX(13px); }
 
     .${r} .scribe-tab-strip {
+      --scribe-tab-min: 160px;
       display: flex;
       align-items: stretch;
       width: 100%;
@@ -2834,7 +2898,6 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       align-items: center;
       gap: 5px;
       padding: 0 5px;
-      position: relative;
     }
     .${r} .scribe-tab-paddle-wrap.left { padding-right: 0; }
     .${r} .scribe-tab-paddle-wrap.right { padding-left: 0; }
@@ -2883,8 +2946,9 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      min-width: 140px;
-      max-width: 300px;
+      box-sizing: border-box;
+      min-width: var(--scribe-tab-min, 160px);
+      max-width: 320px;
       padding: 0 10px;
       color: var(--scribe-ink-2);
       font-size: 13px;
@@ -2914,7 +2978,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-tab-strip.pin-active .scribe-tab-lane .scribe-tab.active .scribe-tab-name { text-shadow: none; }
 
     .${r} .scribe-tab-group { position: relative; }
-    .${r} .scribe-tab-group::before, .${r} .scribe-tab-paddle-wrap.group-bridge::before {
+    .${r} .scribe-tab-group::before {
       content: '';
       position: absolute;
       left: 0;
@@ -2925,7 +2989,8 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       pointer-events: none;
       z-index: 1;
     }
-    .${r} .scribe-tab-group { display: flex; align-items: stretch; flex: none; }
+    /* min-width: 0 lets squeezed group tabs overflow onto loose tabs. */
+    .${r} .scribe-tab-group { display: flex; align-items: stretch; flex: 0 1 auto; min-width: calc(var(--scribe-tab-group-n, 0) * var(--scribe-tab-min)); }
     .${r} .scribe-tab-gap { width: 14px; flex: none; }
     .${r} .scribe-tab-gap.empty { width: 0; }
     /* The library sets this class while its Close Folder command is hovered, previewing which tabs the command closes. */
@@ -3001,8 +3066,6 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       background: var(--scribe-hover);
       color: var(--scribe-ink);
     }
-    .${r} .scribe-tab-mode { width: 16px; height: 16px; flex: none; display: inline-flex; color: var(--scribe-ink-2); }
-    .${r} .scribe-tab-mode svg { width: 100%; height: 100%; display: block; }
     .${r} .scribe-tab-close.unsaved { position: relative; font-size: 0; color: inherit; }
     .${r} .scribe-tab-close.unsaved::before { content: ''; position: absolute; left: 4px; top: 4px; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
     .${r} .scribe-tab:hover .scribe-tab-close.unsaved, .${r} .scribe-tab:focus-within .scribe-tab-close.unsaved, .${r} .scribe-tab.touched .scribe-tab-close.unsaved { font-size: 14px; color: var(--scribe-ink-3); }
