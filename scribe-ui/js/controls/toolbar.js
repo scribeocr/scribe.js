@@ -475,7 +475,6 @@ export function createOpenControls(scribe, rootElem, onFiles) {
 
 /**
  * Build the far-left app menu: a hamburger button whose dropdown collects document- and app-level actions.
- * The viewer seeds it with its own actions (Open, Print), and the returned extension API lets the editor append more (Combine, Split, a dark-mode toggle) without knowing the menu internals.
  * @param {string} rootClass - The owning app's root class, unused today but kept for symmetry with the other factories.
  * @returns {{
  *   menuWrap: HTMLSpanElement, triggerElem: HTMLSpanElement, menuElem: HTMLDivElement,

@@ -476,7 +476,6 @@ function buildAppMenu(closeLabel, closeTab) {
           ],
         },
         { id: 'save-session', label: 'Save Session (.scribe)…', enabled: false, click: send('save-session') },
-        { id: 'combine', label: 'Combine Open Documents…', enabled: false, click: send('combine') },
         { id: 'split', label: 'Split at Bookmarks', enabled: false, click: send('split') },
         { type: 'separator' },
         { id: 'print', label: 'Print…', accelerator: 'CmdOrCtrl+P', enabled: false, click: send('print') },
@@ -557,7 +556,6 @@ function applyMenuState(state) {
   set('save-session', { enabled: state.docOpen });
   set('rotate-left', { enabled: state.docOpen });
   set('rotate-right', { enabled: state.docOpen });
-  set('combine', { enabled: state.combine });
   set('split', { enabled: state.split });
   set('cover-alone', { enabled: state.coverEnabled, checked: state.coverChecked });
   set('highlight-fields', { enabled: state.fieldsEnabled, checked: state.fieldsChecked });

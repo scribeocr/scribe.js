@@ -182,16 +182,6 @@ export function pageArrIndexMap(pageArr) {
 }
 
 /**
- * Shift every destination's page index by `delta` (no drops).
- * @param {Array<OutlineNode>} nodes
- * @param {number} delta
- * @returns {Array<OutlineNode>}
- */
-export function offsetOutline(nodes, delta) {
-  return remapOutline(nodes, (old) => old + delta);
-}
-
-/**
  * Locate a node by id, returning its sibling array and index alongside it so callers can detach or reparent it in place.
  * @param {Array<OutlineNode>} nodes
  * @param {number} id
@@ -215,32 +205,6 @@ export function findOutlineEntry(nodes, id) {
 export function isOutlineDescendant(node, id) {
   if (node.id === id) return true;
   return node.children.some((c) => isOutlineDescendant(c, id));
-}
-
-/**
- * Concatenate several outlines into one, offsetting each part's destinations by its page offset.
- * A `wrapperTitle` nests that part under one titled top-level node, so each source document becomes a single top-level bookmark.
- * @param {Array<{ nodes: Array<OutlineNode>, pageOffset: number, wrapperTitle?: string }>} parts
- * @returns {Array<OutlineNode>}
- */
-export function concatOutlines(parts) {
-  const out = [];
-  for (const part of parts) {
-    const shifted = offsetOutline(part.nodes || [], part.pageOffset);
-    if (part.wrapperTitle != null) {
-      out.push({
-        id: 0,
-        title: part.wrapperTitle,
-        dest: { pageIndex: part.pageOffset, view: ['Fit'] },
-        action: null,
-        open: true,
-        children: shifted,
-      });
-    } else {
-      out.push(...shifted);
-    }
-  }
-  return reassignOutlineIds(out);
 }
 
 /**

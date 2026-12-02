@@ -49,10 +49,9 @@ import { wordsToCheck, selectNextToCheck } from '../js/viewerShortcuts.js';
 import { filesFromDropEvent } from '../js/dragAndDrop.js';
 import { IOS_WEBKIT } from '../js/viewerImageCache.js';
 import { IS_MAC, shortcutLabel } from '../js/platform.js';
-import { mergePdfs } from '../../js/export/pdf/mergePdfs.js';
 import { STRUCT_TREE_REMOVED_WARNING } from '../../js/export/pdf/subsetPdf.js';
 import { readingsListDestroy } from '../js/viewerReadings.js';
-import { concatOutlines, outlineSplitSegments } from '../../js/objects/outlineObjects.js';
+import { outlineSplitSegments } from '../../js/objects/outlineObjects.js';
 import { selectOcrPages } from '../../js/pdf/ocrPageSelection.js';
 import { DEBUG_MENU } from '../devFlags.js';
 
@@ -356,7 +355,6 @@ const RECOGNIZE_LANGS = [['eng', 'English'], ['deu', 'German'], ['fra', 'French'
 const appMenuIcon = (inner) => `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" style="pointer-events:none;display:block;width:100%;height:100%;" aria-hidden="true">${inner}</svg>`;
 const ICON_EXPORT = appMenuIcon('<path d="M7.5 2.5v7m-3-3 3 3 3-3M3.5 12.5h8"/>');
 const ICON_SESSION = appMenuIcon('<path d="M9.5 2.5h-5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1v-7z"/><path d="M9.5 2.5v3h3M5.5 9.5h5M5.5 11.5h3"/>');
-const ICON_COMBINE = appMenuIcon('<path d="M2.5 5.5h6v6h-6zM7.5 3.5h6v6"/>');
 const ICON_SPLIT = appMenuIcon('<circle cx="4" cy="4" r="1.5"/><circle cx="4" cy="12" r="1.5"/><path d="M5.5 5.5l7 7M5.5 10.5l7-7"/>');
 /** Crescent moon for the app menu's Dark mode toggle. */
 const ICON_DARK = slotIcon('moon16');
@@ -388,7 +386,7 @@ const ICON_ROTATE_RIGHT = appMenuIcon('<path d="M11.8 6A5 5 0 1 1 7.5 3.5h2M7.5 
 
 /**
  * The menu state a desktop shell mirrors in its native menus and window controls.
- * @typedef {{docOpen: boolean, combine: boolean, split: boolean,
+ * @typedef {{docOpen: boolean, split: boolean,
  *   coverEnabled: boolean, coverChecked: boolean, darkChecked: boolean,
  *   fieldsEnabled: boolean, fieldsChecked: boolean, library: boolean, libraryConnected: boolean, closeFolderLabel: string,
  *   closeTab: boolean, folderId: ?string}} MenuState
@@ -640,8 +638,8 @@ class ScribePDFViewer {
    *   The note tool also needs `highlight` enabled.
    * @param {boolean} [options.coarsePointer] - Size controls for a touch-primary device.
    *   Defaults to the `(pointer: coarse)` media query; pass explicitly to override.
-   * @param {boolean} [options.edit=true] - Enable editing: page ops (reorder/delete/rotate/insert), text recognition,
-   *   redaction, the Export/Combine/Split app-menu actions, and the dark-mode toggle. Pass `false` for a lean read-only viewer.
+   * @param {boolean} [options.edit=true] - Enable editing: page ops (reorder/delete/rotate/insert), text recognition, redaction, the Export/Split app-menu actions, and the dark-mode toggle.
+   *   Pass `false` for a lean read-only viewer.
    * @param {boolean} [options.redact=edit] - Enable redaction marks, reached through the context menu's "Redact".
    *   Defaults to `edit`. Pass `false` to keep editing on but redaction off. Ignored when `edit` is false.
    * @param {boolean} [options.editText=edit] - Enable the Edit Text tool and its toolbar button.
@@ -2952,37 +2950,6 @@ class ScribePDFViewer {
   }
 
   /**
-   * Open a new document (tab) that concatenates every open document's pages, in tab order, with their current edits.
-   * The source tabs stay open and unchanged.
-   * Each source becomes a top-level bookmark named after its tab, with that source's own bookmarks nested beneath.
-   * @returns {Promise<void>}
-   */
-  async combineOpenDocuments() {
-    if (this._tabs.length < 2) return;
-    try {
-      const buffers = [];
-      const outlineParts = [];
-      let pageOffset = 0;
-      for (const tab of this._tabs) {
-        const { doc } = tab;
-        buffers.push(await doc.exportData('pdf', { displayMode: 'invis', addOverlay: true }));
-        outlineParts.push({
-          nodes: doc.outline || [],
-          pageOffset,
-          wrapperTitle: tab.name.replace(/\.pdf$/i, ''),
-        });
-        pageOffset += doc.pageMetrics.length;
-      }
-      const merged = await mergePdfs(buffers, { outline: concatOutlines(outlineParts) });
-      const combinedDoc = await openDocumentFromFile(new Blob([merged], { type: 'application/pdf' }), { pdfWorkerN: 1 });
-      this._tabs.push(this._newTab(combinedDoc, 'Combined.pdf'));
-      await this._activateTab(this._tabs.length - 1);
-    } catch (err) {
-      console.error('Failed to combine open documents:', err);
-    }
-  }
-
-  /**
    * Split the active document at its top-level bookmarks, opening each segment as a new tab named after its bookmark.
    * The original document stays open.
    * A no-op unless the split would yield 2+ documents.
@@ -4549,11 +4516,7 @@ class ScribePDFViewer {
       g.empty.style.display = g.active ? 'none' : '';
     }
     for (const btn of this._splitBtns) btn.style.display = (g || this._phoneUi) ? 'none' : '';
-    // Combine needs 2+ tabs and Split tracks the active document, so refresh both when the strip changes.
-    if (this._editEnabled) {
-      this._updateCombineButton();
-      this._updateSplitButton();
-    }
+    if (this._editEnabled) this._updateSplitButton();
     // Every tab mutation passes through here, so this is where the embedding page learns which document is active.
     this._announceActiveDoc();
     // The Close Folder commands count the folder's open documents in their labels, so a desktop shell relearns the count on every strip change.
@@ -7173,7 +7136,6 @@ class ScribePDFViewer {
     const doc = front ? null : this.doc;
     return {
       docOpen: !!doc,
-      combine: this._tabs.length >= 2,
       split: !!doc && outlineSplitSegments(doc.outline || [], doc.pageMetrics.length).length >= 2,
       coverEnabled: !front && this.scribe.state.pagesPerRow === 2,
       coverChecked: !!this.scribe.state.coverAlone,
@@ -9004,10 +8966,8 @@ class ScribePDFViewer {
    * Build the edit toolbar's document actions and the recognition progress line.
    */
   _buildEditToolbar() {
-    // Export PDF, the document-level actions (Combine / Split), and the Dark mode toggle live in the far-left app menu, which the viewer already seeded with Open / Print.
     const appMenu = this._appMenu;
     if (appMenu) {
-      // The `busy` class barely shows (the menu closes on click; the browser's download UI is the real progress cue) but is kept to match the Combine / Split siblings.
       this._menuCommands['export-pdf'] = async () => {
         // No-op at 0 pages (e.g. every page removed) rather than throwing deep in the PDF writer.
         if (this._frontSurface() || !this.doc || this.doc.pageMetrics.length === 0) return;
@@ -9080,21 +9040,8 @@ class ScribePDFViewer {
       this._exportAsItem = exportAsMenu.wrap;
       this._saveSessionItem = appMenu.addAction('Save session (.scribe)', ICON_SESSION, this._menuCommands['save-session']);
 
-      // Separator before the document actions, hidden when neither Combine nor Split currently applies.
+      // Separator above Split and Automate, hidden while neither shows (see `_updateSplitButton`).
       this._appMenuDocSep = appMenu.addSeparator();
-
-      // Combine every open document (tab) into one. Shown only when 2+ tabs are open (see `_updateCombineButton`).
-      this._menuCommands.combine = async () => {
-        combineItem.classList.add('busy');
-        try {
-          await this.combineOpenDocuments();
-        } finally {
-          combineItem.classList.remove('busy');
-        }
-      };
-      const combineItem = appMenu.addAction('Combine open documents', ICON_COMBINE, this._menuCommands.combine);
-      combineItem.dataset.action = 'combine';
-      this._combineItem = combineItem;
 
       // Split the active document into one file per top-level bookmark. Shown only when it would yield 2+ files (see `_updateSplitButton`).
       this._menuCommands.split = async () => {
@@ -9152,7 +9099,6 @@ class ScribePDFViewer {
     const progressHost = (this._phoneUi && this._dockElem) ? this._dockElem : this.toolbarElemEnd?.parentElement;
     progressHost?.appendChild(progressBar);
 
-    this._updateCombineButton();
     this._updateSplitButton();
   }
 
@@ -9205,30 +9151,15 @@ class ScribePDFViewer {
     this._recognizeSpeedShow(this.scribe.opt.vanillaMode ? 'speed' : this.scribe.opt.recognizeMode);
   }
 
-  /** Show the Combine menu item only when 2+ documents (tabs) are open. Combining one document is a no-op. */
-  _updateCombineButton() {
-    if (this._combineItem) this._combineItem.style.display = this._tabs.length >= 2 ? '' : 'none';
-    this._updateDocSeparator();
-    this._notifyMenuState();
-  }
-
   /** Show the Split menu item only when the active document's top-level bookmarks would yield 2+ files. */
   _updateSplitButton() {
-    if (this._splitItem) {
+    if (this._splitItem && this._appMenuDocSep) {
       const doc = this._frontSurface() ? null : this.doc;
       const count = doc ? outlineSplitSegments(doc.outline || [], doc.pageMetrics.length).length : 0;
       this._splitItem.style.display = count >= 2 ? '' : 'none';
+      this._appMenuDocSep.style.display = count >= 2 || this._automateEnabled ? '' : 'none';
     }
-    this._updateDocSeparator();
     this._notifyMenuState();
-  }
-
-  /** Hide the app menu's document-actions separator when neither Combine nor Split applies, so it never leaves a stray divider. */
-  _updateDocSeparator() {
-    if (!this._appMenuDocSep) return;
-    const anyVisible = (this._combineItem && this._combineItem.style.display !== 'none')
-      || (this._splitItem && this._splitItem.style.display !== 'none');
-    this._appMenuDocSep.style.display = anyVisible ? '' : 'none';
   }
 
   /**
