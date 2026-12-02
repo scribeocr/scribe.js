@@ -153,6 +153,7 @@ const RESUME_STORAGE_KEY = 'scribe-library-resume';
  * @property {(e: DragEvent) => Promise<void>} takeFileDrop Import dropped files accepted by `fileDropTarget` into the current folder.
  * @property {() => void} phoneUiChanged
  * @property {() => void} docOpened The viewer put a tab's document on screen.
+ * @property {() => void} showingChanged The group to the right showed another document or closed.
  * @property {() => void} emptied
  * @property {(tab: ?Object, options?: {lift?: boolean}) => Promise<void>} saveTabIfDirty Checkpoint one tab's saved work unless an active session holds writes back (`lift` overrides the hold).
  * @property {(hash: ?string) => ?string} coverUrlFor The cover image URL a document's card shows, when one is loaded.
@@ -371,6 +372,8 @@ const addLibraryStyles = () => {
 /* The :where() guard costs no specificity, so suppressing hover mid-drag cannot outrank the selected and drop rules below. */
 .scribe-pdf-viewer .scribe-library-card:hover:where(.scribe-library-surface:not(.card-drag) *), .scribe-pdf-viewer .scribe-library-card:focus-visible { border-color: var(--scribe-accent); outline: none; }
 .scribe-pdf-viewer .scribe-library-card.selected { border-color: var(--scribe-accent); box-shadow: 0 0 0 1px var(--scribe-accent); background: color-mix(in srgb, var(--scribe-accent) 7%, var(--scribe-surface)); }
+.scribe-pdf-viewer .scribe-library-card.showing:not(.selected) { background: color-mix(in srgb, var(--scribe-ink) 7%, var(--scribe-surface)); border-color: color-mix(in srgb, var(--scribe-ink) 38%, transparent); }
+.scribe-pdf-viewer .scribe-library-card.showing:not(.selected):hover:where(.scribe-library-surface:not(.card-drag) *), .scribe-pdf-viewer .scribe-library-card.showing:not(.selected):focus-visible, .scribe-pdf-viewer .scribe-library-card.showing:not(.selected).context { border-color: var(--scribe-accent); }
 .scribe-pdf-viewer .scribe-library-card.context { border-color: var(--scribe-accent); }
 .scribe-pdf-viewer .scribe-library-card .thumb { width: 100%; aspect-ratio: 3 / 4; object-fit: contain; background: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-canvas)); display: block; }
 .scribe-pdf-viewer .scribe-library-card .body { padding: 8px 10px; }
@@ -405,6 +408,8 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-row > * { min-width: 0; padding: 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-row:hover:where(.scribe-library-surface:not(.card-drag) *) { background: var(--scribe-hover); }
 .scribe-pdf-viewer .scribe-library-row.selected { background: var(--scribe-active); box-shadow: inset 2px 0 0 var(--scribe-accent); }
+.scribe-pdf-viewer .scribe-library-row.showing:not(.selected) { background: var(--scribe-plate); }
+.scribe-pdf-viewer .scribe-library-row.showing:not(.selected):hover:where(.scribe-library-surface:not(.card-drag) *) { background: color-mix(in srgb, var(--scribe-ink) 13%, transparent); }
 .scribe-pdf-viewer .scribe-library-row.context { outline: 1px solid var(--scribe-accent); outline-offset: -1px; }
 .scribe-pdf-viewer .scribe-library-row:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
 .scribe-pdf-viewer .scribe-library-lgroup { height: 32px; box-sizing: border-box; display: flex; align-items: flex-end; padding: 0 18px 6px; border-bottom: 1px solid color-mix(in srgb, var(--scribe-line) 55%, transparent); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: color-mix(in srgb, var(--scribe-ink) 60%, transparent); user-select: none; }
@@ -1187,6 +1192,8 @@ export function createLibraryInstance(viewer, opts) {
   let renameEditing = false;
   /** @type {Set<string>} Selected cards, keyed by manifest path so a doc's Recent-strip duplicate highlights too. */
   const selectedPaths = new Set();
+  /** The paths of the documents on screen. */
+  const showingPaths = new Set();
   /** @type {?string} Pivot card for Shift ranges. */
   let selAnchor = null;
   let storageOpen = false;
@@ -2500,6 +2507,7 @@ export function createLibraryInstance(viewer, opts) {
       currentDir = '';
     }
     syncBar();
+    syncShowingUI();
     if (manifest) {
       for (const p of selectedPaths) {
         if (!manifest.docs[p] && !(p.endsWith('/') && dirSet.has(p.slice(0, -1))) && !(manifest.others ?? []).includes(p)) selectedPaths.delete(p);
@@ -2837,6 +2845,23 @@ export function createLibraryInstance(viewer, opts) {
       el.classList.toggle('selected', selectedPaths.has(/** @type {HTMLElement} */(el).dataset.relPath ?? ''));
     }
     detailsSection.sync();
+  };
+
+  /** Mark the card and row of each document on screen. */
+  const syncShowingUI = () => {
+    showingPaths.clear();
+    if (manifest && !(visible && form === 'full')) {
+      for (const tab of viewer._tabs) {
+        if (!ownsTab(tab) || !tab.doc || !viewer._viewerShowing(tab.doc)) continue;
+        let relPath = tab.libraryRelPath;
+        // A drag into a folder or a rename outside the app leaves the tab's path stale.
+        if ((!relPath || !manifest.docs[relPath]) && tab.libraryHash) relPath = Object.keys(manifest.docs).find((p) => manifest.docs[p].hash === tab.libraryHash) ?? relPath;
+        if (relPath && manifest.docs[relPath]) showingPaths.add(relPath);
+      }
+    }
+    for (const el of body.querySelectorAll('.scribe-library-card:not(.folder), .scribe-library-row:not(.folder)')) {
+      el.classList.toggle('showing', showingPaths.has(/** @type {HTMLElement} */(el).dataset.relPath ?? ''));
+    }
   };
 
   const SELECTION_KEEP_SELECTOR = '.scribe-library-card, .scribe-library-row, .scribe-library-lhead, button, input, select';
@@ -3290,6 +3315,7 @@ export function createLibraryInstance(viewer, opts) {
    */
   const updateCard = (card, relPath, entry) => {
     card.classList.toggle('selected', selectedPaths.has(relPath));
+    card.classList.toggle('showing', showingPaths.has(relPath));
     // A portfolio's cover sheet is never shown, so its card carries the portfolio glyph where the thumbnail would be.
     if (!!entry.portfolio !== card.classList.contains('portfolio')) {
       card.classList.toggle('portfolio', !!entry.portfolio);
@@ -4246,6 +4272,7 @@ export function createLibraryInstance(viewer, opts) {
   const updateRow = (row, relPath, entry) => {
     const comfortable = viewMode === 'list';
     row.classList.toggle('selected', selectedPaths.has(relPath));
+    row.classList.toggle('showing', showingPaths.has(relPath));
     const feedback = !!revertFeedback && revertFeedback.relPath === relPath;
     const badgeInfo = feedback ? null : badgeFor(relPath, entry);
     const failed = !feedback && !!entry.ocrError && !entry.ocrQueued && recognizingPath !== relPath;
@@ -8343,6 +8370,7 @@ export function createLibraryInstance(viewer, opts) {
       else syncColumnToggle();
     },
     docOpened: () => {
+      syncShowingUI();
       if (!visible) {
         syncColumnToggle();
         return;
@@ -8351,7 +8379,9 @@ export function createLibraryInstance(viewer, opts) {
       else deactivate();
       writeResumeRecord();
     },
+    showingChanged: syncShowingUI,
     emptied: () => {
+      syncShowingUI();
       if (!visible) activate();
       else applyForm();
       writeResumeRecord();

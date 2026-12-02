@@ -3427,6 +3427,7 @@ class ScribePDFViewer {
     }
     this._sideViewAppClose = false;
     this._rightGroup = null;
+    for (const inst of this._libraryInstances) inst.showingChanged();
     this._modes.rightGroupClosed();
     if (g.side.anim) cancelAnimationFrame(g.side.anim.raf);
     for (const key of SIDEBAR_VIEW_KEYS) groupPanelFor(g.side, key)?.destroy();
@@ -3999,6 +4000,7 @@ class ScribePDFViewer {
     await this._wakeTab(tab);
     if (this._rightGroup !== g || g.active !== tab) return;
     g.viewer.doc = tab.doc;
+    for (const inst of this._libraryInstances) inst.showingChanged();
     if (this._activeGroup === 1) this._disarmMarkers();
     const pageIndex = Math.min(tab.lastPage || 0, Math.max(0, tab.doc.inputData.pageCount - 1));
     if (tab.fitWidth) {
