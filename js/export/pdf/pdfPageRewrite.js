@@ -90,6 +90,7 @@ export async function rewriteContentsStrippingInvisibleText(existingContentsRefs
  * @param {boolean} params.humanReadable
  * @param {boolean} [params.convertBrokenType3ToPaths] - When true, convert all glyphs drawn by broken-ToUnicode Type3 fonts to paths.
  * @param {?Array<[number, number, number, number]>} [params.redactBboxes] - User-space rects whose content (glyphs, paths, images) is destructively removed, independent of `bboxes`.
+ * @param {?import('../../pdf/pageGeometry.js').RedactFrame} [params.redactFrame]
  * @param {?Array<{rect: [number, number, number, number], sites: Array<{objNum: ?number, rect: [number, number, number, number]}>, tol: number}>} [params.imageDeletes]
  *   An image draw is dropped when it falls inside an entry's rect and matches one of that entry's sites.
  * @param {?Array<{rect: [number, number, number, number], sites: Array<{rect: [number, number, number, number], paint: string, commands: number}>, tol: number}>} [params.pathDeletes]
@@ -114,7 +115,7 @@ export async function rewriteContentsStrippingInvisibleText(existingContentsRefs
 export async function rewriteContentsStripAndConvert({
   existingContentsRefs, pageObjText, bboxes, conversionState,
   objCache, allocObjNum, pushObj, humanReadable, convertBrokenType3ToPaths = false,
-  redactBboxes = null, imageDeletes = null, pathDeletes = null, textPatches = null, editFontRefs = null, stripInvisibleText, reportOnly = false,
+  redactBboxes = null, redactFrame = null, imageDeletes = null, pathDeletes = null, textPatches = null, editFontRefs = null, stripInvisibleText, reportOnly = false,
 }) {
   /** @type {Map<string, number>} */
   const emptyXobj = new Map();
@@ -213,6 +214,7 @@ export async function rewriteContentsStripAndConvert({
       humanReadable,
       convertBrokenType3ToPaths,
       redactBboxes,
+      redactFrame,
       imageDeletes,
       pathDeletes,
       textPatches,

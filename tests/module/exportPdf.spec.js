@@ -1467,12 +1467,12 @@ describe('Redaction marks are applied destructively on export.', () => {
 
   test('the text export and the report of each mark lose the same characters as the exported PDF', () => {
     const pdfLines = redactReimportDoc.getPage(0).lines.map((line) => line.words.map((w) => w.text).join(' '));
-    expect(pdfLines.includes('200'), 'the exported PDF must keep "200" alone of the line under the marked word').toBe(true);
-    expect(pdfLines.includes('exploit variation in consequences to SEC and DOJ enforcement w'), 'the exported PDF must keep "w" alone of "with and" under the marked box').toBe(true);
-    expect(redactTxt.includes('the Sarbanes-Oxley Act of 200 (Karpoff, Lee, and Martin'), 'the txt export kept characters the PDF export removes under the marked word').toBe(true);
-    expect(redactTxt.includes('SEC and DOJ enforcement w without whistleblower'), 'the txt export kept characters the PDF export removes under the marked box').toBe(true);
+    expect(pdfLines.includes('2002 (hereafter, SOX) (Karpoff, Lee, and Martin [2008a,b], Karpoff'), 'the exported PDF must keep the line under the marked word whole').toBe(true);
+    expect(pdfLines.includes('exploit variation in consequences to SEC and DOJ enforcement with and'), 'the exported PDF must keep the line under the marked box whole').toBe(true);
+    expect(redactTxt.includes('the Sarbanes-Oxley Act of 2002 (hereafter, SOX) (Karpoff, Lee, and Martin'), 'the txt export must keep the line under the marked word whole').toBe(true);
+    expect(redactTxt.includes('SEC and DOJ enforcement with and without whistleblower'), 'the txt export must keep the line under the marked box whole').toBe(true);
     expect(redactReport.words.map((w) => [w.removedText.join(''), w.removedBy[0]]), 'the report must list every character the PDF export removes, under the mark that takes it')
-      .toEqual([['misrepresentation', [0]], ['2', [0]], ['(hereafter,', [0]], ['SOX)', [0]], ['REDLEAK', [1]], ['ith', [1]], ['and', [1]]]);
+      .toEqual([['misrepresentation', [0]], ['REDLEAK', [1]]]);
   });
 
   test('a link over a mark is dropped from the HTML export as it is from the PDF export', () => {
@@ -1487,7 +1487,7 @@ describe('Redaction marks are applied destructively on export.', () => {
     for (const line of redactReimportDoc.getPage(0).lines) for (const w of line.words) words.push(w.text);
     expect(words.includes('misrepresentation'), 'redacted word must not be extractable from the exported PDF').toBe(false);
     expect(words.includes('passage'), 'neighboring word must survive in the exported PDF').toBe(true);
-    expect(words.length, 'exact word count of the redacted page on re-import').toBe(483);
+    expect(words.length, 'exact word count of the redacted page on re-import').toBe(486);
   });
 
   test('a line deleted and a line recolored beside the marks reach the exported PDF as edited, with the mark applied over the recolored line', () => {

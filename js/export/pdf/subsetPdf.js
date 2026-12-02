@@ -283,6 +283,7 @@ export function replacePageResources(pageObjText, newResourcesDictText) {
  * @param {?ScrubConfig} [params.scrub=null]
  * @param {?Map<number, Array<[number, number, number, number]>>} [params.redactRegionsByPage=null] - Per-page rects whose content is destructively removed and covered with an opaque black box.
  *    Rects are in the source page's user space.
+ * @param {?Map<number, import('../../pdf/pageGeometry.js').RedactFrame>} [params.redactFrameByPage=null]
  * @param {?Map<number, Array<TextPatch>>} [params.textPatchesByPage=null] - Per-page native text edits as byte-range patches of the page's own streams.
  * @param {?Map<number, Array<{rect: [number, number, number, number], sites: Array<{objNum: ?number, rect: [number, number, number, number]}>, tol: number}>>} [params.imageDeleteByPage=null]
  * @param {?Map<number, Array<{rect: [number, number, number, number],
@@ -313,6 +314,7 @@ export async function rebuildPdfSubset({
   outline = null,
   scrub = null,
   redactRegionsByPage = null,
+  redactFrameByPage = null,
   textPatchesByPage = null,
   imageDeleteByPage = null,
   pathDeleteByPage = null,
@@ -631,6 +633,7 @@ export async function rebuildPdfSubset({
           humanReadable,
           convertBrokenType3ToPaths,
           redactBboxes: redactByPage.get(i) || null,
+          redactFrame: redactFrameByPage?.get(i) || null,
           imageDeletes: imageDeletes.get(i) || null,
           pathDeletes: pathDeletes.get(i) || null,
           textPatches: textPatches.get(i) || null,
@@ -704,8 +707,10 @@ export async function rebuildPdfSubset({
           }
           const fmtN = (v) => String(Math.round(v * 10000) / 10000);
           let boxStr = contentAtBaseState ? 'q\n0 g\n' : 'Q\nq\n0 g\n';
+          // A zero-width or zero-height rect fills nothing on Canvas and at most a 1-device-pixel hairline in PDF.
+          const [px, py] = redactFrameByPage?.get(i)?.pixel || [0, 0];
           for (const [bx0, by0, bx1, by1] of redactByPage.get(i)) {
-            boxStr += `${fmtN(bx0)} ${fmtN(by0)} ${fmtN(bx1 - bx0)} ${fmtN(by1 - by0)} re f\n`;
+            boxStr += `${fmtN(bx0)} ${fmtN(by0)} ${fmtN(Math.max(bx1 - bx0, px))} ${fmtN(Math.max(by1 - by0, py))} re f\n`;
           }
           boxStr += 'Q\n';
           const boxObjNum = nextObjNum++;

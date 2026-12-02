@@ -15,7 +15,7 @@ import {
 } from '../../pdf/contentStream.js';
 import { parsePageFonts } from '../../pdf/fonts/parsePdfFonts.js';
 import {
-  glyphEmBoxHitsRects, imageDrawMatchesDelete, pathDrawMatchesDelete,
+  glyphMarksHit, imageDrawMatchesDelete, pathDrawMatchesDelete,
 } from '../../pdf/pageGeometry.js';
 import { aglLookup } from '../../pdf/fonts/standardEncodings.js';
 import { encodeStreamObject } from './writePdfStreams.js';
@@ -486,6 +486,8 @@ function codeToHex(code, numBytes) {
  *   parentImages?: Map<string, number> | null,
  *   targetFontNums?: Set<number> | null,
  *   redactBboxes?: Array<[number, number, number, number]> | null,
+ *   redactFrame?: import('../../pdf/pageGeometry.js').RedactFrame | null,
+ *   inkBox?: ((fontNum: number, code: number, advEm: number) => (?[number, number, number, number] | 'empty')) | null,
  *   formPatchActive?: boolean, markedContentProps?: Map<string, string> | null,
  *   initialLineWidth?: number | null, initialDashActive?: boolean, initialMiterLimit?: number | null,
  *   extGStates?: Map<string, {lw?: number, dash?: boolean, ml?: number}> | null,
@@ -513,7 +515,7 @@ function codeToHex(code, numBytes) {
  *   imageDeleteKeptNames: Set<string>, imageDeleteDroppedObjNums: Set<number>, finalCtm: number[] }
  *   | { ok: false, reason: string }}
  *
- * @typedef {{ fontNum: number, widths: Map<number, number>, defaultWidth: number,
+ * @typedef {{ fontNum: number, widths: Map<number, number>, defaultWidth: number, ascent: number, descent: number,
  *   verticalMode: boolean, codespaceRanges: ReadonlyArray<{bytes: number, low: number, high: number}> | null,
  *   charCodeToCID: Map<number, number> | null, isType0: boolean, isType3?: boolean }} FontBinding
  *
@@ -531,6 +533,8 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
   // Where a glyph also falls inside `bboxes`, redaction wins.
   const redactBboxes = opts.redactBboxes || null;
   const redactActive = !!(redactBboxes && redactBboxes.length > 0);
+  const redactFrame = opts.redactFrame || { pixel: [0, 0], extent: Infinity };
+  const inkBox = opts.inkBox || (() => null);
   const imageDeletes = opts.imageDeletes && opts.imageDeletes.length > 0 ? opts.imageDeletes : null;
   const pathDeletes = opts.pathDeletes && opts.pathDeletes.length > 0 ? opts.pathDeletes : null;
   // A text-edit patch targets a Form XObject below this stream, so every placement is aliased and recursed into like a redacted one.
@@ -1745,18 +1749,21 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
 
       let didConvert = false;
 
-      // The renderer suppresses edited glyphs on screen with the same em-box test, so screen and export agree per glyph.
       if (textDropActive) {
         const widthSrc = binding.isType0 && binding.charCodeToCID
           ? (binding.charCodeToCID.get(code) ?? code)
           : code;
         const advEm = (binding.widths.get(widthSrc) ?? binding.defaultWidth) / 1000;
-        // The redaction hit test never consults the resolver, so glyphs in unembedded or broken fonts still drop.
-        const dropHit = redactActive && glyphEmBoxHitsRects(trm, advEm, !!binding.verticalMode, redactBboxes);
-        if (dropHit) {
+        const hitMarks = redactActive ? glyphMarksHit(trm, advEm, !!binding.verticalMode, redactBboxes, redactFrame, {
+          textSign: Math.sign(currentFontSize * tz) || 1,
+          ascent: binding.ascent,
+          descent: binding.descent,
+          inkBox: () => inkBox(binding.fontNum, code, advEm),
+        }) : [];
+        if (hitMarks.length > 0) {
           removed.push({
             kind: 'glyph',
-            rects: redactBboxes.flatMap((b, i) => (glyphEmBoxHitsRects(trm, advEm, !!binding.verticalMode, [b]) ? [i] : [])),
+            rects: hitMarks,
             fontNum: binding.fontNum,
             charCode: code,
             x: userX,
@@ -2144,6 +2151,7 @@ export function charCodeToGlyphIndex(fontInfo, charCode, loaded) {
  *   Stable ordinal per Type3 (fontNum, glyphName), so one Type3 glyph gets the same `TGP{font}g{gid}` outline name on every page.
  * @property {string[]} redactTraceTexts
  * @property {Map<string, number>} imageScrubCache
+ * @property {Map<string, ?[number, number, number, number] | 'empty'>} glyphInkCache - Each glyph's ink box in text space, by `${fontNum}|${code}`.
  */
 
 /**
@@ -2161,6 +2169,7 @@ export function createConversionState() {
     redactTraceTexts: [],
     // Scrubbed-image copies, keyed by source objNum + the unit-space regions painted.
     imageScrubCache: new Map(),
+    glyphInkCache: new Map(),
   };
 }
 
@@ -2168,7 +2177,7 @@ export function createConversionState() {
  * One Type3 CharProc, parsed to drawable path data.
  *
  * @typedef {{ commands: PathCommand[], provablyEmpty?: boolean, isD1?: boolean,
- *   paintMode?: string, evenOdd?: boolean }} Type3Glyph
+ *   paintMode?: string, evenOdd?: boolean, bbox?: { x0: number, y0: number, x1: number, y1: number } | null }} Type3Glyph
  */
 
 /**
@@ -2344,6 +2353,63 @@ function buildResolver(fontInfoByNum, state) {
 }
 
 /**
+ * Build the accessor the redaction hit test asks for a glyph's ink box, in text space.
+ * @param {GlyphResolver} resolver
+ * @param {Map<number, FontInfo>} fontInfoByNum
+ * @param {ConversionState} state
+ * @returns {(fontNum: number, code: number, advEm: number) => (?[number, number, number, number] | 'empty')} `'empty'` for a glyph that draws nothing, null when the ink is not known.
+ */
+function buildInkResolver(resolver, fontInfoByNum, state) {
+  return (fontNum, code, advEm) => {
+    const key = `${fontNum}|${code}`;
+    const held = state.glyphInkCache.get(key);
+    if (held !== undefined) return held;
+    /** @type {?[number, number, number, number] | 'empty'} */
+    let out = null;
+    const res = resolver({ fontNum, charCode: code });
+    /** @type {?{xMin: number, yMin: number, xMax: number, yMax: number}} */
+    let box = null;
+    /** @type {?number[]} */
+    let fm = null;
+    let hs = 1;
+    if (!('error' in res) && (res.bbox.xMax > res.bbox.xMin || res.bbox.yMax > res.bbox.yMin)) {
+      box = res.bbox;
+      fm = res.formMatrix;
+      // Scale a substitute face's outline horizontally to the PDF /Widths advance, matching the page renderer.
+      if (res.subAdvanceEm && advEm > 0) {
+        hs = advEm / res.subAdvanceEm;
+        if (!(hs > 0 && hs <= 2 && Number.isFinite(hs))) hs = 1;
+      }
+    } else if ('error' in res && res.error === 'empty-path') {
+      out = 'empty';
+    } else {
+      // A Type 3 glyph the resolver cannot draw, such as a bitmap or a stroked one, keeps the box its procedure declares.
+      const type3 = fontInfoByNum.get(fontNum)?.type3;
+      const glyphName = type3?.encoding?.[code];
+      const glyph = type3 && glyphName ? type3.glyphs[glyphName] : null;
+      if (glyph && glyph.bbox === null) out = 'empty';
+      else if (type3 && glyph && glyph.bbox && Array.isArray(type3.fontMatrix) && type3.fontMatrix.length === 6 && (glyph.bbox.x1 !== glyph.bbox.x0 || glyph.bbox.y1 !== glyph.bbox.y0)) {
+        box = {
+          xMin: Math.min(glyph.bbox.x0, glyph.bbox.x1), yMin: Math.min(glyph.bbox.y0, glyph.bbox.y1), xMax: Math.max(glyph.bbox.x0, glyph.bbox.x1), yMax: Math.max(glyph.bbox.y0, glyph.bbox.y1),
+        };
+        fm = type3.fontMatrix;
+      }
+    }
+    if (box && fm) {
+      let a0 = Infinity; let b0 = Infinity; let a1 = -Infinity; let b1 = -Infinity;
+      for (const [x, y] of [[box.xMin, box.yMin], [box.xMax, box.yMin], [box.xMin, box.yMax], [box.xMax, box.yMax]]) {
+        const u = (x * fm[0] + y * fm[2] + fm[4]) * hs;
+        const v = x * fm[1] + y * fm[3] + fm[5];
+        a0 = Math.min(a0, u); b0 = Math.min(b0, v); a1 = Math.max(a1, u); b1 = Math.max(b1, v);
+      }
+      out = [a0, b0, a1, b1];
+    }
+    state.glyphInkCache.set(key, out);
+    return out;
+  };
+}
+
+/**
  * Add a container's fonts (parsed from its /Resources) into the shared fontInfoByNum and into a per-container fontsByTag map.
  * A font's number is its object number, or a negative number for a dictionary written inline in /Resources.
  *
@@ -2368,6 +2434,9 @@ function mergeContainerFonts(pdfFontInfos, fontsByTag, fontInfoByNum, state) {
       fontNum,
       widths: fi.widths,
       defaultWidth: fi.defaultWidth,
+      // The importer builds a glyph's box from these, so the redaction hit test reads the same two numbers.
+      ascent: Number.isFinite(fi.ascent) ? fi.ascent : 800,
+      descent: Number.isFinite(fi.descent) ? fi.descent : -200,
       verticalMode: !!fi.verticalMode,
       codespaceRanges: fi.codespaceRanges,
       charCodeToCID: fi.charCodeToCID,
@@ -2873,6 +2942,8 @@ async function applyImageRedactions({
  *   - Text state (incl. leading) inherited from the Do site,
  *     so the form's line breaks and glyph advances match the original.
  * @param {?Array<[number, number, number, number]>} [params.redactBboxes] - User-space rects whose content is destructively removed.
+ * @param {?import('../../pdf/pageGeometry.js').RedactFrame} [params.redactFrame]
+ * @param {?((fontNum: number, code: number, advEm: number) => (?[number, number, number, number] | 'empty'))} [params.inkBox] - The glyph hit test's ink accessor.
  * @param {?Array<{rect: [number, number, number, number], sites: Array<{objNum: ?number, rect: [number, number, number, number]}>, tol: number}>} [params.imageDeletes]
  * @param {?Array<{rect: [number, number, number, number], sites: Array<{rect: [number, number, number, number], paint: string, commands: number}>, tol: number}>} [params.pathDeletes]
  * @param {?Array<TextPatch>} [params.textPatches]
@@ -2886,7 +2957,7 @@ async function rewriteFormContentForRegions({
   formObjNum, ctm, parentFontsByTag, fontInfoByNum, resolver,
   bboxes, targetFontNums = null, state, objCache, allocObjNum, pushObj, humanReadable,
   parentResourcesText = null, initialLineWidth = null, initialDashActive = false, initialMiterLimit = null,
-  initialTextState = null, redactBboxes = null, imageDeletes = null, pathDeletes = null,
+  initialTextState = null, redactBboxes = null, redactFrame = null, inkBox = null, imageDeletes = null, pathDeletes = null,
   textPatches = null, formPath = '', editFontRefs = null, reportOnly = false, clip = null,
 }) {
   const redactActive = !!(redactBboxes && redactBboxes.length > 0);
@@ -2963,7 +3034,7 @@ async function rewriteFormContentForRegions({
       // Pick up any broken-Type3 fonts this form introduces (shared set).
       if (targetFontNums) collectBrokenType3FontObjNums(fontInfoByNum, targetFontNums);
       // Load built-in symbol faces a form-local Dingbats/Symbol font needs.
-      if (!reportOnly) await preloadSymbolSubstituteFonts(formFontInfos.values());
+      if (!reportOnly || redactActive) await preloadSymbolSubstituteFonts(formFontInfos.values());
     }
 
     const formXobjectsByName = new Map();
@@ -2989,6 +3060,8 @@ async function rewriteFormContentForRegions({
       parentImages: formImagesByName,
       targetFontNums,
       redactBboxes,
+      redactFrame,
+      inkBox,
       imageDeletes,
       pathDeletes,
       formPatchActive,
@@ -3037,6 +3110,8 @@ async function rewriteFormContentForRegions({
           bboxes,
           targetFontNums,
           redactBboxes,
+          redactFrame,
+          inkBox,
           imageDeletes,
           pathDeletes,
           textPatches,
@@ -3173,12 +3248,13 @@ async function rewriteFormContentForRegions({
  * @param {boolean} params.humanReadable
  * @param {boolean} [params.convertBrokenType3ToPaths] - When true, convert every glyph drawn by a broken-ToUnicode Type3 font to paths.
  * @param {?Array<[number, number, number, number]>} [params.redactBboxes] - User-space rects whose content is destructively removed.
+ * @param {?import('../../pdf/pageGeometry.js').RedactFrame} [params.redactFrame]
  * @param {?Array<{rect: [number, number, number, number], sites: Array<{objNum: ?number, rect: [number, number, number, number]}>, tol: number}>} [params.imageDeletes]
  * @param {?Array<{rect: [number, number, number, number], sites: Array<{rect: [number, number, number, number], paint: string, commands: number}>, tol: number}>} [params.pathDeletes]
  * @param {?Array<TextPatch>} [params.textPatches] - The page's records, whose page-stream edits the caller has already applied to `streamText`.
  * @param {?Map<string, number>} [params.editFontRefs]
  * @param {boolean} [params.reportOnly] - Return `skipped` and `removed` without decoding images or writing objects.
- *   Skips outline font loading, so callers must leave `bboxes` empty and `convertBrokenType3ToPaths` false.
+ *   Skips outline font loading unless redacting, so callers must leave `bboxes` empty and `convertBrokenType3ToPaths` false.
  * @returns {Promise<{
  *   changed: false,
  *   skipped?: Array<{fontNum: number, charCode: number, reason: string}>,
@@ -3197,7 +3273,7 @@ async function rewriteFormContentForRegions({
  */
 export async function convertSinglePageForRegions({
   streamText, pageObjText, bboxes, state, objCache, allocObjNum, pushObj, humanReadable,
-  convertBrokenType3ToPaths = false, redactBboxes = null, imageDeletes = null, pathDeletes = null, textPatches = null, editFontRefs = null, reportOnly = false,
+  convertBrokenType3ToPaths = false, redactBboxes = null, redactFrame = null, imageDeletes = null, pathDeletes = null, textPatches = null, editFontRefs = null, reportOnly = false,
 }) {
   const redactActive = !!(redactBboxes && redactBboxes.length > 0);
   const formPatchActive = !!textPatches && textPatches.some((r) => r.stream.kind === 'form');
@@ -3212,7 +3288,7 @@ export async function convertSinglePageForRegions({
   // Unembedded fonts convert via built-in substitute outlines (see the resolver).
   // If the built-ins cannot load (e.g. a bundler stripped the font assets),
   // substitution is silently unavailable and such runs keep the skip-tail behavior instead of failing the whole export.
-  if (!reportOnly) await loadBuiltInFontsRaw().catch(() => {});
+  if (!reportOnly || redactActive) await loadBuiltInFontsRaw().catch(() => {});
 
   /** @type {Map<string, any>} */
   let pageFontInfos;
@@ -3235,7 +3311,7 @@ export async function convertSinglePageForRegions({
   mergeContainerFonts(pageFontInfos, fontsByTag, fontInfoByNum, state);
   // Bring in the built-in symbol faces (Dingbats/StandardSymbolsPS) this page needs before building the synchronous resolver.
   // Form-introduced symbol fonts are covered by the matching preload in rewriteFormContentForRegions.
-  if (!reportOnly) await preloadSymbolSubstituteFonts(fontInfoByNum.values());
+  if (!reportOnly || redactActive) await preloadSymbolSubstituteFonts(fontInfoByNum.values());
 
   // Broken-Type3 target set is shared (by reference) with the form recursion,
   // so glyphs drawn inside Form XObjects are covered as each form's fonts are merged.
@@ -3270,11 +3346,14 @@ export async function convertSinglePageForRegions({
   }
 
   const offOCGs = typeof objCache.getOffOCGs === 'function' ? objCache.getOffOCGs() : new Set();
+  const inkBox = redactActive ? buildInkResolver(resolver, fontInfoByNum, state) : null;
   const smResult = rewritePageContentForRegions(streamText, fontsByTag, safeBboxes, resolver, {
     parentXobjects: pageXobjectsByName,
     parentImages: pageImagesByName,
     targetFontNums,
     redactBboxes,
+    redactFrame,
+    inkBox,
     imageDeletes,
     pathDeletes,
     formPatchActive,
@@ -3320,6 +3399,8 @@ export async function convertSinglePageForRegions({
         bboxes: safeBboxes,
         targetFontNums,
         redactBboxes,
+        redactFrame,
+        inkBox,
         imageDeletes,
         pathDeletes,
         textPatches,

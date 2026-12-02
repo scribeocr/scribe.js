@@ -187,7 +187,13 @@ export function hitTestRedaction(viewer, clientX, clientY) {
 }
 
 /**
- * Render (or re-render) page n's redaction marks into its dedicated layer.
+ * The run that last rendered each page's redaction layer.
+ * @type {WeakMap<HTMLDivElement, object>}
+ */
+const tintRuns = new WeakMap();
+
+/**
+ * Render page n's redaction marks into its layer and asynchronously tint any extra characters they remove.
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {number} n
  */
@@ -195,7 +201,8 @@ export function renderPageRedactions(viewer, n) {
   const group = viewer.getRedactionsGroup(n);
   if (!group) return;
   group.replaceChildren();
-  for (const annot of pageRedactions(viewer, n)) {
+  const marks = pageRedactions(viewer, n);
+  for (const annot of marks) {
     const mark = document.createElement('div');
     mark.className = 'scribe-redact-mark';
     mark.dataset.groupId = annot.groupId;
@@ -206,6 +213,43 @@ export function renderPageRedactions(viewer, n) {
     group.appendChild(mark);
   }
   if (viewer._redactPreviewOn) syncRedactPreviews(viewer);
+  // A render with no marks must also outdate a report still in flight.
+  const run = {};
+  tintRuns.set(group, run);
+  if (marks.length === 0) return;
+  const { doc } = viewer;
+  doc.images.getRedactionReport(n).catch(() => null).then((report) => {
+    if (viewer.doc !== doc || tintRuns.get(group) !== run || !report || !report.sameStream) return;
+    const page = doc.pageStore.readOnlyPage(n, 'active', true);
+    if (!page || page.textSource !== 'pdf') return;
+    /** @type {Map<string, Array<import('../../js/pdf/pdfCore.js').PageRedactionWalk['words'][number]>>} */
+    const reportWords = new Map();
+    for (const rw of report.words) {
+      if (rw.removed.length === 0) continue;
+      const key = `${rw.bbox.left},${rw.bbox.top},${rw.bbox.right},${rw.bbox.bottom}`;
+      const list = reportWords.get(key);
+      if (list) list.push(rw);
+      else reportWords.set(key, [rw]);
+    }
+    for (const line of page.lines) {
+      for (const word of line.words) {
+        const rw = reportWords.get(`${word.bbox.left},${word.bbox.top},${word.bbox.right},${word.bbox.bottom}`)?.shift();
+        if (!rw) continue;
+        const chars = word.chars && word.chars.length === rw.penX.length ? word.chars : null;
+        for (const box of chars ? rw.removed.map((/** @type {number} */ i) => chars[i].bbox) : [word.bbox]) {
+          const b = bboxToPageSpace(box, line.orientation, page.dims);
+          if (marks.some((a) => a.bbox.left <= b.left && a.bbox.right >= b.right && a.bbox.top <= b.top && a.bbox.bottom >= b.bottom)) continue;
+          const tint = document.createElement('div');
+          tint.className = 'scribe-redact-tint';
+          tint.style.left = `${b.left}px`;
+          tint.style.top = `${b.top}px`;
+          tint.style.width = `${b.right - b.left}px`;
+          tint.style.height = `${b.bottom - b.top}px`;
+          group.appendChild(tint);
+        }
+      }
+    }
+  });
 }
 
 /**

@@ -3179,6 +3179,8 @@ export function refreshEditedPages(scribe, pages) {
     swaps.push(scribe.refreshPageRaster(n));
     scribe.renderWords(n);
     scribe.renderHighlights?.(n);
+    // Redaction tints and the export preview depend on the page's text edits.
+    scribe.renderRedactions?.(n);
     if (scribe.textSel) {
       scribe.textSel.invalidatePage(n);
       scribe.textSel.renderPage(n);

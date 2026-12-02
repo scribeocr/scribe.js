@@ -5,7 +5,7 @@ import {
   byteIndexOf, mergeResources, extractDict, findTopLevelKeyIndex, parseTopLevelPairs,
 } from '../../pdf/pdfPrimitives.js';
 import {
-  pageRectToContentRect, mapImageDelete, mapPathDelete, exactPageDims,
+  pageRectToContentRect, mapImageDelete, mapPathDelete, exactPageDims, redactMarksToContent,
 } from '../../pdf/pageGeometry.js';
 import { ObjectCache } from '../../pdf/objectCache.js';
 import { createPdfFontRefs, createEmbeddedFontType0 } from './writePdfFonts.js';
@@ -149,19 +149,17 @@ export async function overlayPdfText({
   // User rotation is NOT part of this mapping: marks live in the pre-user-rotation frame, and user rotation is written as /Rotate only (which also forces the rebuild path below).
   /** @type {Map<number, Array<[number, number, number, number]>>} */
   const redactRegionsByPage = new Map();
+  /** @type {Map<number, import('../../pdf/pageGeometry.js').RedactFrame>} */
+  const redactFrameByPage = new Map();
   for (const i of effectivePageArr) {
     const marks = (annotationsPages[i] || []).filter((a) => a.type === 'redact');
     if (marks.length === 0) continue;
     const dims = pageMetricsArr?.[i]?.dims;
     if (!dims) throw new Error(`Cannot apply redactions on page ${i}: page dimensions are unknown.`);
     const box = pages[i].cropBox || pages[i].mediaBox || [0, 0, 612, 792];
-    /** @type {Array<[number, number, number, number]>} */
-    const rects = [];
-    for (const m of marks) {
-      const mapped = pageRectToContentRect(m.bbox, dims, box, pages[i].rotate || 0);
-      if (mapped) rects.push(mapped);
-    }
-    if (rects.length > 0) redactRegionsByPage.set(i, rects);
+    const { rects, frame } = redactMarksToContent(marks.map((m) => m.bbox), dims, box, pages[i].rotate || 0);
+    redactRegionsByPage.set(i, rects);
+    redactFrameByPage.set(i, frame);
   }
 
   /** @type {Map<number, Array<TextPatch>>} */
@@ -297,6 +295,7 @@ export async function overlayPdfText({
     warningHandler,
     scrub,
     redactRegionsByPage,
+    redactFrameByPage,
     textPatchesByPage,
     imageDeleteByPage,
     pathDeleteByPage,

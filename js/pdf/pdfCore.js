@@ -12,7 +12,7 @@ import {
 } from './parsePdfDoc.js';
 import { findXrefOffset, getPageObjects, parseXref } from './parsePdfUtils.js';
 import {
-  pageRectToContentRect, pagePointToContentPoint, mapImageDelete, mapPathDelete,
+  pagePointToContentPoint, mapImageDelete, mapPathDelete, redactMarksToContent,
 } from './pageGeometry.js';
 import { resolveNumArray } from './pdfPrimitives.js';
 import {
@@ -420,17 +420,7 @@ export class PdfCore {
     const page = /** @type {ReturnType<typeof getPageObjects>} */ (this.#pages)[pageIndex];
     const box = page.cropBox || page.mediaBox || [0, 0, 612, 792];
     const rotate = page.rotate || 0;
-    /** @type {Array<[number, number, number, number]>} */
-    const rects = [];
-    /** @type {Array<number>} */
-    const rectMarks = [];
-    for (let i = 0; i < marks.length; i++) {
-      const rect = pageRectToContentRect(marks[i], dims, box, rotate);
-      if (rect) {
-        rects.push(rect);
-        rectMarks.push(i);
-      }
-    }
+    const { rects, frame } = redactMarksToContent(marks, dims, box, rotate);
     /** @type {PageRedactionWalk} */
     const out = {
       sameStream: false,
@@ -464,6 +454,7 @@ export class PdfCore {
         pushObj: () => {},
         humanReadable: false,
         redactBboxes: rects,
+        redactFrame: frame,
         imageDeletes: imageDeletes.length > 0 ? imageDeletes : null,
         pathDeletes: pathDeletes.length > 0 ? pathDeletes : null,
         textPatches: textPatches.length > 0 ? textPatches : null,
@@ -497,7 +488,7 @@ export class PdfCore {
     /** @type {Map<PositionedChar, Set<number>>} */
     const removedBy = new Map();
     for (const r of walk.removed || []) {
-      const markIdx = r.rects.map((ri) => rectMarks[ri]);
+      const markIdx = r.rects;
       if (r.kind === 'path') {
         out.paths.push({ marks: markIdx });
       } else if (r.kind === 'shading') {

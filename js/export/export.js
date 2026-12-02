@@ -499,7 +499,13 @@ export async function pagesWithRedactionsApplied(doc, {
           .find((c) => !pens || (pens.length === c.penX.length && pens.every((x, i) => Math.abs(x - c.penX[i]) <= 0.0015)));
         if (!rw) {
           const b = bboxToPageSpace(word.bbox, line.orientation, clone.dims);
-          if (rects.some((r) => b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top)) dropIds.push(word.id);
+          // Grow each mark by a page pixel the same way the PDF export's glyph hit test does.
+          const along = line.orientation % 2 === 0;
+          if (rects.some((r) => {
+            const gx = along ? (r.right > r.left ? 0 : 1) : 1;
+            const gy = along ? 1 : (r.bottom > r.top ? 0 : 1);
+            return b.left < r.right + gx && b.right > r.left - gx && b.top < r.bottom + gy && b.bottom > r.top - gy;
+          })) dropIds.push(word.id);
           continue;
         }
         if (rw.removed.length === 0) continue;

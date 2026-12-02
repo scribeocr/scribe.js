@@ -1,6 +1,5 @@
 /**
- * Geometry shared by the PDF export rewriter and the page renderer.
- * A native-text edit or redaction must suppress exactly the same glyphs on screen and in the exported file.
+ * Geometry of the page-pixel frame against content user space.
  */
 
 /**
@@ -174,13 +173,42 @@ export function pathDrawMatchesDelete(hull, gate, paint, commands) {
 }
 
 /**
- * Whether a glyph's em box overlaps any of the rects.
+ * The size of a page pixel along each content axis, and the page's longer side, in content user space.
+ * @typedef {{ pixel: [number, number], extent: number }} RedactFrame
+ */
+
+/**
+ * Map a page's redaction marks from the page-pixel frame to content user space, keeping a mark with no area.
+ * @param {Array<bbox>} marks
+ * @param {{width: number, height: number}} dims - Page dimensions in the page-pixel frame.
+ * @param {number[]} box - Effective page box (CropBox when present, else MediaBox).
+ * @param {number} rotate - Source PDF /Rotate (0/90/180/270).
+ * @returns {{ rects: Array<[number, number, number, number]>, frame: RedactFrame }} One `[x0, y0, x1, y1]` per mark, in the marks' order.
+ */
+export function redactMarksToContent(marks, dims, box, rotate) {
+  /** @type {Array<[number, number, number, number]>} */
+  const rects = marks.map((m) => {
+    const [ax, ay] = pagePointToContentPoint(m.left, m.top, dims, box, rotate);
+    const [bx, by] = pagePointToContentPoint(m.right, m.bottom, dims, box, rotate);
+    return [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
+  });
+  const [ox, oy] = pagePointToContentPoint(0, 0, dims, box, rotate);
+  const [xx, xy] = pagePointToContentPoint(1, 0, dims, box, rotate);
+  const [yx, yy] = pagePointToContentPoint(0, 1, dims, box, rotate);
+  // A quarter turn of the page puts a pixel of visual x along content y, so each axis takes the larger of the two.
+  /** @type {[number, number]} */
+  const pixel = [Math.max(Math.abs(xx - ox), Math.abs(yx - ox)), Math.max(Math.abs(xy - oy), Math.abs(yy - oy))];
+  return { rects, frame: { pixel, extent: Math.max(Math.abs(box[2] - box[0]), Math.abs(box[3] - box[1])) } };
+}
+
+/**
+ * Whether a glyph's em box overlaps a rect.
  * @param {number[]} trm - Full render matrix (size/Tz/rise prefix * Tm * CTM), 6 elements.
  * @param {number} advEm - Glyph advance in em units (PDF /Widths value / 1000).
  * @param {boolean} vertical
- * @param {Array<[number, number, number, number]>} rects - `[x0, y0, x1, y1]` user-space rects.
+ * @param {[number, number, number, number]} rect - `[x0, y0, x1, y1]` in user space.
  */
-export function glyphEmBoxHitsRects(trm, advEm, vertical, rects) {
+function glyphEmBoxOverlaps(trm, advEm, vertical, rect) {
   let u0; let u1; let v0; let v1;
   if (vertical) {
     u0 = -0.6; u1 = 0.6; v0 = -1.1; v1 = 0.35;
@@ -193,8 +221,111 @@ export function glyphEmBoxHitsRects(trm, advEm, vertical, rects) {
     const gy = u * trm[1] + v * trm[3] + trm[5];
     gx0 = Math.min(gx0, gx); gy0 = Math.min(gy0, gy); gx1 = Math.max(gx1, gx); gy1 = Math.max(gy1, gy);
   }
-  for (const b of rects) {
-    if (gx0 < b[2] && gx1 > b[0] && gy0 < b[3] && gy1 > b[1]) return true;
+  return gx0 < rect[2] && gx1 > rect[0] && gy0 < rect[3] && gy1 > rect[1];
+}
+
+/**
+ * Whether a segment meets a rect.
+ * @param {[number, number, number, number]} seg - `[x0, y0, x1, y1]`, the box of the segment.
+ * @param {[number, number, number, number]} rect
+ * @param {boolean} along - Whether the line runs along content x.
+ */
+const segmentCrosses = (seg, rect, along) => (along
+  ? seg[0] < rect[2] && seg[2] > rect[0] && seg[1] <= rect[3] && seg[3] >= rect[1]
+  : seg[1] < rect[3] && seg[3] > rect[1] && seg[0] <= rect[2] && seg[2] >= rect[0]);
+
+/**
+ * The marks that remove a glyph.
+ * @param {number[]} trm - Full render matrix (size/Tz/rise prefix * Tm * CTM), 6 elements.
+ * @param {number} advEm - Glyph advance in em units (PDF /Widths value / 1000).
+ * @param {boolean} vertical
+ * @param {Array<[number, number, number, number]>} rects - The marks, `[x0, y0, x1, y1]` in user space.
+ * @param {RedactFrame} frame
+ * @param {{ textSign: number, ascent: number, descent: number, inkBox: () => (?[number, number, number, number] | 'empty') }} glyph
+ *   `textSign` is the sign of the font size times the horizontal scaling.
+ *   `ascent` and `descent` are the font's, per 1000 em.
+ *   `inkBox` gives the glyph's ink box in text space, `'empty'` for a glyph that draws nothing and null when the ink is not known.
+ *   It is called only when the box test misses.
+ * @returns {number[]} Indices into `rects`.
+ */
+export function glyphMarksHit(trm, advEm, vertical, rects, frame, glyph) {
+  /** @type {number[]} */
+  const hit = [];
+  const xl = Math.hypot(trm[0], trm[1]);
+  const size = xl > 0 ? Math.abs(trm[0] * trm[3] - trm[1] * trm[2]) / xl : Math.hypot(trm[2], trm[3]);
+  const axisAligned = xl > 1e-3 && Math.min(Math.abs(trm[0]), Math.abs(trm[1])) < 0.1 * xl;
+  if (vertical || !axisAligned || !(size <= frame.extent)) {
+    for (let i = 0; i < rects.length; i++) {
+      const b = rects[i];
+      if (b[2] > b[0] && b[3] > b[1] && glyphEmBoxOverlaps(trm, advEm, vertical, b)) hit.push(i);
+    }
+    return hit;
   }
-  return false;
+  // The importer snaps the reading direction to a page axis and takes "up" a quarter turn counterclockwise from it.
+  const ndx = (glyph.textSign * trm[0]) / xl;
+  const ndyDown = (-glyph.textSign * trm[1]) / xl;
+  let bx = 1;
+  let by = 0;
+  if (Math.abs(ndx) < 0.5 && ndyDown >= 0.5) {
+    bx = 0;
+    by = -1;
+  } else if (ndx <= -0.5 && Math.abs(ndyDown) < 0.5) {
+    bx = -1;
+    by = 0;
+  } else if (Math.abs(ndx) < 0.5 && ndyDown <= -0.5) {
+    bx = 0;
+    by = 1;
+  }
+  const along = by === 0;
+  const up = ((glyph.ascent + glyph.descent) / 2000) * size;
+  const ox = trm[4] - up * by;
+  const oy = trm[5] + up * bx;
+  const ux = trm[0] / xl;
+  const uy = trm[1] / xl;
+  const px1 = along ? frame.pixel[0] : frame.pixel[1];
+  // A glyph set under 4 px, as a Type 3 font at a size near 1 is, keeps a reach of one page pixel along the line.
+  const tiny = xl < 4 * px1;
+  const s0 = tiny ? Math.max(0.1 * xl, px1) : 0.1 * xl;
+  const s1 = tiny ? Math.max(0.05 * xl, px1) : 0.05 * xl;
+  const f0x = ox - s0 * ux;
+  const f0y = oy - s0 * uy;
+  const f1x = ox + advEm * trm[0] + s1 * ux;
+  const f1y = oy + advEm * trm[1] + s1 * uy;
+  /** @type {[number, number, number, number]} */
+  const boxSeg = [Math.min(f0x, f1x), Math.min(f0y, f1y), Math.max(f0x, f1x), Math.max(f0y, f1y)];
+  /** @type {[number, number, number, number] | 'empty' | null | undefined} */
+  let inkSeg;
+  for (let i = 0; i < rects.length; i++) {
+    const b = rects[i];
+    // Importer word boxes round to integer pixels, so a mark made from one needs 1 px of slack.
+    const gx = along ? (b[2] > b[0] ? 0 : frame.pixel[0]) : frame.pixel[0];
+    const gy = along ? frame.pixel[1] : (b[3] > b[1] ? 0 : frame.pixel[1]);
+    /** @type {[number, number, number, number]} */
+    const grown = [b[0] - gx, b[1] - gy, b[2] + gx, b[3] + gy];
+    if (segmentCrosses(boxSeg, grown, along)) {
+      hit.push(i);
+      continue;
+    }
+    if (inkSeg === undefined) {
+      const ink = glyph.inkBox();
+      if (ink && ink !== 'empty') {
+        let ix0 = Infinity; let iy0 = Infinity; let ix1 = -Infinity; let iy1 = -Infinity;
+        for (const [u, v] of [[ink[0], ink[1]], [ink[2], ink[1]], [ink[0], ink[3]], [ink[2], ink[3]]]) {
+          const x = u * trm[0] + v * trm[2] + trm[4];
+          const y = u * trm[1] + v * trm[3] + trm[5];
+          ix0 = Math.min(ix0, x); iy0 = Math.min(iy0, y); ix1 = Math.max(ix1, x); iy1 = Math.max(iy1, y);
+        }
+        inkSeg = along ? [ix0, (iy0 + iy1) / 2, ix1, (iy0 + iy1) / 2] : [(ix0 + ix1) / 2, iy0, (ix0 + ix1) / 2, iy1];
+      } else {
+        inkSeg = ink;
+      }
+    }
+    if (inkSeg === 'empty') continue;
+    if (inkSeg === null) {
+      if (b[2] > b[0] && b[3] > b[1] && glyphEmBoxOverlaps(trm, advEm, false, b)) hit.push(i);
+      continue;
+    }
+    if (segmentCrosses(inkSeg, grown, along)) hit.push(i);
+  }
+  return hit;
 }
