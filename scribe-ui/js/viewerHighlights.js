@@ -313,10 +313,10 @@ export function createInkEdges(bands) {
     const box = band.getBBox();
     const ctm = band.getScreenCTM();
     if (r === undefined || !band.parentNode || !ctm) continue;
-    // 60% highlight color + 40% page ink (#1f2530): a darkened "ink" shade of the band's own color.
-    const ink = `rgb(${Math.round(r * 0.6 + 31 * 0.4)}, ${Math.round(g * 0.6 + 37 * 0.4)}, ${Math.round(b * 0.6 + 48 * 0.4)})`;
-    // The shape sits in the zoomed (possibly rotated) page layer, so the measured scale is divided out to hold the edge at a constant 1.5px on screen.
-    const width = 1.5 / Math.hypot(ctm.a, ctm.b);
+    // 78% highlight color + 22% page ink (#1f2530).
+    const ink = `rgb(${Math.round(r * 0.78 + 31 * 0.22)}, ${Math.round(g * 0.78 + 37 * 0.22)}, ${Math.round(b * 0.78 + 48 * 0.22)})`;
+    // The shape sits in the zoomed (possibly rotated) page layer, so the measured scale is divided out to hold the edge at a constant 1px on screen.
+    const width = 1 / Math.hypot(ctm.a, ctm.b);
     const edge = document.createElementNS('http://www.w3.org/2000/svg', 'g');
     edge.setAttribute('class', 'scribe-hl-ink-edge');
     const filterId = `scribe-hl-ink-${Math.random().toString(36).slice(2, 9)}`;
