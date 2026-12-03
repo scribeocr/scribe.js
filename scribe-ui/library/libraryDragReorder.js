@@ -1044,7 +1044,6 @@ export function createDragReorder({
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     // A sloppy modifier-click must land as a selection click, never arm a reorder drag.
     if (e.shiftKey || e.ctrlKey || e.metaKey) return;
-    if (e.target instanceof Element && e.target.closest('.actions')) return;
     const isTouch = e.pointerType !== 'mouse';
     drag = {
       relPath,

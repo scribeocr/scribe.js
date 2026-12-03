@@ -5317,6 +5317,12 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     }
     .${r} .scribe-banner-close:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
     .${r} .scribe-banner-close svg { width: 16px; height: 16px; display: block; }
+    .${r} .scribe-banner-action {
+      flex: none; height: 26px; padding: 0 9px; border: none; border-radius: 6px; background: transparent;
+      color: var(--scribe-accent); font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    }
+    .${r} .scribe-banner-action:hover { background: var(--scribe-hover); }
+    .${r} .scribe-banner-action:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
 
     /* Pane message */
     .${r} .scribe-pane-msg { position: absolute; left: 0; right: 0; z-index: 8; }

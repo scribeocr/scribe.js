@@ -120,6 +120,7 @@ export const compareHits = (a, b, rankSpan) => a.tier - b.tier
  * @typedef {Object} LiveSegment
  * @property {ReturnType<typeof import('./searchSegment.js').openSegment>} reader
  * @property {Set<number>} dead
+ * @property {?Uint8Array} [allowed] - One flag per document of the segment, 1 where the answer may hold it, or null for every document.
  * @property {(ordinal: number, page: number) => number} pageLength
  * @property {(ordinal: number) => number} ingestSeq - A segment holds its documents in ingest order, so its postings run in it.
  */
@@ -406,6 +407,7 @@ export const evaluate = async (segments, query, options, job) => {
         if (ordinal > options.doc) break;
       }
       if (seg.dead.has(ordinal)) continue;
+      if (seg.allowed && !seg.allowed[ordinal]) continue;
       let present = true;
       for (let k = 0; k < order.length && present; k++) {
         const c = cursors[order[k]];

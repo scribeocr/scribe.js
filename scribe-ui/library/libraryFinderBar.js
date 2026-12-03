@@ -13,16 +13,18 @@ const ROW_HEIGHT = 40;
  * @param {{
  *   bar: HTMLElement, controls: HTMLElement, surface: HTMLElement, title: HTMLElement,
  *   field: HTMLElement, input: HTMLInputElement, clear: HTMLElement, find: HTMLButtonElement,
+ *   filter: HTMLElement, filterShown: () => boolean,
  *   view: HTMLElement, sort: HTMLElement, separator: HTMLElement, add: HTMLElement, refresh: HTMLElement, more: HTMLElement,
  *   fontOf: (element: HTMLElement) => string, truncate: (text: string, width: number, font: string) => string,
  *   onFold: (folded: {view: boolean, sort: boolean, new: boolean, refresh: boolean}) => void,
  * }} elements - Toolbar elements, measurement helpers, and the `onFold` callback invoked with the controls folded into More.
+ *   `filter` is the filter button's slot beside the field, shown while `filterShown` says so and never folded.
  */
 export function createFinderBar({
-  bar, controls, surface, title, field, input, clear, find, view, sort, separator, add, refresh, more, fontOf, truncate, onFold,
+  bar, controls, surface, title, field, input, clear, find, filter, filterShown, view, sort, separator, add, refresh, more, fontOf, truncate, onFold,
 }) {
   const actions = {
-    view, sort, separator, add, refresh, more,
+    filter, view, sort, separator, add, refresh, more,
   };
   const fromRight = /** @type {Array<[keyof typeof actions, HTMLElement]>} */ (Object.entries(actions)).reverse();
   const sortButton = /** @type {HTMLButtonElement} */ (sort.firstElementChild);
@@ -54,7 +56,7 @@ export function createFinderBar({
     for (const el of Object.values(actions)) el.hidden = false;
     const width = (/** @type {HTMLElement} */ el) => Math.ceil(el.getBoundingClientRect().width);
     const widths = {
-      view: width(view), sort: width(sort), separator: width(separator), add: width(add), refresh: width(refresh), more: width(more),
+      filter: width(filter), view: width(view), sort: width(sort), separator: width(separator), add: width(add), refresh: width(refresh), more: width(more),
     };
     const dividerStyle = getComputedStyle(separator);
     const dividerMargin = parseFloat(dividerStyle.marginLeft) + parseFloat(dividerStyle.marginRight);
@@ -122,7 +124,7 @@ export function createFinderBar({
      * @param {number} requested @param {number} nameCap @param {boolean} idle
      */
     const arrange = (requested, nameCap, idle) => {
-      const slots = { ...widths, more: 0 };
+      const slots = { ...widths, more: 0, filter: filterShown() ? widths.filter : 0 };
       let icon = false;
       const actionsWidth = () => Object.values(slots).reduce((sum, w) => sum + (w ? w + GAP : 0), slots.separator ? dividerMargin : 0);
       const fits = () => nameCap + (icon ? ICON : requested) + actionsWidth() <= room;
@@ -266,7 +268,7 @@ export function createFinderBar({
     field.classList.remove('finder-row-field');
     for (const el of [...Object.values(actions), field, find]) {
       el.inert = false;
-      el.hidden = el === find || el === more;
+      el.hidden = el === find || el === more || (el === filter && !filterShown());
       el.classList.remove('finder-icon-only');
     }
     find.classList.remove('on');

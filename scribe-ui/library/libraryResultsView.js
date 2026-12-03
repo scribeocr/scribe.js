@@ -36,6 +36,7 @@ const IDLE_CALLBACK_TIMEOUT_MS = 100;
  * @param {() => ?import('./libraryStore.js').LibraryStore} deps.getStore
  * @param {() => ?import('./libraryStore.js').LibraryManifest} deps.getManifest
  * @param {() => Array<{hash: string, pages: number[]}>} deps.getResults
+ * @param {() => ?Set<string>} deps.getAllowed - The paths a filter on the documents' details lets through, or null while none is on.
  * @param {() => string} deps.getQuery
  * @param {(relPath: string, entry: import('./libraryStore.js').LibraryDocEntry,
  *   target: {pageN: number, query: string, near: import('./libraryDocLoads.js').NearMatches, group?: number}, keep: boolean) => Promise<void>} deps.openEntry
@@ -53,7 +54,7 @@ const IDLE_CALLBACK_TIMEOUT_MS = 100;
  * @param {() => boolean} deps.indexing - Whether documents are still being indexed.
  */
 export function createResultsView({
-  host, sessions, loads, getStore, getManifest, getResults, getQuery, openEntry, openCardMenu, focusField,
+  host, sessions, loads, getStore, getManifest, getResults, getAllowed, getQuery, openEntry, openCardMenu, focusField,
   getEngine, getEngineResponse, getEngineTiers, getEngineError, indexing,
 }) {
   /**
@@ -114,8 +115,10 @@ export function createResultsView({
     summary.appendChild(summaryN);
     wrap.appendChild(summary);
 
+    const allowed = getAllowed();
     const byHash = new Map();
-    if (manifest) for (const [relPath, e] of Object.entries(manifest.docs)) byHash.set(e.hash, { relPath, entry: e });
+    // Two identical files share a hash, and a hit on it is listed under a path the filter lets through.
+    if (manifest) for (const [relPath, e] of Object.entries(manifest.docs)) if (!allowed || allowed.has(relPath)) byHash.set(e.hash, { relPath, entry: e });
 
     /**
      * @type {Array<{relPath: string, entry: import('./libraryStore.js').LibraryDocEntry, hash: string, pageN: number, count: number, row: HTMLElement,

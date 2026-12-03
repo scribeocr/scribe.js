@@ -139,7 +139,7 @@ export const createSearchClient = (settings = {}) => {
     hasDoc: (hash) => serial('hasDoc', { hash }),
     /**
      * @param {string} query
-     * @param {{bound?: number}} [opts]
+     * @param {{bound?: number, hashes?: string[]}} [opts] - `hashes` keeps the answer to those documents.
      * @param {(tiers: ?SearchResponse) => void} [onTiers] - Called at most once, after the query resolves, with the fallback tiers' answer or null when they were skipped, canceled or failed.
      * @returns {Promise<SearchResponse>}
      */

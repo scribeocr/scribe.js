@@ -221,7 +221,7 @@ globalThis.addEventListener('message', (e) => {
           const job = { cancelled: false, pause };
           tiersJob = job;
           // The tiers run beside `queue` and yield between slices of work, so the requests that arrive meanwhile are answered.
-          engine.tiers(args.query, job).then(
+          engine.tiers(args.query, job, args.opts || {}).then(
             (tiers) => globalThis.postMessage({
               id, phase: 'tiers', ok: true, result: tiers,
             }),

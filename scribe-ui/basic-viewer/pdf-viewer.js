@@ -4733,8 +4733,11 @@ class ScribePDFViewer {
    * @param {'danger'|'warn'} [options.kind] - Red for a failure (the default), yellow for something done to the document that the user should know about.
    * @param {string} [options.lead] - Bold lead-in before the message.
    * @param {Object} [options.owner] - The tab this banner belongs to, when it is that tab's notice rather than a viewer-wide message.
+   * @param {Array<{label: string, onClick: () => void}>} [options.actions] - Action buttons placed before Dismiss, without auto-dismissing the banner on click.
    */
-  _showBanner(message, { kind = 'danger', lead = '', owner = null } = {}) {
+  _showBanner(message, {
+    kind = 'danger', lead = '', owner = null, actions = [],
+  } = {}) {
     this._ensureMessageLayer();
     this._banner.textContent = '';
     this._banner.classList.toggle('warn', kind === 'warn');
@@ -4754,7 +4757,14 @@ class ScribePDFViewer {
     close.setAttribute('aria-label', 'Dismiss');
     close.innerHTML = BANNER_CLOSE_SVG;
     close.addEventListener('click', () => this._hideBanner());
-    this._banner.append(text, close);
+    this._banner.append(text, ...actions.map(({ label, onClick }) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'scribe-banner-action';
+      btn.textContent = label;
+      btn.addEventListener('click', onClick);
+      return btn;
+    }), close);
     this._banner.style.display = 'flex';
     this._positionBanners();
   }

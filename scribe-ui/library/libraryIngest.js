@@ -132,10 +132,11 @@ export class LibraryIngest {
    *    A tab-owned copy comes with `checkpoint`, which persists it through that tab.
    *    A copy without one is handed over until `releaseLiveDoc`.
    * @param {(hash: string, doc: import('../../js/containers/scribeDoc.js').ScribeDoc) => void} [callbacks.releaseLiveDoc] - Hands a copy taken through `liveDoc` back once recognition is over.
+   * @param {(doc: import('../../js/containers/scribeDoc.js').ScribeDoc) => void} [callbacks.redrawLive] - Redraws any viewer tab showing `doc` after an aborted or failed run rolls back.
    * @param {import('./docSession.js').DocSessions} [callbacks.sessions] - The registry whose stored page thumbnails a copy opened for recognition is given, since a tab can adopt that copy.
    */
   constructor(store, manifest, {
-    engine, onProgress, onDocDone, recognizeGate, langs, recognizeMode, liveDoc, releaseLiveDoc, sessions,
+    engine, onProgress, onDocDone, recognizeGate, langs, recognizeMode, liveDoc, releaseLiveDoc, redrawLive, sessions,
   }) {
     this.store = store;
     this.manifest = manifest;
@@ -147,13 +148,19 @@ export class LibraryIngest {
     this.recognizeMode = recognizeMode || null;
     this.liveDoc = liveDoc || null;
     this.releaseLiveDoc = releaseLiveDoc || null;
+    this.redrawLive = redrawLive || null;
     this.sessions = sessions || null;
     /**
      * The document a recognition task is running on, while one runs.
      * A viewer tab opening that document mid-run adopts this copy through `adoptRecognizing`, so the run and the tab never hold two copies.
-     * @type {?{hash: string, doc: ?import('../../js/containers/scribeDoc.js').ScribeDoc, inTab: boolean, adopted: boolean}}
+     * @type {?{hash: string, doc: ?import('../../js/containers/scribeDoc.js').ScribeDoc, inTab: boolean, adopted: boolean, abort: () => void}}
      */
     this.recognizing = null;
+    /**
+     * How the last recognition task ended, for the view to read at `onDocDone`.
+     * @type {?{relPath: string, outcome: 'done'|'stopped'|'failed'}}
+     */
+    this.recognized = null;
     /** @type {Array<{relPath: string, kind: 'ingest'|'verify', resetSidecar?: boolean}>} Explicit user requests. Always drained first. */
     this.userLane = [];
     /** @type {Array<{relPath: string, kind: 'ingest'|'verify'}>} Scan-discovered work. */
@@ -266,6 +273,8 @@ export class LibraryIngest {
       status: 'pending',
     };
     if (existing?.order !== undefined) entry.order = existing.order;
+    // A recognition queued for the document survives its re-index, as the queue itself does.
+    if (existing?.ocrQueued) entry.ocrQueued = true;
     this.manifest.docs[relPath] = entry;
     if (writeManifest) await this.store.writeManifest(this.manifest);
     this.store.trimDue = true;
@@ -302,8 +311,8 @@ export class LibraryIngest {
   }
 
   /**
-   * Discard every queued lane.
-   * The document already in flight still finishes.
+   * Discard every queued lane and abort the recognition in flight.
+   * An index or verify in flight still finishes.
    */
   cancel() {
     this.userLane.length = 0;
@@ -313,7 +322,23 @@ export class LibraryIngest {
       if (entry) delete entry.ocrQueued;
     }
     this.recognizeLane.length = 0;
-    this.done = 0;
+    this.recognizing?.abort();
+  }
+
+  /**
+   * Take one document out of the recognition queue, and abort its run if it is the one in flight.
+   * @param {string} relPath
+   * @returns {boolean} Whether a run was aborted.
+   */
+  dropRecognize(relPath) {
+    this.recognizeLane = this.recognizeLane.filter((r) => r.relPath !== relPath);
+    const entry = this.manifest.docs[relPath];
+    if (entry) delete entry.ocrQueued;
+    if (this.recognizing && this.current?.relPath === relPath) {
+      this.recognizing.abort();
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -626,8 +651,9 @@ export class LibraryIngest {
     const live = (await this.liveDoc?.(hash)) ?? null;
     /** @type {?import('../../js/containers/scribeDoc.js').ScribeDoc} */
     let doc = live?.doc ?? null;
+    const controller = new AbortController();
     this.recognizing = {
-      hash, doc, inTab: !!live?.checkpoint, adopted: false,
+      hash, doc, inTab: !!live?.checkpoint, adopted: false, abort: () => controller.abort(),
     };
     try {
       if (!doc) {
@@ -647,7 +673,9 @@ export class LibraryIngest {
         });
       };
       try {
-        await doc.recognize({ langs: this.langs?.() ?? ['eng'], mode: this.recognizeMode?.(), ocrPages: 'autoDeep' });
+        await doc.recognize({
+          langs: this.langs?.() ?? ['eng'], mode: this.recognizeMode?.(), ocrPages: 'autoDeep', signal: controller.signal,
+        });
       } finally {
         doc.progressHandler = prevProgress;
       }
@@ -661,8 +689,16 @@ export class LibraryIngest {
         entry.recognizedAt = doc.sessionMarks.recognizedAt;
       }
       delete entry.ocrError;
+      this.recognized = { relPath, outcome: 'done' };
     } catch (err) {
-      entry.ocrError = err instanceof Error ? err.message : String(err);
+      if (err instanceof Error && err.name === 'AbortError') {
+        this.recognized = { relPath, outcome: 'stopped' };
+      } else {
+        entry.ocrError = err instanceof Error ? err.message : String(err);
+        this.recognized = { relPath, outcome: 'failed' };
+      }
+      // doc.recognize writes completed pages to doc.pageStore mid-run and rolls them back on throw, leaving stale text on any page a tab rendered meanwhile.
+      if (doc && (live?.checkpoint || this.recognizing?.adopted)) this.redrawLive?.(doc);
     } finally {
       const { adopted } = this.recognizing;
       this.recognizing = null;

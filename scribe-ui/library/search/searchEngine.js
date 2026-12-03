@@ -671,14 +671,16 @@ export const createSearchEngine = (storage, settings = {}) => {
    * @param {number} bound
    * @param {boolean} lower
    * @param {{cancelled: boolean, pause?: () => Promise<void>}} [job]
+   * @param {?string[]} [hashes] - The documents the answer may hold, or null for every document.
    */
-  const answer = async (query, bound, lower, job) => {
+  const answer = async (query, bound, lower, job, hashes = null) => {
     await openIndex();
     const t0 = performance.now();
     /** @type {string[]} */
     const held = [];
     try {
       const segs = [];
+      const allowedSet = hashes ? new Set(hashes) : null;
       for (const s of liveSegments()) {
         await acquire(s.name);
         held.push(s.name);
@@ -686,6 +688,7 @@ export const createSearchEngine = (storage, settings = {}) => {
         segs.push({
           reader,
           dead,
+          allowed: allowedSet ? Uint8Array.from(s.docs, (d) => (allowedSet.has(d.hash) ? 1 : 0)) : null,
           pageLength: (/** @type {number} */ ord, /** @type {number} */ page) => reader.docs[ord].pageLengths[page] || 1,
           ingestSeq: (/** @type {number} */ ord) => s.docs[ord].ingestSeq,
         });
@@ -877,10 +880,10 @@ export const createSearchEngine = (storage, settings = {}) => {
     /**
      * Answer a query's exact phrase, with snippets for the first screen.
      * @param {string} query
-     * @param {{bound?: number}} [opts]
+     * @param {{bound?: number, hashes?: string[]}} [opts] - `hashes` keeps the answer to those documents.
      */
     async query(query, opts = {}) {
-      return /** @type {NonNullable<Awaited<ReturnType<typeof answer>>>} */ (await answer(query, opts.bound ?? options.bound, false));
+      return /** @type {NonNullable<Awaited<ReturnType<typeof answer>>>} */ (await answer(query, opts.bound ?? options.bound, false, undefined, opts.hashes ?? null));
     },
 
     /**
@@ -888,10 +891,11 @@ export const createSearchEngine = (storage, settings = {}) => {
      * Null when the job was canceled.
      * @param {string} query
      * @param {{cancelled: boolean, pause?: () => Promise<void>}} [job]
+     * @param {{hashes?: string[]}} [opts] - `hashes` keeps the answer to those documents.
      */
-    async tiers(query, job) {
+    async tiers(query, job, opts = {}) {
       const t0 = performance.now();
-      const result = await answer(query, options.tierBound, true, job);
+      const result = await answer(query, options.tierBound, true, job, opts.hashes ?? null);
       if (!result) tierRuns.cancelled++;
       else {
         tierRuns.runs++;

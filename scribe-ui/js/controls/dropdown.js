@@ -5,10 +5,14 @@ const HOLD_MS = 200;
 
 /** @param {HTMLElement} row */
 const isDisabled = (row) => row.classList.contains('disabled') || row.getAttribute('aria-disabled') === 'true' || /** @type {HTMLButtonElement} */ (row).disabled === true;
+const TEXT_BOX = 'input:not([type]), input[type="text"], input[type="search"]';
+/** @param {?Element} el */
+const isTextBox = (el) => el instanceof HTMLInputElement && el.matches(TEXT_BOX);
 
 /**
  * Give a menu that opens from buttons the behavior of a native menu.
  * A release over a row or Enter on it fires the row's click.
+ * A text box inside the menu keeps its own keys, and the arrows step through it.
  * @param {Object} opts
  * @param {(anchor: HTMLElement) => ?HTMLElement} opts.show - Show the menu for the button `anchor` and return the menu element, or null to leave it closed.
  * @param {() => void} opts.hide - Hide or remove the menu.
@@ -53,6 +57,8 @@ export function createDropdown({ show, hide, rows }) {
   };
   // Rows hidden by CSS, such as a collapsed submenu's, match the selector too.
   const liveRows = () => (menu ? /** @type {HTMLElement[]} */ ([...menu.querySelectorAll(rows)]).filter((r) => !isDisabled(r) && r.offsetParent !== null) : []);
+  /** The rows and the text boxes the arrows step over, in document order. */
+  const stops = () => (menu ? /** @type {HTMLElement[]} */ ([...menu.querySelectorAll(`${rows}, ${TEXT_BOX}`)]).filter((el) => el.offsetParent !== null && (isTextBox(el) || !isDisabled(el))) : []);
   const focusAnchor = () => {
     const target = anchor && anchor.isConnected ? anchor : [...triggers].find((t) => t.isConnected);
     if (target) target.focus();
@@ -201,29 +207,38 @@ export function createDropdown({ show, hide, rows }) {
       }
       return;
     }
-    const i = list.indexOf(/** @type {HTMLElement} */(rowAt(active) || active));
-    /** @param {HTMLElement | undefined} row */
-    const go = (row) => {
-      if (!row) return;
+    const inBox = isTextBox(active);
+    /** @param {HTMLElement | undefined} el */
+    const go = (el) => {
+      if (!el) return;
       e.preventDefault();
       e.stopPropagation();
-      row.focus();
+      el.focus();
     };
-    if (e.key === 'ArrowDown') go(list[(i + 1) % list.length]);
-    else if (e.key === 'ArrowUp') go(i < 0 ? list[list.length - 1] : list[(i - 1 + list.length) % list.length]);
-    else if (e.key === 'Home') go(list[0]);
-    else if (e.key === 'End') go(list[list.length - 1]);
-    else if (e.key === 'Enter' || e.key === ' ') {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || (!inBox && (e.key === 'Home' || e.key === 'End'))) {
+      const steps = stops();
+      const at = steps.indexOf(/** @type {HTMLElement} */(rowAt(active) || active));
+      const n = steps.length;
+      if (e.key === 'ArrowDown') go(steps[(at + 1) % n]);
+      else if (e.key === 'ArrowUp') go(at < 0 ? steps[n - 1] : steps[(at - 1 + n) % n]);
+      else go(e.key === 'Home' ? steps[0] : steps[n - 1]);
+      return;
+    }
+    if (e.key === 'Tab') {
+      focusAnchor();
+      close();
+      return;
+    }
+    if (inBox) return;
+    if (e.key === 'Enter' || e.key === ' ') {
       const row = rowAt(active);
       if (row && !isDisabled(row)) {
         e.preventDefault();
         e.stopPropagation();
         run(row);
       }
-    } else if (e.key === 'Tab') {
-      focusAnchor();
-      close();
     } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const i = list.indexOf(/** @type {HTMLElement} */(rowAt(active) || active));
       const k = e.key.toLowerCase();
       const next = list.slice(i + 1).concat(list.slice(0, i + 1)).find((r) => (r.textContent || '').trim().toLowerCase().startsWith(k));
       go(next);
@@ -233,6 +248,8 @@ export function createDropdown({ show, hide, rows }) {
   function onMenuPointerOver(e) {
     // Rows highlight on focus as well as hover, so the hovered row takes the focus to keep one row highlighted.
     if (!menu || !menu.contains(document.activeElement)) return;
+    // Redrawing rows under a stationary pointer fires pointerover, which would steal focus while typing.
+    if (isTextBox(document.activeElement)) return;
     const row = rowAt(/** @type {Element} */(e.target));
     if (row && row !== document.activeElement && !isDisabled(row)) row.focus();
   }

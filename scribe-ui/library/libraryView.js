@@ -28,6 +28,7 @@ import { createResultsView } from './libraryResultsView.js';
 import { FOLDER_FLY_MS, createDragReorder } from './libraryDragReorder.js';
 import { flyCopies } from '../js/controls/pageReorder.js';
 import { createDetailsSection } from './libraryDetailsSection.js';
+import { fieldValueProblem, formatName, isBlankValue } from '../../js/docDetails.js';
 
 // eslint-disable-next-line max-len
 const FOLDER_TAB_SVG = '<svg viewBox="0 0 16 16" fill="currentColor" style="pointer-events:none;display:block;width:100%;height:100%;" aria-hidden="true"><path d="M1 4a1 1 0 0 1 1-1h3.59a1 1 0 0 1 .7.29L8 5h6a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"/></svg>';
@@ -194,6 +195,11 @@ const SORT_DEFAULT_DIR = {
   name: 1, added: -1, opened: -1, pages: 1, size: -1, custom: 1,
 };
 
+/** The field kinds a list can be narrowed or grouped by. */
+const FILTER_KINDS = new Set(['choice', 'choices', 'names', 'date', 'bool']);
+/** Sentinel key for documents with no value in the filtered or grouped field. */
+const NO_VALUE = '\u0000none';
+
 /**
  * A byte count as display text.
  * @param {number} n
@@ -271,13 +277,19 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-btn { padding: 6px 12px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--scribe-ink) 25%, transparent); background: var(--scribe-surface); color: var(--scribe-ink); cursor: pointer; font: inherit; font-size: 13px; }
 .scribe-pdf-viewer .scribe-library-btn:hover { background: color-mix(in srgb, var(--scribe-ink) 8%, var(--scribe-surface)); }
 .scribe-pdf-viewer .scribe-library-btn.primary { background: var(--scribe-accent); border-color: var(--scribe-accent); color: #fff; }
-.scribe-pdf-viewer .scribe-library-progress { display: none; position: relative; height: 34px; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 0 12px 0 18px; font-size: 13px; background: var(--scribe-surface); border-bottom: 1px solid var(--scribe-line); }
-.scribe-pdf-viewer .scribe-library-progress-count { font-weight: 600; color: var(--scribe-ink); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.scribe-pdf-viewer .scribe-library-progress-name { color: var(--scribe-ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.scribe-pdf-viewer .scribe-library-progress-stop { height: 24px; padding: 0 9px; border: none; border-radius: 7px; background: none; color: var(--scribe-ink-2); font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }
-.scribe-pdf-viewer .scribe-library-progress-stop:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
-.scribe-pdf-viewer .scribe-library-progress-stop:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: 1px; }
-.scribe-pdf-viewer .scribe-library-progress-hair { position: absolute; left: 0; bottom: -1px; height: 2px; background: var(--scribe-accent); transition: width 0.28s ease; }
+/* The job in the path bar */
+.scribe-pdf-viewer .scribe-library-pathbar.busy .scribe-library-pathitem, .scribe-pdf-viewer .scribe-library-pathbar.busy .sep { display: none; }
+.scribe-pdf-viewer .scribe-library-job { display: inline-flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; font-variant-numeric: tabular-nums; }
+.scribe-pdf-viewer .scribe-library-job > b { color: var(--scribe-ink); font-weight: 600; white-space: nowrap; }
+.scribe-pdf-viewer .scribe-library-job > .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.scribe-pdf-viewer .scribe-library-job > svg { width: 14px; height: 14px; flex: none; transform: rotate(-90deg); }
+.scribe-pdf-viewer .scribe-library-job .trk { fill: none; stroke: color-mix(in srgb, var(--scribe-ink) 18%, transparent); stroke-width: 2; }
+.scribe-pdf-viewer .scribe-library-job .arc { fill: none; stroke: var(--scribe-accent); stroke-width: 2; stroke-linecap: round; stroke-dasharray: calc(max(var(--f, 0), 0.06) * 100) 100; transition: stroke-dasharray .28s ease; }
+.scribe-pdf-viewer .scribe-library-job-stop { flex: none; height: 20px; margin-right: -5px; padding: 0 7px; border: none; border-radius: 6px; background: none; color: var(--scribe-ink-2); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.scribe-pdf-viewer .scribe-library-job-stop:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
+.scribe-pdf-viewer .scribe-library-job-stop:disabled { color: var(--scribe-ink-3); background: none; cursor: default; }
+.scribe-pdf-viewer .scribe-library-job-stop:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
+.scribe-pdf-viewer .scribe-library-job-hair { position: absolute; left: 0; top: -1px; height: 2px; width: calc(var(--f, 0) * 100%); background: var(--scribe-accent); transition: width .28s ease; pointer-events: none; }
 .scribe-pdf-viewer .scribe-library-body { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 16px 18px; scrollbar-gutter: stable; position: relative; }
 .scribe-pdf-viewer .scribe-library-surface.column { right: auto; box-sizing: border-box; border-right: 1px solid var(--scribe-line); }
 .scribe-pdf-viewer .scribe-library-surface.column.closing { opacity: .55; }
@@ -336,7 +348,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-colsash::before { content: ''; position: absolute; right: 0; top: 0; bottom: 0; width: 3px; background: var(--scribe-accent); opacity: 0; transition: opacity 0.08s; }
 .scribe-pdf-viewer .scribe-library-colsash:hover::before { opacity: 1; transition-delay: 0.25s; }
 .scribe-pdf-viewer .scribe-library-colsash.drag::before { opacity: 1; transition-delay: 0s; }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-progress { padding: 0 8px 0 10px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-rsummary { padding: 8px 10px 6px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-rsummary.count { padding: 9px 12px 3px 16px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-rdoc .m { display: block; margin-top: 1px; padding-bottom: 2px; }
@@ -379,12 +390,31 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-card .body { padding: 8px 10px; }
 .scribe-pdf-viewer .scribe-library-card .title { font-weight: 600; font-size: 13px; line-height: 1.3; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .scribe-pdf-viewer .scribe-library-card .meta { font-size: 12px; opacity: 0.65; margin-top: 3px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-.scribe-pdf-viewer .scribe-library-badge { font-size: 11px; padding: 1px 6px; border-radius: 8px; background: color-mix(in srgb, var(--scribe-ink) 12%, transparent); }
+.scribe-pdf-viewer .scribe-library-badge { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 8px; background: color-mix(in srgb, var(--scribe-ink) 12%, transparent); color: var(--scribe-ink); white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-badge.warn { background: #c77d0a; color: #fff; }
 .scribe-pdf-viewer .scribe-library-badge.error { background: #b3372f; color: #fff; }
-.scribe-pdf-viewer .scribe-library-card .actions { position: absolute; top: 6px; right: 6px; display: none; gap: 4px; }
-.scribe-pdf-viewer .scribe-library-card:hover:where(.scribe-library-surface:not(.card-drag) *) .actions, .scribe-pdf-viewer .scribe-library-card:focus-within .actions { display: flex; }
-.scribe-pdf-viewer .scribe-library-card .actions button { border: none; border-radius: 5px; background: rgba(20, 20, 20, 0.65); color: #fff; cursor: pointer; font-size: 12px; padding: 3px 7px; }
+.scribe-pdf-viewer .scribe-library-badge.done { background: var(--scribe-accent-soft); color: var(--scribe-accent); }
+/* The running document's pill */
+.scribe-pdf-viewer .scribe-library-badge.progress { position: relative; overflow: hidden; }
+.scribe-pdf-viewer .scribe-library-badge.progress > i { position: absolute; left: 0; top: 0; bottom: 0; width: calc(var(--f, 0) * 100%); background: color-mix(in srgb, var(--scribe-accent) 28%, transparent); transition: width .28s ease; }
+.scribe-pdf-viewer .scribe-library-badge > b { position: relative; font-weight: inherit; }
+.scribe-pdf-viewer .scribe-library-badge.progress.alive::after { content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 42%; background: linear-gradient(100deg, transparent, var(--scribe-accent-soft), transparent); animation: scribe-recog-sheen 1.8s ease-in-out infinite; pointer-events: none; }
+.scribe-pdf-viewer .scribe-library-badge.morph { box-sizing: border-box; overflow: hidden; min-width: 0; transition: width .2s ease, background-color .16s ease, color .16s ease; }
+.scribe-pdf-viewer .scribe-library-badge.leaving { opacity: 0; transition: opacity .16s ease; }
+.scribe-pdf-viewer .scribe-library-row.cf .nm .m2.fold { overflow: hidden; transition: height .16s ease, margin-top .16s ease; }
+.scribe-pdf-viewer .scribe-library-retry { border: none; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--scribe-accent); cursor: pointer; }
+.scribe-pdf-viewer .scribe-library-card .status { position: absolute; left: 0; right: 0; top: 0; aspect-ratio: 3 / 4; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 4px; padding-bottom: 6.667%; box-sizing: border-box; pointer-events: none; opacity: 0; transition: opacity .12s ease; }
+.scribe-pdf-viewer .scribe-library-card .status.on { opacity: 1; }
+.scribe-pdf-viewer .scribe-library-card .status > * { pointer-events: auto; }
+.scribe-pdf-viewer .scribe-library-card .status .scribe-library-badge { background: color-mix(in srgb, var(--scribe-ink) 10%, var(--scribe-surface)); box-shadow: 0 1px 3px rgba(0, 0, 0, .25); }
+.scribe-pdf-viewer .scribe-library-card .status .scribe-library-badge.warn { background: #c77d0a; }
+.scribe-pdf-viewer .scribe-library-card .status .scribe-library-badge.done { background: var(--scribe-accent-soft); }
+.scribe-pdf-viewer .scribe-library-card .status .scribe-library-badge.error { background: #b3372f; }
+.scribe-pdf-viewer .scribe-library-card .status .scribe-library-retry { font-size: 11px; padding: 1px 8px; border-radius: 8px; background: color-mix(in srgb, var(--scribe-ink) 10%, var(--scribe-surface)); box-shadow: 0 1px 3px rgba(0, 0, 0, .25); }
+.scribe-pdf-viewer .scribe-library-card .status .scribe-library-retry:hover { text-decoration: none; background: var(--scribe-hover); }
+.scribe-pdf-viewer .scribe-library-retry:hover { text-decoration: underline; }
+.scribe-pdf-viewer .scribe-library-retry:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: 1px; border-radius: 3px; }
+@media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-badge.progress.alive::after { content: none; } }
 .scribe-pdf-viewer .scribe-library-body.list-mode { padding: 0; }
 .scribe-pdf-viewer .scribe-library-lhead { position: sticky; top: 0; z-index: 2; display: grid; grid-template-columns: var(--scribe-library-cols, minmax(240px, 1fr) 70px 80px 110px 110px 120px); min-width: min-content; align-items: stretch; height: 30px; padding: 0 8px; border-bottom: 1px solid var(--scribe-line); background: var(--scribe-surface); color: var(--scribe-ink-2); font-size: 12px; font-weight: 600; user-select: none; }
 .scribe-pdf-viewer .scribe-library-lhead.cols-cf { grid-template-columns: var(--scribe-library-cols, minmax(260px, 1fr) 90px 80px 130px 130px); }
@@ -539,7 +569,10 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-details .field { padding-top: 7px; min-width: 0; }
 .scribe-pdf-viewer .scribe-library-details .label { padding: 0 6px; font-size: 12px; color: var(--scribe-ink-2); }
 .scribe-pdf-viewer .scribe-library-details .line { display: flex; align-items: flex-start; gap: 2px; }
-.scribe-pdf-viewer .scribe-library-details .value { flex: 1 1 auto; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 0; min-height: 26px; box-sizing: border-box; padding: 4px 6px; margin-top: 1px; border-radius: 5px; line-height: 18px; overflow-wrap: anywhere; }
+/* The editor takes the value's place, so both must wrap text in the same box.
+   Each has a border, because zoom rounds a border to whole device pixels but not padding. */
+.scribe-pdf-viewer .scribe-library-details .value, .scribe-pdf-viewer .scribe-library-details .input { box-sizing: border-box; min-height: 26px; padding: 3px 5px; border: 1px solid transparent; border-radius: 5px; font: inherit; line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.scribe-pdf-viewer .scribe-library-details .value { flex: 1 1 auto; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; min-width: 0; margin-top: 1px; }
 .scribe-pdf-viewer .scribe-library-details .value[role="button"] { cursor: text; }
 .scribe-pdf-viewer .scribe-library-details .value[role="button"]:hover { background: var(--scribe-hover); }
 .scribe-pdf-viewer .scribe-library-details .value.empty, .scribe-pdf-viewer .scribe-library-details .mixed { color: var(--scribe-ink-3); }
@@ -548,7 +581,7 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-details .open { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; margin-top: 2px; border-radius: 5px; color: var(--scribe-ink-2); }
 .scribe-pdf-viewer .scribe-library-details .open:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
 .scribe-pdf-viewer .scribe-library-details .editor { flex: 1 1 auto; min-width: 0; margin-top: 1px; }
-.scribe-pdf-viewer .scribe-library-details .input { display: block; box-sizing: border-box; width: 100%; min-height: 26px; padding: 3px 5px; border: 1px solid var(--scribe-line-strong); border-radius: 5px; outline: none; background: var(--scribe-sunken); color: var(--scribe-ink); font: inherit; font-size: 13px; line-height: 18px; caret-color: var(--scribe-accent); resize: none; overflow: hidden; field-sizing: content; white-space: pre-wrap; overflow-wrap: anywhere; }
+.scribe-pdf-viewer .scribe-library-details .input { display: block; width: 100%; border-color: var(--scribe-line-strong); outline: none; background: var(--scribe-sunken); color: var(--scribe-ink); caret-color: var(--scribe-accent); resize: none; overflow: hidden; field-sizing: content; }
 .scribe-pdf-viewer .scribe-library-details .input:focus { border-color: var(--scribe-accent); }
 .scribe-pdf-viewer .scribe-library-details .input::placeholder { color: var(--scribe-ink-3); }
 .scribe-pdf-viewer .scribe-library-details .error { padding: 3px 6px 0; font-size: 12px; color: var(--scribe-danger); }
@@ -563,7 +596,43 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-details-list .row svg { width: 14px; height: 14px; color: var(--scribe-accent); visibility: hidden; flex: none; }
 .scribe-pdf-viewer .scribe-library-details-list .row.on svg { visibility: visible; }
 .scribe-pdf-viewer .scribe-library-details-list .none { padding: 4px 10px; color: var(--scribe-ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.scribe-pdf-viewer .scribe-library-pathbar { display: flex; align-items: center; flex: none; box-sizing: border-box; height: 24px; padding: 0 10px; background: var(--scribe-surface); border-top: 1px solid var(--scribe-line); font-size: 12px; color: var(--scribe-ink-2); white-space: nowrap; overflow: hidden; }
+/* Field filters and groups */
+.scribe-pdf-viewer .scribe-library-filter-line, .scribe-pdf-viewer .scribe-library-scope-line { flex: none; display: flex; align-items: center; gap: 2px; box-sizing: border-box; height: 22px; padding: 0 4px 0 6px; font-size: 12px; color: var(--scribe-ink-2); }
+.scribe-pdf-viewer .scribe-library-filter-line[hidden], .scribe-pdf-viewer .scribe-library-scope-line[hidden] { display: none; }
+.scribe-pdf-viewer .scribe-library-filter-main { display: inline-flex; align-items: center; gap: 5px; min-width: 0; height: 20px; padding: 0 5px 0 4px; border: none; border-radius: 5px; background: none; font: inherit; color: var(--scribe-ink); cursor: pointer; }
+.scribe-pdf-viewer .scribe-library-filter-main:hover, .scribe-pdf-viewer .scribe-library-filter-main[aria-expanded="true"] { background: var(--scribe-hover); }
+.scribe-pdf-viewer .scribe-library-filter-main svg { flex: none; }
+.scribe-pdf-viewer .scribe-library-filter-main svg:first-child { color: var(--scribe-accent); }
+.scribe-pdf-viewer .scribe-library-filter-main .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.scribe-pdf-viewer .scribe-library-filter-line .n { margin-left: auto; padding: 0 2px 0 6px; color: var(--scribe-ink-3); font-variant-numeric: tabular-nums; }
+.scribe-pdf-viewer .scribe-library-filter-clear { flex: none; width: 20px; height: 20px; padding: 4px; border: none; border-radius: 5px; background: none; color: var(--scribe-ink-2); cursor: pointer; }
+.scribe-pdf-viewer .scribe-library-filter-clear svg { display: block; width: 12px; height: 12px; }
+.scribe-pdf-viewer .scribe-library-filter-clear:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
+.scribe-pdf-viewer .scribe-library-scope-line { gap: 3px; padding: 0 8px 0 12px; }
+.scribe-pdf-viewer .scribe-library-scope-line .k { margin-right: 2px; }
+.scribe-pdf-viewer .scribe-library-scope-opt { min-width: 0; height: 20px; padding: 0 7px; border: none; border-radius: 5px; background: none; font: inherit; color: inherit; white-space: nowrap; cursor: pointer; }
+.scribe-pdf-viewer .scribe-library-scope-opt:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
+.scribe-pdf-viewer .scribe-library-scope-opt[aria-pressed="true"] { background: var(--scribe-active); color: var(--scribe-accent); font-weight: 600; }
+.scribe-pdf-viewer .scribe-library-filter-main:focus-visible, .scribe-pdf-viewer .scribe-library-filter-clear:focus-visible, .scribe-pdf-viewer .scribe-library-scope-opt:focus-visible, .scribe-pdf-viewer .scribe-library-lgroup.group:focus-visible, .scribe-pdf-viewer .scribe-library-section-label.group:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
+.scribe-pdf-viewer .scribe-library-filter-menu { min-width: 236px; max-width: 280px; max-height: 372px; overflow-y: auto; }
+.scribe-pdf-viewer .scribe-library-group-section { display: contents; }
+.scribe-pdf-viewer .scribe-library-menu-item.plain { padding-left: 12px; }
+.scribe-pdf-viewer .scribe-library-filter-menu .scribe-library-menu-item:not(.plain) { padding-left: 4px; gap: 4px; }
+.scribe-pdf-viewer .scribe-library-menu-item .grow { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scribe-pdf-viewer .scribe-library-menu-item .count { margin-left: auto; padding-left: 12px; color: var(--scribe-ink-3); font-variant-numeric: tabular-nums; }
+.scribe-pdf-viewer .scribe-library-menu-item svg.next, .scribe-pdf-viewer .scribe-library-menu-item.back > svg { width: 12px; height: 12px; color: var(--scribe-ink-3); visibility: visible; }
+.scribe-pdf-viewer .scribe-library-menu-item svg.next { margin-left: auto; transform: rotate(-90deg); }
+.scribe-pdf-viewer .scribe-library-menu-item .count + svg.next { margin-left: 6px; }
+.scribe-pdf-viewer .scribe-library-menu-item.back > svg { margin: 0 2px; transform: rotate(90deg); }
+.scribe-pdf-viewer .scribe-library-menu-find { display: block; width: calc(100% - 12px); box-sizing: border-box; height: 26px; margin: 2px 6px 4px; padding: 0 8px; border: 1px solid var(--scribe-line-strong); border-radius: 5px; background: var(--scribe-sunken); color: var(--scribe-ink); font: inherit; font-size: 13px; text-align: left; outline: none; }
+.scribe-pdf-viewer .scribe-library-menu-find:focus { border-color: var(--scribe-accent); }
+.scribe-pdf-viewer .scribe-library-menu-none { padding: 4px 12px; color: var(--scribe-ink-3); white-space: nowrap; }
+.scribe-pdf-viewer .scribe-library-lgroup.group, .scribe-pdf-viewer .scribe-library-section-label.group { cursor: pointer; }
+.scribe-pdf-viewer .scribe-library-lgroup.group { padding-left: 6px; }
+.scribe-pdf-viewer .scribe-library-section-label.group { display: flex; align-items: center; gap: 4px; }
+.scribe-pdf-viewer .scribe-library-lgroup.group svg, .scribe-pdf-viewer .scribe-library-section-label.group svg { flex: none; width: 12px; height: 12px; margin-right: 2px; transition: transform 180ms ease; }
+.scribe-pdf-viewer .scribe-library-lgroup.group[aria-expanded="false"] svg, .scribe-pdf-viewer .scribe-library-section-label.group[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.scribe-pdf-viewer .scribe-library-pathbar { display: flex; align-items: center; flex: none; box-sizing: border-box; height: 24px; padding: 0 10px; background: var(--scribe-surface); border-top: 1px solid var(--scribe-line); font-size: 12px; color: var(--scribe-ink-2); white-space: nowrap; overflow: hidden; position: relative; }
 .scribe-pdf-viewer .scribe-library-pathitem { display: inline-flex; align-items: center; height: 20px; padding: 0 5px; border: none; border-radius: 4px; background: none; font: inherit; color: inherit; white-space: nowrap; cursor: pointer; }
 .scribe-pdf-viewer .scribe-library-pathitem:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
 .scribe-pdf-viewer .scribe-library-pathitem:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
@@ -711,7 +780,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-surface .meta .err, .scribe-pdf-viewer .scribe-library-surface .m2 .err, .scribe-pdf-viewer .scribe-library-row .err { color: var(--scribe-danger); }
 .scribe-pdf-viewer .scribe-library-surface .undo { font: inherit; font-size: 12px; font-weight: 600; line-height: inherit; color: var(--scribe-accent); background: none; border: none; padding: 0 5px; margin: 0; border-radius: 4px; cursor: pointer; vertical-align: baseline; }
 .scribe-pdf-viewer .scribe-library-surface .undo:hover { background: var(--scribe-hover); }
-.scribe-pdf-viewer .scribe-library-card .ocrhair { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--scribe-accent); pointer-events: none; }
 .scribe-pdf-viewer .scribe-library-confirm-scrim { position: absolute; inset: 0; z-index: 70; background: rgba(15, 18, 26, .42); display: flex; align-items: center; justify-content: center; }
 .scribe-pdf-viewer .scribe-library-confirm { width: min(430px, calc(100% - 32px)); box-sizing: border-box; padding: 16px; background: var(--scribe-surface); border: 1px solid var(--scribe-line); border-radius: 12px; box-shadow: var(--scribe-menu-shadow); color: var(--scribe-ink); font-size: 13px; line-height: 1.5; -webkit-user-select: text; user-select: text; }
 .scribe-pdf-viewer .scribe-library-confirm .ttl { font-size: 15px; font-weight: 650; margin-bottom: 10px; }
@@ -1149,12 +1217,119 @@ export function createLibraryInstance(viewer, opts) {
    */
   const browseListed = (relPath) => {
     const filter = filterText.trim().toLowerCase();
-    if (filter) return relPath.toLowerCase().includes(filter);
+    if (filter && !relPath.toLowerCase().includes(filter)) return false;
+    if (fieldFiltersOn()) return inReach(relPath) && passesFilters(relPath);
+    if (groupField) return inReach(relPath);
+    if (filter) return true;
     return relPath.slice(0, Math.max(0, relPath.lastIndexOf('/'))) === currentDir;
   };
+  /** @type {Map<string, Set<string>>} The values a field filter keeps, by field key. */
+  const fieldFilters = new Map();
+  /** Whether a field filter inside a subfolder reaches every folder. */
+  let filterAllFolders = false;
+  /** @type {?string} The field whose values head the list's groups. */
+  let groupField = null;
+  /** @type {Set<string>} The group headings folded shut. */
+  const foldedGroups = new Set();
+  /** @typedef {import('./libraryStore.js').LibraryDocEntry} LibraryDocEntry */
+  /**
+   * The documents under one value of the field the list is grouped by.
+   * @typedef {{key: string, label: string, docs: Array<[string, LibraryDocEntry]>}} ListGroup
+   */
+  /** @type {?ListGroup[]} The groups the list shows. */
+  let listGroups = null;
+  /** The fields a list can be narrowed or grouped by. */
+  const filterFields = () => (store?.details?.fields ?? []).filter((f) => FILTER_KINDS.has(f.kind));
+  const fieldFiltersOn = () => fieldFilters.size > 0;
+  /**
+   * A document's values of a field, as the filters and the headings use them.
+   * @param {string} relPath
+   * @param {import('../../js/docDetails.js').DetailField} field
+   * @returns {string[]}
+   */
+  const fieldValuesOf = (relPath, field) => {
+    const raw = store?.details?.record(relPath)?.[field.key];
+    // Another program may have written a value that does not fit the field's kind.
+    if (isBlankValue(raw) || fieldValueProblem(field, raw) !== null) return [];
+    /** @type {string[]} */
+    let values;
+    if (field.kind === 'names') values = /** @type {import('../../js/docDetails.js').DetailName[]} */ (raw).map((n) => formatName(n));
+    else if (field.kind === 'date') values = [String(raw).slice(0, 4)];
+    else if (field.kind === 'bool') values = [raw ? 'Yes' : 'No'];
+    else values = (Array.isArray(raw) ? raw : [raw]).map(String);
+    // Stored choices and formatted names can repeat within a record, which would double-count the document and duplicate its keyed group row.
+    return [...new Set(values)];
+  };
+  /**
+   * Whether a document passes every field filter, or every one but `except`'s.
+   * @param {string} relPath
+   * @param {?string} [except]
+   */
+  const passesFilters = (relPath, except = null) => {
+    const fields = store?.details?.fields ?? [];
+    for (const [key, want] of fieldFilters) {
+      if (key === except) continue;
+      const field = fields.find((f) => f.key === key);
+      if (!field) continue;
+      const values = fieldValuesOf(relPath, field);
+      if (!(values.length ? values.some((v) => want.has(v)) : want.has(NO_VALUE))) return false;
+    }
+    return true;
+  };
+  /**
+   * Whether a field filter or a grouping reaches a document.
+   * @param {string} relPath
+   */
+  const inReach = (relPath) => (fieldFiltersOn() && filterAllFolders) || !currentDir || relPath.startsWith(`${currentDir}/`);
+  /** @param {import('../../js/docDetails.js').DetailField} field @param {string} value */
+  const valueLabel = (field, value) => (value === NO_VALUE ? `No ${field.label === field.label.toUpperCase() ? field.label : field.label.toLowerCase()}` : value);
+  /** Human-readable summary of the active field filters. */
+  const filterSummary = () => filterFields().filter((f) => fieldFilters.has(f.key)).map((f) => [...fieldFilters.get(f.key) ?? []].map((v) => valueLabel(f, v)).join(' or ')).join(' · ');
+  /**
+   * Sort a field's values for menus and group headings.
+   * @param {import('../../js/docDetails.js').DetailField} field
+   * @param {string[]} values
+   * @param {?Map<string, number>} [counts] - More documents first, for the fields with no order of their own.
+   */
+  const orderValues = (field, values, counts = null) => [...values].sort((a, b) => {
+    if (counts && field.kind !== 'choice' && field.kind !== 'date') {
+      const d = (counts.get(b) ?? 0) - (counts.get(a) ?? 0);
+      if (d) return d;
+    }
+    if (field.kind === 'choice' && field.choices) {
+      const ia = field.choices.indexOf(a);
+      const ib = field.choices.indexOf(b);
+      if (ia >= 0 || ib >= 0) return (ia < 0 ? Infinity : ia) - (ib < 0 ? Infinity : ib);
+    }
+    if (field.kind === 'date') return b.localeCompare(a);
+    return a.localeCompare(b, undefined, { numeric: true });
+  });
+  /**
+   * How many documents in reach hold each value of a field under the other fields' filters, and how many hold none.
+   * @param {import('../../js/docDetails.js').DetailField} field
+   */
+  const valueCounts = (field) => {
+    /** @type {Map<string, number>} */
+    const counts = new Map();
+    let none = 0;
+    for (const relPath of Object.keys(manifest?.docs ?? {})) {
+      if (!inReach(relPath) || !passesFilters(relPath, field.key)) continue;
+      const values = fieldValuesOf(relPath, field);
+      if (!values.length) none++;
+      for (const v of values) counts.set(v, (counts.get(v) ?? 0) + 1);
+    }
+    for (const v of fieldFilters.get(field.key) ?? []) if (v !== NO_VALUE && !counts.has(v)) counts.set(v, 0);
+    return { counts, none };
+  };
+  /** The documents in reach that the field filters let through. */
+  const allowedPaths = () => new Set(Object.keys(manifest?.docs ?? {}).filter((p) => inReach(p) && passesFilters(p)));
+  /** Serialized filter and grouping state. */
+  const filterKey = () => JSON.stringify([[...fieldFilters].map(([k, v]) => [k, [...v]]), filterAllFolders, groupField, [...foldedGroups]]);
   /** @type {?Array<{hash: string, pages: number[]}>} Full-text results, or null for the browse grid. */
   let fullTextResults = null;
   let fullTextQuery = '';
+  /** @type {?Set<string>} The documents the standing answer was kept to, or null for every document. */
+  let fullTextAllowed = null;
   const sessions = new DocSessions();
   /** @type {?number} */
   let manifestTimer = null;
@@ -1345,6 +1520,9 @@ export function createLibraryInstance(viewer, opts) {
     sortMenu.appendChild(item);
     sortItems.push(item);
   }
+  const groupSection = document.createElement('div');
+  groupSection.className = 'scribe-library-group-section';
+  sortMenu.appendChild(groupSection);
   const sortMenuSep = document.createElement('div');
   sortMenuSep.className = 'scribe-library-menu-sep';
   sortMenu.appendChild(sortMenuSep);
@@ -1423,6 +1601,59 @@ export function createLibraryInstance(viewer, opts) {
   moreWrap.appendChild(moreBtn);
   moreWrap.appendChild(moreMenu);
 
+  const filterWrap = document.createElement('span');
+  filterWrap.className = 'scribe-library-sort scribe-library-filter';
+  const filterBtn = document.createElement('button');
+  filterBtn.className = 'scribe-library-hicon scribe-library-filter-btn';
+  filterBtn.innerHTML = slotIcon('filter22');
+  filterBtn.title = 'Filter';
+  filterBtn.setAttribute('aria-label', 'Filter');
+  filterBtn.setAttribute('aria-haspopup', 'menu');
+  filterBtn.hidden = true;
+  const filterMenu = document.createElement('div');
+  filterMenu.className = 'scribe-library-menu scribe-library-filter-menu';
+  filterMenu.setAttribute('role', 'menu');
+  filterMenu.style.display = 'none';
+  filterWrap.append(filterBtn, filterMenu);
+  const filterLine = document.createElement('div');
+  filterLine.className = 'scribe-library-filter-line';
+  filterLine.hidden = true;
+  const filterLineMain = document.createElement('button');
+  filterLineMain.type = 'button';
+  filterLineMain.className = 'scribe-library-filter-main';
+  filterLineMain.setAttribute('aria-haspopup', 'menu');
+  filterLineMain.innerHTML = slotIcon('filter16');
+  const filterLineText = document.createElement('span');
+  filterLineText.className = 't';
+  filterLineMain.appendChild(filterLineText);
+  filterLineMain.insertAdjacentHTML('beforeend', slotIcon('chevron12'));
+  const filterLineCount = document.createElement('span');
+  filterLineCount.className = 'n';
+  const filterLineClear = document.createElement('button');
+  filterLineClear.type = 'button';
+  filterLineClear.className = 'scribe-library-filter-clear';
+  filterLineClear.innerHTML = slotIcon('close16');
+  filterLineClear.title = 'Clear filters';
+  filterLineClear.setAttribute('aria-label', 'Clear filters');
+  filterLine.append(filterLineMain, filterLineCount, filterLineClear);
+  const scopeLine = document.createElement('div');
+  scopeLine.className = 'scribe-library-scope-line';
+  scopeLine.setAttribute('role', 'group');
+  scopeLine.setAttribute('aria-label', 'Where the filter looks');
+  scopeLine.hidden = true;
+  const scopeKey = document.createElement('span');
+  scopeKey.className = 'k';
+  scopeKey.textContent = 'In';
+  const scopeHereBtn = document.createElement('button');
+  scopeHereBtn.type = 'button';
+  scopeHereBtn.className = 'scribe-library-scope-opt';
+  scopeHereBtn.textContent = 'This folder';
+  const scopeAllBtn = document.createElement('button');
+  scopeAllBtn.type = 'button';
+  scopeAllBtn.className = 'scribe-library-scope-opt';
+  scopeAllBtn.textContent = 'All folders';
+  scopeLine.append(scopeKey, scopeHereBtn, scopeAllBtn);
+
   const fileInput = document.createElement('input');
   fileInput.type = 'file';
   fileInput.multiple = true;
@@ -1435,21 +1666,50 @@ export function createLibraryInstance(viewer, opts) {
   imageInput.accept = 'image/png,image/jpeg,.png,.jpg,.jpeg';
   imageInput.style.display = 'none';
 
-  const progressElem = document.createElement('div');
-  progressElem.className = 'scribe-library-progress';
-  const progressCount = document.createElement('span');
-  progressCount.className = 'scribe-library-progress-count';
-  progressElem.appendChild(progressCount);
-  const progressName = document.createElement('span');
-  progressName.className = 'scribe-library-progress-name';
-  progressElem.appendChild(progressName);
-  const stopBtn = document.createElement('button');
-  stopBtn.className = 'scribe-library-progress-stop';
-  stopBtn.textContent = 'Stop';
-  progressElem.appendChild(stopBtn);
-  const progressHair = document.createElement('div');
-  progressHair.className = 'scribe-library-progress-hair';
-  progressElem.appendChild(progressHair);
+  const jobElem = document.createElement('span');
+  jobElem.className = 'scribe-library-job';
+  jobElem.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle class="trk" cx="8" cy="8" r="6"/><circle class="arc" cx="8" cy="8" r="6" pathLength="100"/></svg><b></b><span class="nm"></span>';
+  const jobCount = /** @type {HTMLElement} */ (jobElem.querySelector('b'));
+  const jobName = /** @type {HTMLElement} */ (jobElem.querySelector('.nm'));
+  const jobStop = document.createElement('button');
+  jobStop.type = 'button';
+  jobStop.className = 'scribe-library-job-stop';
+  jobStop.textContent = 'Stop';
+  const jobHair = document.createElement('i');
+  jobHair.className = 'scribe-library-job-hair';
+  const jobRing = /** @type {SVGElement} */ (jobElem.querySelector('svg'));
+  const jobArc = /** @type {SVGElement} */ (jobElem.querySelector('.arc'));
+  /** @type {?Animation} */
+  let ringTurn = null;
+  let ringCoasting = false;
+  const ringStill = window.matchMedia('(prefers-reduced-motion: reduce)');
+  /** The ring's rotation now, in degrees. */
+  const ringAngle = () => {
+    const m = getComputedStyle(jobRing).transform.match(/matrix\(([^)]+)\)/);
+    if (!m) return -90;
+    const [a, b] = m[1].split(',').map(Number);
+    return (Math.atan2(b, a) * 180) / Math.PI;
+  };
+  /**
+   * Spin the job ring continuously, or coast it to rest at the top.
+   * @param {boolean} on
+   */
+  const spinRing = (on) => {
+    if (ringStill.matches) return;
+    if (on === (!!ringTurn && !ringCoasting)) return;
+    const from = ringAngle();
+    ringTurn?.cancel();
+    if (on) {
+      ringTurn = jobRing.animate([{ transform: `rotate(${from}deg)` }, { transform: `rotate(${from + 360}deg)` }], { duration: 1000, iterations: Infinity });
+      ringCoasting = false;
+      return;
+    }
+    const rest = (((-90 - from) % 360) + 360) % 360;
+    // 1.84 is the initial slope (0.46 / 0.25) of the cubic-bezier easing, matching the coast's starting speed to the 1000 ms spin.
+    ringTurn = jobRing.animate([{ transform: `rotate(${from}deg)` }, { transform: `rotate(${from + rest}deg)` }], { duration: (1.84 * 1000 * rest) / 360, easing: 'cubic-bezier(.25, .46, .45, .94)' });
+    ringCoasting = true;
+    ringTurn.onfinish = () => { ringTurn = null; ringCoasting = false; };
+  };
 
   const searchInsideBtn = document.createElement('button');
   searchInsideBtn.type = 'button';
@@ -1513,7 +1773,7 @@ export function createLibraryInstance(viewer, opts) {
     fmtBytes,
     showToast: (message) => viewer._showToast(message),
   });
-  surface.append(fileInput, imageInput, progressElem, searchInsideBtn, body, detailsSection.elem, pathBar);
+  surface.append(fileInput, imageInput, searchInsideBtn, body, detailsSection.elem, pathBar);
   viewer.pdfViewerElem.appendChild(surface);
   const finderBar = barControls && viewer.toolbarElem ? createFinderBar({
     bar: viewer.toolbarElem,
@@ -1524,6 +1784,8 @@ export function createLibraryInstance(viewer, opts) {
     input: searchInput,
     clear: clearBtn,
     find: findBtn,
+    filter: filterWrap,
+    filterShown: () => !filterBtn.hidden,
     view: viewSeg,
     sort: sortWrap,
     separator: newSep,
@@ -1686,7 +1948,9 @@ export function createLibraryInstance(viewer, opts) {
     saveColumnW();
     layoutColumn();
   });
-  surface.insertBefore(colHead, progressElem);
+  surface.insertBefore(colHead, searchInsideBtn);
+  surface.insertBefore(filterLine, searchInsideBtn);
+  surface.insertBefore(scopeLine, searchInsideBtn);
   surface.appendChild(colSash);
 
   /** @type {?HTMLSpanElement} */
@@ -1880,13 +2144,14 @@ export function createLibraryInstance(viewer, opts) {
         finderBar?.reset();
         searchField.hidden = false;
         colBar.appendChild(searchField);
-        for (const el of readOnly ? [viewSeg, colViewBtn, sortWrap] : [viewSeg, colViewBtn, sortWrap, newWrap, refreshBtn]) colBar.insertBefore(el, colSearchBtn);
+        for (const el of readOnly ? [viewSeg, colViewBtn, sortWrap, filterBtn] : [viewSeg, colViewBtn, sortWrap, newWrap, refreshBtn, filterBtn]) colBar.insertBefore(el, colSearchBtn);
         setColSearch(!!searchInput.value, { still: true });
       } else {
         setColSearch(false, { still: true });
         const ctl = /** @type {HTMLElement} */ (barControls);
         ctl.insertBefore(searchField, ctl.firstChild);
-        for (const el of readOnly ? [viewSeg, sortWrap] : [viewSeg, sortWrap, newSep, newWrap, refreshBtn]) ctl.insertBefore(el, moreWrap);
+        filterWrap.appendChild(filterBtn);
+        for (const el of readOnly ? [filterWrap, viewSeg, sortWrap] : [filterWrap, viewSeg, sortWrap, newSep, newWrap, refreshBtn]) ctl.insertBefore(el, moreWrap);
         for (const el of [viewSeg, sortWrap, newWrap, refreshBtn]) el.hidden = false;
         colViewBtn.hidden = true;
         sortBtn.classList.remove('icon-only');
@@ -2064,9 +2329,26 @@ export function createLibraryInstance(viewer, opts) {
 
   /** @type {?string} */
   let recognizingPath = null;
+  /**
+   * Displayed progress fraction of the active recognition task.
+   * Capped at 0.9 in Accurate mode while post-page passes run.
+   */
   let recognizeFrac = 0;
-  /** Recognition tasks that ended in an error since the queue last drained. */
-  let runRecognizeFailures = 0;
+  /** Whether the active recognition is in an indeterminate phase with no per-page progress. */
+  let recognizeAlive = false;
+  let recognizeFinishing = false;
+  /** Stop was pressed and the run's abort has not landed yet. */
+  let recognizeStopping = false;
+  /** Receipts on items whose run ended. @type {Map<string, {outcome: 'done'|'stopped'|'failed', timer: ?number, morphTimer: ?number, morphing: boolean}>} */
+  const receipts = new Map();
+  /** Relative paths whose recognition was aborted by a revert. @type {Set<string>} */
+  const silentStops = new Set();
+  /** Recognition counts and failures accumulated since the queue last drained. @type {{done: number, failed: string[], stopped: boolean}} */
+  let queueRun = { done: 0, failed: [], stopped: false };
+  /** Last failure banner shown by this instance. @type {?{run: {done: number, failed: string[]}, final: boolean, text: string}} */
+  let failureNotice = null;
+  /** Timer for the delayed post-recognition list rebuild after the queue drains. @type {?number} */
+  let drainRebuildTimer = null;
   /** @type {?{relPath: string, phase: 'reverted'|'restored'}} The card's transient post-revert line. */
   let revertFeedback = null;
   /** @type {?number} */
@@ -2200,6 +2482,7 @@ export function createLibraryInstance(viewer, opts) {
     const up = from !== '' && (dirPath === '' || from.startsWith(`${dirPath}/`));
     const came = up ? `${dirPath ? `${dirPath}/` : ''}${from.slice(dirPath ? dirPath.length + 1 : 0).split('/')[0]}/` : '';
     currentDir = dirPath;
+    filterAllFolders = false;
     selectedPaths.clear();
     selAnchor = came || null;
     if (came) selectedPaths.add(came);
@@ -2231,8 +2514,19 @@ export function createLibraryInstance(viewer, opts) {
     empty.classList.add('miss');
     const line = document.createElement('div');
     line.className = 't';
-    line.textContent = `No names match “${filterText.trim()}”.`;
     empty.appendChild(line);
+    if (!filterText.trim()) {
+      const elsewhere = currentDir && !filterAllFolders ? Object.keys(manifest?.docs ?? {}).filter((p) => !inReach(p) && passesFilters(p)).length : 0;
+      line.textContent = elsewhere ? `No documents in ${currentDir.split('/').pop()} match.` : 'No documents match.';
+      if (elsewhere) {
+        const hint = document.createElement('div');
+        hint.className = 'hint';
+        hint.textContent = `${elsewhere} in other folders ${elsewhere === 1 ? 'does' : 'do'}.`;
+        empty.appendChild(hint);
+      }
+      return empty;
+    }
+    line.textContent = `No names match “${filterText.trim()}”.`;
     if (store && manifest && !storageOpen) {
       const hint = document.createElement('div');
       hint.className = 'hint';
@@ -2284,6 +2578,7 @@ export function createLibraryInstance(viewer, opts) {
       }
       pathBar.appendChild(item);
     });
+    if (pathBar.classList.contains('busy')) pathBar.append(jobElem, jobStop, jobHair);
     fitPathBar();
   };
 
@@ -2376,6 +2671,12 @@ export function createLibraryInstance(viewer, opts) {
         const mode = /** @type {keyof typeof SORT_LABELS} */ (sortItem.dataset.mode);
         item(SORT_LABELS[mode], { on: sortMode === mode, role: 'menuitemradio' }, () => sortItem.click());
       }
+      const fields = filterFields();
+      if (fields.length) {
+        section('Group by');
+        item('None', { on: !groupField, role: 'menuitemradio' }, () => setGroupField(null));
+        for (const f of fields) item(f.label, { on: groupField === f.key, role: 'menuitemradio' }, () => setGroupField(f.key));
+      }
       const sep = document.createElement('div');
       sep.className = 'scribe-library-menu-sep';
       moreMenu.appendChild(sep);
@@ -2391,6 +2692,11 @@ export function createLibraryInstance(viewer, opts) {
     if (folded.refresh && !readOnly && controlsIn === 'bar') {
       section('');
       item('Refresh folder', { icon: MENU_REFRESH_SVG }, () => refreshBtn.click());
+    }
+    // The open search field fades the funnel out with the other bar controls.
+    if (controlsIn === 'col' && colSearchOpen && filterable()) {
+      section('');
+      item('Filter…', { icon: slotIcon('filter16'), on: fieldFiltersOn() }, () => filterDropdown.open(colMoreBtn));
     }
     if (controlsIn === 'col' && folderActions.length) {
       section('');
@@ -2453,6 +2759,248 @@ export function createLibraryInstance(viewer, opts) {
   });
   if (viewer.toolbarElem) barObserver.observe(viewer.toolbarElem);
 
+  // --- Field filters and groups --------------------------------------------
+
+  /** Whether the open view can be narrowed by the documents' details. */
+  const filterable = () => !!store?.details && !!manifest && !storageOpen;
+  /** Clear selection and refresh the active view after a filter or scope change. */
+  const afterFilterChange = () => {
+    selectedPaths.clear();
+    selAnchor = null;
+    if (fullTextResults && fullTextQuery) runFullTextSearch(fullTextQuery);
+    else render();
+  };
+  /** Refresh filtered search results or the document list after details change. */
+  const detailsChanged = () => {
+    if (!store || !manifest) return;
+    const allowed = fieldFiltersOn() ? allowedPaths() : null;
+    const kept = fullTextAllowed;
+    const same = allowed === null || kept === null ? allowed === kept : allowed.size === kept.size && [...allowed].every((p) => kept.has(p));
+    if (fullTextResults && fullTextQuery && !same) runFullTextSearch(fullTextQuery);
+    else if (fieldFiltersOn() || groupField) render();
+  };
+  /** @param {string} key @param {string} value */
+  const toggleFilter = (key, value) => {
+    const want = fieldFilters.get(key) ?? new Set();
+    if (want.has(value)) want.delete(value);
+    else want.add(value);
+    if (want.size) fieldFilters.set(key, want);
+    else fieldFilters.delete(key);
+    afterFilterChange();
+  };
+  const clearFilters = () => {
+    if (!fieldFilters.size) return;
+    fieldFilters.clear();
+    filterAllFolders = false;
+    afterFilterChange();
+  };
+  /** @param {?string} key */
+  const setGroupField = (key) => {
+    if (key === groupField) return;
+    groupField = key;
+    foldedGroups.clear();
+    selectedPaths.clear();
+    selAnchor = null;
+    render();
+  };
+  /** @type {?string} The field whose values the filter menu lists, or null while it lists the fields. */
+  let filterMenuField = null;
+  let filterMenuFind = '';
+  /**
+   * One row of the filter menu.
+   * @param {HTMLElement} host
+   * @param {string} label
+   * @param {{role?: string, on?: boolean, count?: number, cls?: string, next?: boolean, back?: boolean, value?: string}} how
+   * @param {() => void} act
+   */
+  const filterMenuRow = (host, label, how, act) => {
+    const it = document.createElement('div');
+    it.className = `scribe-library-menu-item${how.cls ? ` ${how.cls}` : ''}${how.on ? ' on' : ''}`;
+    it.setAttribute('role', how.role ?? 'menuitem');
+    it.tabIndex = -1;
+    if (how.role === 'menuitemcheckbox') it.setAttribute('aria-checked', String(!!how.on));
+    if (how.value !== undefined) it.dataset.value = how.value;
+    if (how.back) it.innerHTML = slotIcon('chevron12');
+    else if (how.cls !== 'plain') it.innerHTML = MENU_CHECK_SVG;
+    const text = document.createElement('span');
+    text.className = 'grow';
+    text.textContent = label;
+    it.appendChild(text);
+    if (how.count !== undefined) {
+      const n = document.createElement('span');
+      n.className = 'count';
+      n.textContent = String(how.count);
+      it.appendChild(n);
+    }
+    if (how.next) it.insertAdjacentHTML('beforeend', slotIcon('chevron12', 'next'));
+    it.addEventListener('click', act);
+    host.appendChild(it);
+    return it;
+  };
+  /** Fill the filter menu with the fields, or with the values of the field it is in. */
+  const fillFilterMenu = () => {
+    filterMenu.replaceChildren();
+    const fields = filterFields();
+    const field = fields.find((f) => f.key === filterMenuField);
+    if (!field) {
+      filterMenuField = null;
+      const head = document.createElement('div');
+      head.className = 'scribe-library-menu-head';
+      head.textContent = 'Filter by';
+      filterMenu.appendChild(head);
+      /** @param {string} key */
+      const enter = (key) => {
+        filterMenuField = key;
+        filterMenuFind = '';
+        fillFilterMenu();
+        /** @type {?HTMLElement} */ (filterMenu.querySelector('input') ?? filterMenu.querySelector('[role="menuitemcheckbox"]') ?? filterMenu.querySelector('.back'))?.focus();
+      };
+      for (const f of fields) {
+        const n = fieldFilters.get(f.key)?.size ?? 0;
+        filterMenuRow(filterMenu, f.label, {
+          cls: 'plain', count: n || undefined, next: true, value: f.key,
+        }, () => enter(f.key));
+      }
+      return;
+    }
+    filterMenuRow(filterMenu, field.label, { cls: 'back', back: true }, () => {
+      filterMenuField = null;
+      fillFilterMenu();
+      /** @type {?HTMLElement} */ (filterMenu.querySelector(`[data-value="${CSS.escape(field.key)}"]`))?.focus();
+    });
+    if (field.kind === 'names' || field.kind === 'choices') {
+      const find = document.createElement('input');
+      find.type = 'text';
+      find.className = 'scribe-library-menu-find';
+      find.placeholder = `Find ${field.label.toLowerCase()}`;
+      find.setAttribute('aria-label', find.placeholder);
+      find.value = filterMenuFind;
+      find.addEventListener('input', () => {
+        filterMenuFind = find.value;
+        fillValues();
+      });
+      filterMenu.appendChild(find);
+    }
+    const values = document.createElement('div');
+    values.className = 'scribe-library-group-section';
+    filterMenu.appendChild(values);
+    const fillValues = () => {
+      values.replaceChildren();
+      const { counts, none } = valueCounts(field);
+      const want = fieldFilters.get(field.key) ?? new Set();
+      const q = filterMenuFind.trim().toLowerCase();
+      const listed = orderValues(field, [...counts.keys()], counts).filter((v) => !q || v.toLowerCase().includes(q));
+      /** @param {string} v @param {number} n */
+      const valueRow = (v, n) => filterMenuRow(values, valueLabel(field, v), {
+        role: 'menuitemcheckbox', on: want.has(v), count: n, value: v,
+      }, () => {
+        toggleFilter(field.key, v);
+        fillValues();
+        /** @type {?HTMLElement} */ (values.querySelector(`[data-value="${CSS.escape(v)}"]`))?.focus();
+      });
+      for (const v of listed) valueRow(v, counts.get(v) ?? 0);
+      if (!q && (none || want.has(NO_VALUE))) valueRow(NO_VALUE, none);
+      if (!values.childElementCount) {
+        const empty = document.createElement('div');
+        empty.className = 'scribe-library-menu-none';
+        empty.textContent = q ? 'No matches' : 'No values yet';
+        values.appendChild(empty);
+      }
+      if (want.size) {
+        const sep = document.createElement('div');
+        sep.className = 'scribe-library-menu-sep';
+        values.appendChild(sep);
+        filterMenuRow(values, 'Clear', {}, () => {
+          fieldFilters.delete(field.key);
+          afterFilterChange();
+          fillValues();
+          /** @type {?HTMLElement} */ (values.querySelector('[role="menuitemcheckbox"]') ?? filterMenu.querySelector('input') ?? filterMenu.querySelector('.back'))?.focus();
+        });
+      }
+    };
+    fillValues();
+  };
+  const filterDropdown = createDropdown({
+    show: (anchor) => {
+      filterMenuField = null;
+      filterMenuFind = '';
+      fillFilterMenu();
+      if (anchor === filterBtn && form !== 'column') {
+        if (filterMenu.parentElement !== filterWrap) filterWrap.appendChild(filterMenu);
+        Object.assign(filterMenu.style, { left: '', top: '', right: '' });
+      } else hostMenuUnder(filterMenu, anchor);
+      filterMenu.style.display = '';
+      return filterMenu;
+    },
+    hide: () => {
+      filterMenu.style.display = 'none';
+    },
+    rows: '.scribe-library-menu-item',
+  });
+  filterDropdown.attachTrigger(filterBtn);
+  filterDropdown.attachTrigger(filterLineMain);
+  /** Fill the Sort menu's Group by section for the fields the open folder has. */
+  const fillGroupMenu = () => {
+    groupSection.replaceChildren();
+    const fields = filterFields();
+    if (!fields.length) return;
+    const sep = document.createElement('div');
+    sep.className = 'scribe-library-menu-sep';
+    const head = document.createElement('div');
+    head.className = 'scribe-library-menu-head';
+    head.textContent = 'Group by';
+    groupSection.append(sep, head);
+    for (const { key, label } of [{ key: null, label: 'None' }, ...fields.map((f) => ({ key: f.key, label: f.label }))]) {
+      const it = document.createElement('div');
+      it.className = `scribe-library-menu-item${groupField === key ? ' on' : ''}`;
+      it.setAttribute('role', 'menuitemradio');
+      it.setAttribute('aria-checked', String(groupField === key));
+      it.innerHTML = MENU_CHECK_SVG;
+      it.appendChild(document.createTextNode(label));
+      it.addEventListener('click', () => {
+        sortDropdown.close();
+        setGroupField(key);
+      });
+      groupSection.appendChild(it);
+    }
+  };
+  /** Sync the funnel, the summary line and the scope switch to the filters. */
+  const syncFilterUI = () => {
+    const can = filterable();
+    const on = can && fieldFiltersOn();
+    const wasHidden = filterBtn.hidden;
+    filterBtn.hidden = !can;
+    filterBtn.classList.toggle('on', on);
+    filterBtn.title = on ? `Filter: ${filterSummary()}` : 'Filter';
+    filterBtn.setAttribute('aria-label', filterBtn.title);
+    filterLine.hidden = !on;
+    scopeLine.hidden = !(on && currentDir);
+    if (on) {
+      filterLineText.textContent = filterSummary();
+      filterLineMain.title = filterBtn.title;
+      scopeHereBtn.setAttribute('aria-pressed', String(!filterAllFolders));
+      scopeAllBtn.setAttribute('aria-pressed', String(filterAllFolders));
+    }
+    if (!can && filterDropdown.isOpen()) filterDropdown.close();
+    if (wasHidden === filterBtn.hidden) return;
+    if (form === 'column') fitColBar();
+    // The Finder bar caches control widths on its first fit, so unhiding the funnel requires reset() to re-measure.
+    else if (finderBar && barSwapped) finderBar.reset();
+  };
+  filterLineClear.addEventListener('click', clearFilters);
+  scopeHereBtn.addEventListener('click', () => {
+    if (!filterAllFolders) return;
+    filterAllFolders = false;
+    afterFilterChange();
+  });
+  scopeAllBtn.addEventListener('click', () => {
+    if (filterAllFolders) return;
+    filterAllFolders = true;
+    afterFilterChange();
+  });
+  scopeHereBtn.title = 'This folder and the folders inside it';
+  scopeAllBtn.title = 'Every folder';
+
   /**
    * View identity of the last render.
    * A matching pass updates the existing cards and rows in place instead of rebuilding.
@@ -2506,6 +3054,7 @@ export function createLibraryInstance(viewer, opts) {
       // The browsed folder can vanish when a rescan follows a delete made outside the app.
       currentDir = '';
     }
+    syncFilterUI();
     syncBar();
     syncShowingUI();
     if (manifest) {
@@ -2516,6 +3065,7 @@ export function createLibraryInstance(viewer, opts) {
     detailsSection.sync();
     const entries = manifest ? Object.entries(manifest.docs) : [];
     const filter = filterText.trim().toLowerCase();
+    const flat = !!filter || fieldFiltersOn() || !!groupField;
     const shown = entries.filter(([relPath]) => browseListed(relPath));
     shown.sort(([pa, a], [pb, b]) => {
       let d = 0;
@@ -2529,19 +3079,40 @@ export function createLibraryInstance(viewer, opts) {
       if (d) return d * sortDir;
       return titleOf(pa).localeCompare(titleOf(pb), undefined, { numeric: true });
     });
-    const shownDirs = filter ? [] : [...dirSet].filter((dir) => {
+    const groupBy = groupField ? store?.details?.fields.find((f) => f.key === groupField) ?? null : null;
+    listGroups = null;
+    if (groupBy) {
+      /** @type {Map<string, typeof shown>} */
+      const byValue = new Map();
+      /** @type {typeof shown} */
+      const none = [];
+      for (const pe of shown) {
+        const values = fieldValuesOf(pe[0], groupBy);
+        if (!values.length) none.push(pe);
+        for (const v of values) {
+          let docs = byValue.get(v);
+          if (!docs) byValue.set(v, docs = []);
+          docs.push(pe);
+        }
+      }
+      listGroups = orderValues(groupBy, [...byValue.keys()]).map((v) => ({ key: v, label: v, docs: byValue.get(v) ?? [] }));
+      if (none.length) listGroups.push({ key: NO_VALUE, label: valueLabel(groupBy, NO_VALUE), docs: none });
+    }
+    // During a content search, filterText holds the query rather than a filename filter, so shown holds only documents whose filenames contain it.
+    if (!filterLine.hidden) filterLineCount.textContent = String(fullTextResults ? allowedPaths().size : shown.length);
+    const shownDirs = flat ? [] : [...dirSet].filter((dir) => {
       const cut = dir.lastIndexOf('/');
       return (cut < 0 ? '' : dir.slice(0, cut)) === currentDir;
     }).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }) * (sortMode === 'name' ? sortDir : 1));
     const shownOthers = !showOthers || !manifest ? [] : (manifest.others ?? []).filter((p) => browseListed(p))
       .sort((a, b) => (a.split('/').pop() || a).localeCompare(b.split('/').pop() || b, undefined, { numeric: true }));
-    const recent = viewMode === 'grid' && currentDir === '' && !filter && sortMode !== 'opened'
+    const recent = viewMode === 'grid' && currentDir === '' && !flat && sortMode !== 'opened'
       ? entries.filter(([, e]) => e.lastOpened > 0).sort(([, a], [, b]) => b.lastOpened - a.lastOpened).slice(0, 5)
       : [];
     justAdded = manifest ? justAdded.filter((a) => manifest.docs[a.relPath]) : [];
     const emptyLib = !!manifest && !entries.length && !dirSet.size && !shownOthers.length;
     let emptyNote = '';
-    if (!shown.length && !shownOthers.length && filter) emptyNote = 'filter';
+    if (!shown.length && !shownOthers.length && (filter || fieldFiltersOn())) emptyNote = 'filter';
     else if (currentDir && !shownDirs.length && !shown.length && !shownOthers.length) emptyNote = 'dir';
     searchInsideBtn.hidden = !store || !manifest || storageOpen || !!fullTextResults || !filter;
 
@@ -2549,9 +3120,9 @@ export function createLibraryInstance(viewer, opts) {
     if (!store || !manifest) renderKey = 'wall';
     else if (storageOpen) renderKey = 'storage';
     else if (fullTextResults) renderKey = 'results';
-    else renderKey = `browse|${currentDir}|${viewMode}|${sortMode}|${sortDir}|${filter}`;
+    else renderKey = `browse|${currentDir}|${viewMode}|${sortMode}|${sortDir}|${filter}|${filterKey()}`;
     const renderSig = emptyLib ? 'empty-lib'
-      : `r${recent.length ? 1 : 0}d${shownDirs.length || vacatedHere() ? 1 : 0}v${vacatedDocHere() ? 1 : 0}m${shown.length ? 1 : 0}o${shownOthers.length ? 1 : 0}e${emptyNote}j${justAdded.map((a) => a.relPath).join('\u0000')}`;
+      : `r${recent.length ? 1 : 0}d${shownDirs.length || vacatedHere() ? 1 : 0}v${vacatedDocHere() ? 1 : 0}m${shown.length ? 1 : 0}o${shownOthers.length ? 1 : 0}e${emptyNote}j${justAdded.map((a) => a.relPath).join('\u0000')}g${listGroups ? listGroups.map((g) => g.key).join('\u0000') : ''}`;
 
     // Updating in place preserves an open context menu, focus, and scroll position across frequent indexing renders.
     if (store && manifest && !fullTextResults && !storageOpen && !emptyLib
@@ -2579,23 +3150,30 @@ export function createLibraryInstance(viewer, opts) {
         if (docLabel) docLabel.textContent = `Documents · ${shown.length}`;
         const mainGrid = band('main-grid');
         if (mainGrid) {
-          syncKeyedChildren(mainGrid, shown, ([p]) => p, ([p, e]) => buildCard(p, e, !filter), (node, [p, e]) => updateCard(node, p, e));
+          syncKeyedChildren(mainGrid, shown, ([p]) => p, ([p, e]) => buildCard(p, e, !flat), (node, [p, e]) => updateCard(node, p, e));
           drag.setMainGrid(mainGrid, shown.map(([p]) => p));
+        }
+        if (listGroups) {
+          // renderKey and renderSig include foldedGroups and group keys, so existing headings match listGroups and grids match its unfolded groups in order.
+          const labels = body.querySelectorAll('[data-band="group-label"] > .t');
+          const grids = body.querySelectorAll('[data-band="group-grid"]');
+          let gridAt = 0;
+          listGroups.forEach((g, i) => {
+            labels[i].textContent = `${g.label} · ${g.docs.length}`;
+            if (foldedGroups.has(g.key)) return;
+            syncKeyedChildren(/** @type {HTMLElement} */ (grids[gridAt++]), g.docs, ([p]) => p, ([p, e]) => buildCard(p, e, false), (node, [p, e]) => updateCard(node, p, e));
+          });
         }
         const otherGrid = band('others-grid');
         if (otherGrid) syncKeyedChildren(otherGrid, shownOthers, (p) => p, (p) => buildOtherCard(p), null);
       } else {
         const rowsElem = /** @type {?HTMLElement} */ (body.querySelector('[data-band="rows"]'));
         if (rowsElem) {
-          syncKeyedChildren(rowsElem, listItems(shownDirs, shown, shownOthers), ([kind, v]) => {
-            if (kind === 'head') return v[0];
-            if (kind === 'vacated') return VACATED;
-            if (kind === 'dir') return `${v}/`;
-            return kind === 'doc' ? v[0] : v;
-          }, buildListItem, (node, [kind, v]) => {
-            if (kind === 'head') node.textContent = v[1];
-            else if (kind === 'dir') updateFolderRow(node, v);
-            else if (kind === 'doc') updateRow(node, v[0], v[1]);
+          syncKeyedChildren(rowsElem, listItems(shownDirs, shown, shownOthers), listItemKey, buildListItem, (node, item) => {
+            if (item[0] === 'head') node.textContent = item[1][1];
+            else if (item[0] === 'group') /** @type {HTMLElement} */ (node.querySelector('.t')).textContent = `${item[1].label} · ${item[1].docs.length}`;
+            else if (item[0] === 'dir') updateFolderRow(node, item[1]);
+            else if (item[0] === 'doc') updateRow(node, item[1][0], item[1][1]);
           });
           listColsRefit?.();
         }
@@ -2816,12 +3394,25 @@ export function createLibraryInstance(viewer, opts) {
         body.appendChild(docLabel);
       }
     }
-    const grid = document.createElement('div');
-    grid.className = 'scribe-library-grid main';
-    grid.dataset.band = 'main-grid';
-    for (const [relPath, entry] of shown) grid.appendChild(buildCard(relPath, entry, !filter));
-    body.appendChild(grid);
-    drag.setMainGrid(grid, shown.map(([p]) => p));
+    if (listGroups) {
+      for (const g of listGroups) {
+        body.appendChild(buildGroupHeading(g, false));
+        if (foldedGroups.has(g.key)) continue;
+        const groupGrid = document.createElement('div');
+        groupGrid.className = 'scribe-library-grid main';
+        groupGrid.dataset.band = 'group-grid';
+        for (const [relPath, entry] of g.docs) groupGrid.appendChild(buildCard(relPath, entry, false));
+        body.appendChild(groupGrid);
+      }
+      drag.setMainGrid(null, []);
+    } else {
+      const grid = document.createElement('div');
+      grid.className = 'scribe-library-grid main';
+      grid.dataset.band = 'main-grid';
+      for (const [relPath, entry] of shown) grid.appendChild(buildCard(relPath, entry, !flat));
+      body.appendChild(grid);
+      drag.setMainGrid(grid, shown.map(([p]) => p));
+    }
     if (emptyNote) body.appendChild(buildEmptyNote(emptyNote));
     if (shownOthers.length) {
       // The main grid's drag-reorder math indexes its children against gridPaths, so these cards need a grid of their own.
@@ -3149,11 +3740,11 @@ export function createLibraryInstance(viewer, opts) {
       return item;
     };
     /**
-     * Add the Index item for the stale documents among `docPaths`: queued, changed on disk, or failed.
+     * Add the Index item for the documents among `docPaths` that changed on disk or failed.
      * @param {string[]} docPaths
      */
     const addIndexItem = (docPaths) => {
-      const stale = docPaths.filter((p) => ['pending', 'changed', 'error'].includes(manifest?.docs[p]?.status ?? ''));
+      const stale = docPaths.filter((p) => ['changed', 'error'].includes(manifest?.docs[p]?.status ?? ''));
       if (!stale.length) return;
       addItem('Index', false, async () => {
         if (!ingest) return;
@@ -3182,13 +3773,7 @@ export function createLibraryInstance(viewer, opts) {
       const label = docPaths.length === 1 ? 'Recognize text'
         : eligible.length === docPaths.length ? `Recognize text (${eligible.length} document${eligible.length === 1 ? '' : 's'})`
           : `Recognize text (${eligible.length} of ${docPaths.length})`;
-      addItem(label, false, async () => {
-        if (!ingest || !store || !manifest) return;
-        for (const p of eligible) await ingest.enqueueRecognize(p, { writeManifest: false });
-        await store.writeManifest(manifest);
-        render();
-        ingest.start();
-      });
+      addItem(label, false, () => queueRecognize(eligible));
     };
     const split = !!viewer._rightGroup && !viewer._phoneUi;
     const sideName = (/** @type {number} */ g) => (g === 1 ? 'Right' : 'Left');
@@ -3268,18 +3853,25 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
-   * The one status badge a document shows, in cards and rows alike.
+   * Compute the one badge a document's card or row shows.
    * @param {string} relPath
    * @param {import('./libraryStore.js').LibraryDocEntry} entry
-   * @returns {?{html: string, title?: string}}
+   * @returns {?{html: string, title?: string, retry?: boolean}}
    */
   const badgeFor = (relPath, entry) => {
     if (entry.status === 'missing') return { html: '<span class="scribe-library-badge error">Missing</span>' };
     if (entry.status === 'changed') return { html: '<span class="scribe-library-badge warn">Changed</span>' };
     if (entry.status === 'error') return { html: '<span class="scribe-library-badge error">Failed</span>', title: entry.error };
     if (entry.status === 'pending') return { html: '<span class="scribe-library-badge">Queued</span>' };
-    if (recognizingPath === relPath) return { html: '<span class="scribe-library-badge">Recognizing…</span>' };
+    if (relPath === recognizingPath) {
+      const alive = recognizeAlive || recognizeStopping;
+      return { html: `<span class="scribe-library-badge progress${alive ? ' alive' : ''}" style="--f:${recognizeFrac.toFixed(4)}"><i></i><b>${recognizeStopping ? 'Stopping…' : 'Recognizing…'}</b></span>` };
+    }
+    const receipt = receipts.get(relPath);
+    if (receipt?.outcome === 'done') return { html: '<span class="scribe-library-badge done">Recognized ✓</span>' };
+    if (receipt?.outcome === 'stopped') return { html: '<span class="scribe-library-badge">Stopped</span>' };
     if (entry.ocrQueued) return { html: '<span class="scribe-library-badge">Queued</span>' };
+    if (entry.ocrError) return { html: '<span class="scribe-library-badge error">Didn’t finish</span>', title: entry.ocrError, retry: true };
     if (entry.pdfType === 'image' && !entry.recognizedAt) return { html: '<span class="scribe-library-badge">No text</span>' };
     return null;
   };
@@ -3331,63 +3923,54 @@ export function createLibraryInstance(viewer, opts) {
     const meta = /** @type {HTMLElement} */ (card.querySelector(':scope > .body > .meta'));
     meta.textContent = '';
     meta.removeAttribute('title');
-    card.querySelector(':scope > .ocrhair')?.remove();
-    if (recognizingPath === relPath) {
-      const hair = document.createElement('div');
-      hair.className = 'ocrhair';
-      hair.style.width = `${Math.round(recognizeFrac * 100)}%`;
-      card.appendChild(hair);
-    }
-    card.querySelector(':scope > .actions')?.remove();
-    if (revertFeedback && revertFeedback.relPath === relPath) {
+    const feedback = !!revertFeedback && revertFeedback.relPath === relPath;
+    if (feedback) {
       meta.classList.add('fb');
       fillRevertFeedback(meta);
-      return;
+    } else {
+      meta.classList.remove('fb');
+      const facts = [];
+      if (entry.pageCount) facts.push(`${entry.pageCount} page${entry.pageCount === 1 ? '' : 's'}`);
+      if (entry.size) facts.push(fmtBytes(entry.size));
+      if (facts.length) meta.appendChild(document.createTextNode(facts.join(' · ')));
+      if (entry.ocrFileError) {
+        const err = document.createElement('span');
+        err.className = 'err';
+        err.textContent = 'Text data not used';
+        meta.appendChild(err);
+        meta.title = entry.ocrFileError;
+      } else if (entry.ocrFile) {
+        const src = document.createElement('span');
+        src.textContent = entry.ocrFileNote ? '· Text data auto-aligned' : '· Text data attached';
+        meta.appendChild(src);
+        meta.title = entry.ocrFileNote || entry.ocrFile;
+      }
     }
-    meta.classList.remove('fb');
-    const facts = [];
-    if (entry.pageCount) facts.push(`${entry.pageCount} page${entry.pageCount === 1 ? '' : 's'}`);
-    if (entry.size) facts.push(fmtBytes(entry.size));
-    if (facts.length) meta.appendChild(document.createTextNode(facts.join(' · ')));
     const badge = badgeFor(relPath, entry);
-    if (badge) meta.insertAdjacentHTML('beforeend', badge.html);
-    if (badge?.title) meta.title = badge.title;
-    // A failed run is a fact about the last attempt, not about the document's text, so it stays out of the badge.
-    if (entry.ocrError && !entry.ocrQueued && recognizingPath !== relPath) {
-      const err = document.createElement('span');
-      err.className = 'err';
-      err.textContent = 'Recognition failed';
-      meta.appendChild(err);
-      meta.title = entry.ocrError;
-    }
-    if (entry.ocrFileError) {
-      const err = document.createElement('span');
-      err.className = 'err';
-      err.textContent = 'Text data not used';
-      meta.appendChild(err);
-      meta.title = entry.ocrFileError;
-    } else if (entry.ocrFile) {
-      const src = document.createElement('span');
-      src.textContent = entry.ocrFileNote ? '· Text data auto-aligned' : '· Text data attached';
-      meta.appendChild(src);
-      if (!meta.title) meta.title = entry.ocrFileNote || entry.ocrFile;
-    }
-    if (entry.status === 'pending' || entry.status === 'changed' || entry.status === 'error') {
-      const actions = document.createElement('div');
-      actions.className = 'actions';
-      const indexBtn = document.createElement('button');
-      indexBtn.textContent = 'Index';
-      indexBtn.addEventListener('click', async (e) => {
-        e.stopPropagation();
-        const entryNow = manifest?.docs[relPath];
-        if (!ingest || !entryNow) return;
-        if (entryNow.hash) sessions.invalidate(entryNow.hash);
-        await ingest.enqueue(relPath);
-        render();
-        ingest.start();
-      });
-      actions.appendChild(indexBtn);
-      card.appendChild(actions);
+    let slot = /** @type {?HTMLElement} */ (card.querySelector(':scope > .status'));
+    if (badge) {
+      if (slot?.classList.contains('gone')) { slot.remove(); slot = null; }
+      let fresh = false;
+      if (!slot) {
+        fresh = true;
+        slot = document.createElement('div');
+        slot.className = 'status';
+        card.insertBefore(slot, card.querySelector(':scope > .body'));
+      }
+      slot.innerHTML = badge.html;
+      if (badge.title) /** @type {HTMLElement} */ (slot.firstElementChild).title = badge.title;
+      if (badge.retry) slot.appendChild(retryButton(relPath));
+      if (fresh && card.isConnected) {
+        const s = slot;
+        requestAnimationFrame(() => s.classList.add('on'));
+      } else {
+        slot.classList.add('on');
+      }
+    } else if (slot && !slot.classList.contains('gone')) {
+      slot.classList.add('gone');
+      slot.classList.remove('on');
+      const s = slot;
+      window.setTimeout(() => s.remove(), 140);
     }
   };
 
@@ -4274,11 +4857,10 @@ export function createLibraryInstance(viewer, opts) {
     row.classList.toggle('selected', selectedPaths.has(relPath));
     row.classList.toggle('showing', showingPaths.has(relPath));
     const feedback = !!revertFeedback && revertFeedback.relPath === relPath;
-    const badgeInfo = feedback ? null : badgeFor(relPath, entry);
-    const failed = !feedback && !!entry.ocrError && !entry.ocrQueued && recognizingPath !== relPath;
+    const badgeInfo = badgeFor(relPath, entry);
     const ocrFileHtml = entry.ocrFileError ? '<span class="err">Text data not used</span>' : entry.ocrFile ? `<span>${entry.ocrFileNote ? 'Text data auto-aligned' : 'Text data attached'}</span>` : '';
-    const badge = (badgeInfo ? badgeInfo.html : '') + (failed ? '<span class="err">Recognition failed</span>' : '') + (!feedback ? ocrFileHtml : '');
-    const badgeTitle = failed ? entry.ocrError : (badgeInfo?.title || entry.ocrFileError || entry.ocrFileNote || entry.ocrFile);
+    const badge = (badgeInfo ? badgeInfo.html : '') + (!feedback ? ocrFileHtml : '');
+    const badgeTitle = badgeInfo?.title || entry.ocrFileError || entry.ocrFileNote || entry.ocrFile;
     // A portfolio's cover sheet is never shown, so its row carries the portfolio glyph where the thumbnail or page icon would sit.
     const nm = /** @type {HTMLElement} */ (row.querySelector(':scope > .nm'));
     if (!!entry.portfolio !== !!nm.querySelector(':scope > .pf')) {
@@ -4299,11 +4881,12 @@ export function createLibraryInstance(viewer, opts) {
       if (badge || feedback) {
         const meta = document.createElement('span');
         meta.className = 'm2';
-        if (feedback) fillRevertFeedback(meta);
-        else {
+        if (badge) {
           meta.innerHTML = badge;
           if (badgeTitle) meta.title = badgeTitle;
+          if (badgeInfo?.retry) meta.appendChild(retryButton(relPath));
         }
+        if (feedback) fillRevertFeedback(meta);
         stack.appendChild(meta);
       }
     }
@@ -4588,34 +5171,101 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
+   * One row of the list views, by kind.
+   * A grouped document's row carries its group's key as well.
+   * @typedef {['head', [string, string]] | ['group', ListGroup] | ['dir', string] | ['doc', [string, LibraryDocEntry], string?] | ['other', string] | ['vacated' | 'vacdoc', string]} ListItem
+   */
+  /**
    * The list views' items in display order, with their group headings.
    * @param {string[]} shownDirs
-   * @param {Array<[string, import('./libraryStore.js').LibraryDocEntry]>} shown
+   * @param {Array<[string, LibraryDocEntry]>} shown
    * @param {string[]} shownOthers
+   * @returns {ListItem[]}
    */
-  const listItems = (shownDirs, shown, shownOthers) => [
+  const listItems = (shownDirs, shown, shownOthers) => {
+    /** @type {ListItem[]} */
+    const items = [];
     // Heading keys start with NUL, which no path can contain.
-    ...(shownDirs.length || vacatedHere() ? [['head', ['\u0000folders', foldersLabel(shownDirs)]]] : []),
-    ...withVacated(shownDirs).map((d) => (d === VACATED ? ['vacated', d] : ['dir', d])),
-    ...((shownDirs.length || vacatedHere()) && shown.length ? [['head', ['\u0000docs', `Documents · ${shown.length}`]]] : []),
-    ...withVacatedDoc(shown).map((pe) => (pe === VACATED ? ['vacdoc', pe] : ['doc', pe])),
-    ...(shownOthers.length ? [['head', ['\u0000others', 'Other files']]] : []),
-    ...shownOthers.map((p) => ['other', p]),
-  ];
-
-  /** @param {ReturnType<typeof listItems>[number]} item */
-  const buildListItem = ([kind, v]) => {
-    if (kind === 'head') {
+    if (shownDirs.length || vacatedHere()) items.push(['head', ['\u0000folders', foldersLabel(shownDirs)]]);
+    for (const d of withVacated(shownDirs)) items.push(d === VACATED ? ['vacated', d] : ['dir', d]);
+    if ((shownDirs.length || vacatedHere()) && shown.length) items.push(['head', ['\u0000docs', `Documents · ${shown.length}`]]);
+    if (listGroups) {
+      for (const g of listGroups) {
+        items.push(['group', g]);
+        if (!foldedGroups.has(g.key)) for (const pe of g.docs) items.push(['doc', pe, g.key]);
+      }
+    } else {
+      for (const pe of withVacatedDoc(shown)) items.push(typeof pe === 'string' ? ['vacdoc', pe] : ['doc', pe]);
+    }
+    if (shownOthers.length) items.push(['head', ['\u0000others', 'Other files']]);
+    for (const p of shownOthers) items.push(['other', p]);
+    return items;
+  };
+  /** @param {ListItem} item */
+  const listItemKey = (item) => {
+    if (item[0] === 'head') return item[1][0];
+    if (item[0] === 'group') return `\u0000group:${item[1].key}`;
+    if (item[0] === 'vacated') return VACATED;
+    if (item[0] === 'dir') return `${item[1]}/`;
+    return item[0] === 'doc' ? groupedRowKey(item[1][0], item[2]) : item[1];
+  };
+  /** @param {ListItem} item */
+  const buildListItem = (item) => {
+    if (item[0] === 'head') {
       const heading = document.createElement('div');
       heading.className = 'scribe-library-lgroup';
-      heading.dataset.key = v[0];
-      heading.textContent = v[1];
+      heading.dataset.key = item[1][0];
+      heading.textContent = item[1][1];
       return heading;
     }
-    if (kind === 'vacated') return buildVacatedRow();
-    if (kind === 'vacdoc') return buildVacatedDocRow();
-    if (kind === 'dir') return buildFolderRow(v);
-    return kind === 'doc' ? buildRow(v[0], v[1]) : buildOtherRow(v);
+    if (item[0] === 'group') return buildGroupHeading(item[1], true);
+    if (item[0] === 'vacated') return buildVacatedRow();
+    if (item[0] === 'vacdoc') return buildVacatedDocRow();
+    if (item[0] === 'dir') return buildFolderRow(item[1]);
+    if (item[0] === 'other') return buildOtherRow(item[1]);
+    const [, [relPath, entry], group] = /** @type {Extract<ListItem, ['doc', unknown, unknown?]>} */ (item);
+    const row = buildRow(relPath, entry);
+    if (group) row.dataset.key = groupedRowKey(relPath, group);
+    return row;
+  };
+  /**
+   * Reconciliation key for a document row, scoped to its group when grouped.
+   * @param {string} relPath
+   * @param {string} [group]
+   */
+  const groupedRowKey = (relPath, group) => (group ? `\u0000group:${group}\u0000${relPath}` : relPath);
+  /**
+   * Build a collapsible group heading.
+   * @param {ListGroup} g
+   * @param {boolean} list - A list row rather than a grid section label.
+   */
+  const buildGroupHeading = (g, list) => {
+    const heading = document.createElement('div');
+    heading.className = list ? 'scribe-library-lgroup group' : 'scribe-library-section-label group';
+    heading.dataset.key = `\u0000group:${g.key}`;
+    if (!list) heading.dataset.band = 'group-label';
+    heading.setAttribute('role', 'button');
+    heading.tabIndex = 0;
+    heading.setAttribute('aria-expanded', String(!foldedGroups.has(g.key)));
+    heading.innerHTML = slotIcon('chevron12');
+    const text = document.createElement('span');
+    text.className = 't';
+    text.textContent = `${g.label} · ${g.docs.length}`;
+    heading.appendChild(text);
+    const toggle = () => {
+      if (foldedGroups.has(g.key)) foldedGroups.delete(g.key);
+      else foldedGroups.add(g.key);
+      render();
+      // CSS selector parsing replaces NUL with U+FFFD, so no [data-key] selector can match a \u0000-prefixed key.
+      /** @type {HTMLElement[]} */ ([...body.querySelectorAll('.group')]).find((h) => h.dataset.key === heading.dataset.key)?.focus({ preventScroll: true });
+    };
+    heading.addEventListener('click', toggle);
+    heading.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      toggle();
+    });
+    return heading;
   };
 
   // --- Folder operations --------------------------------------------------
@@ -5865,6 +6515,318 @@ export function createLibraryInstance(viewer, opts) {
     }, ms);
   };
 
+  /**
+   * The cards and rows of `relPath` in the list.
+   * Recent and the shelf repeat a document, so there can be more than one.
+   */
+  const itemElems = (/** @type {string} */ relPath) => /** @type {HTMLElement[]} */ ([...body.querySelectorAll(`[data-rel-path="${CSS.escape(relPath)}"]`)]);
+  /** Redraw one drawn card or row from its entry. */
+  const redrawElem = (/** @type {HTMLElement} */ el, /** @type {string} */ relPath) => {
+    const entry = manifest?.docs[relPath];
+    if (!entry) return;
+    if (el.classList.contains('scribe-library-card')) updateCard(el, relPath, entry);
+    else if (el.classList.contains('scribe-library-row')) updateRow(el, relPath, entry);
+  };
+  /** Redraw every drawn item of `relPath` from its entry. */
+  const redrawItem = (/** @type {string} */ relPath) => {
+    for (const el of itemElems(relPath)) redrawElem(el, relPath);
+  };
+  /** Queue `paths` for recognition and start the queue. */
+  const queueRecognize = async (/** @type {string[]} */ paths) => {
+    if (!ingest || !store || !manifest) return;
+    for (const p of paths) {
+      const receipt = receipts.get(p);
+      if (receipt && receipt.timer !== null) window.clearTimeout(receipt.timer);
+      if (receipt && receipt.morphTimer !== null) window.clearTimeout(receipt.morphTimer);
+      receipts.delete(p);
+      if (revertUndo && revertUndo.relPath === p && revertUndo.phase !== 'restoring') {
+        await store.deleteSidecarBackup(revertUndo.hash);
+        revertUndo = null;
+      }
+      if (revertFeedback && revertFeedback.relPath === p && revertFeedback.phase === 'reverted') {
+        if (revertFeedbackTimer !== null) window.clearTimeout(revertFeedbackTimer);
+        revertFeedbackTimer = null;
+        revertFeedback = null;
+      }
+      await ingest.enqueueRecognize(p, { writeManifest: false });
+    }
+    await store.writeManifest(manifest);
+    // Refresh the failure banner after enqueueRecognize so its remaining-queue count includes the retried paths.
+    const retried = new Set(paths);
+    queueRun.failed = queueRun.failed.filter((p) => !retried.has(p));
+    if (failureNoticeOpen() && failureNotice) {
+      const notice = failureNotice;
+      notice.run.failed = notice.run.failed.filter((p) => !retried.has(p));
+      if (notice.run.failed.length) noticeFailures(notice.run, notice.final);
+      else hideFailureNotice();
+    }
+    render();
+    ingest.start();
+  };
+  /** Show `paths` in the document library. */
+  const showInLibrary = (/** @type {string[]} */ paths) => {
+    if (!store || !manifest) return;
+    const docs = manifest.docs;
+    const listed = paths.filter((p) => !!docs[p]);
+    if (!listed.length) return;
+    const dirOf = (/** @type {string} */ p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
+    const first = listed[0];
+    const dir = dirOf(first);
+    if (!visible) {
+      columnOpen = true;
+      activate({ render: false });
+    } else if (form === 'column' && !columnOpen) {
+      columnOpen = true;
+      applyForm({ render: false });
+    }
+    storageOpen = false;
+    if (colSearchOpen) setColSearch(false, { still: true });
+    if (dir !== currentDir) openDir(dir);
+    else {
+      fullTextResults = null;
+      filterText = '';
+      searchInput.value = '';
+      searchField.classList.remove('has-text');
+    }
+    selectedPaths.clear();
+    for (const p of listed) if (dirOf(p) === dir) selectedPaths.add(p);
+    selAnchor = first;
+    render({ revealSelection: true });
+  };
+  const retryButton = (/** @type {string} */ relPath) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'scribe-library-retry';
+    btn.textContent = 'Retry';
+    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      queueRecognize([relPath]);
+    });
+    return btn;
+  };
+  /**
+   * Turn the pill of a run that just ended into its receipt.
+   * @param {HTMLElement} pill
+   * @param {'done'|'stopped'|'failed'} outcome
+   */
+  const morphPill = (pill, outcome) => {
+    const words = pill.querySelector('b');
+    const fill = pill.querySelector('i');
+    const target = outcome === 'done' ? { text: 'Recognized ✓', cls: 'scribe-library-badge done' }
+      : outcome === 'stopped' ? { text: 'Stopped', cls: 'scribe-library-badge' } : { text: 'Didn’t finish', cls: 'scribe-library-badge error' };
+    if (!words || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      pill.className = target.cls;
+      pill.textContent = target.text;
+      return;
+    }
+    pill.classList.remove('alive');
+    if (fill && outcome === 'done') {
+      fill.style.transition = 'width .2s ease';
+      pill.style.setProperty('--f', '1');
+    }
+    window.setTimeout(() => {
+      const from = pill.getBoundingClientRect().width;
+      words.style.transition = 'opacity .12s ease';
+      words.style.opacity = '0';
+      if (fill) {
+        fill.style.transition = 'opacity .16s ease';
+        fill.style.opacity = '0';
+      }
+      window.setTimeout(() => {
+        words.textContent = target.text;
+        pill.className = `${target.cls} morph`;
+        fill?.remove();
+        const probe = /** @type {HTMLElement} */ (pill.cloneNode(true));
+        probe.style.cssText = 'position:absolute;visibility:hidden;width:auto;left:-9999px;top:0';
+        pill.parentElement?.appendChild(probe);
+        const to = probe.getBoundingClientRect().width;
+        probe.remove();
+        pill.style.width = `${from}px`;
+        requestAnimationFrame(() => {
+          pill.style.width = `${to}px`;
+          words.style.opacity = '1';
+        });
+        window.setTimeout(() => {
+          pill.style.width = '';
+          pill.classList.remove('morph');
+          words.style.transition = '';
+        }, 280);
+      }, 120);
+    }, outcome === 'done' ? 260 : 0);
+  };
+  /**
+   * Put a receipt on the item whose run just ended.
+   * @param {string} relPath
+   * @param {'done'|'stopped'|'failed'} outcome
+   */
+  const showReceipt = (relPath, outcome) => {
+    const prev = receipts.get(relPath);
+    if (prev && prev.timer !== null) window.clearTimeout(prev.timer);
+    if (prev && prev.morphTimer !== null) window.clearTimeout(prev.morphTimer);
+    /** @type {{outcome: 'done'|'stopped'|'failed', timer: ?number, morphTimer: ?number, morphing: boolean}} */
+    const receipt = {
+      outcome, timer: null, morphTimer: null, morphing: false,
+    };
+    receipts.set(relPath, receipt);
+    const pills = itemElems(relPath).map((el) => el.querySelector('.scribe-library-badge.progress')).filter((pill) => pill instanceof HTMLElement);
+    if (pills.length) {
+      receipt.morphing = true;
+      for (const pill of pills) morphPill(/** @type {HTMLElement} */ (pill), outcome);
+      // morphPill updates only the badge, so redraw afterward to attach a failed item's Retry button and error tooltip.
+      receipt.morphTimer = window.setTimeout(() => {
+        receipt.morphTimer = null;
+        receipt.morphing = false;
+        redrawItem(relPath);
+      }, 640);
+    } else redrawItem(relPath);
+    if (outcome === 'failed') return;
+    receipt.timer = window.setTimeout(() => {
+      receipt.timer = null;
+      receipts.delete(relPath);
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      let fading = false;
+      for (const el of itemElems(relPath)) {
+        const badge = el.querySelector('.scribe-library-badge');
+        if (!badge || reduced || el.classList.contains('scribe-library-card')) continue;
+        badge.classList.add('leaving');
+        fading = true;
+      }
+      if (!fading) {
+        redrawItem(relPath);
+        return;
+      }
+      window.setTimeout(() => {
+        for (const el of itemElems(relPath)) {
+          const line = /** @type {?HTMLElement} */ (el.classList.contains('cf') ? el.querySelector('.nm > .tt > .m2') : null);
+          if (!line) continue;
+          line.style.height = `${line.offsetHeight}px`;
+          line.classList.add('fold');
+          requestAnimationFrame(() => {
+            line.style.height = '0px';
+            line.style.marginTop = '0px';
+          });
+        }
+        window.setTimeout(() => redrawItem(relPath), 180);
+      }, 160);
+    }, 10000);
+  };
+  /**
+   * Draw the running job in the path bar, or give the bar back to the path.
+   * @param {?{kind?: string, done: number, total: number, name: string, frac: number, alive: boolean, finishing: boolean, stopping: boolean}} job
+   */
+  const syncJob = (job) => {
+    pathBar.classList.toggle('busy', !!job);
+    // The job's elements are removed rather than hidden, so an idle bar's text is the path alone.
+    if (!job) {
+      ringTurn?.cancel();
+      ringTurn = null;
+      ringCoasting = false;
+      jobElem.remove();
+      jobStop.remove();
+      jobHair.remove();
+      return;
+    }
+    // Suppress transitions on re-attach because spinRing flushes style while jobElem and jobHair still hold the previous job's --f.
+    const fresh = !jobElem.isConnected;
+    if (fresh) {
+      pathBar.append(jobElem, jobStop, jobHair);
+      jobArc.style.transition = 'none';
+      jobHair.style.transition = 'none';
+    }
+    spinRing(job.alive);
+    jobElem.style.setProperty('--f', job.frac.toFixed(4));
+    jobHair.style.setProperty('--f', job.frac.toFixed(4));
+    if (fresh) {
+      void jobElem.offsetWidth;
+      jobArc.style.transition = '';
+      jobHair.style.transition = '';
+    }
+    jobCount.textContent = job.stopping ? 'Stopping…' : `${job.kind === 'recognize' ? 'Recognizing' : 'Indexing'} ${job.done} of ${job.total}`;
+    jobName.textContent = job.name;
+    // The Accurate tail cannot be interrupted.
+    jobStop.disabled = job.finishing || job.stopping;
+  };
+  /**
+   * Show or update the banner for a recognition queue's failures.
+   * @param {{done: number, failed: string[]}} run
+   * @param {boolean} final - Whether the queue has drained.
+   */
+  const noticeFailures = (run, final) => {
+    const { failed, done } = run;
+    if (!failed.length) return;
+    const others = failed.length - 1;
+    const named = `“${titleOf(failed[0])}”${others ? ` and ${others} other${others === 1 ? '' : 's'}` : ''}`;
+    const actions = [
+      { label: failed.length > 1 ? `Retry ${failed.length}` : 'Retry', onClick: () => queueRecognize(run.failed.slice()) },
+      { label: 'Show in library', onClick: () => showInLibrary(run.failed.slice()) },
+    ];
+    /** @type {'danger'|'warn'} */
+    let kind = 'danger';
+    let text;
+    if (!final) {
+      const left = ingest?.recognizeLane.length ?? 0;
+      const toGo = left === 0 ? '' : left === 1 ? '; 1 document is still to go' : `; ${left} documents are still to go`;
+      text = `Text recognition didn’t finish for ${named}. ${others ? 'They were' : 'It was'} left unchanged${toGo}.`;
+    } else if (done === 0) {
+      text = `Text recognition didn’t finish for ${named}. ${others ? 'They were' : 'It was'} left unchanged.`;
+    } else {
+      text = `Recognized ${done} of ${done + failed.length} documents. ${failed.length} didn’t finish and ${others ? 'were' : 'was'} left unchanged: ${named}.`;
+      kind = 'warn';
+    }
+    viewer._showBanner(text, { kind, actions });
+    failureNotice = { run, final, text };
+  };
+  /** Whether the viewer's active banner is still this instance's failure notice. */
+  const failureNoticeOpen = () => !!failureNotice && !!viewer._banner && viewer._banner.style.display !== 'none' && viewer._banner.querySelector('.scribe-banner-text')?.textContent === failureNotice.text;
+  /** Dismiss this instance's failure banner if it is still open. */
+  const hideFailureNotice = () => {
+    if (failureNoticeOpen()) viewer._hideBanner();
+    failureNotice = null;
+  };
+  /**
+   * Clear run, receipt, and revert state when leaving the open folder.
+   * Also detaches the current ingest's callbacks.
+   */
+  const resetRunState = () => {
+    for (const receipt of receipts.values()) {
+      if (receipt.timer !== null) window.clearTimeout(receipt.timer);
+      if (receipt.morphTimer !== null) window.clearTimeout(receipt.morphTimer);
+    }
+    receipts.clear();
+    silentStops.clear();
+    recognizingPath = null;
+    recognizeFrac = 0;
+    recognizeAlive = false;
+    recognizeFinishing = false;
+    recognizeStopping = false;
+    queueRun = { done: 0, failed: [], stopped: false };
+    hideFailureNotice();
+    syncJob(null);
+    if (ingestRenderTimer !== null) {
+      window.clearTimeout(ingestRenderTimer);
+      ingestRenderTimer = null;
+    }
+    if (drainRebuildTimer !== null) {
+      window.clearTimeout(drainRebuildTimer);
+      drainRebuildTimer = null;
+    }
+    if (revertFeedbackTimer !== null) {
+      window.clearTimeout(revertFeedbackTimer);
+      revertFeedbackTimer = null;
+    }
+    revertFeedback = null;
+    if (revertUndo) {
+      const { hash } = revertUndo;
+      revertUndo = null;
+      store?.deleteSidecarBackup(hash).catch(() => { });
+    }
+    if (ingest) {
+      ingest.onProgress = undefined;
+      ingest.onDocDone = undefined;
+    }
+  };
+
   /** Close every viewer tab holding `hash` without a checkpoint, so its edits cannot be written back over the sidecar. */
   const closeTabsFor = (/** @type {string} */ hash) => {
     for (let i = viewer._tabs.length - 1; i >= 0; i--) {
@@ -5889,6 +6851,7 @@ export function createLibraryInstance(viewer, opts) {
     revertUndo = {
       relPath, hash: entry.hash, editedAt: entry.editedAt, recognizedAt: entry.recognizedAt, phase: 'reverting',
     };
+    if (ingest.dropRecognize(relPath)) silentStops.add(relPath);
     await ingest.enqueue(relPath, {}, { resetSidecar: true });
     render();
     ingest.start();
@@ -6710,7 +7673,8 @@ export function createLibraryInstance(viewer, opts) {
     const note = document.createElement('div');
     note.className = 'note';
     const openTab = viewer._tabs.some((tab) => tab.libraryHash === entry.hash && ownsTab(tab));
-    note.textContent = `The PDF file in your folder is not changed. You can undo this right afterward.${openTab ? ' Its open tab will close.' : ''}`;
+    const recog = recognizingPath === relPath ? ' Its text recognition under way will be discarded.' : entry.ocrQueued ? ' Its queued text recognition will be dropped.' : '';
+    note.textContent = `The PDF file in your folder is not changed. You can undo this right afterward.${openTab ? ' Its open tab will close.' : ''}${recog}`;
     const foot = document.createElement('div');
     foot.className = 'foot';
     const cancel = document.createElement('button');
@@ -6812,6 +7776,7 @@ export function createLibraryInstance(viewer, opts) {
     getStore: () => store,
     getManifest: () => manifest,
     getResults: () => /** @type {Array<{hash: string, pages: number[]}>} */(fullTextResults),
+    getAllowed: () => (fieldFiltersOn() ? allowedPaths() : null),
     getQuery: () => fullTextQuery,
     getEngine: () => engine,
     getEngineResponse: () => engineResponse,
@@ -6837,7 +7802,7 @@ export function createLibraryInstance(viewer, opts) {
     saveManifestSoon,
     render,
     openCardMenu,
-    dragAllowed: () => !readOnly && !fullTextResults && !filterText.trim() && !fsOpBusy,
+    dragAllowed: () => !readOnly && !fullTextResults && !filterText.trim() && !fieldFiltersOn() && !groupField && !fsOpBusy,
     reorderAllowed: () => sortMode === 'custom' && viewMode === 'grid',
     previewFolder,
     unpreviewFolder: (elem, dirPath) => (elem.classList.contains('scribe-library-card') ? updateFolderCard : updateFolderRow)(elem, dirPath),
@@ -7052,12 +8017,28 @@ export function createLibraryInstance(viewer, opts) {
     currentDir = '';
     dirHistory = [''];
     dirHistAt = 0;
+    fieldFilters.clear();
+    filterAllFolders = false;
+    groupField = null;
+    foldedGroups.clear();
     try {
       await store.init();
       // The details are read before the first draw, where a restored tab already shows them.
       // A file that cannot be read leaves them empty, and the root folder still opens.
       [manifest] = await Promise.all([store.readManifest(), store.details?.refresh().catch(() => {})]);
-      if (store.details) store.details.onChange = () => detailsSection.dataChanged();
+      if (store.details) {
+        let queued = false;
+        store.details.onChange = () => {
+          detailsSection.dataChanged();
+          // Batch edits call details.set() once per selected document in the same turn.
+          if (queued) return;
+          queued = true;
+          queueMicrotask(() => {
+            queued = false;
+            detailsChanged();
+          });
+        };
+      }
       await engine.open(isLibrary ? store.id : null);
     } catch (err) {
       // A folder that cannot be read must not stay half-open, with the bar and menus acting as if it were open.
@@ -7085,17 +8066,18 @@ export function createLibraryInstance(viewer, opts) {
       }) => {
         const wasRecognizing = recognizingPath;
         recognizingPath = current && kind === 'recognize' ? current : null;
-        recognizeFrac = pageTotal ? Math.min(1, (pageDone || 0) / pageTotal) : 0;
+        // Accurate mode ends with passes that report no page number, so page progress fills only the first 90%.
+        const quality = !viewer.scribe.opt.vanillaMode && viewer.scribe.opt.recognizeMode !== 'speed';
+        const pages = pageTotal ? Math.min(1, (pageDone || 0) / pageTotal) : 0;
+        recognizeFrac = quality ? 0.9 * pages : pages;
+        recognizeFinishing = !!recognizingPath && quality && !!pageTotal && (pageDone || 0) >= pageTotal;
+        recognizeAlive = !!recognizingPath && (!pageDone || recognizeFinishing);
         if (!current) {
-          progressElem.style.display = 'none';
-          // A banner, like the viewer's own Recognize, because a queue is a long job the user may have stepped away from.
-          if (runRecognizeFailures > 0) {
-            const n = runRecognizeFailures;
-            runRecognizeFailures = 0;
-            viewer._showBanner(n === 1
-              ? 'Text recognition didn’t finish for 1 document. It was left unchanged.'
-              : `Text recognition didn’t finish for ${n} documents. They were left unchanged.`);
-          }
+          recognizeStopping = false;
+          syncJob(null);
+          const run = queueRun;
+          queueRun = { done: 0, failed: [], stopped: false };
+          if (!run.stopped && run.failed.length) noticeFailures(run, true);
           // Matching saved work needs every document's hash, which exists only once initial indexing finishes.
           if (store?.unrecorded && manifest && !confirmScrim && visible && surface.style.display !== 'none' && !ingest?.pendingCount()) {
             const entries = Object.values(manifest.docs);
@@ -7103,27 +8085,47 @@ export function createLibraryInstance(viewer, opts) {
           }
           // The queue also drains here after idle ticks, which change nothing a card or row displays.
           if (done > 0) {
-            render();
-            results.syncSummary();
-            if (fullTextResults) runFullTextSearch(fullTextQuery);
+            const rebuild = () => {
+              render();
+              results.syncSummary();
+              if (fullTextResults) runFullTextSearch(fullTextQuery);
+            };
+            // Wait past showReceipt's 640 ms pill morph before rebuilding the list.
+            if (run.done || run.failed.length || run.stopped) {
+              drainRebuildTimer = window.setTimeout(() => {
+                drainRebuildTimer = null;
+                rebuild();
+              }, 700);
+            } else rebuild();
           } else {
             // Rasters stored meanwhile can fill result rows that were blank at pump time.
             results.repump();
           }
           return;
         }
-        progressElem.style.display = 'grid';
-        progressCount.textContent = `${kind === 'recognize' ? 'Recognizing' : 'Indexing'} ${done} of ${total}`;
-        progressName.textContent = current.split('/').pop() || current;
-        progressHair.style.width = `${(done / total) * 100}%`;
+        syncJob({
+          kind,
+          done,
+          total,
+          name: current.split('/').pop() || current,
+          frac: kind === 'recognize' ? (done - 1 + recognizeFrac) / total : done / total,
+          alive: kind === 'recognize' && recognizeAlive,
+          finishing: recognizeFinishing,
+          stopping: recognizeStopping,
+        });
         results.syncSummary();
         for (const rp of new Set([recognizingPath, wasRecognizing])) {
-          if (!rp) continue;
-          const entry = manifest?.docs[rp];
-          const el = /** @type {?HTMLElement} */ (body.querySelector(`[data-rel-path="${CSS.escape(rp)}"]`));
-          if (!entry || !el) continue;
-          if (el.classList.contains('scribe-library-card')) updateCard(el, rp, entry);
-          else if (el.classList.contains('scribe-library-row')) updateRow(el, rp, entry);
+          if (!rp || receipts.get(rp)?.morphing) continue;
+          for (const el of itemElems(rp)) {
+            // Mutate the live pill rather than calling redrawElem, which replaces innerHTML and resets the fill's width transition.
+            const pill = rp === recognizingPath ? el.querySelector('.scribe-library-badge.progress') : null;
+            if (pill instanceof HTMLElement) {
+              pill.style.setProperty('--f', recognizeFrac.toFixed(4));
+              pill.classList.toggle('alive', recognizeAlive || recognizeStopping);
+              const words = pill.querySelector('b');
+              if (words) words.textContent = recognizeStopping ? 'Stopping…' : 'Recognizing…';
+            } else redrawElem(el, rp);
+          }
         }
       },
       onDocDone: (relPath) => {
@@ -7131,7 +8133,20 @@ export function createLibraryInstance(viewer, opts) {
         // A tab adopted by a copy into the folder learns its hash once the ingest has computed it.
         if (doneEntry?.hash) for (const t of viewer._tabs) if (ownsTab(t) && t.libraryRelPath === relPath && !t.libraryHash) t.libraryHash = doneEntry.hash;
         if (doneEntry?.hash) sessions.dropPixels(doneEntry.hash);
-        if (recognizingPath === relPath && doneEntry?.ocrError) runRecognizeFailures++;
+        const recognized = ingest?.recognized?.relPath === relPath ? ingest.recognized : null;
+        if (recognized && ingest) {
+          ingest.recognized = null;
+          recognizeStopping = false;
+          // A run a revert superseded leaves no receipt, count or notice, including one that finished because the abort came after its last page.
+          if (silentStops.delete(relPath)) redrawItem(relPath);
+          else {
+            if (recognized.outcome === 'done') {
+              queueRun.done++;
+            } else if (recognized.outcome === 'failed' && !queueRun.failed.includes(relPath)) queueRun.failed.push(relPath);
+            showReceipt(relPath, recognized.outcome);
+            if (recognized.outcome === 'failed') noticeFailures(queueRun, false);
+          }
+        }
         if (revertUndo && revertUndo.relPath === relPath) {
           if (revertUndo.phase === 'reverting') {
             revertUndo.phase = 'reverted';
@@ -7147,7 +8162,7 @@ export function createLibraryInstance(viewer, opts) {
           ingestRenderTimer = window.setTimeout(() => {
             ingestRenderTimer = null;
             if (visible && !fullTextResults) render();
-          }, 300);
+          }, recognized ? 700 : 300);
         }
       },
       // A request made this session runs while the user watches; one resumed after a reload waits for an idle machine.
@@ -7182,6 +8197,7 @@ export function createLibraryInstance(viewer, opts) {
         return pooled ? { doc: pooled } : null;
       },
       releaseLiveDoc: (hash, doc) => sessions.adoptLive(hash, doc),
+      redrawLive: (doc) => { viewer._redrawRecognized(doc).catch(() => { }); },
       sessions,
     });
     const prior = resumeRecord;
@@ -7525,6 +8541,7 @@ export function createLibraryInstance(viewer, opts) {
     const folderTabs = viewer._tabs.filter((t) => ownsTab(t) && (t.libraryHash || t.libraryRelPath));
     for (const tab of folderTabs) await saveTabIfDirty(tab);
     ingest?.cancel();
+    resetRunState();
     storageOpen = false;
     storageSizes = null;
     storageWork = null;
@@ -7551,7 +8568,13 @@ export function createLibraryInstance(viewer, opts) {
     searchInput.value = '';
     searchField.classList.remove('has-text');
     if (colSearchOpen) setColSearch(false, { still: true });
+    filterDropdown.close();
+    fieldFilters.clear();
+    filterAllFolders = false;
+    groupField = null;
+    foldedGroups.clear();
     fullTextResults = null;
+    fullTextAllowed = null;
     engineResponse = null;
     engineTiers = null;
     engineError = null;
@@ -7798,13 +8821,16 @@ export function createLibraryInstance(viewer, opts) {
     const superseded = () => (standing === null ? searchInput.value.trim() !== query : !fullTextResults || fullTextQuery !== standing);
     /** @type {?import('./search/searchClient.js').SearchResponse} */
     let answered = null;
-    engine.query(query, undefined, (tiers) => {
+    const allowed = fieldFiltersOn() ? allowedPaths() : null;
+    const hashes = allowed ? /** @type {string[]} */ ([...new Set([...allowed].map((p) => manifest?.docs[p]?.hash).filter((h) => !!h))]) : null;
+    engine.query(query, hashes ? { hashes } : undefined, (tiers) => {
       if (destroyed || !answered || engineResponse !== answered) return;
       engineTiers = tiers;
       results.appendTiers();
     }).then((response) => {
       if (destroyed || !store || superseded()) return;
       fullTextQuery = query;
+      fullTextAllowed = allowed;
       answered = response;
       engineResponse = response;
       engineTiers = response.tiersPending ? undefined : null;
@@ -7815,6 +8841,7 @@ export function createLibraryInstance(viewer, opts) {
       console.error('Library search failed.', err);
       if (destroyed || !store || superseded()) return;
       fullTextQuery = query;
+      fullTextAllowed = allowed;
       engineResponse = null;
       engineTiers = null;
       engineError = err instanceof Error ? err.message : String(err);
@@ -7858,6 +8885,7 @@ export function createLibraryInstance(viewer, opts) {
   const sortDropdown = createDropdown({
     show: (anchor) => {
       syncSortUI();
+      fillGroupMenu();
       if (form === 'column') {
         hostMenuUnder(sortMenu, anchor);
       } else if (sortMenu.parentElement !== sortWrap) {
@@ -8013,11 +9041,17 @@ export function createLibraryInstance(viewer, opts) {
     ingest.start();
   });
 
-  stopBtn.addEventListener('click', () => {
-    ingest?.cancel();
-    progressElem.style.display = 'none';
-    recognizingPath = null;
+  jobStop.addEventListener('click', () => {
+    if (!ingest) return;
+    queueRun.stopped = true;
+    ingest.cancel();
     saveManifestSoon();
+    if (recognizingPath) {
+      recognizeStopping = true;
+      jobCount.textContent = 'Stopping…';
+      spinRing(true);
+      jobStop.disabled = true;
+    } else syncJob(null);
     render();
   });
 
@@ -8480,6 +9514,7 @@ export function createLibraryInstance(viewer, opts) {
       releaseFolderLock = null;
       closeCardMenu();
       ingest?.cancel();
+      resetRunState();
       detailsSection.destroy();
       resizeObserver.disconnect();
       fieldObserver.disconnect();
@@ -8489,10 +9524,6 @@ export function createLibraryInstance(viewer, opts) {
       cancelAnimationFrame(colProjectRaf);
       window.clearInterval(autosaveTimer);
       window.clearInterval(warmTimer);
-      if (ingestRenderTimer !== null) {
-        window.clearTimeout(ingestRenderTimer);
-        ingestRenderTimer = null;
-      }
       document.removeEventListener('pointerdown', noteInteraction, true);
       document.removeEventListener('keydown', noteInteraction, true);
       document.removeEventListener('keydown', onNavShortcut, true);

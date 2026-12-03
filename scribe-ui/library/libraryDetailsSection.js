@@ -384,6 +384,19 @@ export function createDetailsSection({
       typedSince = true;
       if (listed) showList();
     });
+    // Normalize pasted whitespace to match read() so closing the editor does not rewrap the text.
+    input.addEventListener('paste', (e) => {
+      const text = e.clipboardData?.getData('text/plain') ?? '';
+      const before = input.value.slice(0, input.selectionStart);
+      const after = input.value.slice(input.selectionEnd);
+      let fixed = text.replace(/\s*[\r\n]+\s*/g, field.kind === 'names' ? '\n' : ' ');
+      if (!before.trim() || /\n\s*$/.test(before)) fixed = fixed.trimStart();
+      if (!after.trim() || /^\s*\n/.test(after)) fixed = fixed.trimEnd();
+      if (fixed === text) return;
+      e.preventDefault();
+      // Unlike setting the value, insertText keeps the paste on the editor's undo stack.
+      document.execCommand('insertText', false, fixed);
+    });
     input.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         if (suggest?.input !== input || !suggest.items.length) return;
