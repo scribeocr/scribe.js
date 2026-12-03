@@ -4,7 +4,6 @@ const supportedExtensions = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.gif', '.
 /**
  * Stream supported file paths under `inputDir`, optionally recursing into subdirectories.
  * Uses a manual directory queue (one non-recursive `opendir` per directory) so it is stable on the Node 20 floor and never materializes the whole listing.
- * Directory symlinks are not followed (a symlinked directory reports `isDirectory() === false`, so it is simply not queued), which keeps the walk cycle-safe.
  * The input directory failing to open is a real error. An unreadable subdirectory is skipped.
  * @param {typeof import('node:fs')} fs
  * @param {typeof import('node:path')} path
@@ -29,7 +28,7 @@ async function* walkFiles(fs, path, inputDir, recursive) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (recursive) dirQueue.push(full);
-      } else if (entry.isFile() && supportedExtensions.has(path.extname(entry.name).toLowerCase())) {
+      } else if ((entry.isFile() || entry.isSymbolicLink()) && supportedExtensions.has(path.extname(entry.name).toLowerCase())) {
         yield full;
       }
     }

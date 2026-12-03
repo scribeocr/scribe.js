@@ -300,14 +300,26 @@ describe('Extract CLI command.', () => {
     fs.copyFileSync(`${ASSETS_PATH}/academic_article_1.pdf`, `${inputDir}/nested/two.pdf`);
     fs.copyFileSync(`${ASSETS_PATH}/scribe_test_pdf1.pdf`, `${inputDir}/ocr-layer.pdf`);
     fs.writeFileSync(`${inputDir}/broken.pdf`, ''); // 0-byte: must be skipped, never fatal
+    const links = process.platform !== 'win32';
+    if (links) {
+      fs.symlinkSync('one.pdf', `${inputDir}/linked.pdf`);
+      fs.symlinkSync(`${baseDir}/missing.pdf`, `${inputDir}/dangling.pdf`);
+      fs.mkdirSync(`${baseDir}/aside`);
+      fs.copyFileSync(`${ASSETS_PATH}/academic_article_1.pdf`, `${baseDir}/aside/three.pdf`);
+      fs.symlinkSync(`${baseDir}/aside`, `${inputDir}/linked-dir`);
+    }
 
     const summary = await scribe.extractTextDir(inputDir, outputDir, { recursive: true, workers: 2 });
 
-    expect(summary.extracted, 'all three readable PDFs (two native, one OCR-layer) must extract').toBe(3);
-    expect(summary.skipped, 'the 0-byte file must be skipped, not abort the batch').toBe(1);
-    expect(summary.failures.length, 'exactly one failure recorded').toBe(1);
-    expect(summary.failures[0].inputPath.endsWith('broken.pdf'), 'the skipped file is broken.pdf').toBe(true);
-    expect(summary.failures[0].error.message, 'skip reason is the parse failure surfaced verbatim').toBe('Could not find startxref');
+    expect(summary.extracted, 'every readable PDF (two native, one OCR-layer, and on POSIX the linked one) must extract').toBe(links ? 4 : 3);
+    expect(summary.skipped, 'the 0-byte file (and on POSIX the dangling link) must be skipped, not abort the batch').toBe(links ? 2 : 1);
+    const failures = [...summary.failures].sort((a, b) => a.inputPath.localeCompare(b.inputPath));
+    expect(failures.map((f) => f.inputPath), 'exactly the unreadable inputs are recorded as failures').toEqual(links ? [`${inputDir}/broken.pdf`, `${inputDir}/dangling.pdf`] : [`${inputDir}/broken.pdf`]);
+    expect(failures[0].error.message, 'skip reason is the parse failure surfaced verbatim').toBe('Could not find startxref');
+    if (links) {
+      expect(failures[1].error.code, 'a dangling link is reported as a missing file, never passed over in silence').toBe('ENOENT');
+      expect(failures[1].error.message, 'the dangling link\'s failure names the link path').toBe(`ENOENT: no such file or directory, open '${inputDir}/dangling.pdf'`);
+    }
 
     // Output mirrors the input tree (nested/two.pdf -> nested/two.txt), never a flat dump.
     expect(fs.existsSync(`${outputDir}/one.txt`), 'top-level output written').toBe(true);
@@ -316,6 +328,13 @@ describe('Extract CLI command.', () => {
     expect(fs.readFileSync(`${outputDir}/nested/two.txt`, 'utf8'), 'nested file text extracted correctly').toContain('WHISTLEBLOWERS');
     const ocrLayerWords = fs.readFileSync(`${outputDir}/ocr-layer.txt`, 'utf8').split(/\s+/).filter(Boolean);
     expect(ocrLayerWords.length, 'the batch path must surface all 407 words of an invisible OCR layer; an empty file means extractTextDirWorker no longer enables usePDFText.ocr.main').toBe(407);
+    if (links) {
+      const linkedWords = fs.readFileSync(`${outputDir}/linked.txt`, 'utf8').split(/\s+/).filter(Boolean);
+      expect(linkedWords.length, 'a link to a PDF extracts all 489 words of the PDF it points at').toBe(489);
+      expect(linkedWords.slice(0, 3), 'the linked PDF\'s text opens with its running head').toEqual(['WHISTLEBLOWERS', 'AND', 'ENFORCEMENT']);
+      expect(fs.existsSync(`${outputDir}/dangling.txt`), 'a dangling link produces no output file').toBe(false);
+      expect(fs.existsSync(`${outputDir}/linked-dir/three.txt`), 'a linked directory is not entered, even with recursive').toBe(false);
+    }
   }, 20000);
 
   it('Should default the --dir output to a new <input>-<format> directory instead of the cwd.', async () => {

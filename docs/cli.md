@@ -53,8 +53,8 @@ which it lays out onto pages before writing the requested format. This is single
 | --- | --- | --- |
 | `-f, --format <ext>` | `extract` | `pdf`, `hocr`, `docx`, `xlsx`, `txt`, `text`, `html`, `md`. Default `txt`. |
 | `-r, --reflow` | `extract` | Combine lines into paragraphs. |
-| `-d, --dir` | `extract` | Process every supported file in the input directory (one output file per input). |
-| `-R, --recursive` | `extract` | With `--dir`, recurse into subdirectories; output mirrors the input tree. |
+| `-d, --dir` | `extract` | Process every supported file in the input directory, including a symbolic link to one (one output file per input). |
+| `-R, --recursive` | `extract` | With `--dir`, recurse into subdirectories; output mirrors the input tree. A symbolic link to a directory is not entered. |
 | `-w, --workers <n>` | `extract` | With `--dir`, number of documents to extract in parallel. Default `4`. |
 | `-l, --line-numbers` | `extract` | Prefix each line with `page:line` (txt only). |
 | `--dpi <number>` | `render` | Render resolution in dots per inch. Default `150`. |
