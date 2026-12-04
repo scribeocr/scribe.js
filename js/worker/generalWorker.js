@@ -196,10 +196,11 @@ const reinitialize = async ({
  * @param {?Array<string>} [params.langs] - Languages for this job.
  * @param {boolean} [params.vanillaMode]
  * @param {?number} [params.docId]
+ * @param {?number} [params.sourcePageN] - The page's index in its source file, set once the page order has been edited.
  * Exported for type inference purposes, should not be imported anywhere.
  */
 export const recognizeAndConvert = async ({
-  image, options, output, n, pageDims, knownAngle = null, langs = null, vanillaMode = false, docId = null,
+  image, options, output, n, pageDims, knownAngle = null, langs = null, vanillaMode = false, docId = null, sourcePageN = null,
 }) => {
   // Ensure this worker's Tesseract engine matches the job's language before recognizing.
   // This makes the config part of the job (not a separate broadcast another document could race),
@@ -224,10 +225,10 @@ export const recognizeAndConvert = async ({
   if (!recognize.blocks) throw new Error('No OCR blocks returned from recognition.');
   const page = vanillaMode_
     ? await convertPageBlocksVanilla({
-      ocrBlocks: /** @type {TessBlockVanilla[]} */ (recognize.blocks), n, pageDims, rotateAngle: angle, legacy: !!options.legacy, upscale: recognize.upscale,
+      ocrBlocks: /** @type {TessBlockVanilla[]} */ (recognize.blocks), n, pageDims, rotateAngle: angle, legacy: !!options.legacy, upscale: recognize.upscale, sourcePageN,
     })
     : await convertPageBlocks({
-      ocrBlocks: /** @type {TessBlock[]} */ (recognize.blocks), n, pageDims, rotateAngle: angle, upscale: recognize.upscale,
+      ocrBlocks: /** @type {TessBlock[]} */ (recognize.blocks), n, pageDims, rotateAngle: angle, upscale: recognize.upscale, sourcePageN,
     });
   // The block JSON is already converted, so dropping it keeps a large payload out of the message to the main thread.
   delete recognize.blocks;

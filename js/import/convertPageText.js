@@ -294,5 +294,7 @@ export async function convertPageText({ textStr, pageDims = null }) {
 
   pageObj.angle = 0;
 
+  ocr.assignPageIds(pagesOut);
+
   return pagesOut;
 }

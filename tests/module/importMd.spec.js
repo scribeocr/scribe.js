@@ -276,6 +276,8 @@ describe('Check markdown import.', () => {
     const marker = doc.getPage(1).lines.flatMap((line) => line.words).find((word) => word.text === '1' && word.style.sup);
     expect(marker.footnoteParId, 'the `[^1]` reference must link to its footnote paragraph').toBe(notePar.id);
     expect(notePar.footnoteRefId, 'the footnote paragraph must link back to its reference word').toBe(marker.id);
+    expect([doc.getPage(0).lines[0].id, marker.footnoteParId], 'a line or a footnote link of a Markdown import does not carry the id its page gives it')
+      .toEqual(['line_MYWcnnxt_1', 'par_hc0djEtI_26']);
   });
 
   test('A footnote reference written against its word re-imports as its own linked marker', () => {

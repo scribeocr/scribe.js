@@ -58,6 +58,9 @@ describe('Check style detection.', () => {
 
   test('The page names the built-in engine as its text source', async () => {
     expect(doc.getPage(0).textSource, 'a page recognized by the built-in engine does not name it as the text source').toBe('scribe.js');
+    // An exact id would pin every box the engine reads to the pixel, since the digest hashes them all.
+    expect(doc.getPage(0).lines[0].id, 'a recognized line does not carry an id of the form its page gives it').toMatch(/^line_[A-Za-z][0-9A-Za-z]{7}_1$/);
+    expect(doc.getPage(0).pars[0].id, 'a recognized paragraph does not carry an id of the form its page gives it').toMatch(/^par_[A-Za-z][0-9A-Za-z]{7}_1$/);
   });
 
   afterAll(async () => {
@@ -383,6 +386,7 @@ describe('Check vanilla recognition engine.', () => {
     expect(debits?.lang, 'a word recognized by the vanilla engine carries its language').toBe('eng');
     // Vanilla Tesseract's font and style output is unreliable, so the vanilla converter should never read it.
     expect(debits?.style.font, 'a word recognized by the vanilla engine carries no Tesseract font').toBe(null);
+    expect(doc.getPage(0).lines[0].id, 'a line recognized by the vanilla engine does not carry an id of the form its page gives it').toMatch(/^line_[A-Za-z][0-9A-Za-z]{7}_1$/);
     expect(doc.getPage(0).textSource, 'a page recognized by the vanilla engine does not name it as the text source').toBe('tesseract');
   });
 

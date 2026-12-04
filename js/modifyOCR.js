@@ -12,6 +12,7 @@ import { getRandomAlphanum } from './utils/miscUtils.js';
  *  This option is used when the user manually adds a word, as the manually-drawn box will only roughly correspond to font size.
  * @param {boolean} editWordIds - Edit word IDs in `pageB` by appending random characters to the end.
  *  As word ID values must be unique, this is useful when `pageB` may contain duplicative values.
+ *  A line that enters `pageB` as a line of its own is given a new ID for the same reason.
  */
 export function combineOCRPage(pageA, pageB, pageMetricsObj, replaceFontSize = false, editWordIds = true) {
   const linesNew = pageA.lines;
@@ -176,6 +177,7 @@ export function combineOCRPage(pageA, pageB, pageMetricsObj, replaceFontSize = f
         }
       }
 
+      if (editWordIds) lineNew.id = getRandomAlphanum(8);
       lineNew.page = pageB;
       pageB.lines.splice(at, 0, lineNew);
     }
@@ -484,6 +486,7 @@ export function buildConsensusLayer(base, comparators, options = {}) {
           stats.added += 1;
         }
         for (const lineNew of extra.lines) ocr.updateLineBbox(lineNew);
+        ocr.assignPageIds([{ pageObj: extra }]);
         combineOCRPage(extra, outPage, /** @type {PageMetrics} */ ({ angle: outPage.angle || 0, dims: outPage.dims }), false, false);
       }
     }

@@ -1,7 +1,7 @@
 import { opt } from './containers/app.js';
 import { PageStore, holdJson } from './containers/pageStore.js';
 import { scribeDocDefaults } from './containers/scribeDocDefaults.js';
-import { loadBuiltInFontsRaw, loadChiSimFont } from './fontContainerMain.js';
+import { ensureGlyphSetForText, loadBuiltInFontsRaw, loadChiSimFont } from './fontContainerMain.js';
 import { calcCharMetricsLayer } from './fontStatistics.js';
 import { gs } from './generalWorkerMain.js';
 import { ImageWrapper } from './objects/imageObjects.js';
@@ -377,6 +377,7 @@ export async function recognizePageImp(
       blocks: true, text: false, imageBinary: saveBinaryImageArg, debugVis,
     },
     n,
+    sourcePageN: doc.pageMetrics[n].sourcePageN,
     knownAngle: doc.pageMetrics[n].angle,
     pageDims,
     langs,
@@ -414,17 +415,18 @@ export async function recognizePageImp(
  * @param {string} ocrRaw - String containing raw OCR data for single page.
  * @param {number} n - Page number
  * @param {TextSource} format - Format of raw data.
+ * @param {?number} [sourcePageN=null] - The page's index in its source file, set once the page order has been edited.
  * @returns {Promise<Awaited<ReturnType<typeof import('./import/convertPageBlocks.js').convertPageBlocks>>>}
  */
-async function convertOCRPage(ocrRaw, n, format) {
+async function convertOCRPage(ocrRaw, n, format, sourcePageN = null) {
   await gs.getGeneralScheduler();
   let res;
   if (format === 'hocr') {
-    res = await gs.convertPageHocr({ ocrStr: ocrRaw, n });
+    res = await gs.convertPageHocr({ ocrStr: ocrRaw, n, sourcePageN });
   } else if (format === 'abbyy') {
-    res = await gs.convertPageAbbyy({ ocrStr: ocrRaw, n });
+    res = await gs.convertPageAbbyy({ ocrStr: ocrRaw, n, sourcePageN });
   } else if (format === 'alto') {
-    res = await gs.convertPageAlto({ ocrStr: ocrRaw, n });
+    res = await gs.convertPageAlto({ ocrStr: ocrRaw, n, sourcePageN });
   } else if (format === 'textract') {
     // res = await gs.convertPageTextract({ ocrStr: ocrRaw, n });
   } else if (format === 'azure_doc_intel') {
@@ -432,9 +434,9 @@ async function convertOCRPage(ocrRaw, n, format) {
   } else if (format === 'google_doc_ai') {
     // Document-level format, handled in convertOCR
   } else if (format === 'google_vision') {
-    res = await gs.convertPageGoogleVision({ ocrStr: ocrRaw, n });
+    res = await gs.convertPageGoogleVision({ ocrStr: ocrRaw, n, sourcePageN });
   } else if (format === 'stext') {
-    res = await gs.convertPageStext({ ocrStr: ocrRaw, n });
+    res = await gs.convertPageStext({ ocrStr: ocrRaw, n, sourcePageN });
   } else if (format === 'text') {
     res = await gs.convertPageText({ textStr: ocrRaw });
   } else if (format === 'docx' || format === 'md') {
@@ -481,6 +483,8 @@ export function insertParsedPage(doc, n, page, {
     if (!doc.hocrSource.pages[n]) doc.hocrSource.pages[n] = {};
     if (hocrSource) doc.hocrSource.pages[n][name] = holdJson(hocrSource);
     else delete doc.hocrSource.pages[n][name];
+  } else if (page.textSource !== 'hocr' && doc.hocrSource.pages[n]) {
+    delete doc.hocrSource.pages[n][name];
   }
 
   doc.inputData.xmlMode[n] = true;
@@ -550,13 +554,15 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
     // to avoid merging all pages into page 0.
     if (ocrRawArr.length > 1) {
       for (let i = 0; i < ocrRawArr.length; i++) {
-        const res = await gs.convertDocTextract({ ocrStr: [ocrRawArr[i]], pageDims: [pageDims[i]], pageNum: i });
+        const res = await gs.convertDocTextract({
+          ocrStr: [ocrRawArr[i]], pageDims: [pageDims[i]], pageNum: i, sourcePageNs: [pageMetrics[i].sourcePageN],
+        });
         if (res.length > 0) {
           await convertPageCallback(doc, res[0], i, mainData, engineName);
         }
       }
     } else {
-      const res = await gs.convertDocTextract({ ocrStr: ocrRawArr, pageDims });
+      const res = await gs.convertDocTextract({ ocrStr: ocrRawArr, pageDims, sourcePageNs: pageMetrics.map((metrics) => metrics.sourcePageN) });
       for (let n = 0; n < res.length; n++) {
         await convertPageCallback(doc, res[n], n, mainData, engineName);
       }
@@ -567,7 +573,7 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
   if (format === 'azure_doc_intel') {
     if (!pageMetrics || !pageMetrics[0]?.dims) throw new Error('Page metrics must be provided for Azure Document Intelligence data.');
     const pageDims = pageMetrics.map((metrics) => (metrics.dims));
-    const res = await gs.convertDocAzureDocIntel({ ocrStr: ocrRawArr, pageDims });
+    const res = await gs.convertDocAzureDocIntel({ ocrStr: ocrRawArr, pageDims, sourcePageNs: pageMetrics.map((metrics) => metrics.sourcePageN) });
     for (let n = 0; n < res.length; n++) {
       await convertPageCallback(doc, res[n], n, mainData, engineName);
     }
@@ -577,7 +583,7 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
   if (format === 'google_doc_ai') {
     if (!pageMetrics || !pageMetrics[0]?.dims) throw new Error('Page metrics must be provided for Google Document AI data.');
     const pageDims = pageMetrics.map((metrics) => (metrics.dims));
-    const res = await gs.convertDocGoogleDocAI({ ocrStr: ocrRawArr, pageDims });
+    const res = await gs.convertDocGoogleDocAI({ ocrStr: ocrRawArr, pageDims, sourcePageNs: pageMetrics.map((metrics) => metrics.sourcePageN) });
     for (let n = 0; n < res.length; n++) {
       await convertPageCallback(doc, res[n], n, mainData, engineName);
     }
@@ -586,21 +592,26 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
 
   if (format === 'google_vision' && pageMetrics && pageMetrics[0]?.dims) {
     for (let n = 0; n < ocrRawArr.length; n++) {
-      const res = await gs.convertPageGoogleVision({ ocrStr: ocrRawArr[n], n, pageDims: pageMetrics[n].dims });
+      const res = await gs.convertPageGoogleVision({
+        ocrStr: ocrRawArr[n], n, pageDims: pageMetrics[n].dims, sourcePageN: pageMetrics[n].sourcePageN,
+      });
       await convertPageCallback(doc, res, n, mainData, engineName);
     }
     return;
   }
 
   if (format === 'text' || format === 'docx' || format === 'md') {
-    let res;
-    if (format === 'text') {
-      res = await gs.convertPageText({ textStr: ocrRawArr[0] });
-    } else if (format === 'docx') {
-      res = await gs.convertDocDocx({ docxData: ocrRawArr[0], lineSplitMode: docxLineSplitMode, docId: doc.id });
-    } else {
-      res = await gs.convertDocMd({ mdStr: ocrRawArr[0] });
-    }
+    const convert = () => {
+      if (format === 'text') return gs.convertPageText({ textStr: ocrRawArr[0] });
+      if (format === 'docx') return gs.convertDocDocx({ docxData: ocrRawArr[0], lineSplitMode: docxLineSplitMode, docId: doc.id });
+      return gs.convertDocMd({ mdStr: ocrRawArr[0] });
+    };
+    let res = await convert();
+    // The converter measures text with the built-in glyphs loaded at the time, so text they do not cover is converted again once a wider set has loaded.
+    let text = '';
+    // A text of blank lines comes back as one page record, not a list.
+    for (const { pageObj } of Array.isArray(res) ? res : []) for (const line of pageObj.lines) for (const word of line.words) text += word.text;
+    if (await ensureGlyphSetForText(text)) res = await convert();
 
     if (res.length > doc.inputData.pageCount) doc.inputData.pageCount = res.length;
 
@@ -629,7 +640,7 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
     const ocrRaw = ocrRawArr[n];
     if (ocrRaw == null) continue;
     while (inFlight.size >= maxInFlight) await Promise.race(inFlight);
-    const job = convertOCRPage(ocrRaw, n, format)
+    const job = convertOCRPage(ocrRaw, n, format, pageMetrics?.[n]?.sourcePageN)
       .then((res) => convertPageCallback(doc, res, n, mainData, engineName))
       .catch((err) => { if (!run.failure) run.failure = err; });
     inFlight.add(job);
@@ -758,30 +769,38 @@ async function convertModelRawPage(doc, rawData, n, model) {
   const outputFormat = model.config.outputFormat;
   if (model.convertPage) {
     const convertResult = await model.convertPage(rawData, n);
+    // The built-in converters give their pages ids themselves.
+    ocr.assignPageIds([{ pageObj: convertResult.pageObj, dataTables: convertResult.dataTables, sourcePageN: doc.pageMetrics[n].sourcePageN }]);
     await convertPageCallback(doc, convertResult, n, true, engineName);
   } else if (outputFormat === 'textract') {
     const pageDims = [doc.pageMetrics[n].dims];
-    const res = await gs.convertDocTextract({ ocrStr: rawData, pageDims, pageNum: n });
+    const res = await gs.convertDocTextract({
+      ocrStr: rawData, pageDims, pageNum: n, sourcePageNs: [doc.pageMetrics[n].sourcePageN],
+    });
     for (let i = 0; i < res.length; i++) {
       await convertPageCallback(doc, res[i], n + i, true, engineName);
     }
   } else if (outputFormat === 'azure_doc_intel') {
     const pageDims = [doc.pageMetrics[n].dims];
-    const res = await gs.convertDocAzureDocIntel({ ocrStr: rawData, pageDims });
+    const res = await gs.convertDocAzureDocIntel({ ocrStr: rawData, pageDims, sourcePageNs: [doc.pageMetrics[n].sourcePageN] });
     for (let i = 0; i < res.length; i++) {
       await convertPageCallback(doc, res[i], n + i, true, engineName);
     }
   } else if (outputFormat === 'google_doc_ai') {
     const pageDims = [doc.pageMetrics[n].dims];
-    const res = await gs.convertDocGoogleDocAI({ ocrStr: rawData, pageDims, pageNum: n });
+    const res = await gs.convertDocGoogleDocAI({
+      ocrStr: rawData, pageDims, pageNum: n, sourcePageNs: [doc.pageMetrics[n].sourcePageN],
+    });
     for (let i = 0; i < res.length; i++) {
       await convertPageCallback(doc, res[i], n + i, true, engineName);
     }
   } else if (outputFormat === 'google_vision') {
-    const res = await gs.convertPageGoogleVision({ ocrStr: rawData, n, pageDims: doc.pageMetrics[n].dims });
+    const res = await gs.convertPageGoogleVision({
+      ocrStr: rawData, n, pageDims: doc.pageMetrics[n].dims, sourcePageN: doc.pageMetrics[n].sourcePageN,
+    });
     await convertPageCallback(doc, res, n, true, engineName);
   } else {
-    const res = await convertOCRPage(rawData, n, /** @type {TextSource} */ (outputFormat));
+    const res = await convertOCRPage(rawData, n, /** @type {TextSource} */ (outputFormat), doc.pageMetrics[n].sourcePageN);
     await convertPageCallback(doc, res, n, true, engineName);
   }
 }

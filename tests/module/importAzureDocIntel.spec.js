@@ -37,6 +37,9 @@ describe('Check Azure Document Intelligence import.', () => {
     expect(doc.layoutDataTables.pages[0].tables.length).toBe(1);
     expect(doc.layoutDataTables.pages[0].tables[0].boxes.length).toBe(10);
     expect(doc.layoutDataTables.pages[0].tables[0].detectionMethod, 'vendor table provenance is recorded in detectionMethod').toBe('azure_doc_intel');
+    expect([doc.getPage(0).lines[0].id, doc.getPage(0).pars[0].id, doc.layoutDataTables.pages[0].tables[0].id, doc.layoutDataTables.pages[0].tables[0].boxes[9].id],
+      'a line, paragraph, table or column of an Azure import does not carry the id its page gives it')
+      .toEqual(['line_UpfNanQU_1', 'par_UpfNanQU_1', 'table_UpfNanQU_1', 'col_UpfNanQU_1_10']);
   });
 
   test('Should populate rowBounds with correct dimensions', async () => {

@@ -268,13 +268,28 @@ function snapshotPage(doc, i) {
     }
   }
 
+  const layoutRegions = cloneAt(doc.layoutRegions.pages);
+  if (layoutRegions) {
+    const regions = Object.values(layoutRegions.boxes);
+    layoutRegions.boxes = {};
+    for (const region of regions) {
+      region.id = getRandomAlphanum(10);
+      layoutRegions.boxes[region.id] = region;
+    }
+  }
+  const layoutDataTables = cloneAt(doc.layoutDataTables.pages);
+  for (const table of layoutDataTables ? layoutDataTables.tables : []) {
+    table.id = getRandomAlphanum(10);
+    for (const column of table.boxes) column.id = getRandomAlphanum(10);
+  }
+
   return {
     slots,
     active,
     ocrRaw,
     pageMetrics: structuredClone(doc.pageMetrics[i]),
-    layoutRegions: cloneAt(doc.layoutRegions.pages),
-    layoutDataTables: cloneAt(doc.layoutDataTables.pages),
+    layoutRegions,
+    layoutDataTables,
     annotations,
     contentEdits,
     nativeText: slots.pdf ? null : nativeText,

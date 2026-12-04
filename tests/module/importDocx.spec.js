@@ -296,9 +296,17 @@ describe('Check iris.docx import extracts footnotes and paragraph types.', () =>
     expect(firstPar.type).toBe('title');
     // Verify paragraph ID matches Word's w14:paraId
     expect(firstPar.id).toBe('30416D11');
+    expect(doc.getPage(0).lines.slice(0, 2).map((line) => line.id), 'a line of a Word import does not carry the id its page gives it').toEqual(['line_NmWbafUW_1', 'line_NmWbafUW_2']);
     // Verify title text content
     const titleText = scribe.utils.ocr.getParText(firstPar);
     expect(titleText).toBe('Iris (plant)');
+  });
+
+  test('A line holding Greek letters is measured with glyphs for them in iris.docx', async () => {
+    // Regression: the browser measured the Greek letters with its Latin-only built-in fonts, so the same file got narrower lines there than in Node.
+    const line = doc.getPage(0).lines[21];
+    expect(line.words[9].text, 'the line under test is not the one that quotes the Greek word').toBe('ἶρις');
+    expect(Math.round(line.bbox.right), 'a Word line holding Greek letters was measured without glyphs for them').toBe(567);
   });
 
   test('Should write the style number of a heading in every reflow export of iris.docx', async () => {
@@ -599,6 +607,7 @@ describe('Check Word footnote marks and inline run content are imported as Word 
     expect(starNote?.marker, 'a custom-marked footnote must carry its mark as its label').toBe('*');
     expect(starNote && scribe.utils.ocr.getParText(starNote), 'a custom-marked footnote must not repeat its mark in its text').toBe('Equal contribution.');
     expect(starNote?.footnoteRefId, 'a custom-marked footnote must link back to its mark').toBe(star.id);
+    expect([wordDoc.getPage(0).pars[0].id, star.footnoteParId], 'a paragraph Word gave no id does not carry the id its page gives it').toEqual(['par_DBgNu1c3_1', 'par_DBgNu1c3_10']);
     expect(authorWords[6].style.sup, 'superscript text after a custom mark must stay superscript').toBe(true);
     expect(authorWords[6].footnoteParId, 'superscript text after a custom mark is not a footnote reference').toBe(null);
 
@@ -743,6 +752,47 @@ describe('Check Word footnote marks and inline run content are imported as Word 
   test('A Wingdings symbol, a symbol stored at its own code and a carriage return are read as printed', async () => {
     expect(parWords(shapesDoc, 13).map((w) => w.text), 'a Wingdings symbol and a symbol stored at its own code must be decoded, and a carriage return must separate words')
       .toEqual(['Symbols', '✓', '†', 'next']);
+  });
+
+  afterAll(async () => {
+    await scribe.terminate();
+  });
+});
+
+describe('Check Word paragraphs that repeat a paragraph id.', () => {
+  /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
+  let repeated;
+
+  beforeAll(async () => {
+    // No fixture repeats a Word paragraph id, so a later body paragraph and a footnote of this one are given an earlier paragraph's id.
+    const zip = await import('../../lib/zip.js/index.js');
+    const path = `${ASSETS_PATH}/iris.docx`;
+    const bytes = typeof process !== 'undefined' && process.versions && process.versions.node
+      ? new Uint8Array(await (await import('node:fs/promises')).readFile(path))
+      : new Uint8Array(await (await fetch(path)).arrayBuffer());
+    const reader = new zip.ZipReader(new zip.Uint8ArrayReader(bytes));
+    const writer = new zip.ZipWriter(new zip.BlobWriter('application/vnd.openxmlformats-officedocument.wordprocessingml.document'));
+    for (const entry of await reader.getEntries()) {
+      let data = await entry.getData(new zip.Uint8ArrayWriter());
+      const taker = { 'word/document.xml': '37ECA450', 'word/footnotes.xml': '11821BFA' }[entry.filename];
+      if (taker) data = new TextEncoder().encode(new TextDecoder().decode(data).replace(`w14:paraId="${taker}"`, 'w14:paraId="38168435"'));
+      await writer.add(entry.filename, new zip.Uint8ArrayReader(data));
+    }
+    await reader.close();
+    repeated = await scribe.openDocument([new File([await writer.close()], 'iris_repeated_ids.docx', { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' })]);
+  });
+
+  test('The first paragraph to carry an id keeps it, and each later one takes an id of its own', () => {
+    // Regression: both paragraphs kept the id, so a .scribe restore gave one paragraph the other's lines and a footnote reference named two paragraphs.
+    const pars = docPages(repeated).flatMap((page) => page.pars);
+    const keepers = pars.filter((par) => par.id === '38168435');
+    expect(keepers.length, 'two paragraphs carry one Word paragraph id').toBe(1);
+    expect(scribe.utils.ocr.getParText(keepers[0]).slice(0, 25), 'the id did not stay with the first paragraph that carried it').toBe('Iris is a flowering plant');
+    expect(pars[pars.indexOf(keepers[0]) + 1].id, 'a body paragraph repeating an earlier id does not take the id its page gives it').toBe('par_NmWbafUW_4');
+    const note = pars.find((par) => par.type === 'footnote');
+    expect(note?.id, 'a footnote repeating a body paragraph\'s id does not take the id its page gives it').toBe('par_NmWbafUW_20');
+    const refs = docPages(repeated).flatMap((page) => page.lines).flatMap((line) => line.words).filter((word) => word.footnoteParId === note?.id);
+    expect(refs.map((word) => word.id), 'the footnote\'s reference does not follow the footnote to its new id').toEqual([note?.footnoteRefId]);
   });
 
   afterAll(async () => {

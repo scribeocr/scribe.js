@@ -27,6 +27,8 @@ describe('Check ALTO XML import function.', () => {
     expect(text1).toBe('Ascenders On');
     expect(text2).toBe('query png');
     expect(text3).toBe('we can');
+    expect([doc.getPage(0).lines[0].id, doc.getPage(0).pars[0].id], 'a line or paragraph of an ALTO import does not carry the id its page gives it')
+      .toEqual(['line_tinQyG6e_1', 'par_tinQyG6e_1']);
   });
 
   afterAll(async () => {

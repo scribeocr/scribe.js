@@ -26,8 +26,9 @@ const debugMode = false;
  * @param {Object} params
  * @param {string} params.ocrStr
  * @param {number} params.n
+ * @param {?number} [params.sourcePageN] - The page's index in its source file, set once the page order has been edited.
  */
-export async function convertPageAbbyy({ ocrStr, n }) {
+export async function convertPageAbbyy({ ocrStr, n, sourcePageN = null }) {
   // Return early if character-level data is not detected.
   // Unlike Tesseract HOCR (which by default returns word-level data which we can still use), Abbyy XML returns line-level data that is not usable.
   const pageAttrStr = ocrStr.match(/<page[^>]*>/);
@@ -469,6 +470,8 @@ export async function convertPageAbbyy({ ocrStr, n }) {
   pageObj.angle = angleOut;
 
   const langSet = pass3(pageObj);
+
+  ocr.assignPageIds([{ pageObj, dataTables: tablesPage, sourcePageN }]);
 
   return { pageObj, dataTables: tablesPage, langSet };
 }

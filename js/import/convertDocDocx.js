@@ -775,6 +775,13 @@ const convertDocumentXML = async ({
   // Track footnote reference words by their footnote ID for linking
   /** @type {Map<string, Array<import('../objects/ocrObjects.js').OcrWord>>} */
   const footnoteRefWords = new Map();
+  /**
+   * The paragraphs that carry a `w14:paraId` no earlier paragraph carried.
+   * @type {Set<OcrPar>}
+   */
+  const paraIdPars = new Set();
+  /** @type {Set<string>} */
+  const paraIdsSeen = new Set();
 
   for (const paragraph of paragraphs) {
     // Check if we need a new page before starting this paragraph
@@ -987,7 +994,11 @@ const convertDocumentXML = async ({
         bottom: parLines[parLines.length - 1].bbox.bottom,
       };
       const parObj = new ocr.OcrPar(pageObj, parBbox);
-      if (parParaId) parObj.id = parParaId;
+      if (parParaId && !paraIdsSeen.has(parParaId)) {
+        parObj.id = parParaId;
+        paraIdsSeen.add(parParaId);
+        paraIdPars.add(parObj);
+      }
       parObj.lines = parLines;
       parObj.type = parType;
       if (parMarker) {
@@ -1010,6 +1021,8 @@ const convertDocumentXML = async ({
       pageObj.pars.push(parObj);
     }
   }
+
+  ocr.assignPageIds(pagesOut, paraIdPars);
 
   return pagesOut;
 };

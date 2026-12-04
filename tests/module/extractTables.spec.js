@@ -36,6 +36,10 @@ describe('Check createTablesFromText and extractTextFromTables.', () => {
     // The workbook's shape is downstream of detection, so the detected input is pinned here in its own right rather than left implied by the sheet names below.
     expect(doc.layoutDataTables.pages.map((p) => p.tables.length), 'each of the four pages carries exactly one detected table').toEqual([1, 1, 1, 1]);
     expect(doc.layoutDataTables.pages.map((p) => p.tables[0].boxes.length), 'the four tables are detected with 10, 6, 4, and 5 columns').toEqual([10, 6, 4, 5]);
+    expect(doc.layoutDataTables.pages.map((p) => p.tables[0].id), 'a detected table does not carry the id every import of the file gives it')
+      .toEqual(['table_ploz9nKF_1', 'table_keafFkTk_1', 'table_kKGUluxr_1', 'table_tozhLs6K_1']);
+    expect(doc.layoutDataTables.pages[2].tables[0].boxes.map((box) => box.id), 'a detected table\'s columns do not carry the ids every import of the file gives them')
+      .toEqual(['col_kKGUluxr_1_1', 'col_kKGUluxr_1_2', 'col_kKGUluxr_1_3', 'col_kKGUluxr_1_4']);
 
     const sheets = [];
     for (let n = 0; n < doc.layoutDataTables.pages.length; n++) {
@@ -199,6 +203,26 @@ describe('Check createTablesFromText and extractTextFromTables.', () => {
   test('extractTextFromTables returns empty array for page without tables', async () => {
     const tables = scribe.extractTextFromTables(null, null);
     expect(tables).toEqual([]);
+  });
+
+  // Runs last, since it adds a page.
+  test('A copied page takes ids of its own for its table, columns and regions', () => {
+    const regionPage = doc.layoutRegions.pages[2];
+    const region = new scribe.layout.LayoutRegion(regionPage, 0, {
+      left: 100, top: 200, right: 500, bottom: 400,
+    }, 'exclude');
+    regionPage.boxes[region.id] = region;
+    doc.duplicatePages([2], 3);
+    const idsOf = (/** @type {number} */ n) => [
+      ...doc.layoutDataTables.pages[n].tables.flatMap((table) => [table.id, ...table.boxes.map((box) => box.id)]),
+      ...Object.keys(doc.layoutRegions.pages[n].boxes),
+    ];
+    const source = idsOf(2);
+    const copy = idsOf(3);
+    expect(copy.length, 'the copy lost its table, a column or its region').toBe(6);
+    expect(copy.filter((id) => source.includes(id)), 'a copied page shares a table, column or region id with the page it was copied from').toEqual([]);
+    expect(Object.values(doc.layoutRegions.pages[3].boxes).map((box) => box.id), 'a copied region is filed under an id that is not its own')
+      .toEqual(Object.keys(doc.layoutRegions.pages[3].boxes));
   });
 
   afterAll(async () => {

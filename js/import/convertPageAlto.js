@@ -21,8 +21,9 @@ const debugMode = false;
  * @param {Object} params
  * @param {string} params.ocrStr
  * @param {number} params.n
+ * @param {?number} [params.sourcePageN] - The page's index in its source file, set once the page order has been edited.
  */
-export async function convertPageAlto({ ocrStr, n }) {
+export async function convertPageAlto({ ocrStr, n, sourcePageN = null }) {
   const pageElement = ocrStr.match(/<Page[^>]+>/i);
   if (!pageElement) throw new Error('Failed to parse ALTO page element.');
 
@@ -248,6 +249,8 @@ export async function convertPageAlto({ ocrStr, n }) {
   const langSet = pass3(pageObj);
 
   const dataTablePage = new LayoutDataTablePage(n);
+
+  ocr.assignPageIds([{ pageObj, sourcePageN }]);
 
   return {
     pageObj, dataTables: dataTablePage, warn, langSet,

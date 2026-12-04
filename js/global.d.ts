@@ -780,6 +780,8 @@ declare global {
      * `template` is the page's inner markup with each line replaced by `\u0000L<id>\u0000`.
      * A paragraph's open and close tags become `\u0000P<id>\u0000` and `\u0000/P<id>\u0000`.
      * A carea's open and close tags become `\u0000C<index>\u0000` and `\u0000/C<index>\u0000`.
+     * `<id>` is the id the line or paragraph carries in memory.
+     * The id the file gave it stays in its stored tag.
      */
     type HocrSourcePage = {
         open: string;
@@ -788,7 +790,7 @@ declare global {
         careas: Array<{ open: string; close: string; lineIds: Array<string> }>;
         pars: Record<string, { open: string; close: string; lineIds: Array<string> }>;
         /**
-         * Each line's raw markup, keyed by line id.
+         * Each line's raw markup, keyed by the id the line carries in memory.
          * A dropped line never entered the page.
          * It is re-emitted as uploaded.
          * The other lines carry `fp`, their fingerprint as they left the importer, for telling an edited line from an untouched one.
@@ -1092,6 +1094,10 @@ declare global {
             input: { pdfBytes: Uint8Array | null; pageCount: number; pageDims: dims[]; pages?: number[] },
             options?: any,
         ): AsyncIterable<RecognitionDocumentEntry> | Promise<AsyncIterable<RecognitionDocumentEntry>>;
+        /**
+         * Converts one page of the model's raw output, in place of the converter for `config.outputFormat`.
+         * The ids of the returned page's lines, paragraphs, tables and table columns are replaced.
+         */
         convertPage?(rawData: string, n: number): Promise<{
             pageObj: OcrPage;
             dataTables: LayoutDataTablePage;

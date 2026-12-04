@@ -26,6 +26,8 @@ describe('Check Google Vision JSON import function.', () => {
     expect(text1).toBe('Ascenders On');
     expect(text2).toBe('query png');
     expect(text3).toBe('we can');
+    expect([doc.getPage(0).lines[0].id, doc.getPage(0).pars[0].id], 'a line or paragraph of a Google Vision import does not carry the id its page gives it')
+      .toEqual(['line_SVyHm8Xn_1', 'par_SVyHm8Xn_1']);
   });
 
   afterAll(async () => {

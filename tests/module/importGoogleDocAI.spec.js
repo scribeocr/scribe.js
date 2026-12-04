@@ -50,6 +50,8 @@ describe('Check Google Document AI JSON import function (ascenders_descenders_te
     expect(text1).toBe('Ascenders On');
     expect(text2).toBe('query png');
     expect(text3).toBe('we can');
+    expect([doc.getPage(0).lines[0].id, doc.getPage(0).pars[0].id], 'a line or paragraph of a Google Document AI import does not carry the id its page gives it')
+      .toEqual(['line_ewmarOoG_1', 'par_ewmarOoG_1']);
   });
 
   test('Should import correct number of lines', async () => {

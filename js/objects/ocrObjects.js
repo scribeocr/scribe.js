@@ -935,6 +935,83 @@ export function clonePage(page) {
 }
 
 /**
+ * Give imported pages' lines, paragraphs, tables and table columns the ids that every import of the same input gives them.
+ * Each id holds a digest of its page's text source, slot, source page, dimensions, lines and tables, then the object's place on the page.
+ * Call it once per page, after the converter has settled the page's lines and tables.
+ * Footnote references on `pages` follow their notes to the new paragraph ids.
+ * @param {Array<{pageObj: OcrPage, dataTables?: ?LayoutDataTablePage, sourcePageN?: ?number}>} pages
+ *   `sourcePageN` is the page's index in its source file, set once the page order has been edited.
+ * @param {?Set<OcrPar>} [keptPars=null] - Paragraphs that keep the id their file gave them.
+ * @returns {{lines: Map<string, string>, pars: Map<string, string>, tables: Map<string, string>}} Old id to new id.
+ */
+export function assignPageIds(pages, keptPars = null) {
+  /** @type {Map<string, string>} */
+  const lines = new Map();
+  /** @type {Map<string, string>} */
+  const pars = new Map();
+  /** @type {Map<string, string>} */
+  const tables = new Map();
+  const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+  for (const { pageObj, dataTables, sourcePageN } of pages) {
+    let content = `${pageObj.textSource}|${pageObj.n}|${sourcePageN ?? ''}|${pageObj.dims.width}x${pageObj.dims.height}`;
+    for (const line of pageObj.lines) {
+      const b = line.bbox;
+      content += `\n${Math.round(b.left)},${Math.round(b.top)},${Math.round(b.right)},${Math.round(b.bottom)}|`;
+      for (const word of line.words) content += `${word.text} `;
+    }
+    for (const table of dataTables ? dataTables.tables : []) {
+      content += '\nT';
+      for (const box of table.boxes) {
+        const c = box.coords;
+        content += `|${Math.round(c.left)},${Math.round(c.top)},${Math.round(c.right)},${Math.round(c.bottom)}`;
+      }
+      if (table.rowBounds) content += `|${table.rowBounds.map((y) => Math.round(y)).join(',')}`;
+    }
+    let h1 = 0xdeadbeef;
+    let h2 = 0x41c6ce57;
+    for (let i = 0; i < content.length; i++) {
+      const code = content.charCodeAt(i);
+      h1 = Math.imul(h1 ^ code, 2654435761);
+      h2 = Math.imul(h2 ^ code, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    let rest = 4294967296 * (2097151 & h2) + (h1 >>> 0);
+    // The digest opens with a letter, so no id can equal a positional id an hOCR file gives its elements, such as `line_1_5`.
+    let digest = chars[10 + (rest % 52)];
+    rest = Math.floor(rest / 52);
+    for (let i = 0; i < 7; i++) {
+      digest += chars[rest % 62];
+      rest = Math.floor(rest / 62);
+    }
+
+    pageObj.lines.forEach((line, k) => {
+      lines.set(line.id, `line_${digest}_${k + 1}`);
+      line.id = `line_${digest}_${k + 1}`;
+    });
+    pageObj.pars.forEach((par, k) => {
+      if (keptPars && keptPars.has(par)) return;
+      pars.set(par.id, `par_${digest}_${k + 1}`);
+      par.id = `par_${digest}_${k + 1}`;
+    });
+    (dataTables ? dataTables.tables : []).forEach((table, k) => {
+      tables.set(table.id, `table_${digest}_${k + 1}`);
+      table.id = `table_${digest}_${k + 1}`;
+      table.boxes.forEach((box, j) => { box.id = `col_${digest}_${k + 1}_${j + 1}`; });
+    });
+  }
+  // A note can sit on another page than its reference, so the references are rewritten once every page has its ids.
+  for (const { pageObj } of pages) {
+    for (const line of pageObj.lines) {
+      for (const word of line.words) {
+        if (word.footnoteParId) word.footnoteParId = pars.get(word.footnoteParId) ?? word.footnoteParId;
+      }
+    }
+  }
+  return { lines, pars, tables };
+}
+
+/**
  * Assign fresh ids to a cloned page's paragraphs, lines, and words in place.
  * Highlight and text-selection resolve the on-screen selection to words by id, so shared ids would make them act on every copy at once.
  * Within-page links are object references, so renumbering does not break them.
@@ -1508,6 +1585,7 @@ const ocr = {
   getNextLine,
   getWordFillOpacity,
   clonePage,
+  assignPageIds,
   reIdPage,
   cloneLine,
   cloneWord,

@@ -46,8 +46,11 @@ const detectPolyOrientation = (poly) => {
  * @param {number} [params.pageNum] - Page number to assign.
  *    Should only be provided if running per-page recognition with multi-page document,
  *    where it is needed to prevent every page number from being 0.
+ * @param {?Array<?number>} [params.sourcePageNs] - Each returned page's index in its source file, set once the page order has been edited.
  */
-export async function convertDocTextract({ ocrStr, pageDims, pageNum }) {
+export async function convertDocTextract({
+  ocrStr, pageDims, pageNum, sourcePageNs = null,
+}) {
   const blocks = /** @type {TextractBlock[]} */ ([]);
   try {
     if (typeof ocrStr === 'string') {
@@ -187,6 +190,8 @@ export async function convertDocTextract({ ocrStr, pageDims, pageNum }) {
 
     resArr.push({ pageObj, dataTables: tablesPage, langSet });
   }
+
+  ocr.assignPageIds(resArr.map((res, i) => ({ ...res, sourcePageN: sourcePageNs?.[i] })));
 
   return resArr;
 }

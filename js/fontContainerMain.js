@@ -244,7 +244,8 @@ async function loadBuiltInFontsRawInner(glyphSet) {
   GlobalFonts.raw = await /** @type {FontContainer} */(/** @type {any} */(loadFontsFromSource(srcObj)));
 
   // Recording this before the load resolves would make a failed upgrade look like a success, and the early return in loadBuiltInFontsRaw would then refuse to retry.
-  loadedGlyphSet = glyphSet;
+  // Node reads the full set whatever was asked for.
+  loadedGlyphSet = typeof process === 'undefined' ? glyphSet : 'all';
 
   // This assumes that the scheduler `init` method has at least started.
   if (gs.schedulerReady === null && !opt.inProcess) console.warn('Failed to load fonts to workers as workers have not been initialized yet.');

@@ -119,6 +119,7 @@ describe('Check evaluate function.', () => {
     const consensus2 = scribe.buildConsensusLayer(docPages(doc), [docPages(doc, 'Ground Truth'), docPages(doc, 'Ground Truth')], { names: ['truth', 'truth2'], replaceMinAgree: 0 });
     expect(consensus2.stats.added, 'a word two comparators read where the base has none is added once, not once per comparator').toBe(1);
     const addedWord = scribe.utils.ocr.getPageWords(consensus2.ocr[0]).find((w) => w.text === 'Appendix');
+    expect(addedWord?.line.id, 'a line a comparator adds does not carry the id every build of the consensus gives it').toBe('line_ypJj15Ci_1');
     expect(addedWord?.readings, 'the added word carries every comparator\'s reading of it').toEqual([
       { source: 'truth', text: 'Appendix', conf: 100 }, { source: 'truth2', text: 'Appendix', conf: 100 },
     ]);

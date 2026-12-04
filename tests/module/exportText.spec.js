@@ -124,6 +124,8 @@ describe('Check non-contiguous pageArr subsetting for text export.', () => {
 describe('Check export -> import for .txt files.', () => {
   test('Importing .txt file and exporting to text should preserve content (simple example)', async () => {
     const doc = await scribe.openDocument([`${ASSETS_PATH}/text_simple.txt`]);
+    expect([doc.getPage(0).lines[0].id, doc.getPage(0).pars[0].id], 'a line or paragraph of a text import does not carry the id its page gives it')
+      .toEqual(['line_V5Dv0nWH_1', 'par_V5Dv0nWH_1']);
 
     const importedText = docPages(doc).map((page) => page.lines.map((line) => line.words.map((word) => word.text).join(' ')).join('\n')).join('\n\n');
 
@@ -132,6 +134,12 @@ describe('Check export -> import for .txt files.', () => {
     expect(exportedText).toBe(importedText);
 
     expect(exportedText).toContain('Tesseract.js');
+  });
+
+  test('Importing a .txt file that holds only blank lines opens a document with no text', async () => {
+    const doc = await scribe.openDocument([new File(['\n  \n\n'], 'blank.txt', { type: 'text/plain' })]);
+    expect(doc.pageCount, 'a text file of blank lines does not open as a document with no page').toBe(0);
+    expect(await doc.exportData('text'), 'a text file of blank lines exports text').toBe('');
   });
 
   afterAll(async () => {

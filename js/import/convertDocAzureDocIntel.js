@@ -21,8 +21,9 @@ const parTypeByRole = {
  * @param {Object} params
  * @param {string} params.ocrStr
  * @param {dims[]} params.pageDims - Page metrics to use for the pages
+ * @param {?Array<?number>} [params.sourcePageNs] - Each returned page's index in its source file, set once the page order has been edited.
  */
-export async function convertDocAzureDocIntel({ ocrStr, pageDims }) {
+export async function convertDocAzureDocIntel({ ocrStr, pageDims, sourcePageNs = null }) {
   let ocrData;
   try {
     ocrData = JSON.parse(ocrStr);
@@ -219,6 +220,8 @@ export async function convertDocAzureDocIntel({ ocrStr, pageDims }) {
   for (let n = 0; n < resArr.length; n++) {
     resArr[n].dataTables = tablesByPage.get(n) || new LayoutDataTablePage(n);
   }
+
+  ocr.assignPageIds(resArr.map((res, i) => ({ ...res, sourcePageN: sourcePageNs?.[i] })));
 
   return resArr;
 }

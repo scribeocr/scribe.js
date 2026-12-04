@@ -320,6 +320,8 @@ export async function convertDocMd({ mdStr, pageDims = null }) {
     currentY += BLOCK_SPACING;
   }
 
+  ocr.assignPageIds(pagesOut);
+
   for (const ref of fnRefs) {
     const notePar = fnPars.get(ref.label);
     if (!notePar) continue;

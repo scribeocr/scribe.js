@@ -13,8 +13,11 @@ const debugMode = false;
  * @param {number} [params.pageNum] - Page number to assign.
  *    Should only be provided if running per-page recognition with multi-page document,
  *    where it is needed to prevent every page number from being 0.
+ * @param {?Array<?number>} [params.sourcePageNs] - Each returned page's index in its source file, set once the page order has been edited.
  */
-export async function convertDocGoogleDocAI({ ocrStr, pageDims, pageNum }) {
+export async function convertDocGoogleDocAI({
+  ocrStr, pageDims, pageNum, sourcePageNs = null,
+}) {
   let ocrData;
   try {
     ocrData = JSON.parse(ocrStr);
@@ -224,6 +227,8 @@ export async function convertDocGoogleDocAI({ ocrStr, pageDims, pageNum }) {
 
     resArr.push({ pageObj, dataTables, langSet });
   }
+
+  ocr.assignPageIds(resArr.map((res, i) => ({ ...res, sourcePageN: sourcePageNs?.[i] })));
 
   return resArr;
 }

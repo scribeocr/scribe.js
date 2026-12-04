@@ -17,8 +17,11 @@ const debugMode = false;
  * @param {string} params.ocrStr - String or array of strings containing Google Vision JSON data.
  * @param {number} params.n
  * @param {dims} [params.pageDims]
+ * @param {?number} [params.sourcePageN] - The page's index in its source file, set once the page order has been edited.
  */
-export async function convertPageGoogleVision({ ocrStr, n, pageDims }) {
+export async function convertPageGoogleVision({
+  ocrStr, n, pageDims, sourcePageN = null,
+}) {
   const ocrJson = JSON.parse(ocrStr);
   let visionResult;
   if (ocrJson.fullTextAnnotation) {
@@ -221,6 +224,8 @@ export async function convertPageGoogleVision({ ocrStr, n, pageDims }) {
   pageObj.textSource = 'google_vision';
 
   const langSet = pass3(pageObj);
+
+  ocr.assignPageIds([{ pageObj, dataTables: tablesPage, sourcePageN }]);
 
   return { pageObj, dataTables: tablesPage, langSet };
 }

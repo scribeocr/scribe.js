@@ -42,6 +42,15 @@ describe('Check stylistic ligatures are normalized in PDF text extraction.', () 
     expect(doc.getPage(0).lines[17].words[3].text).toBe('firm’s');
   });
 
+  test('Lines, paragraphs and footnote links carry the ids every import of the file gives them', async () => {
+    const page = doc.getPage(0);
+    expect([page.lines[0].id, page.lines[46].id], 'a line of a PDF import does not carry the id its page gives it').toEqual(['line_tyuR2ceg_1', 'line_tyuR2ceg_47']);
+    expect([page.pars[0].id, page.pars[5].id], 'a paragraph of a PDF import does not carry the id its page gives it').toEqual(['par_tyuR2ceg_1', 'par_tyuR2ceg_6']);
+    const refs = page.lines.flatMap((line) => line.words).filter((word) => word.footnoteParId);
+    expect(refs.map((word) => word.footnoteParId), 'a footnote reference does not name its note by the id the note carries').toEqual(['par_tyuR2ceg_4', 'par_tyuR2ceg_5', 'par_tyuR2ceg_6']);
+    expect(refs.map((word) => page.pars.find((par) => par.id === word.footnoteParId)?.type), 'a footnote reference names a paragraph that is not a note').toEqual(['footnote', 'footnote', 'footnote']);
+  });
+
   afterAll(async () => {
     await scribe.terminate();
   });
@@ -120,9 +129,9 @@ describe('Check small caps are detected in PDF imports.', () => {
     expect(ref?.text, 'the title word that ends with the asterisk is the note\'s reference').toBe('EVIDENCE*');
     const html = /** @type {string} */ (await doc.exportData('html', { reflow: true, includeImages: false, pageArr: [1] }));
     expect(html, 'the article keeps the title word and links its asterisk to the note')
-      .toMatch(/EVIDENCE<sup class="scribe-fnref"><a href="#scribe-fn-(\w{8})" id="scribe-fnref-\1">\*<\/a><\/sup><\/h1>/);
+      .toMatch(/EVIDENCE<sup class="scribe-fnref"><a href="#scribe-fn-par_ScQRF5NZ_7" id="scribe-fnref-par_ScQRF5NZ_7">\*<\/a><\/sup><\/h1>/);
     expect(html, 'the note is gathered under its asterisk, without the page\'s own asterisk word')
-      .toMatch(/<li id="scribe-fn-\w{8}"><span class="scribe-fnlabel">\*<\/span>Correspondence: alexancr@usdoj\.gov\. The author thanks David Reiffen/);
+      .toMatch(/<li id="scribe-fn-par_ScQRF5NZ_7"><span class="scribe-fnlabel">\*<\/span>Correspondence: alexancr@usdoj\.gov\. The author thanks David Reiffen/);
     // The Export preview renders this fragment.
     const previewHtml = writeHtmlFragment({
       ocrPages: docPages(doc),
@@ -139,9 +148,9 @@ describe('Check small caps are detected in PDF imports.', () => {
       noteNumbers: 'sequential',
     }).body;
     expect(previewHtml, 'the preview\'s footnote reference carries its word\'s font, so it does not fall to the Word default font beside text in the page font')
-      .toMatch(/EVIDENCE<\/span><span data-font="AGaramond"><sup class="scribe-fnref"><a href="#scribe-fn-(\w{8})" id="scribe-fnref-\1">\*<\/a><\/sup><\/span><\/h1>/);
+      .toMatch(/EVIDENCE<\/span><span data-font="AGaramond"><sup class="scribe-fnref"><a href="#scribe-fn-par_ScQRF5NZ_7" id="scribe-fnref-par_ScQRF5NZ_7">\*<\/a><\/sup><\/span><\/h1>/);
     expect(previewHtml, 'the preview\'s note label carries the note\'s font')
-      .toMatch(/<li id="scribe-fn-\w{8}"><span class="scribe-fnlabel" data-font="Times">\*<\/span><span data-font="Times">Correspondence: alexancr@usdoj\.gov\./);
+      .toMatch(/<li id="scribe-fn-par_ScQRF5NZ_7"><span class="scribe-fnlabel" data-font="Times">\*<\/span><span data-font="Times">Correspondence: alexancr@usdoj\.gov\./);
     const docxData = /** @type {ArrayBuffer} */ (await doc.exportData('docx', { pageArr: [1] }));
     const zipModule = await import('../../lib/zip.js/index.js');
     const zipReader = new zipModule.ZipReader(new zipModule.BlobReader(new Blob([docxData])));
@@ -383,9 +392,9 @@ describe('Check superscripts are detected in PDF imports.', () => {
     const html = /** @type {string} */ (await doc.exportData('html', { reflow: true, includeImages: false }));
     expect(html, 'the HTML article writes the word the table left out, in its own style').toContain('</div>\n<p><b>Most</b></p>\n<p>Note: Details may not sum');
     expect(html, 'the article links a footnote reference to its note, attached to the word before it')
-      .toMatch(/in recent years\.<sup class="scribe-fnref"><a href="#scribe-fn-(\w{8})" id="scribe-fnref-\1">1<\/a><\/sup> Furthermore,/);
+      .toMatch(/in recent years\.<sup class="scribe-fnref"><a href="#scribe-fn-par_URcEjEOd_16" id="scribe-fnref-par_URcEjEOd_16">1<\/a><\/sup> Furthermore,/);
     expect(html, 'the article gathers the note at the end under its label, without the page\'s own marker word')
-      .toMatch(/<section class="scribe-notes">\n<ol>\n<li id="scribe-fn-(\w{8})"><span class="scribe-fnlabel">1<\/span>See Acemoglu and Autor \(2011\)\. <a class="scribe-fnback" href="#scribe-fnref-\1">↩<\/a><\/li>/);
+      .toMatch(/<section class="scribe-notes">\n<ol>\n<li id="scribe-fn-par_URcEjEOd_16"><span class="scribe-fnlabel">1<\/span>See Acemoglu and Autor \(2011\)\. <a class="scribe-fnback" href="#scribe-fnref-par_URcEjEOd_16">↩<\/a><\/li>/);
     expect(html, 'a gathered note leaves the body').not.toContain('<p><sup>1</sup> See Acemoglu');
     expect(md, 'the Markdown export writes the reference as a footnote reference attached to its word').toContain('in recent years.[^1] Furthermore,');
     expect(md, 'the Markdown export writes the note as a footnote definition').toContain('\n\n[^1]: See Acemoglu and Autor (2011).');
@@ -544,6 +553,22 @@ describe('Check direct text extraction from Iris (plant) - Wikipedia_123.pdf.', 
       .toBe('showy flowers. As well as being the scientific name, iris is also');
     expect(scribe.utils.ocr.getLineText(page.lines[38]), 'a body line at the height of an infobox row enters the body text, not the infobox')
       .toBe('simple or branched, solid or hollow, and flattened or have a');
+
+    const source = doc.getPage(0).lines[0];
+    for (let i = 0; i < 2; i++) {
+      const turned = new scribe.utils.ocr.OcrPage(0, { ...page.dims });
+      const lineNew = scribe.utils.ocr.cloneLine(source);
+      lineNew.page = turned;
+      lineNew.orientation = 1;
+      lineNew.bbox = {
+        left: 300, top: 100, right: 360, bottom: 250,
+      };
+      turned.lines.push(lineNew);
+      scribe.combineOCRPage(turned, page, doc.pageMetrics[0]);
+    }
+    const added = page.lines.filter((line) => line.orientation === 1);
+    expect(added.length, 'a turned line merged in twice did not enter the page twice').toBe(2);
+    expect(new Set([source.id, added[0].id, added[1].id]).size, 'two lines merged into a page share an id, or keep the id of the line they were read from').toBe(3);
   });
 
   test('Page 1 surfaces the literal fill color and opacity 1 for visible text', async () => {
@@ -757,7 +782,7 @@ describe('PDF internal link capture (econometrica_example.pdf).', () => {
       .toMatch(/<a href="#page0"><span class="scribe-word" id="word_1_26_9" /);
     const article = /** @type {string} */ (await doc.exportData('html', { reflow: true, pageArr: [0] }));
     expect(article, 'the article does not write the footnote reference under an internal link with its note anchor alone')
-      .toMatch(/recent years\.<sup class="scribe-fnref"><a href="#scribe-fn-(\w{8})" id="scribe-fnref-\1">1<\/a><\/sup> Furthermore/);
+      .toMatch(/recent years\.<sup class="scribe-fnref"><a href="#scribe-fn-par_URcEjEOd_15" id="scribe-fnref-par_URcEjEOd_15">1<\/a><\/sup> Furthermore/);
   });
 
   test('Internal links parse to resolved same-page dests with a vertical position', () => {
@@ -1200,9 +1225,9 @@ describe('Check that font style is detected for PDF imports.', () => {
       .toContain('<p class="scribe-page-header">Case 2:12-cv-13821-AC-DRG ECF No. 1, PageID.1 Filed 08/29/12 Page 1 of 6</p>');
     expect(article, 'the article keeps a page number by default, as a page-number paragraph').toContain('<p class="scribe-page-number">-2-</p>');
     expect(article, 'the article links the complaint\'s footnote reference to its note')
-      .toMatch(/in this District\.<sup class="scribe-fnref"><a href="#scribe-fn-(\w{8})" id="scribe-fnref-\1">1<\/a><\/sup> Novo/);
+      .toMatch(/in this District\.<sup class="scribe-fnref"><a href="#scribe-fn-par_vBZrYtmi_13" id="scribe-fnref-par_vBZrYtmi_13">1<\/a><\/sup> Novo/);
     expect(article, 'the note is gathered at the end of the article in full, without its marker word')
-      .toMatch(/<li id="scribe-fn-\w{8}"><span class="scribe-fnlabel">1<\/span>The Agreement is not attached to this Complaint because certain terms are confidential\. A copy of the Agreement is in possession of the Defendants, and Plaintiffs are willing to submit a redacted version or a version under seal\. <a class="scribe-fnback"/);
+      .toMatch(/<li id="scribe-fn-par_vBZrYtmi_13"><span class="scribe-fnlabel">1<\/span>The Agreement is not attached to this Complaint because certain terms are confidential\. A copy of the Agreement is in possession of the Defendants, and Plaintiffs are willing to submit a redacted version or a version under seal\. <a class="scribe-fnback"/);
     const dropped = /** @type {string} */ (await doc.exportData('html', { reflow: true, dropPageHeadersFooters: true }));
     expect(dropped, 'dropPageHeadersFooters leaves the running header out of the article').not.toContain('Case 2:12-cv-13821-AC-DRG');
   });

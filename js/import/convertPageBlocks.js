@@ -18,9 +18,10 @@ const baselineCharArr = [...xCharArr, ...ascCharArr];
  * @param {number} params.rotateAngle - The angle that the input image is rotated prior to recognition.
  *    This is used to transform OCR coordinates back to the original coordinate space after recognizing a rotated intermediate image.
  * @param {boolean} [params.upscale=false]
+ * @param {?number} [params.sourcePageN] - The page's index in its source file, set once the page order has been edited.
  */
 export async function convertPageBlocks({
-  ocrBlocks, n, pageDims, rotateAngle, upscale = false,
+  ocrBlocks, n, pageDims, rotateAngle, upscale = false, sourcePageN = null,
 }) {
   rotateAngle = rotateAngle || 0;
 
@@ -175,6 +176,8 @@ export async function convertPageBlocks({
   const langSet = new Set();
   for (const lineObj of pageObj.lines) for (const wordObj of lineObj.words) langSet.add(wordObj.lang);
 
+  ocr.assignPageIds([{ pageObj, sourcePageN }]);
+
   return {
     pageObj, dataTables: new LayoutDataTablePage(n), warn: { char: '' }, langSet,
   };
@@ -191,9 +194,10 @@ export async function convertPageBlocks({
  * @param {boolean} params.legacy - The page came from the Legacy engine.
  *    Its character boxes re-derive a single-word line's baseline.
  * @param {boolean} [params.upscale=false]
+ * @param {?number} [params.sourcePageN] - The page's index in its source file, set once the page order has been edited.
  */
 export async function convertPageBlocksVanilla({
-  ocrBlocks, n, pageDims, rotateAngle, legacy, upscale = false,
+  ocrBlocks, n, pageDims, rotateAngle, legacy, upscale = false, sourcePageN = null,
 }) {
   rotateAngle = rotateAngle || 0;
 
@@ -359,6 +363,8 @@ export async function convertPageBlocksVanilla({
 
   pass2(pageObj, rotateAngle);
   const langSet = pass3(pageObj);
+
+  ocr.assignPageIds([{ pageObj, sourcePageN }]);
 
   return {
     pageObj, dataTables: new LayoutDataTablePage(n), warn: { char: '' }, langSet,

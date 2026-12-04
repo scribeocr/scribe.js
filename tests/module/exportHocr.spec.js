@@ -129,8 +129,12 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
   let edited;
   /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
   let reimported;
-  /** @type {Array<{id: string, lines: Array<string>}>} */
+  /** @type {Array<Array<number>>} The lines of each paragraph, by their place among the page's lines. */
   let parsBefore;
+  /** @type {{lines: Array<string>, pars: Array<string>}} */
+  let memoryIds;
+  /** @type {?object} */
+  let secondSourceAfterAbbyy;
   /** @type {string} */
   let lastLineDeleted;
   /** @type {Array<string>} */
@@ -175,7 +179,9 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
     const doc = await scribe.openDocument([`${ASSETS_PATH}/bill.png`, `${ASSETS_PATH}/bill.hocr`]);
     // Every export below reads pages, and a page object held across one may no longer be the document's, so each edit reads the page again.
     const page = () => doc.getPage(0);
-    parsBefore = page().pars.map((par) => ({ id: par.id, lines: par.lines.map((line) => line.id) }));
+    const pageBefore = page();
+    parsBefore = pageBefore.pars.map((par) => par.lines.map((line) => pageBefore.lines.indexOf(line)));
+    memoryIds = { lines: pageBefore.lines.slice(0, 3).map((line) => line.id), pars: pageBefore.pars.map((par) => par.id) };
     unedited = /** @type {string} */ (await doc.exportData('hocr'));
     page().lines[1].words[0].text = 'Lien';
     page().lines[1].words[1].style.font = 'Q&A Sans';
@@ -195,19 +201,21 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
     addedWord.conf = 100;
     addedLine.words = [addedWord];
     page().lines.splice(3, 0, addedLine);
-    addedOrder = page().lines.map((line) => (line === addedLine ? 'line_1_15' : line.id));
+    addedOrder = lineOrder(lastLineDeleted);
+    addedOrder.splice(3, 0, 'line_1_15');
     lineAdded = /** @type {string} */ (await doc.exportData('hocr'));
 
     scribe.utils.assignParagraphs(page(), 0);
     regrouped = /** @type {string} */ (await doc.exportData('hocr'));
 
-    page().lines.find((line) => line.id === 'line_1_6').words[0].lang = 'deu';
+    const sixthLineWord = input.match(/id='line_1_6'[\s\S]*?id='(word_1_\d+)'/)[1];
+    page().lines.find((line) => line.words[0].id === sixthLineWord).words[0].lang = 'deu';
     langEdited = /** @type {string} */ (await doc.exportData('hocr'));
 
     // The tesseract.js reading of the same scan reuses the upload's line ids.
     secondInput = await readFileContent(`${ASSETS_PATH}/bill.tesseractjs.hocr`);
     await doc.importFilesSupp([`${ASSETS_PATH}/bill.tesseractjs.hocr`], 'Second');
-    secondOrder = doc.getPage(0, { layer: 'Second' }).lines.map((line) => line.id);
+    secondOrder = lineOrder(secondInput);
     otherLayer = /** @type {string} */ (await doc.exportData('hocr', { ocrName: 'Second' }));
 
     class MockHocrModel {
@@ -232,6 +240,10 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
     const second = doc.getPage(0, { layer: 'Second' });
     scribe.utils.ocr.deletePageWords(second, second.lines[0].words.map((word) => word.id));
     secondParDeleted = /** @type {string} */ (await doc.exportData('hocr', { ocrName: 'Second' }));
+
+    await doc.importFilesSupp([`${ASSETS_PATH}/bill.abbyy.xml`], 'Second');
+    const secondSession = JSON.parse(/** @type {string} */ (await doc.exportData('scribe', { scribeSession: true, compressScribe: false, ocrName: 'Second' }))).session;
+    secondSourceAfterAbbyy = secondSession.hocrSource ? secondSession.hocrSource.pages[0] ?? null : null;
 
     const line13 = input.match(/<span class='ocr_line' id='line_1_13'[\s\S]+?<\/span>\s*<\/span>/)[0];
     droppedInput = input.replace(line13, line13.replace(/title='bbox [^;']*; /g, "title='"));
@@ -350,12 +362,23 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
     expect([...new Set(first.words.map((word) => word.lang))], 'the words of a rebuilt paragraph-less line lost their language').toEqual(['deu']);
   });
 
+  test('Lines and paragraphs of an upload carry their own ids in memory, apart from the ids the file gives them', async () => {
+    expect(memoryIds.lines, 'a line of an hOCR upload does not carry the id its page gives it').toEqual(['line_u8KJ54kN_1', 'line_u8KJ54kN_2', 'line_u8KJ54kN_3']);
+    expect(memoryIds.pars, 'a paragraph of an hOCR upload does not carry the id its page gives it').toEqual(['par_u8KJ54kN_1', 'par_u8KJ54kN_2', 'par_u8KJ54kN_3', 'par_u8KJ54kN_4']);
+    expect(lineOrder(unedited).slice(0, 3), 'the export does not write the ids the uploaded file gave its lines').toEqual(['line_1_1', 'line_1_2', 'line_1_3']);
+  });
+
+  test('A layer keeps no uploaded markup for a page a reading in another format has replaced', async () => {
+    expect(secondSourceAfterAbbyy, 'the session still carries the hOCR file\'s markup for a page an Abbyy reading replaced').toBe(null);
+  });
+
   test('The edited export re-imports with the edit and the same paragraphs', async () => {
     expect(reimported.getPage(0).lines[1].words[0].text, 'the edit did not survive re-import').toBe('Lien');
     expect(reimported.getPage(0).lines[1].words[0].conf, 'the edited word lost its confidence on re-import').toBe(96);
     expect(reimported.getPage(0).lines[1].words[1].style.font, 'a font name holding an ampersand changed across an hOCR round trip').toBe('Q&A Sans');
     expect(reimported.getPage(0).lines[1].words[2].style.font, 'a font name holding an apostrophe and a semicolon changed across an hOCR round trip').toBe("O'Brien; Serif");
-    expect(reimported.getPage(0).pars.map((par) => ({ id: par.id, lines: par.lines.map((line) => line.id) })), 'paragraphs changed across an hOCR export and re-import').toEqual(parsBefore);
+    const pageAfter = reimported.getPage(0);
+    expect(pageAfter.pars.map((par) => par.lines.map((line) => pageAfter.lines.indexOf(line))), 'paragraphs changed across an hOCR export and re-import').toEqual(parsBefore);
   });
 
   afterAll(async () => {

@@ -50,8 +50,9 @@ describe('Check export for .html files.', () => {
     expect(cdnHtml, "the fragment's body is not the file's body").toContain(`<body>\n${fragment.body}</body>`);
     expect(cdnHtml, "the fragment's style rules are not the file's").toContain(`<style>\n${fragment.style}  @font-face`);
     const idFragment = writeHtmlFragment({ ...fragmentParams, parIds: true });
-    expect((idFragment.body.match(/ data-par="[A-Za-z0-9]{8}"/g) || []).length, 'the fragment with paragraph ids does not carry one per line').toBe(8);
-    expect(idFragment.body.replace(/ data-par="[A-Za-z0-9]{8}"/g, ''), 'the paragraph ids change the fragment beyond the attribute').toBe(fragment.body);
+    expect([...idFragment.body.matchAll(/ data-par="([^"]*)"/g)].map((m) => m[1]), 'the fragment with paragraph ids does not carry each line\'s paragraph id')
+      .toEqual(['par_oHg9iJ4y_1', 'par_oHg9iJ4y_1', 'par_oHg9iJ4y_1', 'par_oHg9iJ4y_2', 'par_oHg9iJ4y_2', 'par_oHg9iJ4y_2', 'par_oHg9iJ4y_2', 'par_oHg9iJ4y_2']);
+    expect(idFragment.body.replace(/ data-par="[^"]*"/g, ''), 'the paragraph ids change the fragment beyond the attribute').toBe(fragment.body);
 
     await doc.clear();
   });

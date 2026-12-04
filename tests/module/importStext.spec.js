@@ -47,6 +47,8 @@ describe('Check stext import function.', () => {
   });
 
   test('Should correctly import text content from stext', async () => {
+    expect([doc.getPage(0).lines[0].id, doc.getPage(0).pars[0].id], 'a line or paragraph of an stext import does not carry the id its page gives it')
+      .toEqual(['line_vVeEgLkM_1', 'par_vVeEgLkM_1']);
     const text1 = doc.getPage(0).lines[0].words.map((x) => x.text).join(' ');
     const text2 = doc.getPage(0).lines[1].words.map((x) => x.text).join(' ');
     const text3 = doc.getPage(0).lines[2].words.map((x) => x.text).join(' ');

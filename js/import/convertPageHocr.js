@@ -54,9 +54,10 @@ export const hocrLineFingerprint = (line) => {
  * @param {string} params.ocrStr
  * @param {number} params.n
  * @param {?dims} [params.pageDims]
+ * @param {?number} [params.sourcePageN] - The page's index in its source file, set once the page order has been edited.
  */
 export async function convertPageHocr({
-  ocrStr, n, pageDims = null,
+  ocrStr, n, pageDims = null, sourcePageN = null,
 }) {
   // Tesseract numbers ids by page within one run, so a file made from one page image says page 1 whatever the page's place in the document.
   // Zero-padded ids, as Archive.org writes them, already carry the right index and are left alone.
@@ -409,6 +410,8 @@ export async function convertPageHocr({
   pass2(pageObj, 0);
   const langSet = pass3(pageObj);
 
+  const ids = ocr.assignPageIds([{ pageObj, sourcePageN }]);
+
   // Recorded after the shared passes, which change text and boxes, so an untouched line compares equal at export.
   for (const lineObj of pageObj.lines) {
     const raw = lineRaw.get(lineObj);
@@ -419,9 +422,12 @@ export async function convertPageHocr({
   const hocrSource = pageNode ? {
     open: ocrStr.slice(pageNode.start, pageNode.openEnd),
     close: ocrStr.slice(pageNode.closeStart, pageNode.end),
-    template,
-    careas,
-    pars,
+    // A line the importer dropped and a paragraph left with no line have no object on the page, so they keep the key the walk gave them.
+    // eslint-disable-next-line no-control-regex
+    template: template.replace(/\u0000(\/?)([LPC])([^\u0000]*)\u0000/g, (placeholder, slash, kind, id) => (kind === 'C'
+      ? placeholder : `\u0000${slash}${kind}${(kind === 'L' ? ids.lines : ids.pars).get(id) ?? id}\u0000`)),
+    careas: careas.map((carea) => ({ ...carea, lineIds: carea.lineIds.map((id) => ids.lines.get(id) ?? id) })),
+    pars: Object.fromEntries(Object.entries(pars).map(([id, rec]) => [ids.pars.get(id) ?? id, { ...rec, lineIds: rec.lineIds.map((x) => ids.lines.get(x) ?? x) }])),
     lines,
   } : null;
 

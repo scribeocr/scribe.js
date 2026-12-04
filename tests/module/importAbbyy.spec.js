@@ -26,6 +26,8 @@ describe('Check Abbyy XML import function.', () => {
     expect(text1).toBe('Ascenders On');
     expect(text2).toBe('query png');
     expect(text3).toBe('we can');
+    expect([doc.getPage(0).lines[0].id, doc.getPage(0).pars[0].id], 'a line or paragraph of an Abbyy import does not carry the id its page gives it')
+      .toEqual(['line_FadXBVNG_1', 'par_FadXBVNG_1']);
   });
 
   test('A drop-cap word of only an unrecognized-character mark does not abort the font evaluation', async () => {
@@ -219,6 +221,8 @@ describe('Check Abbyy XML table import.', () => {
     expect(doc.layoutDataTables.pages[0].tables.length === 1).toBe(true);
     expect(doc.layoutDataTables.pages[0].tables[0].boxes.length === 10).toBe(true);
     expect(doc.layoutDataTables.pages[0].tables[0].detectionMethod, 'vendor table provenance is recorded in detectionMethod').toBe('abbyy');
+    expect([doc.layoutDataTables.pages[0].tables[0].id, doc.layoutDataTables.pages[0].tables[0].boxes[9].id], 'a table or column of an Abbyy import does not carry the id its page gives it')
+      .toEqual(['table_o7ztElD6_1', 'col_o7ztElD6_1_10']);
   });
 
   test('Should correctly import table structures from Abbyy XML', async () => {

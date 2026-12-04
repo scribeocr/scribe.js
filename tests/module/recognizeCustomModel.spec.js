@@ -258,6 +258,81 @@ describe('Check custom model recognition with Google Vision format.', () => {
     }
   });
 
+  // The tests from here on reorder the pages.
+  test('A page read again after a reorder does not take the ids another page was given at its place', async () => {
+    // The model reads every page as the first page, so the ids differ only by what the document knows of each page.
+    class SameReadingModel {
+      static config = { name: 'Mock Google Vision', outputFormat: 'google_vision' };
+
+      static async recognizeImage() {
+        return { success: true, rawData: MockGoogleVisionModel.fixturePages[0], format: 'google_vision' };
+      }
+    }
+    const firstIds = doc.getPage(0).lines.map((line) => line.id);
+    expect(firstIds[0], 'a line read by a model does not carry the id its page gives it').toBe('line_JlgXoolJ_1');
+    doc.movePages([0], 1);
+    await doc.recognize({ model: SameReadingModel, ocrPages: [true, false, false, false, false, false, false] });
+    const againIds = doc.getPage(0).lines.map((line) => line.id);
+    expect(againIds[0], 'the id of a page read after a reorder does not take its place in its source file into account').toBe('line_MtWgf0x1_1');
+    expect(againIds.filter((id) => firstIds.includes(id)), 'a page read at a place another page was read at repeats that page\'s line ids').toEqual([]);
+  });
+
+  test('A page that a model\'s own converter returns takes the ids its content gives it', async () => {
+    class ConvertingModel {
+      static config = { name: 'Mock Converter', outputFormat: null };
+
+      static async recognizeImage() {
+        return { success: true, rawData: 'Converted words', format: 'custom' };
+      }
+
+      /**
+       * @param {string} rawData
+       * @param {number} n
+       */
+      static async convertPage(rawData, n) {
+        const { ocr } = scribe.utils;
+        const pageObj = new ocr.OcrPage(n, { width: 1000, height: 1400 });
+        const lineObj = new ocr.OcrLine(pageObj, {
+          left: 100, top: 100, right: 480, bottom: 140,
+        }, [0, 0], 30, 20);
+        rawData.split(' ').forEach((word, i) => {
+          lineObj.words.push(new ocr.OcrWord(lineObj, `word_${n + 1}_${i + 1}`, word, {
+            left: 100 + 200 * i, top: 100, right: 280 + 200 * i, bottom: 140,
+          }));
+        });
+        pageObj.lines.push(lineObj);
+        const parObj = new ocr.OcrPar(pageObj, { ...lineObj.bbox });
+        parObj.lines.push(lineObj);
+        lineObj.par = parObj;
+        pageObj.pars.push(parObj);
+        /** @type {LayoutDataTablePage} */
+        const dataTables = { n, default: true, tables: [] };
+        const table = new scribe.layout.LayoutDataTable(dataTables);
+        for (const left of [100, 300]) {
+          table.boxes.push(new scribe.layout.LayoutDataColumn({
+            left, top: 100, right: left + 180, bottom: 140,
+          }, table));
+        }
+        dataTables.tables.push(table);
+        return {
+          pageObj, dataTables, warn: {}, langSet: new Set(['eng']), fontSet: new Set(),
+        };
+      }
+    }
+    const idsAtSixthPage = async () => {
+      await doc.recognize({ model: ConvertingModel, ocrPages: [false, false, false, false, false, true, false] });
+      const page = doc.getPage(5, { layer: 'Mock Converter' });
+      const table = doc.layoutDataTables.pages[5].tables[0];
+      return [page.lines[0].id, page.pars[0].id, table.id, ...table.boxes.map((box) => box.id)];
+    };
+    doc.movePages([6], 5);
+    expect(await idsAtSixthPage(), 'a page a model\'s converter returned does not carry the ids its content gives it')
+      .toEqual(['line_IWMKSIcH_1', 'par_IWMKSIcH_1', 'table_IWMKSIcH_1', 'col_IWMKSIcH_1_1', 'col_IWMKSIcH_1_2']);
+    doc.movePages([6], 5);
+    expect(await idsAtSixthPage(), 'the ids of a converter\'s page do not take the page\'s place in its source file into account')
+      .toEqual(['line_lw6OY9WG_1', 'par_lw6OY9WG_1', 'table_lw6OY9WG_1', 'col_lw6OY9WG_1_1', 'col_lw6OY9WG_1_2']);
+  });
+
   afterAll(async () => {
     await scribe.terminate();
   });

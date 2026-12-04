@@ -26,6 +26,8 @@ describe('Check AWS Textract JSON import function (syncronous API).', () => {
     expect(text1).toBe('Ascenders On');
     expect(text2).toBe('query png');
     expect(text3).toBe('we can');
+    expect([doc.getPage(0).lines[0].id, doc.getPage(0).pars[0].id], 'a line or paragraph of a Textract import does not carry the id its page gives it')
+      .toEqual(['line_EYiU057g_1', 'par_EYiU057g_1']);
   });
 
   afterAll(async () => {

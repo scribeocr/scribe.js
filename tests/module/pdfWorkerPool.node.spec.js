@@ -3,12 +3,19 @@ import {
 } from 'vitest';
 import scribe from '../../scribe.js';
 import { poolStats } from '../../js/pdfWorkerPool.js';
+import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
 import { ASSETS_PATH } from './_paths.js';
 
 // The lease size is pinned so the crash-containment counts below are exact on any machine.
 scribe.opt.workerN = 3;
 
 describe('Shared PDF worker pool crash containment', () => {
+  /**
+   * The .scribe text and saved records the import under three workers wrote.
+   * @type {{scribe: string, records: Buffer}}
+   */
+  let underThreeWorkers;
+
   afterAll(async () => {
     await scribe.terminate();
   });
@@ -44,6 +51,12 @@ describe('Shared PDF worker pool crash containment', () => {
     await doc.textReady;
     const txt = await doc.exportData('text');
     expect(txt.length, 'the deferred text lands in full once textStart resolves').toBe(33389);
+    expect([doc.getPage(0).lines[0].id, doc.getPage(32).pars[0].id], 'a page parsed on a pool of three workers does not carry the ids every import gives it')
+      .toEqual(['line_nskoq3Yd_1', 'par_ERW0SS85_1']);
+    underThreeWorkers = {
+      scribe: /** @type {string} */ (await doc.exportData('scribe', { compressScribe: false })),
+      records: Buffer.concat((await writeSavedDoc(doc)).parts),
+    };
     await doc.close();
   }, 30000);
 
@@ -68,6 +81,10 @@ describe('Shared PDF worker pool crash containment', () => {
   // The viewer grows the document on screen to several workers and shrinks it back when the reader leaves; the pool must hand the leaving workers to the next document.
   test('a lease grows and shrinks in place, and a growing document reuses the workers a shrinking one gives up', async () => {
     const a = await scribe.openDocument([`${ASSETS_PATH}/TSLA-Q4-2020-Update.pdf`], { pdfWorkerN: 1 });
+    expect(/** @type {string} */ (await a.exportData('scribe', { compressScribe: false })) === underThreeWorkers.scribe,
+      'one PDF imported under one worker and under three does not write the same .scribe file').toBe(true);
+    expect(Buffer.concat((await writeSavedDoc(a)).parts).equals(underThreeWorkers.records),
+      'one PDF imported under one worker and under three does not save the same records file').toBe(true);
     const b = await scribe.openDocument([`${ASSETS_PATH}/academic_article_1.pdf`], { pdfWorkerN: 1 });
     const before = poolStats();
     await a.images.setWorkerTarget(3);

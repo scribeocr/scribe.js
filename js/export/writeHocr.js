@@ -102,7 +102,7 @@ export function* writeHocrChunks({
 
   /**
    * Return the hOCR source markup for page `i`, or null if none applies.
-   * Returns null when a non-empty page shares no surviving lines with `hocrSource`, since importing another OCR format into the same layer does not clear `hocrSource`.
+   * Returns null when a non-empty page shares no surviving lines with `hocrSource`.
    * @param {number} i
    * @param {OcrPage} pageObj
    */
@@ -122,15 +122,13 @@ export function* writeHocrChunks({
 
     const src = sourceOf(i, pageObj);
 
-    // In-memory line and paragraph ids are random, so only an id the uploaded markup carries is written.
+    // The source records are keyed by in-memory ids, so the ids the file uses are read from its stored markup.
     /** @type {Set<string>} */
     const usedIds = new Set();
     for (const line of pageObj.lines) for (const w of line.words) usedIds.add(w.id);
     if (src) {
-      for (const m of `${src.open}${src.template}`.matchAll(/\sid\s*=\s*["']([^"']*)["']/g)) usedIds.add(m[1]);
-      for (const id of Object.keys(src.pars)) usedIds.add(id);
-      for (const id of Object.keys(src.lines)) usedIds.add(id);
-      for (const c of src.careas) { const id = c.open.match(idRe)?.[1]; if (id) usedIds.add(id); }
+      const stored = [src.open, src.template, ...src.careas.map((c) => c.open), ...Object.values(src.pars).map((rec) => rec.open), ...Object.values(src.lines).map((rec) => rec.raw)];
+      for (const markup of stored) for (const m of markup.matchAll(/\sid\s*=\s*["']([^"']*)["']/g)) usedIds.add(m[1]);
     }
     /** @type {Object<string, number>} */
     const counters = {};
@@ -144,6 +142,16 @@ export function* writeHocrChunks({
     };
     /** @type {Set<string>} */
     const emittedPars = new Set();
+
+    /**
+     * The id the uploaded file gave `line`, or a new id for a line the file does not hold or gave no id.
+     * @param {OcrLine} line
+     */
+    const writtenLineId = (line) => {
+      const rec = src ? src.lines[line.id] : undefined;
+      const openTag = rec && !rec.dropped ? rec.raw.slice(0, rec.raw.indexOf('>') + 1) : '';
+      return openTag.match(idRe)?.[1] ?? newId('line');
+    };
 
     /**
      * @param {Array<OcrLine>} lines
@@ -160,15 +168,13 @@ export function* writeHocrChunks({
       }
       for (const group of groups) {
         const par = group[0].par;
-        const parId = par && src && src.pars[par.id] && !emittedPars.has(par.id) ? par.id : newId('par');
-        emittedPars.add(parId);
+        const parRec = par && src && !emittedPars.has(par.id) ? src.pars[par.id] : undefined;
+        if (parRec) emittedPars.add(par.id);
+        const parId = parRec?.open.match(idRe)?.[1] ?? newId('par');
         const lang = dominantLang(group);
         out += `\n${indent}<div class='ocr_carea' id='${escAttr(newId('block'))}' title="${bboxUnion(group)}">`;
         out += `\n${indent} <p class='ocr_par' id='${escAttr(parId)}' lang='${escAttr(lang)}' title="${bboxUnion(group)}">`;
-        for (const line of group) {
-          const lineId = src && src.lines[line.id] && !src.lines[line.id].dropped ? line.id : newId('line');
-          out += `\n${indent}  ${writeLine(line, `${indent}  `, lang, lineId)}`;
-        }
+        for (const line of group) out += `\n${indent}  ${writeLine(line, `${indent}  `, lang, writtenLineId(line))}`;
         out += `\n${indent} </p>\n${indent}</div>`;
       }
       return out;
@@ -235,7 +241,7 @@ export function* writeHocrChunks({
      */
     const emitLine = (line, indent, parLang, regionLines) => {
       const clean = isLineClean(line);
-      let out = clean ? src.lines[line.id].raw : writeLine(line, indent, parLang, src.lines[line.id] && !src.lines[line.id].dropped ? line.id : newId('line'));
+      let out = clean ? src.lines[line.id].raw : writeLine(line, indent, parLang, writtenLineId(line));
       emitted.add(line.id);
       regionLines.push(line);
       let pristine = clean;
@@ -322,7 +328,7 @@ export function* writeHocrChunks({
             pristine = false;
             continue;
           }
-          const open = parPristine ? rec.open : `<p class='ocr_par' id='${escAttr(id)}' lang='${escAttr(lang)}' title="${bboxUnion(inner.lines)}">`;
+          const open = parPristine ? rec.open : `<p class='ocr_par' id='${escAttr(rec.open.match(idRe)?.[1] ?? newId('par'))}' lang='${escAttr(lang)}' title="${bboxUnion(inner.lines)}">`;
           out += `${open}${innerOut}${rec.close}`;
           emittedPars.add(id);
           lines.push(...inner.lines);

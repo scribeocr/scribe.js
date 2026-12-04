@@ -20,8 +20,9 @@ const debugMode = false;
  * @param {Object} params
  * @param {string} params.ocrStr
  * @param {number} params.n
+ * @param {?number} [params.sourcePageN] - The page's index in its source file, set once the page order has been edited.
  */
-export async function convertPageStext({ ocrStr, n }) {
+export async function convertPageStext({ ocrStr, n, sourcePageN = null }) {
   const pageDimsMatch = ocrStr.match(/<page .+?width=['"]([\d.-]+)['"] height=['"]([\d.-]+)['"]/);
 
   if (!pageDimsMatch || !pageDimsMatch[1] || !pageDimsMatch[2]) throw new Error('Page dimensions not found in stext.');
@@ -694,6 +695,8 @@ export async function convertPageStext({ ocrStr, n }) {
       dataTablePage.tables.push(dataTable);
     });
   }
+
+  ocr.assignPageIds([{ pageObj, dataTables: dataTablePage, sourcePageN }]);
 
   return {
     pageObj, dataTables: dataTablePage, langSet, fontSet,

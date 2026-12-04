@@ -2280,6 +2280,28 @@ export function applyDocParagraphLayout(docInputs, results, opts = {}) {
  */
 
 /**
+ * Give laid-out pages' lines, paragraphs and tables their ids.
+ * The note patches, table links and carried table take the new ids.
+ * Runs last, since the ids hash each page's final lines and tables.
+ * @param {Array<?{pageObj: OcrPage, dataTablePage?: LayoutDataTablePage}>} results
+ * @param {Array<{n: number, wordId: string, parId: string}>} notePatches
+ * @param {ReturnType<typeof promoteContinuationTables>} tables
+ */
+function assignResultIds(results, notePatches, tables) {
+  /** @type {Parameters<typeof ocr.assignPageIds>[0]} */
+  const pages = [];
+  for (const r of results) if (r && r.pageObj) pages.push({ pageObj: r.pageObj, dataTables: r.dataTablePage });
+  const ids = ocr.assignPageIds(pages);
+  for (const patch of notePatches) patch.parId = ids.pars.get(patch.parId) ?? patch.parId;
+  for (const link of tables.suggestions) {
+    link.tableId = ids.tables.get(link.tableId) ?? link.tableId;
+    // A link to the last table of the chunk before names an id that chunk already settled.
+    link.prevTableId = ids.tables.get(link.prevTableId) ?? link.prevTableId;
+  }
+  if (tables.carry.bottom) tables.carry.bottom.id = ids.tables.get(tables.carry.bottom.id) ?? tables.carry.bottom.id;
+}
+
+/**
  * Run paragraph, line-number, and table-continuation passes on consecutive parsed pages in place.
  * @param {?LayoutDocInputs} docInputs - Null skips the paragraph pass.
  * @param {Array<{pageObj: OcrPage, wordSignals?: Map<OcrWord, PdfWordSignal>, dataTablePage?: LayoutDataTablePage,
@@ -2304,6 +2326,7 @@ export function layoutPdfChunk(docInputs, results, opts) {
   } catch { /* */ }
   const lineNums = assignPageLineNums(results.map((r) => r.pageObj), carry ? carry.lineNums : null);
   const tables = promoteContinuationTables(results, carry ? carry.tables : null);
+  assignResultIds(results, layout.notePatches, tables);
   return { tableLinkSuggestions: tables.suggestions, carry: { layout: layout.carry, lineNums, tables: tables.carry }, notePatches: layout.notePatches };
 }
 
@@ -2344,12 +2367,13 @@ export function extractPDFTextDirect(pdfBytes, options = {}) {
     }
   }
 
-  results.tableLinkSuggestions = promoteContinuationTables(results).suggestions;
-
   let pdfType = 'text';
   try { pdfType = determinePdfType(results.map((r) => r && r.pageStats).filter(Boolean), results.length).type; } catch { /*  */ }
-  applyDocParagraphLayout(readLayoutDocInputs(objCache, pdfBytes, pages), results, { pdfType });
+  const layout = applyDocParagraphLayout(readLayoutDocInputs(objCache, pdfBytes, pages), results, { pdfType });
   assignPageLineNums(results.map((r) => (r ? r.pageObj : null)));
+  const tables = promoteContinuationTables(results);
+  assignResultIds(results, layout.notePatches, tables);
+  results.tableLinkSuggestions = tables.suggestions;
 
   return results;
 }

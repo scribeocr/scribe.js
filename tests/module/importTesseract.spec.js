@@ -31,8 +31,8 @@ describe('Check .hocr import function (basic)', () => {
     expect(page.lines[2].par, 'a caption line is not in the paragraph its ocr_par puts it in').toBe(page.pars[1]);
     expect(page.textSource, 'an hOCR page does not record its source').toBe('hocr');
     expect(page.pars.length, 'the file\'s ocr_par elements were not imported as paragraphs').toBe(4);
-    expect(page.pars[0].lines.map((line) => line.id), 'the first paragraph does not hold its two lines, or the lines lost their ids').toEqual(['line_1_1', 'line_1_2']);
-    expect(page.pars[2].id, 'a paragraph lost the id the file gave it').toBe('par_1_3');
+    expect(page.pars[0].lines.map((line) => line.id), 'the first paragraph does not hold its two lines, or the lines carry the file\'s ids in memory').toEqual(['line_u8KJ54kN_1', 'line_u8KJ54kN_2']);
+    expect(page.pars[2].id, 'a paragraph carries the file\'s id in memory, not the id its page gives it').toBe('par_u8KJ54kN_3');
     expect(page.lines[0].par, 'a line does not point back at its paragraph').toBe(page.pars[0]);
     expect(doc.ocrRaw.active.filter(Boolean).length, 'an imported OCR file\'s raw text is still held after its pages were converted, with keepRawData off').toBe(0);
   });
@@ -139,12 +139,13 @@ describe('Check .hocr import of one file per page.', () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/bill.hocr`, `${ASSETS_PATH}/bill.tesseractjs.hocr`]);
 
     const [first, second] = docPages(doc);
-    expect(first.lines[0].id, 'the first page\'s ids changed').toBe('line_1_1');
-    expect(second.lines[0].id, 'a second page\'s line kept the page number of its own run').toBe('line_2_1');
-    expect(second.pars[0].id, 'a second page\'s paragraph kept the page number of its own run').toBe('par_2_1');
+    expect([first.lines[0].id, second.lines[0].id], 'two pages read from files that both say page 1 share a line id').toEqual(['line_u8KJ54kN_1', 'line_jnBjMN0B_1']);
+    expect([first.pars[0].id, second.pars[0].id], 'two pages read from files that both say page 1 share a paragraph id').toEqual(['par_u8KJ54kN_1', 'par_jnBjMN0B_1']);
     expect(second.lines[0].words[0].id, 'a second page\'s word kept the page number of its own run').toBe('word_2_1');
 
     const hocr = /** @type {string} */ (await doc.exportData('hocr'));
+    expect((hocr.match(/<span class='ocr_line' id='line_2_1'/g) || []).length, 'the second page\'s first line is not exported under its page\'s number').toBe(1);
+    expect((hocr.match(/<p class='ocr_par' id='par_2_1'/g) || []).length, 'the second page\'s first paragraph is not exported under its page\'s number').toBe(1);
     const pageTags = hocr.match(/<div class='ocr_page'[^>]*>/g) || [];
     expect(pageTags.map((tag) => tag.match(/id='([^']*)'/)?.[1]), 'the exported pages do not carry their own page ids').toEqual(['page_1', 'page_2']);
     expect(pageTags.map((tag) => tag.match(/ppageno (\d+)/)?.[1]), 'the exported pages do not carry their own page numbers').toEqual(['0', '1']);
