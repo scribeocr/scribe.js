@@ -314,11 +314,11 @@ describe('Extract CLI command.', () => {
     expect(summary.extracted, 'every readable PDF (two native, one OCR-layer, and on POSIX the linked one) must extract').toBe(links ? 4 : 3);
     expect(summary.skipped, 'the 0-byte file (and on POSIX the dangling link) must be skipped, not abort the batch').toBe(links ? 2 : 1);
     const failures = [...summary.failures].sort((a, b) => a.inputPath.localeCompare(b.inputPath));
-    expect(failures.map((f) => f.inputPath), 'exactly the unreadable inputs are recorded as failures').toEqual(links ? [`${inputDir}/broken.pdf`, `${inputDir}/dangling.pdf`] : [`${inputDir}/broken.pdf`]);
+    expect(failures.map((f) => f.inputPath), 'exactly the unreadable inputs are recorded as failures').toEqual(links ? [path.join(inputDir, 'broken.pdf'), path.join(inputDir, 'dangling.pdf')] : [path.join(inputDir, 'broken.pdf')]);
     expect(failures[0].error.message, 'skip reason is the parse failure surfaced verbatim').toBe('Could not find startxref');
     if (links) {
       expect(failures[1].error.code, 'a dangling link is reported as a missing file, never passed over in silence').toBe('ENOENT');
-      expect(failures[1].error.message, 'the dangling link\'s failure names the link path').toBe(`ENOENT: no such file or directory, open '${inputDir}/dangling.pdf'`);
+      expect(failures[1].error.message, 'the dangling link\'s failure names the link path').toBe(`ENOENT: no such file or directory, open '${path.join(inputDir, 'dangling.pdf')}'`);
     }
 
     // Output mirrors the input tree (nested/two.pdf -> nested/two.txt), never a flat dump.
