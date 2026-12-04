@@ -21,8 +21,8 @@ run OCR (use `recognize` for that), so a page whose text is only in a scanned im
 npx scribe extract input.pdf output.txt
 ```
 
-Pass `-f docx`, `-f hocr`, `-f xlsx`, `-f md`, or `-f pdf` to `extract` to write a different
-format instead of plain text.
+Pass `-f` to choose another format, such as `-f docx`, `-f md`, or `-f json`. You can also pass a
+comma-separated list like `-f scribe,txt` to write several formats from a single parse.
 
 The rest of this page lists every command and flag.
 
@@ -30,7 +30,7 @@ The rest of this page lists every command and flag.
 
 | Command | Purpose |
 | --- | --- |
-| `extract <input> [output]` | Extract text from a PDF and save in a chosen format. |
+| `extract <input> [output]` | Extract existing text from a file or directory (`--dir`) and save in one or more formats. |
 | `render <input> [out_dir]` | Render each PDF page to a PNG image. |
 | `subset <input> [output]` | Write a new PDF containing only the selected pages. |
 | `recognize <files...>` | Run the built-in OCR engine and write a searchable PDF. |
@@ -51,12 +51,14 @@ which it lays out onto pages before writing the requested format. This is single
 
 | Flag | Commands | Meaning |
 | --- | --- | --- |
-| `-f, --format <ext>` | `extract` | `pdf`, `hocr`, `docx`, `xlsx`, `txt`, `text`, `html`, `md`. Default `txt`. |
-| `-r, --reflow` | `extract` | Combine lines into paragraphs. |
-| `-d, --dir` | `extract` | Process every supported file in the input directory, including a symbolic link to one (one output file per input). |
-| `-R, --recursive` | `extract` | With `--dir`, recurse into subdirectories; output mirrors the input tree. A symbolic link to a directory is not entered. |
-| `-w, --workers <n>` | `extract` | With `--dir`, number of documents to extract in parallel. Default `4`. |
+| `-f, --format <list>` | `extract` | Single format or comma-separated list written from one parse: `pdf`, `hocr`, `docx`, `xlsx`, `txt`, `html`, `md`, `scribe` (gzipped), `json` (uncompressed); `text` and `scribe.json` are aliases. Default `txt`. |
+| `-r, --reflow` | `extract` | Combine lines into paragraphs (enabled by default). |
 | `-l, --line-numbers` | `extract` | Prefix each line with `page:line` (txt only). |
+| `--char-boxes` | `extract` | Include per-character bounding boxes in `scribe` and `json` output (excluded by default). |
+| `-d, --dir` | `extract` | Process every supported file in the input directory, including symbolic links to files (writes to `<input>-text/` when `[output]` is omitted). |
+| `-R, --recursive` | `extract` | With `--dir`, recurse into subdirectories; output mirrors the input tree. A symbolic link to a directory is not entered. |
+| `-w, --workers <n>` | `extract` | With `--dir`, number of documents to extract in parallel (workers that die on a document are replaced; exits `1` if worker failure leaves files unattempted). Default `4`. |
+| `--overwrite` | `extract` | With `--dir`, overwrite existing output files instead of skipping them (by default, files with all requested outputs present are skipped and partially exported files write only missing formats). |
 | `--dpi <number>` | `render` | Render resolution in dots per inch. Default `150`. |
 | `--pages <range>` | `render` | Comma/range list of 0-based pages to render (e.g. `0-4,7`). Default: all. |
 | `--gray` | `render` | Render in grayscale instead of color. |
@@ -113,6 +115,9 @@ The cloud SDK (`@aws-sdk/client-textract`, …) is still required and not bundle
 ```sh
 # Extract the text of every PDF in a folder to .txt files (one per input)
 npx scribe extract ./docs ./out --dir
+
+# Extract every PDF in ./docs to ./docs-text/ as both .scribe and .txt from one parse
+npx scribe extract ./docs --dir -f scribe,txt
 
 # Recurse into subfolders (output mirrors the input tree), 8 documents in parallel
 npx scribe extract ./docs ./out --dir --recursive --workers 8

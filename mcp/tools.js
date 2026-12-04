@@ -716,7 +716,7 @@ async function convertDocxToJson({ file, outputPath, lineSplitMode }) {
 
   const outPath = outputPath
     ? resolve(outputPath)
-    : filePath.replace(/\.docx$/i, '.scribe.json');
+    : filePath.replace(/\.docx$/i, '.json');
 
   // Open a fresh doc so the lineSplitMode override applies during import.
   if (currentDoc) await currentDoc.close();
@@ -1156,8 +1156,8 @@ const TOOLS = [
   },
   {
     name: 'convert_docx_to_json',
-    description: 'Convert a .docx file to .scribe.json format. '
-      + 'Parses the docx document structure and exports it as a scribe.json file containing page/line/word data with styling and font information.',
+    description: 'Convert a .docx file to a .json session file. '
+      + 'Parses the docx document structure and exports it as an uncompressed Scribe session containing page/line/word data with styling and font information.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1167,7 +1167,7 @@ const TOOLS = [
         },
         outputPath: {
           type: 'string',
-          description: 'Path for the output .scribe.json file. Default: same directory and basename as input with .scribe.json extension.',
+          description: 'Path for the output .json session file. Default: same directory and basename as input with .json extension.',
         },
         lineSplitMode: {
           type: 'string',

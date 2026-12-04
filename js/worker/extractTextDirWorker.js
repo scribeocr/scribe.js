@@ -14,20 +14,11 @@ scribe.ScribeDoc.defaults.usePDFText.ocr.main = true; // Trust existing text bec
 scribe.ScribeDoc.defaults.displayMode = 'ebook';
 if (config.lineNumbers) scribe.ScribeDoc.defaults.lineNumbers = true;
 
-const format = config.format || 'txt';
-// `.scribe.json` is the uncompressed scribe export; both scribe forms map to the 'scribe' format.
-// Char boxes (`word.chars`) are excluded from scribe output by default; --char-boxes re-includes them.
-const isScribe = format === 'scribe' || format === 'scribe.json';
-const exportFormat = isScribe ? 'scribe' : format;
-const exportOptions = isScribe
-  ? { compressScribe: format === 'scribe', includeCharBoxesScribe: !!config.charBoxes }
-  : undefined;
-
 // Load built-in fonts once so every document this worker handles reuses them.
 await scribe.init({ font: true });
 parentPort.postMessage({ type: 'ready' });
 
-parentPort.on('message', async ({ inputPath, outPath }) => {
+parentPort.on('message', async ({ inputPath, pairs }) => {
   try {
     const doc = await scribe.openDocument([inputPath]);
     // Image-based PDFs (no extractable text, no OCR layer) would export an empty result; skip the export when requested.
@@ -38,15 +29,16 @@ parentPort.on('message', async ({ inputPath, outPath }) => {
     }
     // A parse that yields no text still resolves here as a successful empty extraction.
     // A parse failure instead throws and is reported by the catch below.
-    if (outPath) {
-      await doc.download(exportFormat, outPath, exportOptions);
-      await doc.close();
-      parentPort.postMessage({ ok: true });
-      return;
+    const texts = {};
+    for (const { format, outPath } of pairs) {
+      const session = format === 'scribe' || format === 'json';
+      const exportFormat = session ? 'scribe' : format;
+      const exportOptions = session ? { compressScribe: format === 'scribe', includeCharBoxesScribe: !!config.charBoxes } : undefined;
+      if (outPath) await doc.download(exportFormat, outPath, exportOptions);
+      else texts[format] = await doc.exportData(exportFormat, exportOptions);
     }
-    const text = await doc.exportData(exportFormat, exportOptions);
     await doc.close();
-    parentPort.postMessage({ ok: true, text });
+    parentPort.postMessage(pairs.some((pair) => !pair.outPath) ? { ok: true, texts } : { ok: true });
   } catch (err) {
     parentPort.postMessage({
       ok: false,

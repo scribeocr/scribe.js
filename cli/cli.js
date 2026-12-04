@@ -83,7 +83,7 @@ export const evalInternalCLI = async (files, options) => {
  *    Directory mode covers PDFs and images only.
  * @param {?string} [outputDir='.'] - Output directory.
  * @param {Object} [options]
- * @param {"pdf" | "hocr" | "docx" | "xlsx" | "txt" | "text" | "html" | "md" | "scribe" | "scribe.json"} [options.format]
+ * @param {string|Array<string>} [options.format] - Format name, comma-separated list, or array of format names.
  * @param {boolean} [options.reflow]
  * @param {boolean} [options.lineNumbers]
  * @param {boolean} [options.dir]
@@ -96,10 +96,7 @@ export const evalInternalCLI = async (files, options) => {
 export const extractCLI = async (inputFile, outputDir, options) => {
   try {
     if (options?.dir) {
-      const format = options.format || 'txt';
-      const ext = format === 'text' ? 'txt' : format;
-      // Default to a new `<input>-<ext>` directory so a batch never dumps loose files into the cwd.
-      const outDir = outputDir || `${path.basename(inputFile)}-${ext}`;
+      const outDir = outputDir || `${path.basename(inputFile)}-text`;
 
       const isTTY = !!process.stderr.isTTY;
       const startTime = Date.now();
@@ -132,7 +129,7 @@ export const extractCLI = async (inputFile, outputDir, options) => {
       };
 
       const summary = await scribe.extractTextDir(inputFile, outDir, {
-        format,
+        format: options.format,
         reflow: options.reflow,
         lineNumbers: options.lineNumbers,
         recursive: options.recursive,
@@ -147,19 +144,25 @@ export const extractCLI = async (inputFile, outputDir, options) => {
       const totalMs = Date.now() - startTime;
       if (isTTY) process.stderr.write('\r\x1b[K'); // clear the transient live line before the summary
 
-      let msg = `Extracted ${summary.extracted} file(s) to ${outDir}`;
+      let msg = `Extracted ${summary.extracted} document(s) to ${outDir}`;
       const skips = [];
       if (summary.skipped > 0) skips.push(`${summary.skipped} unreadable`);
       if (summary.skippedExisting > 0) skips.push(`${summary.skippedExisting} already had output`);
       if (summary.skippedImageBased > 0) skips.push(`${summary.skippedImageBased} image-based (no text)`);
       if (summary.sameAsInput > 0) skips.push(`${summary.sameAsInput} would overwrite the input`);
+      if (summary.notAttempted > 0) skips.push(`${summary.notAttempted} never attempted (${summary.failures.find((f) => f.error?.name === 'NotAttempted')?.error.message})`);
       if (skips.length) msg += `; skipped ${skips.join(', ')}`;
       msg += totalDocs > 0 ? ` in ${dur(totalMs)} (${rate(totalMs, totalDocs)})` : ` in ${dur(totalMs)}`;
       console.log(`${msg}.`);
       for (const f of summary.failures.slice(0, 10)) {
-        console.error(`  skipped ${f.inputPath}: ${f.error?.message || 'could not be read'}`);
+        console.error(`  ${f.error?.name === 'NotAttempted' ? 'never attempted' : 'skipped'} ${f.inputPath}: ${f.error?.message || 'could not be read'}`);
       }
       if (summary.failures.length > 10) console.error(`  …and ${summary.failures.length - 10} more`);
+      // Parse failures (`summary.skipped`) intentionally keep exit code 0 so one corrupt file does not fail a batch.
+      if (summary.notAttempted > 0) {
+        process.exitCode = 1;
+        return;
+      }
     } else {
       await extract(inputFile, outputDir, options);
     }

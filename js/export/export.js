@@ -1139,7 +1139,7 @@ export async function exportData(doc, format = 'txt', options = {}) {
       total += chunk.length;
       if (total > 536_870_888) {
         throw new Error(format === 'scribe'
-          ? 'This document\'s JSON exceeds the JavaScript string limit, so it cannot be exported as uncompressed .scribe.json; export compressed .scribe, or save it with download().'
+          ? 'This document\'s JSON exceeds the JavaScript string limit, so it cannot be exported as an uncompressed .json session; export compressed .scribe, or save it with download().'
           : `This document's ${format} export exceeds the JavaScript string limit, so it cannot be returned as one string; save it with download() instead.`);
       }
     }
@@ -1170,7 +1170,7 @@ export async function download(doc, format, fileName, options = {}) {
   if (format === 'alto') {
     ext = 'xml';
   } else if (format === 'scribe' && !compressScribe) {
-    ext = 'scribe.json';
+    ext = 'json';
   } else {
     ext = format;
   }

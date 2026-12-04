@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
-import { Command, Option } from 'commander';
+import { Command, InvalidArgumentError, Option } from 'commander';
 
+import { normalizeFormats } from '../js/extractTextDir.js';
 import {
   checkCLI,
   confCLI,
@@ -90,14 +91,20 @@ program
 program
   .command('extract')
   .argument('<input_file>', 'Input PDF or text document (.txt, .docx, .md), or a directory with --dir (PDFs and images only).')
-  .argument('[output]', 'Output file, or output directory with --dir. Defaults to <input>-<format>/ for --dir, else the current directory.')
-  .addOption(new Option('-f, --format <ext>', 'Output format.').choices(['pdf', 'hocr', 'docx', 'xlsx', 'txt', 'text', 'html', 'md', 'scribe', 'scribe.json']).default('txt'))
+  .argument('[output]', 'Output file, or output directory with --dir. Defaults to <input>-text/ for --dir, else the current directory.')
+  .option('-f, --format <list>', 'Output format, or a comma-separated list of formats written from one parse: pdf, hocr, docx, xlsx, txt, html, md, scribe (compressed session), json (uncompressed session). Default txt.', (value) => {
+    try {
+      return normalizeFormats(value);
+    } catch (err) {
+      throw new InvalidArgumentError(err instanceof Error ? err.message : String(err));
+    }
+  })
   .option('-r, --reflow', 'Reflow text by combining lines into paragraphs.')
   .option('-d, --dir', 'Process all supported files in the input directory.')
   .option('-R, --recursive', 'With --dir, recurse into subdirectories (output mirrors the input tree).')
   .option('-w, --workers <number>', 'With --dir, number of documents to process in parallel. Default 4.')
   .option('-l, --line-numbers', 'Prepend page:line numbers to each line (e.g. 0:5  text). Only applies to txt format.')
-  .option('--char-boxes', 'Include per-character bounding boxes in scribe/scribe.json output (excluded by default; roughly halves file size). No effect on other formats.')
+  .option('--char-boxes', 'Include per-character bounding boxes in scribe and json output (excluded by default; roughly halves file size). No effect on other formats.')
   .option('--overwrite', 'With --dir, overwrite existing output files instead of skipping them (directory extraction skips existing outputs by default; single-file extraction always overwrites).')
   .option('--skip-image-based', 'Skip image-based PDFs without text in input directory instead of writing an empty output file (--dir only).')
   .description('Extract existing text from a PDF file or directory and save in requested format (does not run OCR; use `recognize` for that).')

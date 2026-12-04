@@ -35,6 +35,26 @@ export class FileNode {
   }
 
   /**
+   * Read the file's first `length` bytes.
+   * @param {number} length
+   * @returns {Promise<Uint8Array>}
+   */
+  async head(length) {
+    if (isUrl(this.filePath)) {
+      const fetched = await fetch(this.filePath, { headers: { Range: `bytes=0-${length - 1}` } }).then((res) => res.arrayBuffer());
+      return new Uint8Array(fetched).subarray(0, length);
+    }
+    const handle = await fs.promises.open(this.filePath, 'r');
+    try {
+      const view = new Uint8Array(length);
+      const { bytesRead } = await handle.read(view, 0, length, 0);
+      return view.subarray(0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /**
    * Read the whole file into shared memory.
    * @returns {Promise<Uint8Array>} A view over a `SharedArrayBuffer` holding the file's contents.
    */

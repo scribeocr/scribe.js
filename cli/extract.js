@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeFormats } from '../js/extractTextDir.js';
 import scribe from '../scribe.js';
 
 // TODO: Consider whether this should exist and whether it should be combined into a larger CLI utility.
@@ -7,28 +8,32 @@ import scribe from '../scribe.js';
 // however it now does other things, and this should likely be part of a larger `convert` utility.
 
 /**
- * Extract a single document's existing text to one output file (no OCR).
+ * Extract a single document's existing text to one output file per format (no OCR).
  * Single-file path only. The CLI `--dir` batch is handled by `extractTextDir`, never here.
  *
  * @param {string} inputFile - Path to input file.
- * @param {?string} [output='.'] - Output file or directory.
+ * @param {?string} [output='.'] - Output file path, or `'.'` for the current directory.
+ *    An output file path sets the stem and replaces its extension per format.
+ *    When `'.'` (the default), outputs use the input file's stem in the current directory.
  * @param {Object} [options]
- * @param {'pdf'|'hocr'|'alto'|'docx'|'xlsx'|'txt'|'text'|'md'|'html'|'scribe'|'scribe.json'} [options.format]
+ * @param {string|Array<string>} [options.format='txt'] - Format name, comma-separated list, or array of format names.
  * @param {boolean} [options.reflow]
  * @param {boolean} [options.lineNumbers]
  * @param {boolean} [options.charBoxes]
  */
 export const extract = async (inputFile, output, options) => {
-  const format = options?.format || 'txt';
+  const formats = normalizeFormats(options?.format);
 
   output = output || '.';
   const outputDir = path.dirname(output);
-  const outputFile = outputDir === output ? `${path.basename(inputFile).replace(/\.\w{1,6}$/i, `.${format}`)}` : path.basename(output);
-  const outputPath = `${outputDir}/${outputFile}`;
+  const stem = path.basename(outputDir === output ? inputFile : output).replace(/\.\w{1,6}$/i, '');
+  // Resolve each format's final extension here because download() rewrites mismatched extensions after this check.
+  const outputPaths = formats.map((format) => `${outputDir}/${stem}.${format}`);
 
   // Single-file extraction always overwrites an existing output; skip-existing is scoped to --dir.
-  if (path.resolve(inputFile) === path.resolve(outputPath)) {
-    throw new Error(`Output path '${outputPath}' is the same as the input; refusing to overwrite the source. Choose a different output path or format.`);
+  const collision = outputPaths.find((outputPath) => path.resolve(inputFile) === path.resolve(outputPath));
+  if (collision) {
+    throw new Error(`Output path '${collision}' is the same as the input; refusing to overwrite the source. Choose a different output path or format.`);
   }
 
   scribe.ScribeDoc.defaults.reflow = true;
@@ -49,18 +54,12 @@ export const extract = async (inputFile, output, options) => {
 
   if (options?.lineNumbers) scribe.ScribeDoc.defaults.lineNumbers = true;
 
-  // Char boxes (`word.chars`) are excluded from scribe output by default; --char-boxes re-includes them.
-  // Harmless for non-scribe formats, which never carry char boxes.
   const includeCharBoxesScribe = !!options?.charBoxes;
 
-  if (format === 'scribe.json') {
-    // Stream via `doc.download` so large exports do not hit JavaScript's max string length.
-    // When `compressScribe` is false, `doc.download` rewrites any path not ending in `.scribe.json`.
-    const savedPath = outputPath.endsWith('.scribe.json') ? outputPath : `${outputPath}.scribe.json`;
-    await doc.download('scribe', savedPath, { compressScribe: false, includeCharBoxesScribe });
-    if (savedPath !== outputPath) fs.renameSync(savedPath, outputPath);
-  } else {
-    await doc.download(format, outputPath, { includeCharBoxesScribe });
+  for (let i = 0; i < formats.length; i++) {
+    // download() streams to disk, so a large export never meets JavaScript's string limit.
+    const session = formats[i] === 'scribe' || formats[i] === 'json';
+    await doc.download(session ? 'scribe' : formats[i], outputPaths[i], { includeCharBoxesScribe, ...(session ? { compressScribe: formats[i] === 'scribe' } : {}) });
   }
 
   await scribe.terminate();

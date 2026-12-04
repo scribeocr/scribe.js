@@ -236,7 +236,7 @@ Alongside the OCR text, a document carries:
 | Images | `.png`, `.jpg`, `.jpeg` |
 | PDF | `.pdf` |
 | OCR data | `.hocr`, `.xml` (Abbyy/ALTO), `.html`, `.stext`, `.json` (AWS Textract / Google Vision), `.txt`, `.docx`, `.md`, `.gz` (gzipped XML) |
-| Sessions | `.scribe`, `.scribe.json` |
+| Sessions | `.scribe`, `.json` (uncompressed Scribe JSON; `.scribe.json` also accepted) |
 
 Notes:
 
@@ -409,7 +409,7 @@ await doc.download('pdf', 'output.pdf');         // writes output.pdf
 | `'md'` | string | Markdown, with block structure (headings, lists, quotes, code fences) and tables. |
 | `'docx'` | ArrayBuffer | Word document. |
 | `'xlsx'` | ArrayBuffer | Excel spreadsheet, from detected tables. |
-| `'scribe'` | ArrayBuffer or string | Session file (gzip by default; see `ScribeDoc.defaults.compressScribe`). |
+| `'scribe'` | ArrayBuffer or string | Session file (gzip `.scribe` by default, or uncompressed `.json` when `compressScribe` is `false`). |
 
 ### Page subsetting
 

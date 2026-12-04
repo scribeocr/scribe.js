@@ -124,7 +124,7 @@ export const scribeDocDefaults = {
   compressScribe: true,
 
   /**
-   * Include extra text data in `.scribe`/`.scribe.json` exports.
+   * Include extra text data in `.scribe`/`.json` exports.
    * Adds `text` fields at the line/paragraph/page level.
    */
   includeExtraTextScribe: false,

@@ -246,16 +246,16 @@ describe('Extract CLI command.', () => {
     const tmpDir = tmpUnique.get();
     const outputPath = `${tmpDir}/academic_article_1.txt`;
 
-    await extractCLI(`${ASSETS_PATH}/academic_article_1.pdf`, outputPath, { format: 'txt' });
+    // Keep `scribe.json` here so the legacy alias stays covered alongside `json` in the directory test below.
+    await extractCLI(`${ASSETS_PATH}/academic_article_1.pdf`, outputPath, { format: ['txt', 'scribe.json'] });
 
-    expect(fs.existsSync(outputPath)).toBe(true);
-    expect(fs.readFileSync(outputPath, 'utf8')).toContain('WHISTLEBLOWERS');
+    expect(fs.existsSync(outputPath), 'the text output is written under the name it was given').toBe(true);
+    expect(fs.readFileSync(outputPath, 'utf8'), 'the text output holds the document\'s words').toContain('WHISTLEBLOWERS');
 
     const jsonPath = `${tmpDir}/academic_article_1.json`;
-    await extractCLI(`${ASSETS_PATH}/academic_article_1.pdf`, jsonPath, { format: 'scribe.json' });
-    expect(fs.readdirSync(tmpDir).filter((name) => name.includes('json')), 'a scribe.json extract is saved under the output name it was given, and under no other')
+    expect(fs.readdirSync(tmpDir).filter((name) => name.includes('json')), 'the session written from the same parse is saved as .json under the output stem, and under no other name')
       .toStrictEqual(['academic_article_1.json']);
-    expect(JSON.parse(fs.readFileSync(jsonPath, 'utf8')).ocr[0].lines[0].words[0].text, 'the saved scribe.json holds the document\'s words').toBe('WHISTLEBLOWERS');
+    expect(JSON.parse(fs.readFileSync(jsonPath, 'utf8')).ocr[0].lines[0].words[0].text, 'the saved session holds the document\'s words').toBe('WHISTLEBLOWERS');
   }, 15000);
 
   // Regression gate: the converter that lays out a text document runs in a general worker, and the in-process CLI never pre-warms that pool.
@@ -309,7 +309,7 @@ describe('Extract CLI command.', () => {
       fs.symlinkSync(`${baseDir}/aside`, `${inputDir}/linked-dir`);
     }
 
-    const summary = await scribe.extractTextDir(inputDir, outputDir, { recursive: true, workers: 2 });
+    const summary = await scribe.extractTextDir(inputDir, outputDir, { recursive: true, workers: 2, format: ['txt', 'json'] });
 
     expect(summary.extracted, 'every readable PDF (two native, one OCR-layer, and on POSIX the linked one) must extract').toBe(links ? 4 : 3);
     expect(summary.skipped, 'the 0-byte file (and on POSIX the dangling link) must be skipped, not abort the batch').toBe(links ? 2 : 1);
@@ -335,9 +335,29 @@ describe('Extract CLI command.', () => {
       expect(fs.existsSync(`${outputDir}/dangling.txt`), 'a dangling link produces no output file').toBe(false);
       expect(fs.existsSync(`${outputDir}/linked-dir/three.txt`), 'a linked directory is not entered, even with recursive').toBe(false);
     }
+
+    expect(fs.existsSync(`${outputDir}/one.json`), 'the second format of the list is written beside the first').toBe(true);
+    expect(JSON.parse(fs.readFileSync(`${outputDir}/nested/two.json`, 'utf8')).ocr[0].lines[0].words[0].text, 'the nested session holds the document\'s words').toBe('WHISTLEBLOWERS');
+    const reopened = await scribe.openDocument([`${outputDir}/nested/two.json`]);
+    try {
+      const reopenedWords = (await reopened.exportData('txt')).split(/\s+/).filter(Boolean);
+      expect(reopenedWords.length, 'a .json session written by the batch reopens through openDocument with all 489 words').toBe(489);
+      expect(reopenedWords.slice(0, 3), 'the reopened session\'s text opens with the running head').toEqual(['WHISTLEBLOWERS', 'AND', 'ENFORCEMENT']);
+    } finally {
+      await reopened.close();
+    }
+
+    fs.rmSync(`${outputDir}/nested/two.json`);
+    fs.writeFileSync(`${outputDir}/nested/two.txt`, 'kept');
+    const resumed = await scribe.extractTextDir(inputDir, outputDir, { recursive: true, workers: 2, format: ['txt', 'json'] });
+    expect(resumed.extracted, 'the resumed run extracts only the document whose session was missing').toBe(1);
+    expect(resumed.skippedExisting, 'every document with both outputs present is skipped').toBe(links ? 3 : 2);
+    expect(resumed.skipped, 'the unreadable inputs fail again, having no output to skip on').toBe(links ? 2 : 1);
+    expect(fs.readFileSync(`${outputDir}/nested/two.txt`, 'utf8'), 'an output already present is not rewritten when another format is missing').toBe('kept');
+    expect(JSON.parse(fs.readFileSync(`${outputDir}/nested/two.json`, 'utf8')).ocr[0].lines[0].words[0].text, 'the missing session is written by the resumed run').toBe('WHISTLEBLOWERS');
   }, 20000);
 
-  it('Should default the --dir output to a new <input>-<format> directory instead of the cwd.', async () => {
+  it('Should default the --dir output to a new <input>-text directory instead of the cwd, whatever the formats.', async () => {
     const baseDir = tmpUnique.get();
     const inputDir = `${baseDir}/mydocs`;
     fs.mkdirSync(inputDir, { recursive: true });
@@ -346,14 +366,22 @@ describe('Extract CLI command.', () => {
     const prevCwd = process.cwd();
     process.chdir(baseDir);
     try {
-      // No output argument: must create `mydocs-txt/` rather than dump `one.txt` loose into the cwd.
-      await extractCLI('mydocs', undefined, { dir: true, format: 'txt' });
+      await extractCLI('mydocs', undefined, { dir: true, format: ['txt', 'json'] });
     } finally {
       process.chdir(prevCwd);
     }
 
-    expect(fs.existsSync(`${baseDir}/mydocs-txt/one.txt`), 'output goes into the derived <input>-<format> directory').toBe(true);
+    expect(fs.existsSync(`${baseDir}/mydocs-text/one.txt`), 'output goes into the derived <input>-text directory').toBe(true);
+    expect(fs.existsSync(`${baseDir}/mydocs-text/one.json`), 'every listed format lands in the same derived directory').toBe(true);
+    expect(fs.existsSync(`${baseDir}/mydocs-txt`), 'the derived directory is not named after the formats, so a later run with another format adds to it').toBe(false);
     expect(fs.existsSync(`${baseDir}/one.txt`), 'must NOT dump loose output files into the cwd').toBe(false);
+
+    const results = [];
+    for await (const result of scribe.extractTextDirIter(inputDir, { format: 'txt,json', workers: 1 })) results.push(result);
+    expect(results.length, 'the iterator yields one result for the one input').toBe(1);
+    expect(results[0].text, 'a comma-separated list yields keyed texts, as an array does, not a single text').toBeUndefined();
+    expect(results[0].texts.txt, 'the first format of a comma-separated list is exported').toContain('WHISTLEBLOWERS');
+    expect(JSON.parse(results[0].texts.json).ocr[0].lines[0].words[0].text, 'the second format of a comma-separated list is exported from the same parse').toBe('WHISTLEBLOWERS');
   }, 20000);
 
   afterAll(() => {

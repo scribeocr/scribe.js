@@ -73,6 +73,18 @@ export async function standardizeFiles(files) {
 }
 
 /**
+ * Check whether a `.json` file holds an uncompressed `.scribe` export.
+ * @param {File|FileNode|ArrayBuffer} file
+ */
+async function isSessionJson(file) {
+  let head;
+  if (file instanceof ArrayBuffer) head = new Uint8Array(file, 0, Math.min(256, file.byteLength));
+  else if (typeof file.slice === 'function') head = new Uint8Array(await file.slice(0, 256).arrayBuffer());
+  else head = await file.head(256);
+  return /^﻿?\s*\{\s*"(?:ocr|scribeSegments)"\s*:/.test(new TextDecoder().decode(head));
+}
+
+/**
  * Sorts single array of files into pdf, image, ocr, and unsupported files.
  * Used for browser interface, where files of multiple types may be uploaded using the same input.
  * @param {Array<File>|Array<FileNode>|FileList} files
@@ -96,7 +108,7 @@ export async function sortInputFiles(files) {
     const fileExt = file.name.match(/\.([^.]+)$/)?.[1].toLowerCase() || '';
     const fileNameLower = file.name.toLowerCase();
 
-    if (fileNameLower.endsWith('.scribe.json')) {
+    if (fileNameLower.endsWith('.scribe.json') || (fileExt === 'json' && await isSessionJson(file))) {
       scribeFilesAll.push(file);
     // TODO: Investigate whether other file formats are supported (without additional changes)
     // Tesseract.js definitely supports more formats, so if the .pdfs we make also support a format,
@@ -657,6 +669,13 @@ export async function importFiles(doc, files, options = {}) {
     } else if (files.scribeFiles) {
       // @ts-ignore
       scribeFiles = await standardizeFiles(files.scribeFiles);
+    }
+    // Callers that sort files by name pass a `.json` session as an OCR companion, so the object form routes it by content too.
+    const companions = ocrFiles;
+    ocrFiles = [];
+    for (const file of companions) {
+      if ((file instanceof ArrayBuffer || /\.json$/i.test(file.name)) && await isSessionJson(file)) scribeFiles = [...scribeFiles, file];
+      else ocrFiles.push(file);
     }
   } else {
     // @ts-ignore

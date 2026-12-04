@@ -293,8 +293,12 @@ async function dumpHOCR(doc, dir) {
 }
 
 /**
- * Extract each document's existing text (no OCR) from a directory of PDFs/images, writing one output file per input. Node.js only.
+ * Extract each document's existing text (no OCR) from a directory of PDFs/images, writing one output file per input and format.
+ * Node.js only.
  * A file that fails to parse is skipped and reported in the returned summary, never aborting the batch.
+ * The call throws before reading any input if an initial worker fails to start.
+ * If all workers die mid-batch and cannot be replaced, remaining inputs are counted in `notAttempted`.
+ * `options.format` accepts a single format or a list (`pdf`, `hocr`, `docx`, `xlsx`, `txt`, `html`, `md`, `scribe`, or `json`).
  * @public
  * @param {string} inputDir - Directory to read input files from.
  * @param {string} outputDir - Directory to write output files into (mirrors the input tree).
@@ -308,7 +312,9 @@ async function extractTextDir(inputDir, outputDir, options = {}) {
 }
 
 /**
- * Per-file generator behind `extractTextDir` that yields `{ inputPath, text | error }` without writing output. Node.js only.
+ * Per-file generator behind `extractTextDir` that yields `{ inputPath, text | error }` without writing output.
+ * When `options.format` is an array, or a string naming more than one format, each result uses `texts` (keyed by format) instead of `text`.
+ * Node.js only.
  * Results arrive in completion order, not directory order.
  * @public
  * @param {string} inputDir - Directory to read input files from.

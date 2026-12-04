@@ -16,6 +16,8 @@ object, and a [`utils`](#scribeutils) namespace.
   - [`scribe.init`](#scribeinitparams)
   - [`scribe.openDocument`](#scribeopendocumentfiles)
   - [`scribe.extractText`](#scribeextracttextfiles-langs-outputformat-options)
+  - [`scribe.extractTextDir`](#scribeextracttextdirinputdir-outputdir-options)
+  - [`scribe.extractTextDirIter`](#scribeextracttextdiriterinputdir-options)
   - [`scribe.terminate`](#scribeterminate)
 - [`scribe.opt`](#scribeopt)
 - [`scribe.ScribeDoc.defaults`](#scribescribedocdefaults)
@@ -82,6 +84,44 @@ document's own methods.
 | `options.skipRecPDFTextOCR` | `boolean` | `false` | Skip OCR for image PDFs that already have an invisible text layer. |
 
 Returns `Promise<string \| ArrayBuffer>`.
+
+### `scribe.extractTextDir(inputDir, outputDir, options?)`
+
+Extract existing text without OCR from every supported PDF or image in `inputDir` and write one
+output file per input and format under `outputDir`. Use
+[`scribe.extractTextDirIter`](#scribeextracttextdiriterinputdir-options) to receive exports in
+memory without writing files.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `inputDir` | `string` | — | Directory to read supported PDF and image files from. |
+| `outputDir` | `string` | — | Directory to write output files into, mirroring the input tree. |
+| `options.format` | `string \| Array<string>` | `'txt'` | Format or list of formats (`'pdf'`, `'hocr'`, `'docx'`, `'xlsx'`, `'txt'`, `'html'`, `'md'`, `'scribe'`, `'json'`; aliases `'text'`, `'scribe.json'`), as a single name, comma-separated string, or array. |
+| `options.recursive` | `boolean` | `false` | Recurse into subdirectories (symbolic links to directories are skipped). |
+| `options.workers` | `number` | `4` | Number of documents extracted in parallel. |
+| `options.reflow` | `boolean` | `true` | Combine lines into paragraphs (`'txt'`, `'md'`, `'docx'`). |
+| `options.lineNumbers` | `boolean` | `false` | Prefix each line with `page:line` (`'txt'` only). |
+| `options.charBoxes` | `boolean` | `false` | Include per-character bounding boxes in `'scribe'` and `'json'` exports. |
+| `options.overwrite` | `boolean` | `false` | Overwrite existing outputs; when `false`, skips inputs whose requested outputs all exist and writes only missing formats. |
+| `options.skipImageBased` | `boolean` | `false` | Skip PDFs that have no embedded text or OCR layer (`pdfType === 'image'`). |
+| `options.onProgress` | `(p: { inputPath: string, ok: boolean, extracted: number, skipped: number }) => void` | — | Called after each file with running counts (`skipped` sums all non-extracted counts). |
+
+Returns `Promise<{ extracted: number, skipped: number, skippedExisting: number, skippedImageBased: number, sameAsInput: number, notAttempted: number, failures: Array<{ inputPath: string, error: { name?: string, message: string, code?: string } }> }>`. Parse failures increment `skipped`, output collisions increment `sameAsInput`, and inputs left unrun after mid-batch worker failure increment `notAttempted`. All three are recorded in `failures` without rejecting. Throws in browsers, on an unknown or empty `options.format`, when `inputDir` cannot be opened, or when an initial worker fails to start. (Async)
+
+### `scribe.extractTextDirIter(inputDir, options?)`
+
+Stream existing text without OCR from every supported PDF or image in `inputDir`, yielding one
+result per file in completion order without writing files. Single-format string calls yield `text`
+and `outputPath`, while array or multi-format comma-separated calls yield `texts` and `outputPaths`
+keyed by format.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `inputDir` | `string` | — | Directory to read supported PDF and image files from. |
+| `options.outputDir` | `string` | — | Directory used to compute `outputPath`/`outputPaths` and skip colliding or already-exported files. |
+| Other `options` keys | as in [`extractTextDir`](#scribeextracttextdirinputdir-outputdir-options) | matching default | Accepts `format`, `recursive`, `workers`, `reflow`, `lineNumbers`, `charBoxes`, `overwrite`, and `skipImageBased`. |
+
+Returns `AsyncGenerator<{ inputPath: string, text?: string \| ArrayBuffer \| Uint8Array, texts?: Object<string, string \| ArrayBuffer \| Uint8Array>, error?: { name?: string, message: string, code?: string }, skipReason?: 'exists' \| 'sameAsInput' \| 'imageBased', outputPath?: string, outputPaths?: Object<string, string> }>`. Throws under the same conditions as [`extractTextDir`](#scribeextracttextdirinputdir-outputdir-options).
 
 ### `scribe.terminate()`
 
@@ -298,14 +338,15 @@ Export this document's active OCR data to the specified format.
 | `options.pageArr` | `Array<number>` | `null` | Explicit 0-based page indices. Overrides `minPage`/`maxPage`. |
 | `options.layer` | `string` | active layer | Name of the text layer to export. `ocrName` is accepted as an alias. |
 
-Returns `Promise<string \| ArrayBuffer>` (string for text formats, `ArrayBuffer` for `pdf`,
-`docx`, `xlsx`, and compressed `scribe`). (Async)
+Returns `Promise<string \| ArrayBuffer>`. Text formats and uncompressed `.scribe` exports return a
+`string`. PDF, Word, Excel, and compressed `.scribe` exports return an `ArrayBuffer`. (Async)
 
 #### `doc.download(format, fileName, options?)`
 
-Run [`exportData`](#docexportdataformat-options) and save the result — a browser download or a
-Node.js file write. `fileName`'s extension is normalized to match `format`. Same `options` as
-`exportData`. Returns `Promise<void>`. (Async)
+Run [`exportData`](#docexportdataformat-options) and save the result as a browser download or a
+local file in Node, unless `scribe.opt.saveAs` overrides saving. Normalizes the extension of
+`fileName` to match `format`, using `.xml` for ALTO and `.json` for uncompressed session output.
+Accepts the same `options` as `exportData`. Returns `Promise<void>`. (Async)
 
 ### Layout and table methods
 
