@@ -21,7 +21,8 @@ const dragOptOut = document.createElement('style');
 dragOptOut.textContent = '.scribe-shell-drag-zone > *, .scribe-shell-drag-zone > * *, .col-md > *, .col-md > * *, '
   + '.scribe-search-group, .scribe-search-group * { -webkit-app-region: no-drag; }'
   + ' .scribe-shell-drag-zone .vertical-separator, .col-md .vertical-separator { -webkit-app-region: drag; }'
-  + ' .scribe-library-bar-title, .scribe-library-bar-title * { -webkit-app-region: drag; }'
+  // .scribe-library-bar-controls stretches across the bar's blank middle.
+  + ' .scribe-library-bar-title, .scribe-library-bar-title *, .scribe-library-bar-controls { -webkit-app-region: drag; }'
   + ' .scribe-library-bar-title button, .scribe-library-bar-title button *, .scribe-library-title, .scribe-library-title *,'
   + ' .scribe-library-bar-title .scribe-library-menu, .scribe-library-bar-title .scribe-library-menu * { -webkit-app-region: no-drag; }';
 document.head.appendChild(dragOptOut);
