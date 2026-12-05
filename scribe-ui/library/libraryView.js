@@ -330,7 +330,7 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-colname { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .scribe-pdf-viewer .scribe-library-colhead .scribe-library-hicon { width: 24px; height: 24px; padding: 2px; border-radius: 6px; flex-shrink: 0; }
 .scribe-pdf-viewer .scribe-library-colup { margin-left: -4px; }
-.scribe-pdf-viewer .scribe-library-colbar .scribe-library-field { position: absolute; right: 32px; top: 6px; width: 24px; height: 24px; margin: 0; padding: 0 4px; border-radius: 6px; border-color: transparent; background: none; opacity: 0; visibility: hidden; overflow: hidden; cursor: text; }
+.scribe-pdf-viewer .scribe-library-colbar .scribe-library-field { position: absolute; right: 32px; top: 6px; width: 24px; height: 24px; margin: 0; padding: 0 4px; border-radius: 6px; border-color: transparent; background: none; opacity: 0; visibility: hidden; overflow: clip; cursor: text; }
 .scribe-pdf-viewer .scribe-library-colbar:has(> .scribe-library-colmore[hidden]) .scribe-library-field { right: 8px; }
 .scribe-pdf-viewer .scribe-library-colbar .scribe-library-search { width: 100%; min-width: 0; flex: 1; opacity: 0; }
 .scribe-pdf-viewer .scribe-library-colbar .scribe-library-clear { display: block; opacity: 0; }
@@ -1477,17 +1477,6 @@ export function createLibraryInstance(viewer, opts) {
     const style = getComputedStyle(el);
     return `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
   };
-  /** Fit the placeholder to the field's width. */
-  const syncFieldSize = () => {
-    if (searchField.getAnimations().length) return;
-    const style = getComputedStyle(searchField);
-    const width = searchField.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-    if (barControls) searchInput.placeholder = width < 250 ? 'Search' : 'Search or filter by name';
-  };
-  // A container query here would zero the field's contribution to the content-sized bar zone and pin it at its minimum width, so the signal comes from a resize observer.
-  const fieldObserver = new ResizeObserver(syncFieldSize);
-  fieldObserver.observe(searchField);
-
   const viewSeg = document.createElement('span');
   viewSeg.className = 'scribe-library-seg';
   viewSeg.setAttribute('role', 'group');
@@ -2090,12 +2079,28 @@ export function createLibraryInstance(viewer, opts) {
     colSearchBtn.tabIndex = open ? -1 : 0;
     syncClearTitle();
     fitColBar();
+  /** Fit the placeholder to the field's inner width. */
+  const syncFieldSize = () => {
+    const style = getComputedStyle(searchField);
+    let width;
+    if (searchField.parentElement === colBar) {
+      if (!colSearchOpen) return;
+      // .searching transitions to width: calc(100% - 40px) and padding: 0 8px, so searchField reaches its open size only after the animation.
+      width = colBar.clientWidth - 40 - parseFloat(style.borderLeftWidth) - parseFloat(style.borderRightWidth) - 16;
+    } else {
+      if (searchField.getAnimations().length) return;
+      width = searchField.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    }
+    searchInput.placeholder = width < 250 ? 'Search' : 'Search or filter by name';
+  };
+  const fieldObserver = new ResizeObserver(syncFieldSize);
+  fieldObserver.observe(searchField);
   };
   const openColSearch = ({ focus = true, still = false } = {}) => {
     if (storageOpen) closeStorage();
     if (!colSearchOpen) setColSearch(true, { still });
     if (!focus) return;
-    searchInput.focus();
+    searchInput.focus({ preventScroll: true });
     searchInput.select();
   };
   /**
@@ -2103,6 +2108,7 @@ export function createLibraryInstance(viewer, opts) {
    * @param {{focus?: boolean}} [options] - `focus` returns focus to the magnifier button.
    */
   const closeColSearch = ({ focus = true } = {}) => {
+    syncFieldSize();
     if (!colSearchOpen) return;
     setColSearch(false);
     leaveResults();
