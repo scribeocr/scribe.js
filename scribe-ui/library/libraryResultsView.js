@@ -52,10 +52,12 @@ const IDLE_CALLBACK_TIMEOUT_MS = 100;
  *   Undefined while the pass runs, null once none will come.
  * @param {() => ?string} deps.getEngineError
  * @param {() => boolean} deps.indexing - Whether documents are still being indexed.
+ * @param {() => number} deps.pausedUnindexed - Unindexed documents matching the active filter while bulk indexing is paused, or 0 otherwise.
+ * @param {() => void} deps.resumeIndexing
  */
 export function createResultsView({
   host, sessions, loads, getStore, getManifest, getResults, getAllowed, getQuery, openEntry, openCardMenu, focusField,
-  getEngine, getEngineResponse, getEngineTiers, getEngineError, indexing,
+  getEngine, getEngineResponse, getEngineTiers, getEngineError, indexing, pausedUnindexed, resumeIndexing,
 }) {
   /**
    * The retained search-results view: the built DOM plus its interaction state.
@@ -485,6 +487,20 @@ export function createResultsView({
       const total = response.matches + (second ? second.docs.reduce((sum, d) => sum + matchesOn(d.pages), 0) : 0);
       const counted = !partial && (response.bounded || total > 0);
       const stillIndexing = indexing();
+      const unindexed = pausedUnindexed();
+      /** Append the paused unindexed count and Resume button. */
+      const notePaused = (/** @type {string} */ noun) => {
+        if (!unindexed) return;
+        const resume = document.createElement('button');
+        resume.type = 'button';
+        resume.className = 'scribe-library-retry';
+        resume.textContent = 'Resume';
+        resume.addEventListener('click', (e) => {
+          e.stopPropagation();
+          resumeIndexing();
+        });
+        summaryN.append(` · ${unindexed}${noun ? ` ${noun}${unindexed === 1 ? '' : 's'}` : ''} not indexed `, resume);
+      };
       // The "Searching" line gives way to the counts, so it is set as they are.
       summary.classList.toggle('count', counted || (!partial && second === undefined));
       if (partial) {
@@ -492,6 +508,7 @@ export function createResultsView({
       } else if (!counted) {
         const queryShown = /["“”„‟＂]/.test(fullTextQuery) ? fullTextQuery : `“${fullTextQuery}”`;
         summaryN.textContent = second === undefined ? 'Searching…' : `No matches for ${queryShown}${stillIndexing ? ' yet · indexing…' : ''}`;
+        if (second !== undefined) notePaused('document');
       } else {
         const matches = document.createElement('b');
         matches.textContent = response.bounded ? `${response.bound}+` : String(total);
@@ -503,6 +520,7 @@ export function createResultsView({
           docs,
           ` document${docCount === 1 ? '' : 's'}${!response.bounded && second === undefined ? ' · searching…' : ''}${stillIndexing ? ' · indexing…' : ''}`,
         );
+        notePaused('');
       }
     };
 

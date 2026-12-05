@@ -67,6 +67,8 @@ const SLOT = {
       + '<path d="M4.5 5.5h1.5M4.5 10.5h1.5"/>',
   },
   close16: { size: 16, paths: '<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>' },
+  pause16: { size: 16, paths: '<path d="M5.5 3.5v9M10.5 3.5v9"/>' },
+  play16: { size: 16, paths: '<path d="M5 3.5v9l7.5-4.5Z"/>' },
   folderPlus16: { size: 16, paths: '<path d="M2.5 4.5a1 1 0 0 1 1-1h2l1 1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1Z"/><path d="M7.5 6.5v4M5.5 8.5h4"/>' },
   image16: { size: 16, paths: '<rect x="2.5" y="3.5" width="11" height="9" rx="1"/><circle cx="6" cy="6.5" r="1"/><path d="M2.5 10.5l3-2.5 2.5 2 2-1.5 3.5 2.5"/>' },
   import16: { size: 16, paths: '<path d="M7.5 2.5v7M4.5 6.5l3 3 3-3"/><path d="M2.5 10.5v1a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-1"/>' },

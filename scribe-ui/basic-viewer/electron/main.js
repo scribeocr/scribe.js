@@ -452,7 +452,7 @@ function buildAppMenu(closeLabel, closeTab) {
         { label: 'Open Recent', role: 'recentDocuments', submenu: [{ label: 'Clear Menu', role: 'clearRecentDocuments' }] },
         { id: 'open-folder', label: 'Open Folder…', enabled: false, click: send('open-folder') },
         { id: 'close-folder', label: closeLabel, enabled: false, click: send('close-folder') },
-        { id: 'rebuild-index', label: 'Rebuild Search Index', enabled: false, click: send('rebuild-index') },
+        { id: 'pause-indexing', label: 'Pause Indexing', enabled: false, click: send('pause-indexing') },
         { id: 'library-storage', label: 'Library Storage…', enabled: false, click: send('library-storage') },
         { type: 'separator' },
         ...(closeTab ? [
@@ -561,7 +561,7 @@ function applyMenuState(state) {
   set('highlight-fields', { enabled: state.fieldsEnabled, checked: state.fieldsChecked });
   set('dark-mode', { checked: state.darkChecked });
   set('open-folder', { enabled: state.library });
-  set('rebuild-index', { enabled: state.libraryConnected });
+  set('pause-indexing', { enabled: state.libraryConnected && state.indexing !== 'idle', label: state.indexing === 'paused' ? 'Resume Indexing' : 'Pause Indexing' });
   set('library-storage', { enabled: state.libraryConnected });
   set('close-folder', { enabled: state.libraryConnected });
 }

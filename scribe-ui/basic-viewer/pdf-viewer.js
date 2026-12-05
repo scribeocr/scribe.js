@@ -389,7 +389,7 @@ const ICON_ROTATE_RIGHT = appMenuIcon('<path d="M11.8 6A5 5 0 1 1 7.5 3.5h2M7.5 
  * @typedef {{docOpen: boolean, split: boolean,
  *   coverEnabled: boolean, coverChecked: boolean, darkChecked: boolean,
  *   fieldsEnabled: boolean, fieldsChecked: boolean, library: boolean, libraryConnected: boolean, closeFolderLabel: string,
- *   closeTab: boolean, folderId: ?string}} MenuState
+ *   indexing: 'running'|'paused'|'idle', closeTab: boolean, folderId: ?string}} MenuState
  */
 
 // A release still travelling down this fast, in px/ms, closes the panel.
@@ -1222,7 +1222,7 @@ class ScribePDFViewer {
         'find-prev': () => { if (!this._frontSurface()) this._searchBar?.stepMatch(true); },
         'open-folder': () => this._library?.openFolder?.(),
         'close-folder': () => this._library?.closeFolder?.(),
-        'rebuild-index': () => this._library?.rebuildIndex?.(),
+        'pause-indexing': () => this._library?.toggleIndexingPause?.(),
         'library-storage': () => this._library?.openStorage?.(),
       };
       appMenu.addAction('Open file', OPEN_SVG, this._menuCommands.open, shortcutLabel('O'));
@@ -7155,6 +7155,7 @@ class ScribePDFViewer {
       library: !!this._library,
       libraryConnected: !!this._library?.connected?.(),
       closeFolderLabel: this._library?.closeFolderLabel?.() ?? 'Close Folder',
+      indexing: this._library?.indexingState?.() ?? 'idle',
       // Mirrors closeActiveDocument's refusals.
       closeTab: front ? !!front.close : this._activeTab >= 0 && (this._libraryInstances.length > 0 || this._tabs.length >= 2),
       // Lets a shell with several windows find the one that has a folder open.

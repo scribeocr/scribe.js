@@ -64,9 +64,10 @@ const MENU_FOLDER_PLUS_SVG = slotIcon('folderPlus16');
 const MENU_IMAGE_SVG = slotIcon('image16');
 const MENU_IMPORT_SVG = slotIcon('import16');
 const MENU_REFRESH_SVG = slotIcon('refresh16');
-const MENU_LIBRARY_SVG = slotIcon('books16');
 const MENU_STORAGE_SVG = slotIcon('drawers16');
 const MENU_CLOSE_SVG = slotIcon('close16');
+const MENU_PAUSE_SVG = slotIcon('pause16');
+const MENU_RESUME_SVG = slotIcon('play16');
 // eslint-disable-next-line max-len
 const MENU_CHECK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 12.5l4.3 4.3L18.5 7.5"/></svg>';
 const VIEW_GRID_SVG = slotIcon('grid16');
@@ -128,7 +129,9 @@ const RESUME_STORAGE_KEY = 'scribe-library-resume';
  * @property {() => void} [close] Closable surfaces only (a portfolio): close it, as its pinned tab's control does.
  * @property {() => boolean} [connected] Document library only: whether a folder is connected.
  * @property {() => Promise<void>} [openFolder] Document library only: pick a folder and open it as the document library.
- * @property {() => Promise<void>} [rebuildIndex] Document library only: re-index every document in the connected folder.
+ * @property {() => Promise<void>} [rebuildIndex] Document library only: re-index every document in the connected folder from an empty index.
+ * @property {() => ('running'|'paused'|'idle')} [indexingState] Document library only: whether bulk indexing is running, paused, or idle.
+ * @property {() => void} [toggleIndexingPause] Document library only: pause or resume bulk indexing.
  * @property {() => void} [openStorage] Document library only: show the Library Storage sheet for the connected folder.
  * @property {() => Promise<void>} [closeFolder] Document library only: close the folder and the documents open from it.
  * @property {(tab: ?Object) => boolean} [ownsTab] Document library only: whether a tab holds a document from the open folder.
@@ -280,15 +283,16 @@ const addLibraryStyles = () => {
 /* The job in the path bar */
 .scribe-pdf-viewer .scribe-library-pathbar.busy .scribe-library-pathitem, .scribe-pdf-viewer .scribe-library-pathbar.busy .sep { display: none; }
 .scribe-pdf-viewer .scribe-library-job { display: inline-flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; font-variant-numeric: tabular-nums; }
+.scribe-pdf-viewer .scribe-library-pathbar.held .scribe-library-job { flex: none; margin-left: auto; }
 .scribe-pdf-viewer .scribe-library-job > b { color: var(--scribe-ink); font-weight: 600; white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-job > .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .scribe-pdf-viewer .scribe-library-job > svg { width: 14px; height: 14px; flex: none; transform: rotate(-90deg); }
 .scribe-pdf-viewer .scribe-library-job .trk { fill: none; stroke: color-mix(in srgb, var(--scribe-ink) 18%, transparent); stroke-width: 2; }
 .scribe-pdf-viewer .scribe-library-job .arc { fill: none; stroke: var(--scribe-accent); stroke-width: 2; stroke-linecap: round; stroke-dasharray: calc(max(var(--f, 0), 0.06) * 100) 100; transition: stroke-dasharray .28s ease; }
-.scribe-pdf-viewer .scribe-library-job-stop { flex: none; height: 20px; margin-right: -5px; padding: 0 7px; border: none; border-radius: 6px; background: none; color: var(--scribe-ink-2); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
-.scribe-pdf-viewer .scribe-library-job-stop:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
-.scribe-pdf-viewer .scribe-library-job-stop:disabled { color: var(--scribe-ink-3); background: none; cursor: default; }
-.scribe-pdf-viewer .scribe-library-job-stop:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
+.scribe-pdf-viewer .scribe-library-job-btn { flex: none; height: 20px; margin-right: -5px; padding: 0 7px; border: none; border-radius: 6px; background: none; color: var(--scribe-ink-2); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.scribe-pdf-viewer .scribe-library-job-btn:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
+.scribe-pdf-viewer .scribe-library-job-btn:disabled { color: var(--scribe-ink-3); background: none; cursor: default; }
+.scribe-pdf-viewer .scribe-library-job-btn:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
 .scribe-pdf-viewer .scribe-library-job-hair { position: absolute; left: 0; top: -1px; height: 2px; width: calc(var(--f, 0) * 100%); background: var(--scribe-accent); transition: width .28s ease; pointer-events: none; }
 .scribe-pdf-viewer .scribe-library-body { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 16px 18px; scrollbar-gutter: stable; position: relative; }
 .scribe-pdf-viewer .scribe-library-surface.column { right: auto; box-sizing: border-box; border-right: 1px solid var(--scribe-line); }
@@ -1671,10 +1675,10 @@ export function createLibraryInstance(viewer, opts) {
   jobElem.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle class="trk" cx="8" cy="8" r="6"/><circle class="arc" cx="8" cy="8" r="6" pathLength="100"/></svg><b></b><span class="nm"></span>';
   const jobCount = /** @type {HTMLElement} */ (jobElem.querySelector('b'));
   const jobName = /** @type {HTMLElement} */ (jobElem.querySelector('.nm'));
-  const jobStop = document.createElement('button');
-  jobStop.type = 'button';
-  jobStop.className = 'scribe-library-job-stop';
-  jobStop.textContent = 'Stop';
+  /** Action button in the path bar's job strip. */
+  const jobBtn = document.createElement('button');
+  jobBtn.type = 'button';
+  jobBtn.className = 'scribe-library-job-btn';
   const jobHair = document.createElement('i');
   jobHair.className = 'scribe-library-job-hair';
   const jobRing = /** @type {SVGElement} */ (jobElem.querySelector('svg'));
@@ -2585,25 +2589,46 @@ export function createLibraryInstance(viewer, opts) {
       }
       pathBar.appendChild(item);
     });
-    if (pathBar.classList.contains('busy')) pathBar.append(jobElem, jobStop, jobHair);
+    if (pathBar.classList.contains('busy') || pathBar.classList.contains('held')) pathBar.append(jobElem, jobBtn, jobHair);
     fitPathBar();
   };
 
+  /** Fit the path bar's contents to its width. */
   const fitPathBar = () => {
+    if (!pathBar.clientWidth) return;
     const items = /** @type {HTMLElement[]} */ ([...pathBar.querySelectorAll('.scribe-library-pathitem')]);
-    if (!items.length || !pathBar.clientWidth) return;
+    const sep = pathBar.querySelector('.sep');
+    const sepW = sep ? sep.getBoundingClientRect().width : 0;
+    let reserved = 0;
+    if (jobElem.isConnected) {
+      textMeasure.font = fontOf(jobCount);
+      const ring = 14 + 6;
+      const buttonW = jobBtn.hidden ? 0 : jobBtn.getBoundingClientRect().width + 1;
+      const room = pathBar.clientWidth - 20 - ring - buttonW;
+      const text = jobTexts.find((t) => textMeasure.measureText(t).width <= room) ?? jobTexts[jobTexts.length - 1];
+      jobCount.textContent = text;
+      if (!jobResting) {
+        pathBar.classList.add('busy');
+        pathBar.classList.remove('held');
+        return;
+      }
+      reserved = ring + textMeasure.measureText(text).width + buttonW + 10;
+      const beside = items.length > 0 && pathBar.clientWidth - 20 - reserved >= items.length * 40 + (items.length - 1) * sepW;
+      pathBar.classList.toggle('held', beside);
+      pathBar.classList.toggle('busy', !beside);
+      if (!beside) return;
+    }
+    if (!items.length) return;
     for (const item of items) {
       item.textContent = item.dataset.full ?? '';
       item.removeAttribute('title');
     }
-    const sep = pathBar.querySelector('.sep');
-    const sepW = sep ? sep.getBoundingClientRect().width : 0;
     const fonts = items.map(fontOf);
     const texts = items.map((item, i) => {
       textMeasure.font = fonts[i];
       return textMeasure.measureText(item.dataset.full ?? '').width;
     });
-    const budget = pathBar.clientWidth - 20 - items.length * 10 - (items.length - 1) * sepW;
+    const budget = pathBar.clientWidth - 20 - reserved - items.length * 10 - (items.length - 1) * sepW;
     if (texts.reduce((a, b) => a + b, 0) <= budget) return;
     let lo = 16;
     let hi = Math.max(...texts);
@@ -3749,11 +3774,15 @@ export function createLibraryInstance(viewer, opts) {
       return item;
     };
     /**
-     * Add the Index item for the documents among `docPaths` that changed on disk or failed.
+     * Add the Index item for the documents among `docPaths` that changed on disk, failed, or are queued while bulk indexing is paused.
      * @param {string[]} docPaths
      */
     const addIndexItem = (docPaths) => {
-      const stale = docPaths.filter((p) => ['changed', 'error'].includes(manifest?.docs[p]?.status ?? ''));
+      const paused = !!ingest?.bulkPaused;
+      const stale = docPaths.filter((p) => {
+        const status = manifest?.docs[p]?.status;
+        return status === 'changed' || status === 'error' || (paused && status === 'pending');
+      });
       if (!stale.length) return;
       addItem('Index', false, async () => {
         if (!ingest) return;
@@ -3774,7 +3803,7 @@ export function createLibraryInstance(viewer, opts) {
     const addRecognizeItem = (docPaths) => {
       const eligible = docPaths.filter((p) => {
         const e = manifest?.docs[p];
-        return !!e && e.status === 'indexed' && !!e.hash && !e.ocrQueued
+        return !!e && e.status === 'indexed' && !!e.hash && !e.ocrQueued && p !== recognizingPath
           && (e.ocrDeep ?? 0) > 0
           && (!e.recognizedAt || (e.editedAt ?? 0) > e.recognizedAt);
       });
@@ -3783,6 +3812,18 @@ export function createLibraryInstance(viewer, opts) {
         : eligible.length === docPaths.length ? `Recognize text (${eligible.length} document${eligible.length === 1 ? '' : 's'})`
           : `Recognize text (${eligible.length} of ${docPaths.length})`;
       addItem(label, false, () => queueRecognize(eligible));
+    };
+    /**
+     * Add the Cancel text recognition item for the documents among `docPaths` queued for recognition or being recognized.
+     * @param {string[]} docPaths
+     */
+    const addCancelRecognizeItem = (docPaths) => {
+      const queued = docPaths.filter((p) => !!manifest?.docs[p]?.ocrQueued || p === recognizingPath);
+      if (!queued.length) return;
+      const label = docPaths.length === 1 ? 'Cancel text recognition'
+        : queued.length === docPaths.length ? `Cancel text recognition (${queued.length} document${queued.length === 1 ? '' : 's'})`
+          : `Cancel text recognition (${queued.length} of ${docPaths.length})`;
+      addItem(label, false, () => cancelRecognition(queued));
     };
     const split = !!viewer._rightGroup && !viewer._phoneUi;
     const sideName = (/** @type {number} */ g) => (g === 1 ? 'Right' : 'Left');
@@ -3797,6 +3838,7 @@ export function createLibraryInstance(viewer, opts) {
       const docsUnder = Object.keys(manifest.docs).filter((p) => p.startsWith(relPath));
       addIndexItem(docsUnder);
       addRecognizeItem(docsUnder);
+      addCancelRecognizeItem(docsUnder);
       if (canReveal) addItem(revealLabel, false, () => { if (store) shell.revealFile(store.id, relPath.slice(0, -1)); });
     } else {
       const multi = selectedPaths.has(relPath) && selectedPaths.size >= 2;
@@ -3830,6 +3872,7 @@ export function createLibraryInstance(viewer, opts) {
       if (!readOnly && paths.length) addItem('Move to…', false, () => openMovePicker(moveSetFor(relPath), card));
       addIndexItem(paths);
       addRecognizeItem(paths);
+      addCancelRecognizeItem(paths);
       if (canReveal && all.length === 1) addItem(revealLabel, false, () => { if (store) shell.revealFile(store.id, all[0]); });
       const single = paths.length === 1 && !otherPaths.length ? manifest.docs[paths[0]] : null;
       const revertPath = single && single.status === 'indexed' && single.hash && (single.editedAt || single.recognizedAt) ? paths[0] : null;
@@ -3994,6 +4037,7 @@ export function createLibraryInstance(viewer, opts) {
       const entry = manifest.docs[p];
       if (!entry) continue;
       delete manifest.docs[p];
+      ingest?.dropQueued(p);
       // Identical files share a hash and therefore a sidecar, so the data files go only with the last reference to it.
       const shared = Object.values(manifest.docs).some((e2) => e2.hash === entry.hash);
       if (entry.hash && !shared) {
@@ -4006,6 +4050,7 @@ export function createLibraryInstance(viewer, opts) {
       }
     }
     await store.writeManifest(manifest);
+    syncJob();
   };
 
   /**
@@ -4698,6 +4743,7 @@ export function createLibraryInstance(viewer, opts) {
         const back = await store.moveFile(move.to, backDir);
         delete manifest.docs[move.to];
         manifest.docs[back.relPath] = entry;
+        ingest?.rekeyPath(move.to, back.relPath);
         pairs.push([move.to, back.relPath]);
         entry.mtime = back.mtime;
         if (move.arrivedBefore) entry.arrived = move.arrivedBefore;
@@ -5551,6 +5597,7 @@ export function createLibraryInstance(viewer, opts) {
         const moved = await store.moveFile(key, destDir);
         delete manifest.docs[key];
         manifest.docs[moved.relPath] = entry;
+        ingest?.rekeyPath(key, moved.relPath);
         pairs.push([key, moved.relPath]);
         entry.mtime = moved.mtime;
         moves.push({
@@ -6572,6 +6619,17 @@ export function createLibraryInstance(viewer, opts) {
     render();
     ingest.start();
   };
+  /**
+   * Take documents out of the recognition queue, aborting the run in flight when it is one of them.
+   * @param {string[]} paths
+   */
+  const cancelRecognition = async (paths) => {
+    if (!ingest || !store || !manifest) return;
+    for (const p of paths) if (ingest.dropRecognize(p)) recognizeStopping = true;
+    await store.writeManifest(manifest);
+    syncJob();
+    render();
+  };
   /** Show `paths` in the document library. */
   const showInLibrary = (/** @type {string[]} */ paths) => {
     if (!store || !manifest) return;
@@ -6720,41 +6778,105 @@ export function createLibraryInstance(viewer, opts) {
       }, 160);
     }, 10000);
   };
-  /** Whether the path bar is showing an indexing or recognition job. */
-  let jobShown = false;
   /** Whether a walk of the store is under way. */
   let walkRunning = false;
   /** Whether the walk indicator's 300 ms delay has elapsed. */
   let walkShown = false;
   /** @type {number | undefined} */
   let walkTimer;
+  /** Latest `done` and `total` counts for the index lanes. */
+  let indexCounts = { done: 0, total: 0 };
+  /** The running task's counts from the queue's last progress event. */
+  let taskCounts = { done: 0, total: 0 };
+  /** Whether a task has begun since the queue last reported its loop ended. */
+  let ranSinceEnd = false;
+  /** Candidate status strings for the strip, widest first. */
+  let jobTexts = [''];
+  /** Whether the strip is showing the resting paused control. */
+  let jobResting = false;
+  /** @type {?string} The indexing state the menus last drew. */
+  let menuIndexingState = null;
   /**
-   * Draw the running job in the path bar, or give the bar back to the path.
-   * With no job to draw, draws the walk status instead once its delay has elapsed.
-   * @param {?{kind?: string, done: number, total: number, name: string, frac: number, alive: boolean, finishing: boolean, stopping: boolean}} job
+   * Bulk-indexing state surfaced by the Pause/Resume Indexing menu items.
+   * @returns {'running'|'paused'|'idle'}
    */
-  const syncJob = (job) => {
-    jobShown = !!job;
-    if (!job && walkShown) {
+  const indexingState = () => {
+    if (!ingest) return 'idle';
+    if (ingest.bulkPaused) return 'paused';
+    const task = ingest.current;
+    return ingest.discoveryLane.length || (task && task.kind !== 'recognize' && task.bulk) ? 'running' : 'idle';
+  };
+  /** Redraw the Pause Indexing rows when the indexing state changes, and tell the desktop shell. */
+  const syncIndexingMenu = () => {
+    const state = indexingState();
+    if (state === menuIndexingState) return;
+    menuIndexingState = state;
+    syncFolderRows();
+    viewer._notifyMenuState();
+  };
+  /** Take the job's elements out of the path bar. */
+  const clearJob = () => {
+    pathBar.classList.remove('busy', 'held');
+    ringTurn?.cancel();
+    ringTurn = null;
+    ringCoasting = false;
+    // Remove rather than hide so an idle bar's textContent is the path alone.
+    jobElem.remove();
+    jobBtn.remove();
+    jobHair.remove();
+  };
+  /** Draw the queue's state in the path bar, or give the bar back to the path. */
+  const syncJob = () => {
+    const task = ingest?.current ?? null;
+    const paused = !!ingest?.bulkPaused;
+    const left = ingest?.pendingCount() ?? 0;
+    /** @type {?{texts: string[], name: string, frac: number, alive: boolean, button: ?('pause'|'resume'|'stop'), disabled: boolean, resting: boolean}} */
+    let job = null;
+    if (task?.kind === 'recognize') {
+      const { done, total } = taskCounts;
+      const verb = recognizeStopping ? 'Stopping…' : 'Recognizing';
       job = {
-        kind: 'walk', done: 0, total: 0, name: '', frac: 0, alive: true, finishing: false, stopping: false,
+        texts: recognizeStopping ? [verb] : [`${verb} ${done} of ${total}`, `${done} of ${total}`, verb],
+        name: task.relPath.split('/').pop() || task.relPath,
+        frac: total ? (done - 1 + recognizeFrac) / total : 0,
+        alive: recognizeAlive,
+        button: 'stop',
+        // The Accurate tail cannot be interrupted.
+        disabled: recognizeFinishing || recognizeStopping,
+        resting: false,
+      };
+    } else if (task) {
+      const { done, total } = taskCounts;
+      const verb = paused && task.bulk ? 'Pausing…' : 'Indexing';
+      job = {
+        // Omit `done of total` while paused, since `total` includes the paused `discoveryLane` tasks.
+        texts: paused ? [verb] : [`${verb} ${done} of ${total}`, `${done} of ${total}`, verb],
+        name: task.relPath.split('/').pop() || task.relPath,
+        frac: total ? done / total : 0,
+        alive: paused,
+        button: paused ? 'resume' : (task.bulk || ingest?.discoveryLane.length ? 'pause' : null),
+        disabled: false,
+        resting: false,
+      };
+    } else if (paused && left) {
+      job = {
+        texts: [`${left} left`], name: '', frac: indexCounts.total ? indexCounts.done / indexCounts.total : 0, alive: false, button: 'resume', disabled: false, resting: true,
+      };
+    } else if (walkShown) {
+      job = {
+        texts: ['Looking for PDFs…'], name: '', frac: 0, alive: true, button: null, disabled: false, resting: false,
       };
     }
-    pathBar.classList.toggle('busy', !!job);
-    // The job's elements are removed rather than hidden, so an idle bar's text is the path alone.
+    jobResting = !!job?.resting;
     if (!job) {
-      ringTurn?.cancel();
-      ringTurn = null;
-      ringCoasting = false;
-      jobElem.remove();
-      jobStop.remove();
-      jobHair.remove();
+      clearJob();
+      syncIndexingMenu();
       return;
     }
     // Suppress transitions on re-attach because spinRing flushes style while jobElem and jobHair still hold the previous job's --f.
     const fresh = !jobElem.isConnected;
     if (fresh) {
-      pathBar.append(jobElem, jobStop, jobHair);
+      pathBar.append(jobElem, jobBtn, jobHair);
       jobArc.style.transition = 'none';
       jobHair.style.transition = 'none';
     }
@@ -6766,12 +6888,35 @@ export function createLibraryInstance(viewer, opts) {
       jobArc.style.transition = '';
       jobHair.style.transition = '';
     }
-    if (job.kind === 'walk') jobCount.textContent = 'Looking for PDFs…';
-    else jobCount.textContent = job.stopping ? 'Stopping…' : `${job.kind === 'recognize' ? 'Recognizing' : 'Indexing'} ${job.done} of ${job.total}`;
+    jobTexts = job.texts;
     jobName.textContent = job.name;
-    jobStop.hidden = job.kind === 'walk';
-    // The Accurate tail cannot be interrupted.
-    jobStop.disabled = job.finishing || job.stopping;
+    jobBtn.hidden = !job.button;
+    jobBtn.textContent = job.button === 'stop' ? 'Stop' : job.button === 'resume' ? 'Resume' : 'Pause';
+    jobBtn.dataset.act = job.button ?? '';
+    jobBtn.disabled = job.disabled;
+    fitPathBar();
+    syncIndexingMenu();
+  };
+  /** Pause bulk indexing. */
+  const pauseIndexing = () => {
+    if (!ingest || ingest.bulkPaused) return;
+    ingest.bulkPaused = true;
+    syncJob();
+    results.syncSummary();
+  };
+  /** Resume paused bulk indexing. */
+  const resumeIndexing = () => {
+    if (!ingest || !ingest.bulkPaused) return;
+    ingest.bulkPaused = false;
+    ingest.start();
+    syncJob();
+    results.syncSummary();
+  };
+  /** Pause or resume bulk indexing. */
+  const toggleIndexingPause = () => {
+    const state = indexingState();
+    if (state === 'paused') resumeIndexing();
+    else if (state === 'running') pauseIndexing();
   };
   /**
    * Show or update the banner for a recognition queue's failures.
@@ -6831,7 +6976,11 @@ export function createLibraryInstance(viewer, opts) {
     window.clearTimeout(walkTimer);
     walkRunning = false;
     walkShown = false;
-    syncJob(null);
+    indexCounts = { done: 0, total: 0 };
+    taskCounts = { done: 0, total: 0 };
+    ranSinceEnd = false;
+    menuIndexingState = null;
+    clearJob();
     if (ingestRenderTimer !== null) {
       window.clearTimeout(ingestRenderTimer);
       ingestRenderTimer = null;
@@ -7817,8 +7966,16 @@ export function createLibraryInstance(viewer, opts) {
     getEngineResponse: () => engineResponse,
     getEngineTiers: () => engineTiers,
     getEngineError: () => engineError,
-    indexing: () => !!ingest && (!!ingest.walking || !!ingest.walkAfter || ingest.userLane.length > 0 || ingest.discoveryLane.length > 0
+    indexing: () => !!ingest && (!!ingest.walking || !!ingest.walkAfter || ingest.userLane.length > 0 || (!ingest.bulkPaused && ingest.discoveryLane.length > 0)
       || (!!ingest.current && ingest.current.kind !== 'recognize')),
+    pausedUnindexed: () => {
+      if (!ingest?.bulkPaused || !manifest) return 0;
+      const allowed = fieldFiltersOn() ? allowedPaths() : null;
+      let n = 0;
+      for (const [p, e] of Object.entries(manifest.docs)) if (e.status === 'pending' && (!allowed || allowed.has(p))) n += 1;
+      return n;
+    },
+    resumeIndexing: () => resumeIndexing(),
     openEntry: (relPath, entry, where, keep) => (keep
       ? openEntry(relPath, entry, { ...where, group: where.group ?? targetGroup() })
       : previewEntry(relPath, entry, where)),
@@ -8116,19 +8273,29 @@ export function createLibraryInstance(viewer, opts) {
         recognizeFrac = quality ? 0.9 * pages : pages;
         recognizeFinishing = !!recognizingPath && quality && !!pageTotal && (pageDone || 0) >= pageTotal;
         recognizeAlive = !!recognizingPath && (!pageDone || recognizeFinishing);
+        if (current) {
+          taskCounts = { done, total };
+          ranSinceEnd = true;
+        }
+        if (!current || kind !== 'recognize') indexCounts = { done, total };
         if (!current) {
+          const ran = ranSinceEnd;
+          ranSinceEnd = false;
           recognizeStopping = false;
-          syncJob(null);
+          syncJob();
           const run = queueRun;
-          queueRun = { done: 0, failed: [], stopped: false };
-          if (!run.stopped && run.failed.length) noticeFailures(run, true);
+          // Keep `queueRun` open if `recognizeGate` held remaining recognition tasks when the loop exited.
+          if (!ingest?.recognizeLane.length) {
+            queueRun = { done: 0, failed: [], stopped: false };
+            if (!run.stopped && run.failed.length) noticeFailures(run, true);
+          }
           // Matching saved work needs every document's hash, which exists only once initial indexing finishes.
           if (store?.unrecorded && manifest && !confirmScrim && visible && surface.style.display !== 'none' && !ingest?.pendingCount()) {
             const entries = Object.values(manifest.docs);
             if (entries.length && entries.every((e) => e.status !== 'pending')) offerSavedWork().catch(() => { });
           }
           // The queue also drains here after idle ticks, which change nothing a card or row displays.
-          if (done > 0) {
+          if (ran) {
             const rebuild = () => {
               render();
               results.syncSummary();
@@ -8147,16 +8314,7 @@ export function createLibraryInstance(viewer, opts) {
           }
           return;
         }
-        syncJob({
-          kind,
-          done,
-          total,
-          name: current.split('/').pop() || current,
-          frac: kind === 'recognize' ? (done - 1 + recognizeFrac) / total : done / total,
-          alive: kind === 'recognize' && recognizeAlive,
-          finishing: recognizeFinishing,
-          stopping: recognizeStopping,
-        });
+        syncJob();
         results.syncSummary();
         for (const rp of new Set([recognizingPath, wasRecognizing])) {
           if (!rp || receipts.get(rp)?.morphing) continue;
@@ -8250,11 +8408,11 @@ export function createLibraryInstance(viewer, opts) {
         if (walking) {
           walkTimer = window.setTimeout(() => {
             walkShown = true;
-            if (!jobShown) syncJob(null);
+            syncJob();
           }, 300);
         } else {
           walkShown = false;
-          if (!jobShown) syncJob(null);
+          syncJob();
         }
         results.syncSummary();
       },
@@ -8450,7 +8608,7 @@ export function createLibraryInstance(viewer, opts) {
           const finalStem = relPath.slice(relPath.lastIndexOf('/') + 1).replace(/\.pdf$/i, '');
           await store.importSourceFile(finalStem + ocrName.slice(file.name.replace(/\.pdf$/i, '').length), ocrFile, currentDir);
         }
-        await ingest.enqueue(relPath, { size: file.size, mtime: file.lastModified });
+        await ingest.enqueue(relPath, { size: file.size, mtime: file.lastModified }, { bulk: true });
         const sourcePath = String(shell?.pathForFile?.(file) || '').replace(/\\/g, '/');
         const sourceDir = sourcePath.slice(0, sourcePath.lastIndexOf('/'));
         justAdded.unshift({ relPath, from: sourceDir.slice(sourceDir.lastIndexOf('/') + 1) });
@@ -8768,6 +8926,9 @@ export function createLibraryInstance(viewer, opts) {
   const closeFolderRow = isLibrary ? {
     svg: MENU_CLOSE_SVG, label: 'Close Folder', act: () => closeFolder(), hover: previewClose,
   } : null;
+  const pauseRow = isLibrary ? {
+    svg: MENU_PAUSE_SVG, label: 'Pause Indexing', act: toggleIndexingPause, disabledHint: () => (indexingState() === 'idle' ? 'Nothing is being indexed.' : null),
+  } : null;
   /**
    * The folder actions the column's actions menu lists.
    * A row's `disabledHint` returns why it cannot run now, or null.
@@ -8783,12 +8944,12 @@ export function createLibraryInstance(viewer, opts) {
       disabledHint: () => (store && !folderDirs.has(store.id) ? REVEAL_UNKNOWN_HINT : null),
     });
   }
-  if (closeFolderRow) {
+  if (closeFolderRow && pauseRow) {
     folderActions.push(
       { svg: MENU_FOLDER_SVG, label: 'Open Another Folder…', act: () => openFolder() },
       'sep',
       { svg: MENU_REFRESH_SVG, label: 'Refresh Folder', act: () => refreshBtn.click() },
-      { svg: MENU_LIBRARY_SVG, label: 'Rebuild Search Index', act: () => rebuildIndex() },
+      pauseRow,
       { svg: MENU_STORAGE_SVG, label: 'Library Storage…', act: () => openStorage() },
       'sep',
       closeFolderRow,
@@ -8803,7 +8964,7 @@ export function createLibraryInstance(viewer, opts) {
   /** @type {?HTMLElement} */
   let closeFolderItem = null;
   /** @type {?HTMLElement} */
-  let rebuildItem = null;
+  let pauseItem = null;
   /** @type {?HTMLElement} */
   let storageItem = null;
   if (viewer._appMenu && isLibrary) {
@@ -8814,10 +8975,10 @@ export function createLibraryInstance(viewer, opts) {
     viewer._appMenu.menuElem.insertBefore(closeFolderItem, openFolderItem.nextSibling);
     closeFolderItem.addEventListener('mouseenter', () => { if (store) previewClose(true); });
     closeFolderItem.addEventListener('mouseleave', () => previewClose(false));
-    rebuildItem = viewer._appMenu.addAction('Rebuild search index', MENU_LIBRARY_SVG, () => { if (store) rebuildIndex(); });
-    viewer._appMenu.menuElem.insertBefore(rebuildItem, closeFolderItem.nextSibling);
+    pauseItem = viewer._appMenu.addAction('Pause indexing', MENU_PAUSE_SVG, toggleIndexingPause);
+    viewer._appMenu.menuElem.insertBefore(pauseItem, closeFolderItem.nextSibling);
     storageItem = viewer._appMenu.addAction('Library storage…', MENU_STORAGE_SVG, () => { if (store) openStorage(); });
-    viewer._appMenu.menuElem.insertBefore(storageItem, rebuildItem.nextSibling);
+    viewer._appMenu.menuElem.insertBefore(storageItem, pauseItem.nextSibling);
   }
   const folderDocCount = () => viewer._tabs.filter((t) => ownsTab(t) && (t.libraryHash || t.libraryRelPath)).length;
   const closeFolderLabel = () => {
@@ -8829,11 +8990,23 @@ export function createLibraryInstance(viewer, opts) {
     if (closeFolderRow) closeFolderRow.label = closeFolderLabel();
     const closeText = closeFolderItem && [...closeFolderItem.childNodes].find((c) => c.nodeType === Node.TEXT_NODE);
     if (closeText) closeText.textContent = n ? `Close folder and ${n} document${n === 1 ? '' : 's'}` : 'Close folder';
-    for (const item of [closeFolderItem, rebuildItem, storageItem]) {
+    const paused = indexingState() === 'paused';
+    if (pauseRow) {
+      pauseRow.label = paused ? 'Resume Indexing' : 'Pause Indexing';
+      pauseRow.svg = paused ? MENU_RESUME_SVG : MENU_PAUSE_SVG;
+    }
+    if (pauseItem) {
+      const pauseText = [...pauseItem.childNodes].find((c) => c.nodeType === Node.TEXT_NODE);
+      if (pauseText) pauseText.textContent = paused ? 'Resume indexing' : 'Pause indexing';
+      const glyph = pauseItem.querySelector('.scribe-app-menu-ic');
+      if (glyph) glyph.innerHTML = paused ? MENU_RESUME_SVG : MENU_PAUSE_SVG;
+    }
+    for (const item of [closeFolderItem, pauseItem, storageItem]) {
       if (!item) continue;
-      item.classList.toggle('disabled', !store);
-      item.ariaDisabled = store ? 'false' : 'true';
-      item.tabIndex = store ? 0 : -1;
+      const on = !!store && (item !== pauseItem || indexingState() !== 'idle');
+      item.classList.toggle('disabled', !on);
+      item.ariaDisabled = on ? 'false' : 'true';
+      item.tabIndex = on ? 0 : -1;
     }
   };
   syncFolderRows();
@@ -9115,18 +9288,21 @@ export function createLibraryInstance(viewer, opts) {
     ingest.start();
   });
 
-  jobStop.addEventListener('click', () => {
+  jobBtn.addEventListener('click', () => {
     if (!ingest) return;
-    queueRun.stopped = true;
-    ingest.cancel();
-    saveManifestSoon();
-    if (recognizingPath) {
-      recognizeStopping = true;
-      jobCount.textContent = 'Stopping…';
-      spinRing(true);
-      jobStop.disabled = true;
-    } else syncJob(null);
-    render();
+    const { act } = jobBtn.dataset;
+    if (act === 'pause') {
+      pauseIndexing();
+    } else if (act === 'resume') {
+      resumeIndexing();
+    } else if (act === 'stop') {
+      queueRun.stopped = true;
+      ingest.cancelRecognize();
+      saveManifestSoon();
+      if (recognizingPath) recognizeStopping = true;
+      syncJob();
+      render();
+    }
   });
 
   // With no folder connected, a dropped folder is refused here, since the viewer would open its files as tabs.
@@ -9449,6 +9625,8 @@ export function createLibraryInstance(viewer, opts) {
       searchStats: () => engine.stats(),
       openFolder,
       rebuildIndex,
+      indexingState,
+      toggleIndexingPause,
       openStorage,
       closeFolder,
       ownsTab: (/** @type {?{libraryHash?: string, libraryRelPath?: string}} */ tab) => ownsTab(tab) && !!(tab?.libraryHash || tab?.libraryRelPath),
@@ -9631,7 +9809,7 @@ export function createLibraryInstance(viewer, opts) {
       }
       openFolderItem?.remove();
       closeFolderItem?.remove();
-      rebuildItem?.remove();
+      pauseItem?.remove();
       storageItem?.remove();
       sortDropdown.destroy();
       newDropdown.destroy();

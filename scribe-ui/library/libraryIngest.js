@@ -109,6 +109,11 @@ const recordTextSignals = (entry, doc) => {
   entry.ocrDeep = stats ? selectOcrPages(stats, pdfType, 'autoDeep').filter(Boolean).length : 0;
 };
 
+/**
+ * A task on the index lanes.
+ * @typedef {{relPath: string, kind: 'ingest'|'verify', resetSidecar?: boolean, added?: boolean}} IndexTask
+ */
+
 export class LibraryIngest {
   /**
    * Maximum idle time (ms) without per-page import progress before ingest aborts the document.
@@ -122,6 +127,8 @@ export class LibraryIngest {
    * @param {ReturnType<typeof import('./search/searchClient.js').createSearchClient>} callbacks.engine
    * @param {(state: {done: number, total: number, current: string, kind?: string, pageDone?: number, pageTotal?: number}) => void} [callbacks.onProgress]
    *    `kind` names the running task; recognition tasks also report page progress.
+   *    `done` and `total` count index and verify tasks together, and recognition tasks separately.
+   *    An empty `current` marks the end of a run and reports the index lanes' counts.
    * @param {(relPath: string) => void} [callbacks.onDocDone] - Fires after a document reaches a terminal status.
    * @param {(explicit: boolean) => boolean} [callbacks.recognizeGate] - Permission check before each recognition task.
    *    `explicit` is true for a request made this session, false for one resumed from the manifest.
@@ -174,14 +181,23 @@ export class LibraryIngest {
      * @type {?{relPath: string, outcome: 'done'|'stopped'|'failed'}}
      */
     this.recognized = null;
-    /** @type {Array<{relPath: string, kind: 'ingest'|'verify', resetSidecar?: boolean}>} Explicit user requests. Always drained first. */
+    /**
+     * Explicit per-document index requests.
+     * Each path appears at most once across `userLane` and `discoveryLane`.
+     * @type {IndexTask[]}
+     */
     this.userLane = [];
-    /** @type {Array<{relPath: string, kind: 'ingest'|'verify'}>} Scan-discovered work. */
+    /** @type {IndexTask[]} Bulk index tasks from scans, index rebuilds, and added files. */
     this.discoveryLane = [];
     /** @type {Array<{relPath: string, kind: 'recognize', explicit: boolean}>} Text recognition, drained after the index lanes and gated separately. */
     this.recognizeLane = [];
     this.running = false;
+    /** Index and verify tasks started since the index lanes last drained. */
     this.done = 0;
+    /** Recognition tasks started since `recognizeLane` last drained. */
+    this.recognizeDone = 0;
+    /** Whether bulk indexing (`discoveryLane`) is paused by the user. */
+    this.bulkPaused = false;
     /** When set, start() stops draining after the in-flight task, so a folder operation can run against a quiet queue. */
     this.paused = false;
     /**
@@ -191,7 +207,11 @@ export class LibraryIngest {
     this.held = false;
     /** @type {?Promise<void>} Settles once the running loop has ended and written what it had pending. */
     this.settling = null;
-    /** @type {?{relPath: string, kind: 'ingest'|'verify'|'recognize'}} */
+    /**
+     * The task in flight.
+     * `bulk` is true when the task came from `discoveryLane`.
+     * @type {?{relPath: string, kind: 'ingest'|'verify'|'recognize', bulk: boolean}}
+     */
     this.current = null;
     /**
      * Content hashes of documents currently being saved by a viewer tab.
@@ -301,9 +321,17 @@ export class LibraryIngest {
       this.discoveryLane.push({ relPath, kind: 'ingest' });
     }
     const unreadInside = [...unreadable.keys()].map((d) => `${d}/`);
+    /** @type {Set<string>} */
+    const gone = new Set();
     for (const [relPath, entry] of Object.entries(this.manifest.docs)) {
       if (files.has(relPath) || unreadFiles.has(relPath) || entry.status === 'missing' || unreadInside.some((d) => relPath.startsWith(d))) continue;
       entry.status = 'missing';
+      gone.add(relPath);
+    }
+    // Prune vanished paths except `t.added`, since a file added mid-walk is not in `files` until the next walk.
+    if (gone.size) {
+      this.discoveryLane = this.discoveryLane.filter((t) => t.added || !gone.has(t.relPath));
+      this._releaseIdlePause();
     }
     for (const p of this.manifest.dirs ?? []) if (unreadInside.some((d) => p.startsWith(d))) dirs.add(p);
     for (const p of this.manifest.others ?? []) if (unreadInside.some((d) => p.startsWith(d))) others.add(p);
@@ -323,9 +351,9 @@ export class LibraryIngest {
    * `resetSidecar` is the revert path, which removes the sidecar.
    * @param {string} relPath
    * @param {{size?: number, mtime?: number}} [info]
-   * @param {{resetSidecar?: boolean, writeManifest?: boolean}} [opts]
+   * @param {{resetSidecar?: boolean, writeManifest?: boolean, bulk?: boolean}} [opts] - `bulk` queues on `discoveryLane` so `bulkPaused` holds it.
    */
-  async enqueue(relPath, info = {}, { resetSidecar = false, writeManifest = true } = {}) {
+  async enqueue(relPath, info = {}, { resetSidecar = false, writeManifest = true, bulk = false } = {}) {
     const existing = this.manifest.docs[relPath];
     /** @type {import('./libraryStore.js').LibraryDocEntry} */
     const entry = {
@@ -343,7 +371,17 @@ export class LibraryIngest {
     this.manifest.docs[relPath] = entry;
     if (writeManifest) await this.store.writeManifest(this.manifest);
     this.store.trimDue = true;
-    this.userLane.push({ relPath, kind: 'ingest', resetSidecar });
+    const asked = this.userLane.find((t) => t.relPath === relPath);
+    const found = this.discoveryLane.findIndex((t) => t.relPath === relPath);
+    if (bulk) {
+      if (asked || found >= 0) return;
+      const at = this.discoveryLane.findIndex((t) => !t.added);
+      this.discoveryLane.splice(at < 0 ? this.discoveryLane.length : at, 0, { relPath, kind: 'ingest', added: true });
+      return;
+    }
+    if (found >= 0) this.discoveryLane.splice(found, 1);
+    if (asked) asked.resetSidecar = asked.resetSidecar || resetSidecar;
+    else this.userLane.push({ relPath, kind: 'ingest', resetSidecar });
   }
 
   /**
@@ -362,16 +400,20 @@ export class LibraryIngest {
 
   /** Queue every indexed, waiting and failed document for a rebuild of the index. */
   enqueueRebuild() {
+    this.bulkPaused = false;
+    this.done = 0;
     const asked = new Set(this.userLane.map((t) => t.relPath));
+    /** @type {typeof this.discoveryLane} */
+    const tasks = [];
     for (const [relPath, entry] of Object.entries(this.manifest.docs)) {
       if (asked.has(relPath) || (entry.status !== 'indexed' && entry.status !== 'pending' && entry.status !== 'error')) continue;
       if (entry.status !== 'error' && entry.hash) entry.checkHash = true;
       entry.status = 'pending';
       delete entry.retried;
-      this.userLane.push({ relPath, kind: 'ingest' });
+      tasks.push({ relPath, kind: 'ingest' });
       asked.add(relPath);
     }
-    this.discoveryLane = this.discoveryLane.filter((t) => !asked.has(t.relPath));
+    this.discoveryLane = [...this.discoveryLane.filter((t) => !asked.has(t.relPath)), ...tasks];
     this.store.trimDue = true;
   }
 
@@ -382,6 +424,11 @@ export class LibraryIngest {
   cancel() {
     this.userLane.length = 0;
     this.discoveryLane.length = 0;
+    this.cancelRecognize();
+  }
+
+  /** Drop every queued recognition and abort the one in flight. */
+  cancelRecognize() {
     for (const r of this.recognizeLane) {
       const entry = this.manifest.docs[r.relPath];
       if (entry) delete entry.ocrQueued;
@@ -407,20 +454,54 @@ export class LibraryIngest {
   }
 
   /**
+   * Remove waiting tasks for `relPath` from every lane.
+   * @param {string} relPath
+   */
+  dropQueued(relPath) {
+    this.userLane = this.userLane.filter((t) => t.relPath !== relPath);
+    this.discoveryLane = this.discoveryLane.filter((t) => t.relPath !== relPath);
+    this.recognizeLane = this.recognizeLane.filter((r) => r.relPath !== relPath);
+    this._releaseIdlePause();
+  }
+
+  /** Clear `bulkPaused` once no bulk task is queued or in flight. */
+  _releaseIdlePause() {
+    if (this.bulkPaused && !this.discoveryLane.length && !this.current?.bulk) this.bulkPaused = false;
+  }
+
+  /**
    * Re-key queued work after an in-app directory rename, so pending tasks follow their files.
-   * The in-flight task raced the disk move, so it is requeued at its new path in case its read failed.
    * @param {string} oldDir
    * @param {string} newDir
    */
   renameDirPrefix(oldDir, newDir) {
     const oldPrefix = `${oldDir}/`;
-    /** @param {string} p */
-    const rekey = (p) => (p.startsWith(oldPrefix) ? newDir + p.slice(oldDir.length) : p);
+    this._rekeyTasks((p) => (p.startsWith(oldPrefix) ? newDir + p.slice(oldDir.length) : p));
+  }
+
+  /**
+   * Re-key queued work after one document moved in the app, so its pending task follows it.
+   * @param {string} oldPath
+   * @param {string} newPath
+   */
+  rekeyPath(oldPath, newPath) {
+    this._rekeyTasks((p) => (p === oldPath ? newPath : p));
+  }
+
+  /**
+   * Apply a path mapping to every lane.
+   * @param {(p: string) => string} rekey
+   */
+  _rekeyTasks(rekey) {
     for (const t of this.userLane) t.relPath = rekey(t.relPath);
     for (const t of this.discoveryLane) t.relPath = rekey(t.relPath);
     for (const t of this.recognizeLane) t.relPath = rekey(t.relPath);
+    // The in-flight task raced the disk move, so it is requeued at its new path in case its read failed.
     if (this.current && rekey(this.current.relPath) !== this.current.relPath) {
-      this.discoveryLane.unshift({ relPath: rekey(this.current.relPath), kind: this.current.kind });
+      const { kind, bulk } = this.current;
+      const relPath = rekey(this.current.relPath);
+      if (kind === 'recognize') this.recognizeLane.unshift({ relPath, kind, explicit: true });
+      else (bulk ? this.discoveryLane : this.userLane).unshift({ relPath, kind });
     }
   }
 
@@ -441,13 +522,24 @@ export class LibraryIngest {
       let idle = false;
       while (!idle) {
         if (this.paused || this.held) break;
-        let task = this.userLane.shift() || this.discoveryLane.shift();
+        /** @type {IndexTask | {relPath: string, kind: 'recognize', explicit: boolean} | undefined} */
+        let task = this.userLane.shift();
+        let bulk = false;
+        if (!task && !this.bulkPaused) {
+          task = this.discoveryLane.shift();
+          bulk = !!task;
+        }
         if (!task && this.recognizeLane.length && this.recognizeGate?.(this.recognizeLane[0].explicit)) task = this.recognizeLane.shift();
         if (task) {
-          this.current = task;
-          this.done++;
+          this.current = { relPath: task.relPath, kind: task.kind, bulk };
+          const recognize = task.kind === 'recognize';
+          if (recognize) this.recognizeDone++;
+          else this.done++;
           this.onProgress?.({
-            done: this.done, total: this.done + this.pendingCount(), current: task.relPath, kind: task.kind,
+            done: recognize ? this.recognizeDone : this.done,
+            total: recognize ? this.recognizeDone + this.recognizeLane.length : this.done + this.pendingCount(),
+            current: task.relPath,
+            kind: task.kind,
           });
           try {
             if (task.kind === 'verify') await this._verify(task.relPath);
@@ -478,8 +570,8 @@ export class LibraryIngest {
           await this.store.trimCaches(this.manifest).catch(() => { this.store.trimDue = true; });
         }
         // A start() call returns at once while this loop runs, so work queued during the writes above is taken up here.
-        // Only work the next pass would take counts, or a recognition held back by its gate would spin the loop.
-        if (this.userLane.length || this.discoveryLane.length || (this.recognizeLane.length && this.recognizeGate?.(this.recognizeLane[0].explicit))) continue;
+        // Only work the next pass would take counts, or a recognition held back by its gate or a paused discovery lane would spin the loop.
+        if (this.userLane.length || (!this.bulkPaused && this.discoveryLane.length) || (this.recognizeLane.length && this.recognizeGate?.(this.recognizeLane[0].explicit))) continue;
         idle = true;
       }
     } finally {
@@ -487,18 +579,26 @@ export class LibraryIngest {
       this.current = null;
       try {
         if (manifestPending) await this.store.writeManifest(this.manifest).catch(() => {});
-        this.onProgress?.({ done: this.done, total: this.done + this.pendingCount(), current: '' });
+        // `writeManifest` above yields after `this.running = false`, so a concurrent `start()` may already own the queue and counts.
+        if (!this.running) {
+          this._releaseIdlePause();
+          this.onProgress?.({ done: this.done, total: this.done + this.pendingCount(), current: '' });
+        }
       } finally {
-        this.done = 0;
+        // Keep the running tally while tasks remain held by a pause or `recognizeGate`.
+        if (!this.running) {
+          if (!this.pendingCount()) this.done = 0;
+          if (!this.recognizeLane.length) this.recognizeDone = 0;
+        }
         if (this.settling === settling) this.settling = null;
         settle();
       }
     }
   }
 
-  /** Tasks still waiting in the lanes the progress display counts. */
+  /** Index and verify tasks waiting in `userLane` and `discoveryLane`. */
   pendingCount() {
-    return this.userLane.length + this.discoveryLane.length + this.recognizeLane.length;
+    return this.userLane.length + this.discoveryLane.length;
   }
 
   /**
@@ -676,7 +776,7 @@ export class LibraryIngest {
         }),
       ]);
       if (outcome === 'pending') {
-        this.userLane.unshift({ relPath, kind: 'ingest' });
+        (this.current?.bulk ? this.discoveryLane : this.userLane).unshift({ relPath, kind: 'ingest', resetSidecar });
       } else {
         entry.status = outcome;
         delete entry.checkHash;
@@ -734,7 +834,7 @@ export class LibraryIngest {
         prevProgress?.(msg);
         if (msg && msg.type === 'convert' && typeof msg.n === 'number') seen.add(msg.n);
         this.onProgress?.({
-          done: this.done, total: this.done + this.pendingCount(), current: relPath, kind: 'recognize', pageDone: seen.size, pageTotal,
+          done: this.recognizeDone, total: this.recognizeDone + this.recognizeLane.length, current: relPath, kind: 'recognize', pageDone: seen.size, pageTotal,
         });
       };
       try {
