@@ -418,7 +418,7 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-badge.morph { box-sizing: border-box; overflow: hidden; min-width: 0; transition: width .2s ease, background-color .16s ease, color .16s ease; }
 .scribe-pdf-viewer .scribe-library-badge.leaving { opacity: 0; transition: opacity .16s ease; }
 .scribe-pdf-viewer .scribe-library-row.cf .nm .m2.fold { overflow: hidden; transition: height .16s ease, margin-top .16s ease; }
-.scribe-pdf-viewer .scribe-library-retry { border: none; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--scribe-accent); cursor: pointer; }
+.scribe-pdf-viewer .scribe-library-retry { border: none; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--scribe-accent); cursor: pointer; -webkit-user-select: none; user-select: none; }
 .scribe-pdf-viewer .scribe-library-card .status { position: absolute; left: 0; right: 0; top: 0; aspect-ratio: 3 / 4; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 4px; padding-bottom: 6.667%; box-sizing: border-box; pointer-events: none; opacity: 0; transition: opacity .12s ease; }
 .scribe-pdf-viewer .scribe-library-card .status.on { opacity: 1; }
 .scribe-pdf-viewer .scribe-library-card .status > * { pointer-events: auto; }
@@ -524,14 +524,14 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-rlist::-webkit-scrollbar-track { background: transparent; }
 .scribe-pdf-viewer .scribe-library-rlist::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
 .scribe-pdf-viewer .scribe-library-rwrap { outline: none; }
-.scribe-pdf-viewer .scribe-library-rsummary { padding: 12px 16px 8px; }
-.scribe-pdf-viewer .scribe-library-rsummary .n { font-weight: 600; }
+.scribe-pdf-viewer .scribe-library-rsummary { padding: 12px 16px 8px; -webkit-user-select: text; user-select: text; }
+.scribe-pdf-viewer .scribe-library-rsummary .n { font-weight: 600; cursor: text; }
 .scribe-pdf-viewer .scribe-library-rsummary.count { padding: 12px 16px 4px; font-size: 12px; color: var(--scribe-ink-2); }
 .scribe-pdf-viewer .scribe-library-rsummary.count .n { font-weight: 400; }
 .scribe-pdf-viewer .scribe-library-rsummary.count b { font-weight: 600; color: var(--scribe-ink); }
-.scribe-pdf-viewer .scribe-library-rdoc { padding: 9px 12px 3px 16px; font-size: 13px; font-weight: 600; }
-.scribe-pdf-viewer .scribe-library-rdoc .m { font-weight: 400; color: var(--scribe-ink-3); font-size: 12px; overflow-wrap: anywhere; }
-.scribe-pdf-viewer .scribe-library-rdoc .t { overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; cursor: text; }
+.scribe-pdf-viewer .scribe-library-rdoc { padding: 9px 12px 3px 16px; font-size: 13px; font-weight: 600; -webkit-user-select: text; user-select: text; }
+.scribe-pdf-viewer .scribe-library-rdoc .m { font-weight: 400; color: var(--scribe-ink-3); font-size: 12px; overflow-wrap: anywhere; cursor: text; }
+.scribe-pdf-viewer .scribe-library-rdoc .t { overflow-wrap: anywhere; cursor: text; }
 .scribe-pdf-viewer .scribe-library-hit.context { outline: 1px solid var(--scribe-accent); outline-offset: -1px; }
 .scribe-pdf-viewer .scribe-library-hit { display: flex; gap: 10px; padding: 6px 12px 6px 16px; cursor: pointer; align-items: flex-start; }
 .scribe-pdf-viewer .scribe-library-hit:hover { background: var(--scribe-hover); }

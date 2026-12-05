@@ -115,6 +115,14 @@ export function createResultsView({
       summary.dataset.paintedAt = String(performance.now());
     }
     summary.appendChild(summaryN);
+    // macOS selects the word under a right-click before `contextmenu` fires, so whether the user had selected text is read at the press.
+    let selectedAtPress = false;
+    summary.addEventListener('pointerdown', () => { selectedAtPress = window.getSelection()?.isCollapsed === false; });
+    summary.addEventListener('contextmenu', (e) => {
+      if (selectedAtPress) return;
+      e.preventDefault();
+      window.getSelection()?.removeAllRanges();
+    });
     wrap.appendChild(summary);
 
     const allowed = getAllowed();
@@ -593,8 +601,7 @@ export function createResultsView({
         g.more = null;
       }
       const total = matchesOn(g.pages);
-      const { pageCount } = g.docRef.entry;
-      g.meta.textContent = `${pageCount} page${pageCount === 1 ? '' : 's'} · ${total} match${total === 1 ? '' : 'es'} on ${g.pages.length} page${g.pages.length === 1 ? '' : 's'}`;
+      g.meta.textContent = `${total} match${total === 1 ? '' : 'es'} on ${g.pages.length} page${g.pages.length === 1 ? '' : 's'}`;
     };
 
     /**
