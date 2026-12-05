@@ -24,14 +24,14 @@ export class PdfScheduler {
   parsePdfPage = (args) => this.scheduler.addJob('parsePdfPage', args);
 
   /**
-   * Extract text on a worker and return the page's deflated records and per-page metadata.
+   * Parse a single page into page and detail records.
    * @param {{ pageIndex: number, dpi: number }} args
    * @returns {Promise<import('./worker/pdfWorker.js').ParsedPageRecords>}
    */
   parsePdfPageRecords = (args) => this.scheduler.addJob('parsePdfPageRecords', args);
 
   /**
-   * Lay out a consecutive run of pages on a worker from their deflated page records and return updated records.
+   * Lay out a run of consecutive pages from their uncompressed page records.
    * @param {Parameters<typeof import('./worker/pdfWorker.js').layoutPdfChunkRecords>[0]} args
    * @returns {ReturnType<typeof import('./worker/pdfWorker.js').layoutPdfChunkRecords>}
    */

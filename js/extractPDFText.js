@@ -34,8 +34,8 @@ export async function extractInternalPDFText(doc, options = {}) {
   const pageDPI = doc.images.pdfDims300.map((x) => 300 * Math.min(x.width, 3500) / x.width);
   const staged = new PageStore();
   /**
-   * Per-page parse metadata kept alongside `staged`.
-   * @type {Array<Omit<import('./worker/pdfWorker.js').ParsedPageRecords, 'record'|'detail'>>}
+   * Per-page parse results.
+   * @type {Array<Omit<import('./worker/pdfWorker.js').ParsedPageRecords, 'record'|'detail'> & {record?: ?Uint8Array, detail?: ?Uint8Array}>}
    */
   const parsed = new Array(pageCount);
   // Dispatch parse jobs in a rolling window rather than staging every page at once: the scheduler runs same-tier jobs FIFO,
@@ -68,9 +68,7 @@ export async function extractInternalPDFText(doc, options = {}) {
       } else {
         const result = await pdfScheduler.parsePdfPageRecords({ pageIndex: i, dpi: pageDPI[i] });
         if (!result || typeof result !== 'object') continue;
-        const { record, detail, ...kept } = result;
-        staged.setRecords(i, 'pdf', record, detail, kept.flags, { words: kept.words, nativeWords: kept.nativeWords, textSource: 'pdf' });
-        parsed[i] = kept;
+        parsed[i] = result;
       }
       options.onProgress?.();
     }
@@ -122,7 +120,7 @@ export async function extractInternalPDFText(doc, options = {}) {
           const pages = [];
           for (let n = first; n < last; n++) {
             pages.push({
-              record: staged.heldRecord(n, 'pdf'), flags: parsed[n].flags, signals: parsed[n].signals, dataTablePage: parsed[n].dataTablePage, provisionalTables: parsed[n].provisionalTables,
+              record: /** @type {Uint8Array} */ (parsed[n].record), flags: parsed[n].flags, signals: parsed[n].signals, dataTablePage: parsed[n].dataTablePage, provisionalTables: parsed[n].provisionalTables,
             });
           }
           out = await pdfScheduler.layoutPdfChunkRecords({
@@ -130,9 +128,12 @@ export async function extractInternalPDFText(doc, options = {}) {
           });
           if (!out || typeof out !== 'object') return null;
           out.pages.forEach((page, k) => {
-            staged.replaceRecord(first + k, 'pdf', page.record, { words: page.words, nativeWords: page.nativeWords, textSource: 'pdf' });
+            const held = parsed[first + k];
+            staged.setRecords(first + k, 'pdf', page.record, /** @type {Uint8Array} */ (held.detail), held.flags, { words: page.words, nativeWords: page.nativeWords, textSource: 'pdf' });
             if (page.order) staged.setDetailOrder(first + k, 'pdf', page.order);
-            parsed[first + k].dataTablePage = page.dataTablePage;
+            held.dataTablePage = page.dataTablePage;
+            held.record = null;
+            held.detail = null;
           });
         }
         carry = out.carry;

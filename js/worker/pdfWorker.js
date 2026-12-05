@@ -3,9 +3,7 @@ import { pageFillShapes, wordSignalsOf } from '../pdf/parsePdfDoc.js';
 import {
   encodePageRecord, encodeDetailRecord, decodePageRecord, readPageRecordExtras,
 } from '../containers/pageRecord.js';
-import {
-  deflateRecord, inflateRecord, fillShapeFlags, detailOrderAfter,
-} from '../containers/pageStore.js';
+import { deflateRecord, fillShapeFlags, detailOrderAfter } from '../containers/pageStore.js';
 
 const parentPort = typeof process === 'undefined' ? globalThis : (await import('node:worker_threads')).parentPort;
 
@@ -29,10 +27,10 @@ export async function parsePdfPage(args) {
 }
 
 /**
- * Deflated page and detail records plus per-page metadata from a worker page parse.
+ * Page and detail records plus per-page metadata from a worker page parse.
  * @typedef {Object} ParsedPageRecords
- * @property {Uint8Array} record
- * @property {Uint8Array} detail
+ * @property {Uint8Array} record - Uncompressed page record.
+ * @property {Uint8Array} detail - Deflated detail record.
  * @property {number} flags - Fill-shape flags stored in the page record header.
  * @property {number} words
  * @property {number} nativeWords - Number of words with a native-text entry.
@@ -46,7 +44,7 @@ export async function parsePdfPage(args) {
  */
 
 /**
- * Parse a single page for text extraction and return its deflated records and per-page metadata.
+ * Parse a single page into page and detail records.
  * @param {{ pageIndex: number, dpi: number }} args
  * @returns {Promise<ParsedPageRecords>}
  */
@@ -65,7 +63,7 @@ export async function parsePdfPageRecords(args) {
     }
   }
   return {
-    record: await deflateRecord(encodePageRecord(pageObj, nativeText, flags)),
+    record: encodePageRecord(pageObj, nativeText, flags),
     detail: await deflateRecord(encodeDetailRecord(pageObj, nativeText, fillShapes)),
     flags,
     words,
@@ -81,7 +79,7 @@ export async function parsePdfPageRecords(args) {
 }
 
 /**
- * Lay out a run of consecutive pages from their deflated page records.
+ * Lay out a run of consecutive pages from their uncompressed page records.
  * @param {{ pages: Array<{record: Uint8Array, flags: number, signals: ParsedPageRecords['signals'], dataTablePage: ParsedPageRecords['dataTablePage'],
  *   provisionalTables: ParsedPageRecords['provisionalTables']}>, pdfType: "image"|"text"|"ocr", carry: ?import('../pdf/parsePdfDoc.js').ChunkCarry,
  *   docPageCount: number }} args
@@ -96,9 +94,8 @@ export async function layoutPdfChunkRecords({
   const idsBefore = [];
   const nativeBits = [];
   const results = pages.map((given) => {
-    const raw = inflateRecord(given.record);
-    const pageObj = decodePageRecord(raw);
-    const { wordBits } = readPageRecordExtras(raw);
+    const pageObj = decodePageRecord(given.record);
+    const { wordBits } = readPageRecordExtras(given.record);
     /** @type {?Record<string, {uneditable: boolean}>} */
     const bits = wordBits ? {} : null;
     const ids = [];

@@ -913,29 +913,6 @@ export class PageStore {
   }
 
   /**
-   * Return the stored page-record bytes for an unmodified slot in `layer`.
-   * @param {number} n
-   * @param {string} layer
-   * @returns {Uint8Array}
-   */
-  heldRecord(n, layer) {
-    return /** @type {HeldRecord} */ (/** @type {PageEntry} */ (this.#layers[layer][n]).record).bytes;
-  }
-
-  /**
-   * Replace the deflated page record and cached word counts of an undecoded slot in `layer`.
-   * @param {number} n
-   * @param {string} layer
-   * @param {Uint8Array} record
-   * @param {?PageCounts} [counts]
-   */
-  replaceRecord(n, layer, record, counts = null) {
-    const entry = /** @type {PageEntry} */ (this.#layers[layer][n]);
-    entry.record = { bytes: record, deflated: true };
-    entry.counts = counts;
-  }
-
-  /**
    * Set the detail-record word mapping for slot `n` in `layer`.
    * @param {number} n
    * @param {string} layer
