@@ -10,8 +10,12 @@ import { TEXT_MARKUP_ANNOT_TYPES } from '../../js/addHighlights.js';
  *   Records completed OCR when `recognized` is true.
  */
 import { openDocumentFromFile, filesNamedForPdf } from '../js/controls/tools.js';
+import { poolCap, poolStats } from '../../js/pdfWorkerPool.js';
 import { hashBytes } from './libraryStore.js';
 import { openLibraryDoc } from './libraryDocLoads.js';
+
+/** Byte budget past which no additional source file starts while another is in flight. */
+const IN_FLIGHT_BYTES = 256 * 1024 * 1024;
 
 const THUMB_WIDTH = 300;
 /** Stored page rasters stand in for the live preview, so they need its pane width rather than thumbnail width. */
@@ -111,7 +115,8 @@ const recordTextSignals = (entry, doc) => {
 
 /**
  * A task on the index lanes.
- * @typedef {{relPath: string, kind: 'ingest'|'verify', resetSidecar?: boolean, added?: boolean}} IndexTask
+ * @typedef {{relPath: string, kind: 'ingest'|'verify', resetSidecar?: boolean, added?: boolean, ocrName?: string}} IndexTask
+ *   `ocrName` names the text file the app copied in beside the document, which the directory's listing may predate.
  */
 
 export class LibraryIngest {
@@ -119,6 +124,9 @@ export class LibraryIngest {
    * Maximum idle time (ms) without per-page import progress before ingest aborts the document.
    */
   static stallTimeoutMs = 240 * 1000;
+
+  /** The most index and verify tasks in flight at once. */
+  static maxInFlight = 4;
 
   /**
    * @param {import('./libraryStore.js').LibraryStore} store
@@ -207,17 +215,51 @@ export class LibraryIngest {
     this.held = false;
     /** @type {?Promise<void>} Settles once the running loop has ended and written what it had pending. */
     this.settling = null;
+    /** Whether `close` has ended this queue. */
+    this.closed = false;
     /**
-     * The task in flight.
+     * The tasks in flight, in the order they started.
      * `bulk` is true when the task came from `discoveryLane`.
-     * @type {?{relPath: string, kind: 'ingest'|'verify'|'recognize', bulk: boolean}}
+     * `size` is the source file's size as the manifest records it.
+     * `workers` is how many PDF workers the document opens with.
+     * `leasing` stays true until the document has taken them from the pool.
+     * @type {Array<{relPath: string, kind: 'ingest'|'verify'|'recognize', bulk: boolean, size: number, workers: number, leasing: boolean, ocrName?: string}>}
      */
-    this.current = null;
+    this.inFlight = [];
+    /** @type {?(() => void)} Wakes the running loop when new work is queued while tasks are in flight. */
+    this.wake = null;
+    /**
+     * Cached directory handle and lowercase-sorted `[lower, name]` entries per relative directory path.
+     * @type {Map<string, Promise<{dir: FileSystemDirectoryHandle, names: Array<[string, string]>}>>}
+     */
+    this.dirNames = new Map();
+    /**
+     * Lazy lookup of `'missing'` manifest entries by hash, cleared to `null` when entries move or go missing.
+     * @type {?Map<string, Array<[string, import('./libraryStore.js').LibraryDocEntry]>>}
+     */
+    this.missing = null;
     /**
      * Content hashes of documents currently being saved by a viewer tab.
      * @type {Set<string>}
      */
     this.savesInFlight = new Set();
+    // The manifest on disk never calls a document indexed while the search index still holds it unwritten.
+    store.beforeManifestWrite = () => engine.flush();
+    engine.onLost = (hashes) => {
+      const lost = new Set(hashes);
+      const queued = new Set([...this.userLane, ...this.discoveryLane].map((t) => t.relPath));
+      for (const [relPath, entry] of Object.entries(this.manifest.docs)) {
+        if (entry.status !== 'indexed' || !lost.has(entry.hash)) continue;
+        entry.status = 'pending';
+        if (!queued.has(relPath)) this.discoveryLane.push({ relPath, kind: 'ingest' });
+      }
+      this.start();
+    };
+  }
+
+  /** The task that started last among those in flight. */
+  get current() {
+    return this.inFlight[this.inFlight.length - 1] ?? null;
   }
 
   /**
@@ -273,7 +315,7 @@ export class LibraryIngest {
       }
     }
     const queued = new Set([...this.userLane, ...this.discoveryLane].map((t) => t.relPath));
-    if (this.current && this.current.kind !== 'recognize') queued.add(this.current.relPath);
+    for (const t of this.inFlight) if (t.kind !== 'recognize') queued.add(t.relPath);
     /** Hash by path for indexed documents confirmed unchanged on disk. @type {Map<string, string>} */
     const current = new Map();
     for (const f of files.values()) {
@@ -339,6 +381,8 @@ export class LibraryIngest {
     this.manifest.others = [...others].sort();
     this.unreadable = unreadable;
     this.walked = true;
+    this.dirNames.clear();
+    this.missing = null;
     await this.store.details?.fillHashes(current).catch(() => {});
     // Callers treat a rejected scan as an unreadable root folder.
     await this.store.writeManifest(this.manifest).catch(() => {});
@@ -351,9 +395,12 @@ export class LibraryIngest {
    * `resetSidecar` is the revert path, which removes the sidecar.
    * @param {string} relPath
    * @param {{size?: number, mtime?: number}} [info]
-   * @param {{resetSidecar?: boolean, writeManifest?: boolean, bulk?: boolean}} [opts] - `bulk` queues on `discoveryLane` so `bulkPaused` holds it.
+   * @param {{resetSidecar?: boolean, writeManifest?: boolean, bulk?: boolean, ocrName?: string}} [opts] - `bulk` queues on `discoveryLane` so `bulkPaused` holds it.
+   *   `ocrName` names the text file the caller has just copied in beside the document.
    */
-  async enqueue(relPath, info = {}, { resetSidecar = false, writeManifest = true, bulk = false } = {}) {
+  async enqueue(relPath, info = {}, {
+    resetSidecar = false, writeManifest = true, bulk = false, ocrName = undefined,
+  } = {}) {
     const existing = this.manifest.docs[relPath];
     /** @type {import('./libraryStore.js').LibraryDocEntry} */
     const entry = {
@@ -369,6 +416,8 @@ export class LibraryIngest {
     // A recognition queued for the document survives its re-index, as the queue itself does.
     if (existing?.ocrQueued) entry.ocrQueued = true;
     this.manifest.docs[relPath] = entry;
+    // An explicit request lists the directory again, so a text file put beside the document since the last listing is found.
+    if (!bulk) this.dirNames.delete(relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '');
     if (writeManifest) await this.store.writeManifest(this.manifest);
     this.store.trimDue = true;
     const asked = this.userLane.find((t) => t.relPath === relPath);
@@ -376,7 +425,9 @@ export class LibraryIngest {
     if (bulk) {
       if (asked || found >= 0) return;
       const at = this.discoveryLane.findIndex((t) => !t.added);
-      this.discoveryLane.splice(at < 0 ? this.discoveryLane.length : at, 0, { relPath, kind: 'ingest', added: true });
+      this.discoveryLane.splice(at < 0 ? this.discoveryLane.length : at, 0, {
+        relPath, kind: 'ingest', added: true, ocrName,
+      });
       return;
     }
     if (found >= 0) this.discoveryLane.splice(found, 1);
@@ -418,6 +469,15 @@ export class LibraryIngest {
   }
 
   /**
+   * End the queue of a root folder that is closing.
+   * Nothing further starts, and a document being indexed is left pending.
+   */
+  close() {
+    this.closed = true;
+    this.cancel();
+  }
+
+  /**
    * Discard every queued lane and abort the recognition in flight.
    * An index or verify in flight still finishes.
    */
@@ -446,7 +506,7 @@ export class LibraryIngest {
     this.recognizeLane = this.recognizeLane.filter((r) => r.relPath !== relPath);
     const entry = this.manifest.docs[relPath];
     if (entry) delete entry.ocrQueued;
-    if (this.recognizing && this.current?.relPath === relPath) {
+    if (this.recognizing && this.inFlight.some((t) => t.kind === 'recognize' && t.relPath === relPath)) {
       this.recognizing.abort();
       return true;
     }
@@ -466,7 +526,7 @@ export class LibraryIngest {
 
   /** Clear `bulkPaused` once no bulk task is queued or in flight. */
   _releaseIdlePause() {
-    if (this.bulkPaused && !this.discoveryLane.length && !this.current?.bulk) this.bulkPaused = false;
+    if (this.bulkPaused && !this.discoveryLane.length && !this.inFlight.some((t) => t.bulk)) this.bulkPaused = false;
   }
 
   /**
@@ -496,21 +556,28 @@ export class LibraryIngest {
     for (const t of this.userLane) t.relPath = rekey(t.relPath);
     for (const t of this.discoveryLane) t.relPath = rekey(t.relPath);
     for (const t of this.recognizeLane) t.relPath = rekey(t.relPath);
-    // The in-flight task raced the disk move, so it is requeued at its new path in case its read failed.
-    if (this.current && rekey(this.current.relPath) !== this.current.relPath) {
-      const { kind, bulk } = this.current;
-      const relPath = rekey(this.current.relPath);
+    // A task in flight raced the disk move, so it is requeued at its new path in case its read failed.
+    for (const { relPath: oldPath, kind, bulk } of this.inFlight) {
+      const relPath = rekey(oldPath);
+      if (relPath === oldPath) continue;
       if (kind === 'recognize') this.recognizeLane.unshift({ relPath, kind, explicit: true });
       else (bulk ? this.discoveryLane : this.userLane).unshift({ relPath, kind });
     }
+    this.dirNames.clear();
+    this.missing = null;
   }
 
   /**
-   * Process the lanes serially: user, then discovery, then recognition (when its gate allows).
+   * Process the lanes: user, then discovery, then recognition (when its gate allows).
+   * Up to `maxInFlight` index and verify tasks run at once, and a recognition runs alone.
    * Safe to call when already running.
    */
   async start() {
-    if (this.running || this.paused || this.held) return;
+    if (this.running) {
+      this.wake?.();
+      return;
+    }
+    if (this.paused || this.held || this.closed) return;
     this.running = true;
     /** @type {() => void} */
     let settle = () => {};
@@ -518,48 +585,87 @@ export class LibraryIngest {
     this.settling = settling;
     let manifestPending = false;
     let manifestWrittenAt = 0;
+    /** @type {?Promise<void>} The manifest write under way. */
+    let manifestWrite = null;
+    /** @type {Set<Promise<void>>} */
+    const runs = new Set();
     try {
       let idle = false;
       while (!idle) {
-        if (this.paused || this.held) break;
-        /** @type {IndexTask | {relPath: string, kind: 'recognize', explicit: boolean} | undefined} */
-        let task = this.userLane.shift();
-        let bulk = false;
-        if (!task && !this.bulkPaused) {
-          task = this.discoveryLane.shift();
-          bulk = !!task;
-        }
-        if (!task && this.recognizeLane.length && this.recognizeGate?.(this.recognizeLane[0].explicit)) task = this.recognizeLane.shift();
-        if (task) {
-          this.current = { relPath: task.relPath, kind: task.kind, bulk };
-          const recognize = task.kind === 'recognize';
+        let fits = true;
+        while (fits && !this.paused && !this.held) {
+          const lane = this.userLane.length ? this.userLane : (!this.bulkPaused && this.discoveryLane.length ? this.discoveryLane : null);
+          /** @type {IndexTask | {relPath: string, kind: 'recognize', explicit: boolean} | undefined} */
+          let task;
+          let size = 0;
+          if (this.inFlight.some((t) => t.kind === 'recognize')) fits = false;
+          else if (lane) {
+            size = this.manifest.docs[lane[0].relPath]?.size ?? 0;
+            // Always admit a lone task so files larger than IN_FLIGHT_BYTES still run and acquireWorkers can reclaim idle tab workers at poolCap.
+            fits = !this.inFlight.length || (this.inFlight.length < LibraryIngest.maxInFlight
+              && poolStats().leased + this.inFlight.reduce((n, t) => n + (t.leasing ? t.workers : 0), 0) < poolCap()
+              && this.inFlight.reduce((n, t) => n + t.size, 0) + size <= IN_FLIGHT_BYTES);
+            if (fits) task = lane.shift();
+          } else if (!this.inFlight.length && this.recognizeLane.length && this.recognizeGate?.(this.recognizeLane[0].explicit)) {
+            task = this.recognizeLane.shift();
+          } else fits = false;
+          if (!task) continue;
+          const started = task;
+          const recognize = started.kind === 'recognize';
+          const alone = !this.inFlight.length && !this.userLane.length && (this.bulkPaused || !this.discoveryLane.length);
+          const record = {
+            relPath: started.relPath,
+            kind: started.kind,
+            bulk: lane === this.discoveryLane,
+            size,
+            workers: alone ? Math.min(3, Math.max(1, poolCap() - poolStats().leased)) : 1,
+            leasing: started.kind === 'ingest',
+            ocrName: started.kind === 'ingest' ? started.ocrName : undefined,
+          };
+          this.inFlight.push(record);
           if (recognize) this.recognizeDone++;
           else this.done++;
           this.onProgress?.({
             done: recognize ? this.recognizeDone : this.done,
             total: recognize ? this.recognizeDone + this.recognizeLane.length : this.done + this.pendingCount(),
-            current: task.relPath,
-            kind: task.kind,
+            current: started.relPath,
+            kind: started.kind,
           });
-          try {
-            if (task.kind === 'verify') await this._verify(task.relPath);
-            else if (task.kind === 'recognize') await this._recognize(task.relPath);
-            else await this._ingest(task.relPath, !!task.resetSidecar);
-          } catch (err) {
-            // Each task records its own outcome on the entry; a throw past that point is a close that failed after the fact.
-            console.error(err);
-          }
+          const run = (async () => {
+            try {
+              if (started.kind === 'verify') await this._verify(started.relPath);
+              else if (started.kind === 'recognize') await this._recognize(started.relPath);
+              else await this._ingest(started.relPath, !!started.resetSidecar);
+            } catch (err) {
+              // Each task records its own outcome on the entry; a throw past that point is a close that failed after the fact.
+              console.error(err);
+            }
+            manifestPending = true;
+            try {
+              this.onDocDone?.(started.relPath);
+            } finally {
+              this.inFlight.splice(this.inFlight.indexOf(record), 1);
+            }
+          })();
+          runs.add(run);
+          run.then(() => runs.delete(run), () => runs.delete(run));
+        }
+        if (runs.size) {
+          await Promise.race([...runs, new Promise((resolve) => { this.wake = () => resolve(undefined); })]);
+          this.wake = null;
           // The manifest is rewritten whole, so writing it per document would cost O(n^2) over a large folder.
-          manifestPending = true;
-          if (Date.now() - manifestWrittenAt > 1000) {
+          if (manifestPending && !manifestWrite && Date.now() - manifestWrittenAt > 1000) {
             manifestWrittenAt = Date.now();
             manifestPending = false;
-            await this.store.writeManifest(this.manifest);
+            const write = this.store.writeManifest(this.manifest).catch(() => { manifestPending = true; }).then(() => {
+              if (manifestWrite === write) manifestWrite = null;
+            });
+            manifestWrite = write;
           }
-          this.onDocDone?.(task.relPath);
-          this.current = null;
           continue;
         }
+        if (this.paused || this.held) break;
+        await manifestWrite;
         if (manifestPending && Date.now() - manifestWrittenAt > 1000) {
           manifestWrittenAt = Date.now();
           manifestPending = false;
@@ -575,11 +681,13 @@ export class LibraryIngest {
         idle = true;
       }
     } finally {
+      await Promise.allSettled(runs);
+      await manifestWrite;
       this.running = false;
-      this.current = null;
       try {
         if (manifestPending) await this.store.writeManifest(this.manifest).catch(() => {});
-        // `writeManifest` above yields after `this.running = false`, so a concurrent `start()` may already own the queue and counts.
+        else await this.engine.flush().catch(() => {});
+        // The write above yields after `this.running = false`, so a concurrent `start()` may already own the queue and counts.
         if (!this.running) {
           this._releaseIdlePause();
           this.onProgress?.({ done: this.done, total: this.done + this.pendingCount(), current: '' });
@@ -617,6 +725,7 @@ export class LibraryIngest {
       entry.status = hash === entry.hash ? 'indexed' : 'changed';
     } catch {
       entry.status = 'missing';
+      this.missing = null;
       return;
     }
     // An index rebuilt while the file was missing or changed does not hold it, so the file is imported again.
@@ -631,6 +740,7 @@ export class LibraryIngest {
   async _ingest(relPath, resetSidecar = false) {
     const entry = this.manifest.docs[relPath];
     if (!entry) return;
+    const task = this.inFlight.find((t) => t.relPath === relPath && t.kind !== 'recognize');
     /** @type {?import('../../js/containers/scribeDoc.js').ScribeDoc} */
     let doc = null;
     /** @type {?number} */
@@ -639,8 +749,10 @@ export class LibraryIngest {
     let timedOut = false;
     let outcome = /** @type {'indexed'|'changed'|'pending'} */ ('indexed');
     let lastProgress = performance.now();
-    // Pause the per-page stall timer during `this.engine.addDoc`, which emits no progress events and enforces its own timeout.
+    // Pause the per-page stall timer during the wait for `this.engine.addDoc`, which emits no progress events and enforces its own timeout.
     let indexing = false;
+    /** @type {?Promise<unknown>} The add posted to the search index, awaited once the document is closed. */
+    let added = null;
     const work = (async () => {
       const file = await this.store.readFile(relPath);
       const buf = await file.arrayBuffer();
@@ -658,7 +770,21 @@ export class LibraryIngest {
         delete entry.recognizedAt;
       }
 
-      const moved = Object.entries(this.manifest.docs).find(([oldPath, oldEntry]) => oldPath !== relPath && oldEntry.hash === hash && oldEntry.status === 'missing');
+      if (!this.missing) {
+        this.missing = new Map();
+        for (const [p, e] of Object.entries(this.manifest.docs)) {
+          if (e.status !== 'missing' || !e.hash) continue;
+          const held = this.missing.get(e.hash);
+          if (held) held.push([p, e]);
+          else this.missing.set(e.hash, [[p, e]]);
+        }
+      }
+      const sameHash = this.missing.get(hash);
+      const at = sameHash
+        ? sameHash.findIndex(([oldPath, oldEntry]) => oldPath !== relPath && this.manifest.docs[oldPath] === oldEntry && oldEntry.hash === hash && oldEntry.status === 'missing')
+        : -1;
+      // The entry leaves the map at once, so a second copy of the file in flight does not adopt it too.
+      const moved = sameHash && at >= 0 ? sameHash.splice(at, 1)[0] : null;
       if (moved) {
         const [oldPath, oldEntry] = moved;
         const indexed = await this.engine.hasDoc(hash);
@@ -680,10 +806,41 @@ export class LibraryIngest {
       const editedAtRead = entry.editedAt;
       const sidecar = resetSidecar ? null : await this.store.sidecarBlob(hash);
       const cut = relPath.lastIndexOf('/');
-      const dir = await this.store.dirAt(cut < 0 ? '' : relPath.slice(0, cut));
-      const names = [];
-      for await (const name of dir.keys()) names.push(name);
-      const ocrName = filesNamedForPdf(relPath.slice(cut + 1), names).ocrFiles[0];
+      const dirPath = cut < 0 ? '' : relPath.slice(0, cut);
+      let ocrName = task?.ocrName;
+      /** @type {FileSystemDirectoryHandle} */
+      let dir;
+      if (ocrName) dir = await this.store.dirAt(dirPath);
+      else {
+        let listing = this.dirNames.get(dirPath);
+        if (!listing) {
+          const listed = this.store.dirAt(dirPath).then(async (handle) => {
+            /** @type {Array<[string, string]>} */
+            const names = [];
+            for await (const name of handle.keys()) names.push([name.toLowerCase(), name]);
+            names.sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+            return { dir: handle, names };
+          });
+          listing = listed;
+          this.dirNames.set(dirPath, listed);
+          listed.catch(() => {
+            if (this.dirNames.get(dirPath) === listed) this.dirNames.delete(dirPath);
+          });
+        }
+        const { names } = await listing;
+        ({ dir } = await listing);
+        const stem = relPath.slice(cut + 1).replace(/\.pdf$/i, '').toLowerCase();
+        let from = 0;
+        let to = names.length;
+        while (from < to) {
+          const mid = (from + to) >> 1;
+          if (names[mid][0] < stem) from = mid + 1;
+          else to = mid;
+        }
+        const beside = [];
+        for (let i = from; i < names.length && names[i][0].startsWith(stem); i++) beside.push(names[i][1]);
+        [ocrName] = filesNamedForPdf(relPath.slice(cut + 1), beside).ocrFiles;
+      }
       const ocrFile = ocrName ? await (await dir.getFileHandle(ocrName)).getFile() : null;
       delete entry.ocrFile;
       delete entry.ocrFileNote;
@@ -692,6 +849,7 @@ export class LibraryIngest {
       const pages = (n) => `${n} page${n === 1 ? '' : 's'}`;
       // The hashed buffer doubles as the import input, so the file's bytes are read and held once.
       doc = await openDocumentFromFile(buf, {
+        pdfWorkerN: task?.workers,
         // Fit font metrics when importing an OCR file because viewer tabs open from the records file without re-running font optimization.
         skipFontOpt: !ocrFile,
         ocrFiles: ocrFile ? [ocrFile] : [],
@@ -702,6 +860,7 @@ export class LibraryIngest {
         },
         onProgress: () => { lastProgress = performance.now(); },
       });
+      if (task) task.leasing = false;
       if (ocrFile && !entry.ocrFileError) {
         entry.ocrFile = ocrName;
         const match = doc.inputData.ocrPageMatch;
@@ -747,10 +906,14 @@ export class LibraryIngest {
       if (sidecar && doc.sessionMarks.recognizedAt != null) entry.recognizedAt = doc.sessionMarks.recognizedAt;
       else delete entry.recognizedAt;
 
+      if (this.closed) {
+        outcome = 'pending';
+        return;
+      }
       const editedAtWritten = entry.editedAt;
-      indexing = true;
-      await this.engine.addDoc(hash, records, sidecar);
-      indexing = false;
+      added = this.engine.addDoc(hash, records, sidecar);
+      // A step that fails before the add is awaited must not leave the add's own failure unhandled.
+      added.catch(() => {});
       lastProgress = performance.now();
       try {
         const cover = await renderCover(doc);
@@ -761,6 +924,9 @@ export class LibraryIngest {
           this.sessions?.setCover(hash, cover);
         }
       } catch { /* A failed cover leaves the card with the cover it had, or blank. */ }
+      // Close before awaiting `added` so the document's PDF workers and memory are released while the search worker indexes it.
+      await doc.close().catch((err) => console.error(err));
+      doc = null;
     })();
     try {
       await Promise.race([
@@ -775,8 +941,16 @@ export class LibraryIngest {
           }, Math.min(1000, LibraryIngest.stallTimeoutMs));
         }),
       ]);
+      if (added) {
+        indexing = true;
+        await added;
+      }
       if (outcome === 'pending') {
-        (this.current?.bulk ? this.discoveryLane : this.userLane).unshift({ relPath, kind: 'ingest', resetSidecar });
+        if (!this.closed) {
+          (task?.bulk ? this.discoveryLane : this.userLane).unshift({
+            relPath, kind: 'ingest', resetSidecar, ocrName: task?.ocrName,
+          });
+        }
       } else {
         entry.status = outcome;
         delete entry.checkHash;
@@ -785,12 +959,14 @@ export class LibraryIngest {
         delete entry.retried;
       }
     } catch (err) {
-      entry.status = 'error';
-      entry.error = err instanceof Error ? err.message : String(err);
-      const name = err instanceof Error ? err.name : '';
-      entry.errorKind = (name === 'WorkerCrashError' || name === 'IngestTimeoutError') ? 'interrupted' : 'parse';
-      // A new document whose open fails keeps its hash, so the notes another machine saved for it stay referenced.
-      if (!entry.hash && hash) entry.hash = hash;
+      if (!this.closed) {
+        entry.status = 'error';
+        entry.error = err instanceof Error ? err.message : String(err);
+        const name = err instanceof Error ? err.name : '';
+        entry.errorKind = (name === 'WorkerCrashError' || name === 'IngestTimeoutError') ? 'interrupted' : 'parse';
+        // A new document whose open fails keeps its hash, so the notes another machine saved for it stay referenced.
+        if (!entry.hash && hash) entry.hash = hash;
+      }
     } finally {
       if (timer !== null) clearInterval(timer);
       // Work abandoned at the timeout can still open its document, which nothing else would close.

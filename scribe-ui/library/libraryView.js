@@ -203,6 +203,11 @@ const FILTER_KINDS = new Set(['choice', 'choices', 'names', 'date', 'bool']);
 /** Sentinel key for documents with no value in the filtered or grouped field. */
 const NO_VALUE = '\u0000none';
 
+/** Shared collator for natural-numeric name sorting. */
+const nameCollator = new Intl.Collator(undefined, { numeric: true });
+/** Formats the dates of the list views. */
+const listDateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+
 /**
  * A byte count as display text.
  * @param {number} n
@@ -361,7 +366,10 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-body::-webkit-scrollbar-track { background: transparent; }
 .scribe-pdf-viewer .scribe-library-body::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
 .scribe-pdf-viewer .scribe-library-section-label { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.6; margin: 4px 0 10px; }
-.scribe-pdf-viewer .scribe-library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 190px)); justify-content: center; gap: 14px; margin-bottom: 22px; position: relative; }
+.scribe-pdf-viewer .scribe-library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 190px)); justify-content: center; align-content: start; gap: 14px; margin-bottom: 22px; position: relative; }
+/* Border-box so placeBands can set both full band height and top spacer padding without adding them together. */
+.scribe-pdf-viewer .scribe-library-grid, .scribe-pdf-viewer .scribe-library-rlist > [data-band="rows"] { box-sizing: border-box; }
+.scribe-pdf-viewer .scribe-library-focus-hold { position: absolute; width: 0; height: 0; outline: none; }
 /* Border-box, because script pins a folder card's measured height, border included, as its min-height when a drag hovers it. */
 .scribe-pdf-viewer .scribe-library-card { border: 1px solid color-mix(in srgb, var(--scribe-ink) 14%, transparent); border-radius: 8px; background: var(--scribe-surface); cursor: pointer; overflow: hidden; display: flex; flex-direction: column; position: relative; touch-action: pan-y; user-select: none; box-sizing: border-box; }
 .scribe-pdf-viewer .scribe-library-card:not(.folder)::before { content: ''; position: absolute; left: 0; top: 0; width: 100%; aspect-ratio: 3 / 4; z-index: 1; background: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-canvas)); outline: 1.5px dashed var(--scribe-accent); outline-offset: -7.5px; border-radius: 2px; opacity: 0; pointer-events: none; }
@@ -393,7 +401,11 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-card .thumb { width: 100%; aspect-ratio: 3 / 4; object-fit: contain; background: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-canvas)); display: block; }
 .scribe-pdf-viewer .scribe-library-card .body { padding: 8px 10px; }
 .scribe-pdf-viewer .scribe-library-card .title { font-weight: 600; font-size: 13px; line-height: 1.3; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.scribe-pdf-viewer .scribe-library-card .meta { font-size: 12px; opacity: 0.65; margin-top: 3px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.scribe-pdf-viewer .scribe-library-card .meta { font-size: 12px; opacity: 0.65; margin-top: 3px; display: flex; gap: 6px; align-items: center; white-space: nowrap; overflow: hidden; }
+/* Keep empty .meta one line tall so every card in a grid band matches the single card height measured by placeBands. */
+.scribe-pdf-viewer .scribe-library-card .meta:empty::before { content: '\\200b'; }
+.scribe-pdf-viewer .scribe-library-card.folder .meta > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.scribe-pdf-viewer .scribe-library-card.folder .meta > span:not(:first-child) { flex: none; }
 .scribe-pdf-viewer .scribe-library-badge { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 8px; background: color-mix(in srgb, var(--scribe-ink) 12%, transparent); color: var(--scribe-ink); white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-badge.warn { background: #c77d0a; color: #fff; }
 .scribe-pdf-viewer .scribe-library-badge.error { background: #b3372f; color: #fff; }
@@ -3045,6 +3057,39 @@ export function createLibraryInstance(viewer, opts) {
   let lastRenderSig = '';
   /** @type {?() => void} */
   let listColsRefit = null;
+  /** @type {?() => void} Called after list rows mount so columns can widen for newly visible cells. */
+  let listRowsDrawn = null;
+
+  /**
+   * Order two documents as the lists show them under the active sort.
+   * @param {import('./libraryStore.js').LibraryDocEntry} a
+   * @param {import('./libraryStore.js').LibraryDocEntry} b
+   * @param {string} titleA
+   * @param {string} titleB
+   */
+  const compareListed = (a, b, titleA, titleB) => {
+    let d = 0;
+    if (sortMode === 'added') d = a.added - b.added;
+    else if (sortMode === 'opened') d = a.lastOpened - b.lastOpened;
+    else if (sortMode === 'pages') d = (a.pageCount || 0) - (b.pageCount || 0);
+    else if (sortMode === 'size') d = (a.size || 0) - (b.size || 0);
+    else if (sortMode === 'custom') {
+      d = (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER);
+    }
+    if (d) return d * sortDir;
+    const byTitle = nameCollator.compare(titleA, titleB);
+    return sortMode === 'name' ? byTitle * sortDir : byTitle;
+  };
+  /**
+   * Snapshot of the last `render()` call's sorted document list and counts.
+   * `at` lazily maps each document path in `docs` to its index.
+   * @type {{docs: Array<[string, import('./libraryStore.js').LibraryDocEntry]>, at: ?Map<string, number>, entries: number, dirs: number, others: number}}
+   */
+  let lastListed = {
+    docs: [], at: null, entries: 0, dirs: 0, others: 0,
+  };
+  /** @type {Set<string>} Document paths completed since the last redraw. */
+  const changedPaths = new Set();
 
   /**
    * Render the document library view for the current mode and state.
@@ -3067,18 +3112,29 @@ export function createLibraryInstance(viewer, opts) {
     const revealSelection = !!(renderOpts && renderOpts.revealSelection);
     const reveal = () => {
       if (!revealSelection) return;
-      const sel = '[data-rel-path].selected';
       // Recent and the just-added shelf repeat documents listed below them, so the document's own card or row is the one brought into view.
-      const item = /** @type {?HTMLElement} */ (body.querySelector(`[data-band="main-grid"] > ${sel}, [data-band="rows"] > ${sel}`) || body.querySelector(sel));
-      if (!item) return;
-      item.focus({ preventScroll: true });
-      const scroller = /** @type {HTMLElement} */ (item.closest('.scribe-library-rlist') || body);
+      /** @type {?ItemBand<unknown>} */
+      let found = null;
+      let at = -1;
+      for (const own of [true, false]) {
+        for (const band of bands) {
+          if (found || (own && band.host.dataset.band !== 'main-grid' && band.host.dataset.band !== 'rows')) continue;
+          at = band.items.findIndex((item) => selectedPaths.has(band.pathOf(item)));
+          if (at >= 0) found = band;
+        }
+      }
+      if (!found || !found.cols) return;
+      const { host } = found;
+      const scroller = /** @type {HTMLElement} */ (host.closest('.scribe-library-rlist') || body);
       const headH = scroller.querySelector('.scribe-library-lhead')?.getBoundingClientRect().height ?? 0;
-      const s = scroller.getBoundingClientRect();
-      const r = item.getBoundingClientRect();
-      if (r.top >= s.top + headH && r.bottom <= s.bottom) return;
+      const top = found.top + (found.tops ? found.tops[at] : Math.floor(at / found.cols) * found.pitch);
+      const bottom = top + (found.tops ? found.tops[at + 1] - found.tops[at] : found.itemH);
       // scrollIntoView would also scroll the viewer root, which clips its overflow, and carry the toolbar and tab strip out of view with it.
-      scroller.scrollTop += (r.top + r.bottom - s.top - headH - s.bottom) / 2;
+      if (top < headH || bottom > scroller.clientHeight) {
+        scroller.scrollTop += (top + bottom - headH - scroller.clientHeight) / 2;
+        placeBands();
+      }
+      /** @type {?HTMLElement} */ (host.querySelector(`:scope > [data-key="${CSS.escape(found.keyOf(found.items[at]))}"]`))?.focus({ preventScroll: true });
     };
 
     const dirSet = new Set(manifest?.dirs ?? []);
@@ -3099,18 +3155,12 @@ export function createLibraryInstance(viewer, opts) {
     const filter = filterText.trim().toLowerCase();
     const flat = !!filter || fieldFiltersOn() || !!groupField;
     const shown = entries.filter(([relPath]) => browseListed(relPath));
-    shown.sort(([pa, a], [pb, b]) => {
-      let d = 0;
-      if (sortMode === 'added') d = a.added - b.added;
-      else if (sortMode === 'opened') d = a.lastOpened - b.lastOpened;
-      else if (sortMode === 'pages') d = (a.pageCount || 0) - (b.pageCount || 0);
-      else if (sortMode === 'size') d = (a.size || 0) - (b.size || 0);
-      else if (sortMode === 'custom') {
-        d = (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER);
-      } else d = titleOf(pa).localeCompare(titleOf(pb), undefined, { numeric: true });
-      if (d) return d * sortDir;
-      return titleOf(pa).localeCompare(titleOf(pb), undefined, { numeric: true });
-    });
+    const titles = new Map(shown.map(([relPath]) => [relPath, titleOf(relPath)]));
+    shown.sort(([pa, a], [pb, b]) => compareListed(a, b, /** @type {string} */ (titles.get(pa)), /** @type {string} */ (titles.get(pb))));
+    lastListed = {
+      docs: shown, at: null, entries: entries.length, dirs: dirSet.size, others: manifest?.others?.length ?? 0,
+    };
+    changedPaths.clear();
     const groupBy = groupField ? store?.details?.fields.find((f) => f.key === groupField) ?? null : null;
     listGroups = null;
     if (groupBy) {
@@ -3135,9 +3185,9 @@ export function createLibraryInstance(viewer, opts) {
     const shownDirs = flat ? [] : [...dirSet].filter((dir) => {
       const cut = dir.lastIndexOf('/');
       return (cut < 0 ? '' : dir.slice(0, cut)) === currentDir;
-    }).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }) * (sortMode === 'name' ? sortDir : 1));
+    }).sort((a, b) => nameCollator.compare(a, b) * (sortMode === 'name' ? sortDir : 1));
     const shownOthers = !showOthers || !manifest ? [] : (manifest.others ?? []).filter((p) => browseListed(p))
-      .sort((a, b) => (a.split('/').pop() || a).localeCompare(b.split('/').pop() || b, undefined, { numeric: true }));
+      .sort((a, b) => nameCollator.compare(a.split('/').pop() || a, b.split('/').pop() || b));
     const recent = viewMode === 'grid' && currentDir === '' && !flat && sortMode !== 'opened'
       ? entries.filter(([, e]) => e.lastOpened > 0).sort(([, a], [, b]) => b.lastOpened - a.lastOpened).slice(0, 5)
       : [];
@@ -3160,30 +3210,28 @@ export function createLibraryInstance(viewer, opts) {
     // Updating in place preserves an open context menu, focus, and scroll position across frequent indexing renders.
     if (store && manifest && !fullTextResults && !storageOpen && !emptyLib
       && renderKey === lastRenderKey && renderSig === lastRenderSig) {
-      for (const shelfCard of /** @type {NodeListOf<HTMLElement>} */ (body.querySelectorAll('.scribe-library-grid.shelf > .scribe-library-card'))) {
-        const relPath = shelfCard.dataset.relPath ?? '';
-        updateCard(shelfCard, relPath, manifest.docs[relPath]);
-      }
+      /**
+       * Update the item array of the band mounted on `host`.
+       * @param {?Element} host
+       * @param {unknown[]} items
+       */
+      const setItems = (host, items) => {
+        const band = bands.find((b) => b.host === host);
+        if (band) band.items = items;
+      };
+      setItems(body.querySelector('.scribe-library-grid.shelf'), justAdded);
       if (viewMode === 'grid') {
         /** @param {string} name */
         const band = (name) => /** @type {?HTMLElement} */(body.querySelector(`[data-band="${name}"]`));
-        const recentGrid = band('recent-grid');
-        if (recentGrid) {
-          syncKeyedChildren(recentGrid, recent, ([p]) => p, ([p, e]) => buildCard(p, e), (node, [p, e]) => updateCard(node, p, e));
-        }
-        const dirGrid = band('folders-grid');
-        if (dirGrid) {
-          const dirLabel = band('folders-label');
-          if (dirLabel) dirLabel.textContent = foldersLabel(shownDirs);
-          syncKeyedChildren(dirGrid, withVacated(shownDirs), (d) => (d === VACATED ? VACATED : `${d}/`), (d) => (d === VACATED ? buildVacatedCard() : buildFolderCard(d)), (node, d) => {
-            if (d !== VACATED) updateFolderCard(node, d);
-          });
-        }
+        setItems(band('recent-grid'), recent);
+        const dirLabel = band('folders-label');
+        if (dirLabel) dirLabel.textContent = foldersLabel(shownDirs);
+        setItems(band('folders-grid'), withVacated(shownDirs));
         const docLabel = band('docs-label');
         if (docLabel) docLabel.textContent = `Documents · ${shown.length}`;
         const mainGrid = band('main-grid');
         if (mainGrid) {
-          syncKeyedChildren(mainGrid, shown, ([p]) => p, ([p, e]) => buildCard(p, e, !flat), (node, [p, e]) => updateCard(node, p, e));
+          setItems(mainGrid, shown);
           drag.setMainGrid(mainGrid, shown.map(([p]) => p));
         }
         if (listGroups) {
@@ -3193,26 +3241,15 @@ export function createLibraryInstance(viewer, opts) {
           let gridAt = 0;
           listGroups.forEach((g, i) => {
             labels[i].textContent = `${g.label} · ${g.docs.length}`;
-            if (foldedGroups.has(g.key)) return;
-            syncKeyedChildren(/** @type {HTMLElement} */ (grids[gridAt++]), g.docs, ([p]) => p, ([p, e]) => buildCard(p, e, false), (node, [p, e]) => updateCard(node, p, e));
+            if (!foldedGroups.has(g.key)) setItems(grids[gridAt++], g.docs);
           });
         }
-        const otherGrid = band('others-grid');
-        if (otherGrid) syncKeyedChildren(otherGrid, shownOthers, (p) => p, (p) => buildOtherCard(p), null);
+        setItems(band('others-grid'), shownOthers);
       } else {
-        const rowsElem = /** @type {?HTMLElement} */ (body.querySelector('[data-band="rows"]'));
-        if (rowsElem) {
-          syncKeyedChildren(rowsElem, listItems(shownDirs, shown, shownOthers), listItemKey, buildListItem, (node, item) => {
-            if (item[0] === 'head') node.textContent = item[1][1];
-            else if (item[0] === 'group') /** @type {HTMLElement} */ (node.querySelector('.t')).textContent = `${item[1].label} · ${item[1].docs.length}`;
-            else if (item[0] === 'dir') updateFolderRow(node, item[1]);
-            else if (item[0] === 'doc') updateRow(node, item[1][0], item[1][1]);
-          });
-          listColsRefit?.();
-        }
+        setItems(body.querySelector('[data-band="rows"]'), listItems(shownDirs, shown, shownOthers));
       }
-      // Only a vanished anchor closes its menu, so a menu over a surviving card stays open through the refresh.
-      if (menuTargetElem && !menuTargetElem.isConnected) closeCardMenu();
+      placeBands(true);
+      if (viewMode !== 'grid') listColsRefit?.();
       reveal();
       return;
     }
@@ -3220,6 +3257,8 @@ export function createLibraryInstance(viewer, opts) {
     lastRenderKey = renderKey;
     lastRenderSig = renderSig;
     listColsRefit = null;
+    listRowsDrawn = null;
+    bands = [];
     // The teardown below destroys any card the open menu is anchored to.
     closeCardMenu();
     // The retained results view snapshots its scroll state before the detach below, so a reattach can restore it.
@@ -3364,7 +3403,7 @@ export function createLibraryInstance(viewer, opts) {
       body.appendChild(shelfLabel);
       const shelfGrid = document.createElement('div');
       shelfGrid.className = 'scribe-library-grid shelf';
-      for (const { relPath } of justAdded) {
+      addBand(shelfGrid, justAdded, (a) => a.relPath, (a) => a.relPath, ({ relPath }) => {
         const card = buildCard(relPath, manifest.docs[relPath]);
         const removeBtn = document.createElement('button');
         removeBtn.type = 'button';
@@ -3375,8 +3414,8 @@ export function createLibraryInstance(viewer, opts) {
           removeJustAdded(relPath);
         });
         card.querySelector('.body')?.appendChild(removeBtn);
-        shelfGrid.appendChild(card);
-      }
+        return card;
+      }, (card, { relPath }) => updateCard(card, relPath, manifest.docs[relPath]));
       body.appendChild(shelfGrid);
     }
 
@@ -3384,6 +3423,7 @@ export function createLibraryInstance(viewer, opts) {
       drag.setMainGrid(null, []);
       const host = renderList(shownDirs, shown, shownOthers);
       if (emptyNote) host.appendChild(buildEmptyNote(emptyNote));
+      placeBands();
       reveal();
       return;
     }
@@ -3397,7 +3437,7 @@ export function createLibraryInstance(viewer, opts) {
       const grid = document.createElement('div');
       grid.className = 'scribe-library-grid';
       grid.dataset.band = 'recent-grid';
-      for (const [relPath, entry] of recent) grid.appendChild(buildCard(relPath, entry));
+      addBand(grid, recent, ([p]) => p, ([p]) => p, ([p, e]) => buildCard(p, manifest.docs[p] ?? e), (node, [p, e]) => updateCard(node, p, manifest.docs[p] ?? e));
       body.appendChild(grid);
       // With folders present, the branch below labels the document grid itself.
       if (!shownDirs.length) {
@@ -3418,7 +3458,9 @@ export function createLibraryInstance(viewer, opts) {
       const dirGrid = document.createElement('div');
       dirGrid.className = 'scribe-library-grid folders';
       dirGrid.dataset.band = 'folders-grid';
-      for (const d of withVacated(shownDirs)) dirGrid.appendChild(d === VACATED ? buildVacatedCard() : buildFolderCard(d));
+      addBand(dirGrid, withVacated(shownDirs), (d) => (d === VACATED ? VACATED : `${d}/`), (d) => (d === VACATED ? '' : `${d}/`), (d) => (d === VACATED ? buildVacatedCard() : buildFolderCard(d)), (node, d) => {
+        if (d !== VACATED) updateFolderCard(node, d);
+      });
       body.appendChild(dirGrid);
       if (shown.length) {
         const docLabel = document.createElement('div');
@@ -3435,7 +3477,7 @@ export function createLibraryInstance(viewer, opts) {
         const groupGrid = document.createElement('div');
         groupGrid.className = 'scribe-library-grid main';
         groupGrid.dataset.band = 'group-grid';
-        for (const [relPath, entry] of g.docs) groupGrid.appendChild(buildCard(relPath, entry, false));
+        addBand(groupGrid, g.docs, ([p]) => p, ([p]) => p, ([p, e]) => buildCard(p, manifest.docs[p] ?? e, false), (node, [p, e]) => updateCard(node, p, manifest.docs[p] ?? e));
         body.appendChild(groupGrid);
       }
       drag.setMainGrid(null, []);
@@ -3443,7 +3485,7 @@ export function createLibraryInstance(viewer, opts) {
       const grid = document.createElement('div');
       grid.className = 'scribe-library-grid main';
       grid.dataset.band = 'main-grid';
-      for (const [relPath, entry] of shown) grid.appendChild(buildCard(relPath, entry, !flat));
+      addBand(grid, shown, ([p]) => p, ([p]) => p, ([p, e]) => buildCard(p, manifest.docs[p] ?? e, !flat), (node, [p, e]) => updateCard(node, p, manifest.docs[p] ?? e));
       body.appendChild(grid);
       drag.setMainGrid(grid, shown.map(([p]) => p));
     }
@@ -3458,9 +3500,10 @@ export function createLibraryInstance(viewer, opts) {
       const otherGrid = document.createElement('div');
       otherGrid.className = 'scribe-library-grid';
       otherGrid.dataset.band = 'others-grid';
-      for (const relPath of shownOthers) otherGrid.appendChild(buildOtherCard(relPath));
+      addBand(otherGrid, shownOthers, (p) => p, (p) => p, (p) => buildOtherCard(p), null);
       body.appendChild(otherGrid);
     }
+    placeBands();
     reveal();
   };
 
@@ -3525,12 +3568,26 @@ export function createLibraryInstance(viewer, opts) {
     marqueeElem.style.height = `${b - t}px`;
     selectedPaths.clear();
     for (const p of marquee.base) selectedPaths.add(p);
+    // Hit-test from band geometry rather than mounted elements so auto-scrolling a marquee keeps unmounted cards selected.
     const bodyRect = body.getBoundingClientRect();
-    for (const card of body.querySelectorAll('.scribe-library-card[data-rel-path]')) {
-      const cr = card.getBoundingClientRect();
-      const left = cr.left - bodyRect.left;
-      const top = cr.top - bodyRect.top + body.scrollTop;
-      if (left < r && left + cr.width > l && top < b && top + cr.height > t) selectedPaths.add(/** @type {HTMLElement} */(card).dataset.relPath ?? '');
+    for (const band of bands) {
+      if (!band.cols || band.tops) continue;
+      const hostRect = band.host.getBoundingClientRect();
+      const left0 = hostRect.left - bodyRect.left + band.left0;
+      const top0 = hostRect.top - bodyRect.top + body.scrollTop;
+      const rows = Math.ceil(band.items.length / band.cols);
+      const firstRow = Math.max(0, Math.floor((t - top0 - band.itemH) / band.pitch) + 1);
+      const lastRow = Math.min(rows - 1, Math.ceil((b - top0) / band.pitch) - 1);
+      for (let row = firstRow; row <= lastRow; row++) {
+        for (let col = 0; col < band.cols; col++) {
+          const left = left0 + col * band.colPitch;
+          const item = band.items[row * band.cols + col];
+          if (item !== undefined && left < r && left + band.itemW > l) {
+            const path = band.pathOf(item);
+            if (path) selectedPaths.add(path);
+          }
+        }
+      }
     }
     syncSelectionUI();
   };
@@ -3581,7 +3638,7 @@ export function createLibraryInstance(viewer, opts) {
     if (!m.started) return;
     marqueeElem.remove();
     drag.suppressClick();
-    selAnchor = [...body.querySelectorAll('.scribe-library-card[data-rel-path]')].map((card) => /** @type {HTMLElement} */(card).dataset.relPath ?? '').find((p) => selectedPaths.has(p)) ?? null;
+    selAnchor = bands.flatMap((band) => band.items.map(band.pathOf)).find((p) => p && selectedPaths.has(p)) ?? null;
   };
 
   body.addEventListener('pointerdown', (e) => {
@@ -3638,6 +3695,25 @@ export function createLibraryInstance(viewer, opts) {
     syncSelectionUI();
   };
 
+  /** @type {Array<{img: HTMLImageElement, hash: string}>} The images waiting for a cover to be read, the newest last. */
+  const coverWaits = [];
+  let coverLoads = 0;
+  /** How many covers are read from the store at a time. */
+  const COVER_LOADS = 8;
+  /** Load queued cover thumbnails newest-first so visible items resolve ahead of scrolled-past ones. */
+  const loadCovers = () => {
+    while (coverLoads < COVER_LOADS && coverWaits.length) {
+      const { img, hash } = /** @type {{img: HTMLImageElement, hash: string}} */ (coverWaits.pop());
+      if (destroyed || !img.isConnected || img.dataset.cover !== hash) continue;
+      coverLoads++;
+      sessions.cover(hash).then((url) => {
+        if (!destroyed && url && img.dataset.cover === hash && img.src !== url) img.src = url;
+      }).catch(() => { }).finally(() => {
+        coverLoads--;
+        loadCovers();
+      });
+    }
+  };
   /**
    * Point `img` at the thumbnail for `entry`, loading it from the store on first use.
    * @param {HTMLImageElement} img
@@ -3653,13 +3729,14 @@ export function createLibraryInstance(viewer, opts) {
       if (img.src !== cachedUrl) img.src = cachedUrl;
       return;
     }
-    sessions.cover(hash).then((url) => {
-      if (!destroyed && url && img.dataset.cover === hash && img.src !== url) img.src = url;
-    }).catch(() => { });
+    coverWaits.push({ img, hash });
+    // Defer until after the caller attaches the newly built card or row, since loadCovers skips disconnected images.
+    if (coverWaits.length === 1) window.setTimeout(loadCovers, 0);
   };
   sessions.coverListeners.add((hash, url) => {
     for (const img of /** @type {NodeListOf<HTMLImageElement>} */ (surface.querySelectorAll(`img[data-cover="${hash}"]`))) img.src = url;
   });
+  sessions.coversShown = () => new Set([...document.querySelectorAll('img[data-cover]')].map((img) => /** @type {HTMLElement} */ (img).dataset.cover ?? ''));
 
   /**
    * Sync `host`'s children to `items` in display order, reusing any child whose `data-key` matches instead of recreating it.
@@ -3676,8 +3753,9 @@ export function createLibraryInstance(viewer, opts) {
     const stale = [];
     for (const el of host.children) {
       const key = /** @type {HTMLElement} */ (el).dataset.key;
-      if (key === undefined) stale.push(el);
-      else byKey.set(key, el);
+      if (key === undefined) {
+        if (!el.classList.contains('scribe-library-insert-line')) stale.push(el);
+      } else byKey.set(key, el);
     }
     let cursor = host.firstElementChild;
     for (const item of items) {
@@ -3695,6 +3773,292 @@ export function createLibraryInstance(viewer, opts) {
     for (const el of stale) el.remove();
     for (const el of byKey.values()) el.remove();
   };
+
+  /**
+   * A stretch of the page that holds elements only for the items near the viewport.
+   * `items` is the whole stretch in display order, which selection, the marquee and drags read.
+   * @template T
+   * @typedef {Object} ItemBand
+   * @property {HTMLElement} host
+   * @property {T[]} items
+   * @property {(item: T) => string} keyOf
+   * @property {(item: T) => string} pathOf - The path selection holds the item by, or '' for an item that cannot be selected.
+   * @property {(item: T) => HTMLElement} build
+   * @property {?((node: HTMLElement, item: T) => void)} update
+   * @property {?((item: T) => boolean)} heading - In a list, whether an item is a heading, which is not as tall as a row. Null for a grid.
+   * @property {number} cols - Items per row, or 0 until the band is measured.
+   * @property {number} pitch - From one row's top to the next.
+   * @property {number} itemH
+   * @property {number} itemW
+   * @property {number} left0 - The first column's left edge inside the host.
+   * @property {number} colPitch - From one column's left edge to the next.
+   * @property {number} headH - A heading's height, in a list.
+   * @property {?Float64Array} tops - In a list, each item's top inside the host, with the band's height last.
+   * @property {number} first - The first item with an element.
+   * @property {number} last - The last item with an element, or -1 when none has one.
+   * @property {number} top - Where the host's top sits against the top of its scroller's viewport, as of the last placement.
+   */
+  /** @type {ItemBand<unknown>[]} The bands of the last render, in page order. */
+  let bands = [];
+  /** How far past the viewport a band keeps elements. */
+  const BAND_OVERSCAN_PX = 600;
+  /** How many items a band draws while the view is hidden and nothing can be measured. */
+  const BAND_UNMEASURED_ITEMS = 60;
+
+  /**
+   * Register a band of the page being built.
+   * @template T
+   * @param {HTMLElement} host
+   * @param {T[]} items
+   * @param {(item: T) => string} keyOf
+   * @param {(item: T) => string} pathOf
+   * @param {(item: T) => HTMLElement} build
+   * @param {?((node: HTMLElement, item: T) => void)} update
+   * @param {?((item: T) => boolean)} [heading]
+   */
+  const addBand = (host, items, keyOf, pathOf, build, update, heading = null) => {
+    bands.push({
+      host, items, keyOf, pathOf, build, update, heading, cols: 0, pitch: 0, itemH: 0, itemW: 0, left0: 0, colPitch: 0, headH: 0, tops: null, first: 0, last: -1, top: 0,
+    });
+  };
+
+  /** Hidden focus target that retains keyboard focus within the view while the focused item is scrolled out of the DOM. */
+  const focusHold = document.createElement('div');
+  focusHold.className = 'scribe-library-focus-hold';
+  focusHold.tabIndex = -1;
+  surface.appendChild(focusHold);
+  /** @type {?{host: HTMLElement, key: string}} The item whose focus `focusHold` keeps. */
+  let heldFocus = null;
+
+  /** Whether `dirStatsOf` should batch-compute and reuse `dirStatsAll` across the current pass. */
+  let tallying = false;
+  /** @type {?Map<string, DirStats>} Every folder's tallies, while `tallying`. */
+  let dirStatsAll = null;
+
+  /**
+   * Give each band the elements of the items near its scroller's viewport and take away the rest.
+   * @param {boolean} [refresh] - Also refresh the elements that stay, from their items.
+   */
+  const placeBands = (refresh = false) => {
+    if (renameEditing && !refresh) return;
+    tallying = true;
+    try {
+      for (const band of bands) {
+        if (band.cols || !band.items.length) continue;
+        const { host } = band;
+        const { heading } = band;
+        const sample = /** @type {HTMLElement} */ ([...host.children].find((el) => /** @type {HTMLElement} */ (el).dataset.key !== undefined && !el.classList.contains('scribe-library-lgroup'))
+          ?? host.appendChild(band.build(band.items[heading ? Math.max(0, band.items.findIndex((item) => !heading(item))) : 0])));
+        const rect = sample.getBoundingClientRect();
+        if (!rect.height) continue;
+        const style = getComputedStyle(host);
+        const tracks = style.display === 'grid' ? style.gridTemplateColumns.split(' ').filter(Boolean) : [];
+        const gapX = parseFloat(style.columnGap) || 0;
+        band.itemH = rect.height;
+        band.itemW = rect.width;
+        band.pitch = rect.height + (tracks.length ? parseFloat(style.rowGap) || 0 : 0);
+        band.colPitch = tracks.length ? parseFloat(tracks[0]) + gapX : 0;
+        band.left0 = style.justifyContent === 'center' ? Math.max(0, (host.clientWidth - tracks.length * band.colPitch + gapX) / 2) : 0;
+        if (band.heading) {
+          const probe = document.createElement('div');
+          probe.className = 'scribe-library-lgroup';
+          host.appendChild(probe);
+          band.headH = probe.getBoundingClientRect().height;
+          probe.remove();
+        }
+        band.cols = Math.max(1, tracks.length);
+      }
+      // Size every band before reading viewport offsets so earlier bands position the ones below them without interleaved reflows.
+      for (const band of bands) {
+        const { host, items } = band;
+        if (!band.cols) {
+          host.style.height = '';
+          continue;
+        }
+        if (band.heading) {
+          band.tops = new Float64Array(items.length + 1);
+          for (let i = 0; i < items.length; i++) band.tops[i + 1] = band.tops[i] + (band.heading(items[i]) ? band.headH : band.itemH);
+          host.style.height = `${band.tops[items.length]}px`;
+        } else {
+          host.style.height = items.length ? `${Math.ceil(items.length / band.cols) * band.pitch - (band.pitch - band.itemH)}px` : '';
+        }
+      }
+      /** @type {Map<HTMLElement, DOMRect>} */
+      const views = new Map();
+      for (const band of bands) {
+        const scroller = /** @type {HTMLElement} */ (band.host.closest('.scribe-library-rlist') ?? body);
+        let view = views.get(scroller);
+        if (!view) views.set(scroller, view = scroller.getBoundingClientRect());
+        band.top = band.host.getBoundingClientRect().top - view.top;
+      }
+      let listDrawn = false;
+      for (const band of bands) {
+        const { host, items } = band;
+        let first = 0;
+        let last = Math.min(items.length, BAND_UNMEASURED_ITEMS) - 1;
+        let pad = 0;
+        if (band.cols) {
+          const view = /** @type {DOMRect} */ (views.get(/** @type {HTMLElement} */ (host.closest('.scribe-library-rlist') ?? body)));
+          const from = -band.top - BAND_OVERSCAN_PX;
+          const to = -band.top + view.height + BAND_OVERSCAN_PX;
+          if (band.tops) {
+            const { tops } = band;
+            let lo = 0;
+            let hi = items.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1;
+              if (tops[mid + 1] <= from) lo = mid + 1;
+              else hi = mid;
+            }
+            first = lo;
+            hi = items.length;
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1;
+              if (tops[mid] < to) lo = mid + 1;
+              else hi = mid;
+            }
+            last = lo - 1;
+            pad = first < items.length ? tops[first] : 0;
+          } else {
+            const rows = Math.ceil(items.length / band.cols);
+            const firstRow = Math.max(0, Math.floor(from / band.pitch));
+            const lastRow = Math.min(rows - 1, Math.floor(to / band.pitch));
+            first = firstRow * band.cols;
+            last = Math.min(items.length, (lastRow + 1) * band.cols) - 1;
+            pad = firstRow * band.pitch;
+          }
+        }
+        if (last < first) {
+          first = 0;
+          last = -1;
+          pad = 0;
+        }
+        if (!refresh && first === band.first && last === band.last && host.childElementCount) continue;
+        band.first = first;
+        band.last = last;
+        if (band.tops) listDrawn = true;
+        const focused = /** @type {?HTMLElement} */ (document.activeElement?.closest('[data-key]') ?? null);
+        const focusedHere = focused?.parentElement === host;
+        syncKeyedChildren(host, items.slice(first, last + 1), band.keyOf, band.build, refresh ? band.update : null);
+        host.style.paddingTop = pad ? `${pad}px` : '';
+        if (focused && focusedHere && !focused.isConnected) {
+          heldFocus = { host, key: focused.dataset.key ?? '' };
+          focusHold.focus({ preventScroll: true });
+        }
+      }
+      if (heldFocus) {
+        const { host, key } = heldFocus;
+        const back = document.activeElement === focusHold && host.isConnected
+          ? /** @type {?HTMLElement} */ ([...host.children].find((el) => /** @type {HTMLElement} */ (el).dataset.key === key) ?? null) : null;
+        if (back) back.focus({ preventScroll: true });
+        if (back || document.activeElement !== focusHold || !host.isConnected) heldFocus = null;
+      }
+      if (listDrawn) listRowsDrawn?.();
+    } finally {
+      tallying = false;
+      dirStatsAll = null;
+    }
+    if (menuTargetElem && !menuTargetElem.isConnected) closeCardMenu();
+  };
+
+  let bandPlaceRaf = 0;
+  /** Place the bands at the next frame, for a scroll or a change of width. */
+  const placeBandsSoon = () => {
+    if (bandPlaceRaf) return;
+    bandPlaceRaf = requestAnimationFrame(() => {
+      bandPlaceRaf = 0;
+      if (!destroyed) placeBands();
+    });
+  };
+  body.addEventListener('scroll', placeBandsSoon, { passive: true });
+  let bandWidth = 0;
+  const bandObserver = new ResizeObserver(() => {
+    const width = body.clientWidth;
+    if (width === bandWidth) {
+      placeBandsSoon();
+      return;
+    }
+    bandWidth = width;
+    for (const band of bands) band.cols = 0;
+    placeBandsSoon();
+  });
+  bandObserver.observe(body);
+
+  // Events of the cards and rows
+
+  const ITEM_SELECTOR = '.scribe-library-card[data-rel-path], .scribe-library-row[data-rel-path]';
+
+  body.addEventListener('pointerdown', (e) => {
+    const item = e.target instanceof Element ? /** @type {?HTMLElement} */ (e.target.closest(ITEM_SELECTOR)) : null;
+    if (!item || item.classList.contains('other') || item.dataset.fixed !== undefined) return;
+    drag.beginCardDrag(e, item.dataset.relPath ?? '', item);
+  });
+
+  body.addEventListener('click', (e) => {
+    const item = e.target instanceof Element ? /** @type {?HTMLElement} */ (e.target.closest(ITEM_SELECTOR)) : null;
+    if (!item || drag.clickSuppressed()) return;
+    const relPath = item.dataset.relPath ?? '';
+    const dirPath = item.dataset.dirTarget;
+    const other = item.classList.contains('other');
+    // Resolved at click time: a reused element outlives the entry object it was built with.
+    const entryNow = dirPath === undefined && !other ? manifest?.docs[relPath] : null;
+    if (viewer._coarsePointer && !other) {
+      if (dirPath !== undefined) openDir(dirPath);
+      else if (entryNow) openEntryHere(relPath, entryNow);
+      return;
+    }
+    // Recent and the just-added shelf repeat documents from the main grid, so Shift-selection keeps each in its own range.
+    const band = bands.find((b) => b.host === item.parentElement);
+    /** @param {ItemBand<unknown>} b */
+    const joined = (b) => b.host.classList.contains('folders') || b.host.classList.contains('main');
+    const run = band && joined(band) ? bands.filter(joined) : bands.filter((b) => b === band);
+    applyClickSelection(e, relPath, run.flatMap((b) => b.items.map(b.pathOf)).filter(Boolean));
+    if (entryNow && form === 'column' && !e.shiftKey && !e.ctrlKey && !e.metaKey) previewEntry(relPath, entryNow, e.altKey ? { group: sideGroup() } : {});
+  });
+
+  body.addEventListener('dblclick', (e) => {
+    const item = e.target instanceof Element ? /** @type {?HTMLElement} */ (e.target.closest(ITEM_SELECTOR)) : null;
+    if (!item || item.classList.contains('other') || e.shiftKey || e.ctrlKey || e.metaKey || drag.clickSuppressed()) return;
+    const relPath = item.dataset.relPath ?? '';
+    if (item.dataset.dirTarget !== undefined) {
+      openDir(item.dataset.dirTarget);
+      return;
+    }
+    const entryNow = manifest?.docs[relPath];
+    if (!entryNow) return;
+    if (e.altKey) openEntrySide(relPath, entryNow);
+    else openEntryHere(relPath, entryNow);
+  });
+
+  body.addEventListener('keydown', (e) => {
+    const item = e.target instanceof Element ? /** @type {?HTMLElement} */ (e.target.closest(ITEM_SELECTOR)) : null;
+    if (!item || item.classList.contains('other')) return;
+    const relPath = item.dataset.relPath ?? '';
+    const dirPath = item.dataset.dirTarget;
+    if (dirPath !== undefined) {
+      if (e.key === 'Enter' && !drag.clickSuppressed()) openDir(dirPath);
+      else if (e.key === 'F2') {
+        e.preventDefault();
+        startFolderRename(dirPath, item);
+      }
+      return;
+    }
+    if (e.key !== 'Enter') return;
+    const entryNow = manifest?.docs[relPath];
+    if (!entryNow) return;
+    if (e.altKey) openEntrySide(relPath, entryNow);
+    else if (!drag.clickSuppressed()) openEntryHere(relPath, entryNow);
+  });
+
+  body.addEventListener('contextmenu', (e) => {
+    const item = e.target instanceof Element ? /** @type {?HTMLElement} */ (e.target.closest(ITEM_SELECTOR)) : null;
+    if (!item) return;
+    e.preventDefault();
+    // The touch hold-to-lift gesture opens this menu itself on a release in place.
+    // Swallow the native long-press contextmenu Android fires in parallel so it does not open twice.
+    if (drag.active() || (item.dataset.dirTarget === undefined && drag.touchDragRecent())) return;
+    openCardMenu(e.clientX, e.clientY, item.dataset.relPath ?? '', item);
+  });
 
   // --- Card context menu --------------------------------------------------
 
@@ -3952,12 +4316,21 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
+   * The child elements a card's or row's updates write to, kept from its build.
+   * `slot`, `glyph` and `note` are the parts an update adds and takes away: a card's status slot, a row's portfolio glyph and a row's second line.
+   * @type {WeakMap<HTMLElement, {img?: HTMLImageElement, body?: HTMLElement, meta?: HTMLElement, strip?: HTMLElement, nm?: HTMLElement, stack?: HTMLElement,
+   *   slot?: ?HTMLElement, glyph?: ?HTMLElement, note?: ?HTMLElement}>}
+   */
+  const itemParts = new WeakMap();
+
+  /**
    * Refresh everything a doc card shows from `entry`, leaving the shell and its listeners in place.
    * @param {HTMLElement} card
    * @param {string} relPath
    * @param {import('./libraryStore.js').LibraryDocEntry} entry
    */
   const updateCard = (card, relPath, entry) => {
+    const parts = /** @type {{img: HTMLImageElement, body: HTMLElement, meta: HTMLElement, slot?: ?HTMLElement}} */ (itemParts.get(card));
     card.classList.toggle('selected', selectedPaths.has(relPath));
     card.classList.toggle('showing', showingPaths.has(relPath));
     // A portfolio's cover sheet is never shown, so its card carries the portfolio glyph where the thumbnail would be.
@@ -3971,8 +4344,8 @@ export function createLibraryInstance(viewer, opts) {
         card.insertBefore(icon, card.firstChild);
       }
     }
-    if (!entry.portfolio) setThumbSrc(/** @type {HTMLImageElement} */(card.querySelector(':scope > img.thumb')), entry);
-    const meta = /** @type {HTMLElement} */ (card.querySelector(':scope > .body > .meta'));
+    if (!entry.portfolio) setThumbSrc(parts.img, entry);
+    const { meta } = parts;
     meta.textContent = '';
     meta.removeAttribute('title');
     const feedback = !!revertFeedback && revertFeedback.relPath === relPath;
@@ -3999,7 +4372,7 @@ export function createLibraryInstance(viewer, opts) {
       }
     }
     const badge = badgeFor(relPath, entry);
-    let slot = /** @type {?HTMLElement} */ (card.querySelector(':scope > .status'));
+    let slot = parts.slot?.parentElement === card ? parts.slot : null;
     if (badge) {
       if (slot?.classList.contains('gone')) { slot.remove(); slot = null; }
       let fresh = false;
@@ -4007,7 +4380,8 @@ export function createLibraryInstance(viewer, opts) {
         fresh = true;
         slot = document.createElement('div');
         slot.className = 'status';
-        card.insertBefore(slot, card.querySelector(':scope > .body'));
+        card.insertBefore(slot, parts.body);
+        parts.slot = slot;
       }
       slot.innerHTML = badge.html;
       if (badge.title) /** @type {HTMLElement} */ (slot.firstElementChild).title = badge.title;
@@ -4090,7 +4464,7 @@ export function createLibraryInstance(viewer, opts) {
     card.tabIndex = 0;
     card.dataset.relPath = relPath;
     card.dataset.key = relPath;
-    if (draggable) card.addEventListener('pointerdown', (e) => drag.beginCardDrag(e, relPath, card));
+    if (!draggable) card.dataset.fixed = '';
 
     const img = document.createElement('img');
     img.className = 'thumb';
@@ -4111,53 +4485,8 @@ export function createLibraryInstance(viewer, opts) {
     meta.className = 'meta';
     cardBody.appendChild(meta);
     card.appendChild(cardBody);
+    itemParts.set(card, { img, body: cardBody, meta });
     updateCard(card, relPath, entry);
-
-    const open = () => {
-      if (drag.clickSuppressed()) return;
-      // Resolved at click time: reused nodes outlive the entry object they were built with.
-      const entryNow = manifest?.docs[relPath];
-      if (entryNow) openEntryHere(relPath, entryNow);
-    };
-    card.addEventListener('click', (e) => {
-      if (viewer._coarsePointer) {
-        open();
-        return;
-      }
-      if (drag.clickSuppressed()) return;
-      // The Recent strip repeats documents from the grid below it, so a range spanning both would run over duplicate paths.
-      const inBands = !!card.parentElement
-        && (card.parentElement.classList.contains('folders') || card.parentElement.classList.contains('main'));
-      const paths = (inBands
-        ? [...body.querySelectorAll('.scribe-library-grid.folders > .scribe-library-card, .scribe-library-grid.main > .scribe-library-card')]
-        : [...(card.parentElement?.querySelectorAll(':scope > .scribe-library-card') ?? [])])
-        .map((el) => /** @type {HTMLElement} */(el).dataset.relPath ?? '');
-      applyClickSelection(e, relPath, paths);
-      const entryNow = manifest?.docs[relPath];
-      if (entryNow && form === 'column' && !e.shiftKey && !e.ctrlKey && !e.metaKey) previewEntry(relPath, entryNow, e.altKey ? { group: sideGroup() } : {});
-    });
-    card.addEventListener('dblclick', (e) => {
-      if (e.shiftKey || e.ctrlKey || e.metaKey) return;
-      if (e.altKey) {
-        const entryNow = manifest?.docs[relPath];
-        if (entryNow && !drag.clickSuppressed()) openEntrySide(relPath, entryNow);
-        return;
-      }
-      open();
-    });
-    card.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter') return;
-      const entryNow = e.altKey ? manifest?.docs[relPath] : null;
-      if (entryNow) openEntrySide(relPath, entryNow);
-      else open();
-    });
-    card.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      // The touch hold-to-lift gesture opens this menu itself on a release-in-place.
-      // Swallow the native long-press contextmenu Android fires in parallel so it does not open twice.
-      if (drag.active() || drag.touchDragRecent()) return;
-      openCardMenu(e.clientX, e.clientY, relPath, card);
-    });
     return card;
   };
 
@@ -4169,11 +4498,17 @@ export function createLibraryInstance(viewer, opts) {
 
   /**
    * Counts, aggregates, ingest-state tallies, and cover entries over a folder's direct children.
+   * @typedef {{docs: number, subdirs: number, pages: number, bytes: number, added: number, lastOpened: number, failed: number, missing: number, queued: number, changed: number, noText: number, covers: import('./libraryStore.js').LibraryDocEntry[]}} DirStats
+   */
+  /**
+   * A folder's tallies over its direct children.
    * `bytes` alone covers every depth.
    * @param {string} dirPath
    * @param {import('./libraryStore.js').LibraryDocEntry[]} [except] - Children to leave out.
+   * @returns {DirStats}
    */
   const dirStatsOf = (dirPath, except = []) => {
+    /** @type {DirStats} */
     const stats = {
       docs: 0,
       subdirs: 0,
@@ -4190,6 +4525,83 @@ export function createLibraryInstance(viewer, opts) {
       covers: [],
     };
     if (!manifest) return stats;
+    if (tallying && !except.length) {
+      if (!dirStatsAll) {
+        /** @type {Map<string, typeof stats & {names: string[], first: LibraryDocEntry[], latest: number, newestNames: string[], newest: LibraryDocEntry[], held: ?LibraryDocEntry[]}>} */
+        const all = new Map();
+        /** @param {string} dir */
+        const statsFor = (dir) => {
+          let found = all.get(dir);
+          if (!found) {
+            found = {
+              ...stats, covers: [], names: [], first: [], latest: 0, newestNames: [], newest: [], held: coverOrder.has(dir) ? [] : null,
+            };
+            all.set(dir, found);
+          }
+          return found;
+        };
+        /**
+         * Keep `entry` among the `max` entries whose names sort first.
+         * @param {string[]} names
+         * @param {LibraryDocEntry[]} kept
+         * @param {string} name
+         * @param {LibraryDocEntry} entry
+         * @param {number} max
+         */
+        const place = (names, kept, name, entry, max) => {
+          if (names.length >= max && nameCollator.compare(name, names[names.length - 1]) >= 0) return;
+          let i = names.length;
+          while (i > 0 && nameCollator.compare(name, names[i - 1]) < 0) i--;
+          names.splice(i, 0, name);
+          kept.splice(i, 0, entry);
+          if (names.length > max) {
+            names.length = max;
+            kept.length = max;
+          }
+        };
+        for (const [p, entry] of Object.entries(manifest.docs)) {
+          const cut = p.lastIndexOf('/');
+          const found = statsFor(cut < 0 ? '' : p.slice(0, cut));
+          found.docs++;
+          found.pages += entry.pageCount || 0;
+          if (entry.added > found.added) found.added = entry.added;
+          if (entry.lastOpened > found.lastOpened) found.lastOpened = entry.lastOpened;
+          if (entry.status === 'missing') found.missing++;
+          else if (entry.status === 'changed') found.changed++;
+          else if (entry.status === 'error') found.failed++;
+          else if (entry.status === 'pending') found.queued++;
+          else if (entry.pdfType === 'image' && !entry.recognizedAt) found.noText++;
+          for (let at = cut; at > 0; at = p.lastIndexOf('/', at - 1)) statsFor(p.slice(0, at)).bytes += entry.size || 0;
+          // Keep 6 by name so at least 3 remain after excluding up to 3 latest drag arrivals.
+          const name = cut < 0 ? p : p.slice(cut + 1);
+          place(found.names, found.first, name, entry, 6);
+          const arrived = entry.arrived ?? 0;
+          if (arrived > found.latest) {
+            found.latest = arrived;
+            found.newestNames = [];
+            found.newest = [];
+          }
+          if (arrived && arrived === found.latest) place(found.newestNames, found.newest, name, entry, 3);
+          if (found.held) found.held.push(entry);
+        }
+        for (const dir of manifest.dirs ?? []) {
+          const cut = dir.lastIndexOf('/');
+          statsFor(cut < 0 ? '' : dir.slice(0, cut)).subdirs++;
+        }
+        for (const [dir, found] of all) {
+          const byName = found.first.filter((entry) => !found.newest.includes(entry));
+          /** @type {LibraryDocEntry[]} */
+          const kept = [];
+          for (const hash of (found.held ? coverOrder.get(dir) : null) ?? []) {
+            const child = /** @type {LibraryDocEntry[]} */ (found.held).find((entry) => entry.hash === hash);
+            if (child) kept.push(child);
+          }
+          found.covers = (kept.length ? [...new Set([...kept, ...found.newest, ...byName])] : [...byName.slice(0, 3 - found.newest.length), ...found.newest]).slice(0, 3);
+        }
+        dirStatsAll = all;
+      }
+      return dirStatsAll.get(dirPath) ?? stats;
+    }
     /** @type {Array<[string, import('./libraryStore.js').LibraryDocEntry]>} */
     const children = [];
     for (const [p, entry] of Object.entries(manifest.docs)) {
@@ -4215,7 +4627,7 @@ export function createLibraryInstance(viewer, opts) {
     // Name order keeps the strip from reshuffling whenever the sort mode changes.
     // After a drop the strip keeps the order its landing showed.
     // Otherwise the latest drag arrivals go last, where a drop draws them.
-    children.sort(([a], [b]) => titleOf(a).localeCompare(titleOf(b), undefined, { numeric: true }));
+    children.sort(([a], [b]) => nameCollator.compare(titleOf(a), titleOf(b)));
     const latest = Math.max(0, ...children.map(([, entry]) => entry.arrived ?? 0));
     const newest = latest ? children.filter(([, entry]) => entry.arrived === latest).slice(0, 3) : [];
     const byName = children.filter((child) => !newest.includes(child));
@@ -4229,6 +4641,13 @@ export function createLibraryInstance(viewer, opts) {
     stats.covers = ordered.slice(0, 3).map(([, entry]) => entry);
     return stats;
   };
+
+  /**
+   * The key of a document's cover paper until the document has a hash, by its manifest entry.
+   * @type {WeakMap<import('./libraryStore.js').LibraryDocEntry, string>}
+   */
+  const unhashedPaperKeys = new WeakMap();
+  let unhashedPaperSeq = 0;
 
   /**
    * Draw a folder with its first covers tucked inside.
@@ -4255,7 +4674,12 @@ export function createLibraryInstance(viewer, opts) {
     papers.forEach((entry, i) => {
       const paper = document.createElement('span');
       paper.className = i >= papers.length - incoming.length ? 'paper reserved' : 'paper';
-      paper.dataset.paper = entry.hash ?? '';
+      let key = entry.hash;
+      if (!key) {
+        key = unhashedPaperKeys.get(entry) ?? `:${++unhashedPaperSeq}`;
+        unhashedPaperKeys.set(entry, key);
+      }
+      paper.dataset.paper = key;
       paper.style.cssText = `left:${left0 + i * (pw + gap)}px;top:${lift[i]}px;width:${pw}px;height:${ph}px;`;
       const img = document.createElement('img');
       img.alt = '';
@@ -4284,7 +4708,8 @@ export function createLibraryInstance(viewer, opts) {
     }
     /** @param {Element} paper */
     const keyOf = (paper) => `${/** @type {HTMLElement} */ (paper).dataset.paper}${paper.classList.contains('reserved') ? ':reserved' : ''}`;
-    const leaving = new Map([...old.querySelectorAll('.paper:not(.leaving)')].map((paper) => [keyOf(paper), /** @type {HTMLElement} */ (paper)]));
+    // Two papers can share a key, as two copies of one file do, so each standing paper is matched once and every other one leaves.
+    const leaving = /** @type {HTMLElement[]} */ ([...old.querySelectorAll('.paper:not(.leaving)')]);
     /** @type {HTMLElement[]} */
     const arriving = [];
     /** @type {Array<[HTMLElement, string, string]>} */
@@ -4293,17 +4718,17 @@ export function createLibraryInstance(viewer, opts) {
     const front = /** @type {HTMLElement} */ (old.querySelector('.front'));
     for (const el of fold.querySelectorAll('.paper')) {
       const paper = /** @type {HTMLElement} */ (el);
-      const was = leaving.get(keyOf(paper));
-      if (!was) {
+      const at = leaving.findIndex((standing) => keyOf(standing) === keyOf(paper));
+      if (at < 0) {
         paper.style.opacity = '0';
         front.before(paper);
         arriving.push(paper);
         continue;
       }
-      leaving.delete(keyOf(paper));
+      const [was] = leaving.splice(at, 1);
       if (was.style.left !== paper.style.left || was.style.top !== paper.style.top) sliding.push([was, paper.style.left, paper.style.top]);
     }
-    for (const [, paper] of leaving) paper.classList.add('leaving');
+    for (const paper of leaving) paper.classList.add('leaving');
     // A layout read commits the arrivals' start opacity before the transitions arm.
     old.getBoundingClientRect();
     for (const paper of arriving) paper.style.opacity = '';
@@ -4311,8 +4736,8 @@ export function createLibraryInstance(viewer, opts) {
       paper.style.left = left;
       paper.style.top = top;
     }
-    for (const [, paper] of leaving) paper.style.opacity = '0';
-    setTimeout(() => { for (const [, paper] of leaving) paper.remove(); }, 200);
+    for (const paper of leaving) paper.style.opacity = '0';
+    setTimeout(() => { for (const paper of leaving) paper.remove(); }, 200);
   };
 
   /**
@@ -4557,6 +4982,7 @@ export function createLibraryInstance(viewer, opts) {
    * @param {string} dirPath
    */
   const updateFolderCard = (card, dirPath) => {
+    const parts = /** @type {{strip: HTMLElement, meta: HTMLElement}} */ (itemParts.get(card));
     card.classList.toggle('selected', selectedPaths.has(`${dirPath}/`));
     // The files may already have moved, so the tallies leave out the documents in flight.
     const inFlight = landings.get(dirPath);
@@ -4566,9 +4992,9 @@ export function createLibraryInstance(viewer, opts) {
       previewFolder(card, dirPath, inFlight);
     } else {
       if (!(undoInfo && undoInfo.dir === dirPath) && !card.classList.contains('own')) card.style.minHeight = '';
-      morphFold(/** @type {HTMLElement} */(card.querySelector(':scope > .fstrip')), buildFold(stats.covers));
+      morphFold(parts.strip, buildFold(stats.covers));
     }
-    fillFolderLine(/** @type {HTMLElement} */(card.querySelector(':scope > .body > .meta')), dirPath, stats, true);
+    fillFolderLine(parts.meta, dirPath, stats, true);
     // The `.own` state lingers after the drag ends, so an in-place render during that window must not overwrite "Already here".
     if (card.classList.contains('own')) markOwnFolder(card);
   };
@@ -4801,7 +5227,6 @@ export function createLibraryInstance(viewer, opts) {
     card.dataset.relPath = `${dirPath}/`;
     card.dataset.key = `${dirPath}/`;
     card.dataset.dirTarget = dirPath;
-    card.addEventListener('pointerdown', (e) => drag.beginCardDrag(e, `${dirPath}/`, card));
 
     const strip = document.createElement('div');
     strip.className = 'fstrip';
@@ -4818,38 +5243,8 @@ export function createLibraryInstance(viewer, opts) {
     meta.className = 'meta';
     cardBody.appendChild(meta);
     card.appendChild(cardBody);
+    itemParts.set(card, { strip, meta });
     updateFolderCard(card, dirPath);
-
-    const open = () => {
-      if (drag.clickSuppressed()) return;
-      openDir(dirPath);
-    };
-    card.addEventListener('click', (e) => {
-      if (viewer._coarsePointer) {
-        open();
-        return;
-      }
-      if (drag.clickSuppressed()) return;
-      const paths = [...body.querySelectorAll('.scribe-library-grid.folders > .scribe-library-card, .scribe-library-grid.main > .scribe-library-card')]
-        .map((el) => /** @type {HTMLElement} */(el).dataset.relPath ?? '');
-      applyClickSelection(e, `${dirPath}/`, paths);
-    });
-    card.addEventListener('dblclick', (e) => {
-      if (e.shiftKey || e.ctrlKey || e.metaKey) return;
-      open();
-    });
-    card.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') open();
-      else if (e.key === 'F2') {
-        e.preventDefault();
-        startFolderRename(dirPath, card);
-      }
-    });
-    card.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      if (drag.active()) return;
-      openCardMenu(e.clientX, e.clientY, `${dirPath}/`, card);
-    });
     return card;
   };
 
@@ -4887,17 +5282,6 @@ export function createLibraryInstance(viewer, opts) {
     meta.appendChild(extBadge);
     cardBody.appendChild(meta);
     card.appendChild(cardBody);
-    card.addEventListener('click', (e) => {
-      if (drag.clickSuppressed()) return;
-      const paths = [...(card.parentElement?.querySelectorAll(':scope > .scribe-library-card') ?? [])]
-        .map((el) => /** @type {HTMLElement} */(el).dataset.relPath ?? '');
-      applyClickSelection(e, relPath, paths);
-    });
-    card.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      if (drag.active() || drag.touchDragRecent()) return;
-      openCardMenu(e.clientX, e.clientY, relPath, card);
-    });
     return card;
   };
 
@@ -4908,6 +5292,7 @@ export function createLibraryInstance(viewer, opts) {
    * @param {import('./libraryStore.js').LibraryDocEntry} entry
    */
   const updateRow = (row, relPath, entry) => {
+    const parts = /** @type {{nm: HTMLElement, img?: HTMLImageElement, stack?: HTMLElement, glyph?: ?HTMLElement, note?: ?HTMLElement}} */ (itemParts.get(row));
     const comfortable = viewMode === 'list';
     row.classList.toggle('selected', selectedPaths.has(relPath));
     row.classList.toggle('showing', showingPaths.has(relPath));
@@ -4917,22 +5302,23 @@ export function createLibraryInstance(viewer, opts) {
     const badge = (badgeInfo ? badgeInfo.html : '') + (!feedback ? ocrFileHtml : '');
     const badgeTitle = badgeInfo?.title || entry.ocrFileError || entry.ocrFileNote || entry.ocrFile;
     // A portfolio's cover sheet is never shown, so its row carries the portfolio glyph where the thumbnail or page icon would sit.
-    const nm = /** @type {HTMLElement} */ (row.querySelector(':scope > .nm'));
-    if (!!entry.portfolio !== !!nm.querySelector(':scope > .pf')) {
-      nm.querySelector(':scope > .pf')?.remove();
+    const { nm } = parts;
+    if (!!entry.portfolio !== !!parts.glyph) {
+      parts.glyph?.remove();
+      parts.glyph = null;
       if (entry.portfolio) {
         const glyph = document.createElement('span');
         glyph.className = comfortable ? 'fthumb pf' : 'fi pf';
         glyph.innerHTML = comfortable ? `<span class="fi">${PORTFOLIO_SVG}</span>` : PORTFOLIO_SVG;
         nm.insertBefore(glyph, nm.firstChild);
+        parts.glyph = glyph;
       }
-      const img = /** @type {?HTMLElement} */ (nm.querySelector(':scope > img'));
-      if (img) img.style.display = entry.portfolio ? 'none' : '';
+      if (parts.img) parts.img.style.display = entry.portfolio ? 'none' : '';
     }
-    if (comfortable) {
-      if (!entry.portfolio) setThumbSrc(/** @type {HTMLImageElement} */(row.querySelector('.nm > img')), entry);
-      const stack = /** @type {HTMLElement} */ (row.querySelector('.nm > .tt'));
-      stack.querySelector(':scope > .m2')?.remove();
+    if (parts.img && parts.stack) {
+      if (!entry.portfolio) setThumbSrc(parts.img, entry);
+      parts.note?.remove();
+      parts.note = null;
       if (badge || feedback) {
         const meta = document.createElement('span');
         meta.className = 'm2';
@@ -4942,12 +5328,13 @@ export function createLibraryInstance(viewer, opts) {
           if (badgeInfo?.retry) meta.appendChild(retryButton(relPath));
         }
         if (feedback) fillRevertFeedback(meta);
-        stack.appendChild(meta);
+        parts.stack.appendChild(meta);
+        parts.note = meta;
       }
     }
     /** @param {number} t */
     const fmtDate = (t) => (t > 0
-      ? new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+      ? listDateFormat.format(t)
       : '—');
     const cells = /** @type {HTMLElement[]} */ ([...row.children]);
     cells[1].className = entry.pageCount ? 'num' : 'none';
@@ -4988,8 +5375,6 @@ export function createLibraryInstance(viewer, opts) {
     row.tabIndex = 0;
     row.dataset.relPath = relPath;
     row.dataset.key = relPath;
-    // Rows drag for moving into folders only; reordering is a grid-under-Custom affair.
-    row.addEventListener('pointerdown', (e) => drag.beginCardDrag(e, relPath, row));
 
     const nm = document.createElement('span');
     nm.className = 'nm';
@@ -5006,51 +5391,14 @@ export function createLibraryInstance(viewer, opts) {
       stack.className = 'tt';
       stack.appendChild(title);
       nm.appendChild(stack);
+      itemParts.set(row, { nm, img, stack });
     } else {
       nm.appendChild(title);
+      itemParts.set(row, { nm });
     }
     row.appendChild(nm);
     for (let i = 0; i < (comfortable ? 4 : 5); i++) row.appendChild(document.createElement('span'));
     updateRow(row, relPath, entry);
-
-    const open = () => {
-      if (drag.clickSuppressed()) return;
-      // Resolved at click time: reused nodes outlive the entry object they were built with.
-      const entryNow = manifest?.docs[relPath];
-      if (entryNow) openEntryHere(relPath, entryNow);
-    };
-    row.addEventListener('click', (e) => {
-      if (viewer._coarsePointer) {
-        open();
-        return;
-      }
-      if (drag.clickSuppressed()) return;
-      const paths = [...(row.parentElement?.querySelectorAll(':scope > .scribe-library-row') ?? [])]
-        .map((el) => /** @type {HTMLElement} */(el).dataset.relPath ?? '');
-      applyClickSelection(e, relPath, paths);
-      const entryNow = manifest?.docs[relPath];
-      if (entryNow && form === 'column' && !e.shiftKey && !e.ctrlKey && !e.metaKey) previewEntry(relPath, entryNow, e.altKey ? { group: sideGroup() } : {});
-    });
-    row.addEventListener('dblclick', (e) => {
-      if (e.shiftKey || e.ctrlKey || e.metaKey) return;
-      if (e.altKey) {
-        const entryNow = manifest?.docs[relPath];
-        if (entryNow && !drag.clickSuppressed()) openEntrySide(relPath, entryNow);
-        return;
-      }
-      open();
-    });
-    row.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter') return;
-      const entryNow = e.altKey ? manifest?.docs[relPath] : null;
-      if (entryNow) openEntrySide(relPath, entryNow);
-      else open();
-    });
-    row.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      if (drag.active() || drag.touchDragRecent()) return;
-      openCardMenu(e.clientX, e.clientY, relPath, row);
-    });
     return row;
   };
 
@@ -5061,21 +5409,21 @@ export function createLibraryInstance(viewer, opts) {
    * @param {string} dirPath
    */
   const updateFolderRow = (row, dirPath) => {
-    const comfortable = viewMode === 'list';
+    const parts = /** @type {{strip?: HTMLElement, meta: HTMLElement}} */ (itemParts.get(row));
     row.classList.toggle('selected', selectedPaths.has(`${dirPath}/`));
     const inFlight = landings.get(dirPath);
     const stats = dirStatsOf(dirPath, inFlight);
     if (inFlight) {
       row.classList.add('drop');
       previewFolder(row, dirPath, inFlight);
-    } else if (comfortable) {
-      morphFold(/** @type {HTMLElement} */(row.querySelector('.nm > .fthumb')), buildFold(stats.covers, true));
+    } else if (parts.strip) {
+      morphFold(parts.strip, buildFold(stats.covers, true));
     }
-    fillFolderLine(/** @type {HTMLElement} */(row.querySelector(comfortable ? '.nm .m2' : '.nm .cnt')), dirPath, stats);
+    fillFolderLine(parts.meta, dirPath, stats);
     if (row.classList.contains('own')) markOwnFolder(row);
     /** @param {number} t */
     const fmtDate = (t) => (t > 0
-      ? new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+      ? listDateFormat.format(t)
       : '—');
     const cells = /** @type {HTMLElement[]} */ ([...row.children]);
     cells[1].className = stats.pages ? 'roll pg' : 'none';
@@ -5100,7 +5448,6 @@ export function createLibraryInstance(viewer, opts) {
     row.dataset.relPath = `${dirPath}/`;
     row.dataset.key = `${dirPath}/`;
     row.dataset.dirTarget = dirPath;
-    row.addEventListener('pointerdown', (e) => drag.beginCardDrag(e, `${dirPath}/`, row));
 
     const nm = document.createElement('span');
     nm.className = 'nm';
@@ -5119,46 +5466,17 @@ export function createLibraryInstance(viewer, opts) {
       meta.className = 'm2';
       stack.appendChild(meta);
       nm.appendChild(stack);
+      itemParts.set(row, { strip: slot, meta });
     } else {
       nm.appendChild(title);
       const cnt = document.createElement('span');
       cnt.className = 'cnt';
       nm.appendChild(cnt);
+      itemParts.set(row, { meta: cnt });
     }
     row.appendChild(nm);
     for (let i = 0; i < 4; i++) row.appendChild(document.createElement('span'));
     updateFolderRow(row, dirPath);
-
-    const open = () => {
-      if (drag.clickSuppressed()) return;
-      openDir(dirPath);
-    };
-    row.addEventListener('click', (e) => {
-      if (viewer._coarsePointer) {
-        open();
-        return;
-      }
-      if (drag.clickSuppressed()) return;
-      const paths = [...(row.parentElement?.querySelectorAll(':scope > .scribe-library-row') ?? [])]
-        .map((el) => /** @type {HTMLElement} */(el).dataset.relPath ?? '');
-      applyClickSelection(e, `${dirPath}/`, paths);
-    });
-    row.addEventListener('dblclick', (e) => {
-      if (e.shiftKey || e.ctrlKey || e.metaKey) return;
-      open();
-    });
-    row.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') open();
-      else if (e.key === 'F2') {
-        e.preventDefault();
-        startFolderRename(dirPath, row);
-      }
-    });
-    row.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      if (drag.active()) return;
-      openCardMenu(e.clientX, e.clientY, `${dirPath}/`, row);
-    });
     return row;
   };
 
@@ -5211,17 +5529,6 @@ export function createLibraryInstance(viewer, opts) {
       statusCell.appendChild(badge);
       row.appendChild(statusCell);
     }
-    row.addEventListener('click', (e) => {
-      if (drag.clickSuppressed()) return;
-      const paths = [...(row.parentElement?.querySelectorAll(':scope > .scribe-library-row') ?? [])]
-        .map((el) => /** @type {HTMLElement} */(el).dataset.relPath ?? '');
-      applyClickSelection(e, relPath, paths);
-    });
-    row.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      if (drag.active() || drag.touchDragRecent()) return;
-      openCardMenu(e.clientX, e.clientY, relPath, row);
-    });
     return row;
   };
 
@@ -5572,8 +5879,8 @@ export function createLibraryInstance(viewer, opts) {
       if (key.endsWith('/')) {
         const dirPath = key.slice(0, -1);
         // A vacated slot from the last move may still stand in the band, so the index counts real folders only.
-        const elem = bandElemOf(key);
-        const slotIndex = elem ? [...(elem.parentElement?.children ?? [])].filter((c) => c.classList.contains('folder') && !c.classList.contains('vacated')).indexOf(elem) : -1;
+        const slotIndex = (bands.find((band) => band.host.dataset.band === 'folders-grid' || band.host.dataset.band === 'rows')?.items ?? [])
+          .map((item) => (Array.isArray(item) ? (item[0] === 'dir' ? item[1] : null) : (item === VACATED ? null : item))).filter((d) => d !== null).indexOf(dirPath);
         try {
           const moved = await store.moveDir(dirPath, destDir);
           pairs.push(...rekeyDirRecords(dirPath, moved.relPath, moved.mtimes));
@@ -5632,9 +5939,9 @@ export function createLibraryInstance(viewer, opts) {
    */
   const moveSetFor = (key) => {
     if (!(selectedPaths.has(key) && selectedPaths.size >= 2)) return [key];
-    const chosen = [...body.querySelectorAll('[data-band="folders-grid"] > [data-rel-path], [data-band="main-grid"] > [data-rel-path], [data-band="rows"] > [data-rel-path]')]
-      .map((el) => /** @type {HTMLElement} */(el).dataset.relPath ?? '')
-      .filter((p) => selectedPaths.has(p) && (p.endsWith('/') || !!manifest?.docs[p]));
+    const chosen = bands.filter((band) => ['folders-grid', 'main-grid', 'rows'].includes(band.host.dataset.band ?? ''))
+      .flatMap((band) => band.items.map(band.pathOf))
+      .filter((p) => p && selectedPaths.has(p) && (p.endsWith('/') || !!manifest?.docs[p]));
     return chosen.includes(key) ? chosen : [key];
   };
 
@@ -5953,19 +6260,32 @@ export function createLibraryInstance(viewer, opts) {
     let colHidden = new Set();
     /** Width the middle row's name needs. */
     let colNameTypical = 0;
+    /** @type {WeakSet<Element>} Mounted rows already measured and snug-marked for the current column widths. */
+    let colRows = new WeakSet();
+    /**
+     * Mark each title that overruns its box by a hair, so that it is shown whole.
+     * @param {Iterable<Element>} among
+     */
+    const markSnug = (among) => {
+      // The integer scrollWidth can round away a sub-pixel overflow, which still gets an ellipsis.
+      const range = document.createRange();
+      for (const row of among) {
+        colRows.add(row);
+        const t = row.querySelector('.nm .t');
+        if (!t) continue;
+        range.selectNodeContents(t);
+        const over = range.getBoundingClientRect().width - t.getBoundingClientRect().width;
+        t.classList.toggle('snug', over > 0 && over <= SNUG_OVERFLOW_PX);
+      }
+    };
     const applyCols = (eff) => {
       colLaid = eff;
       host.style.setProperty('--scribe-library-cols', eff.filter((n, j) => !colHidden.has(j)).map((n) => `${n}px`).join(' '));
       for (let j = 1; j < cols.length; j++) host.classList.toggle(`scribe-library-cols-drop-${j}`, colHidden.has(j));
       host.classList.toggle('scribe-library-cols-dropped', colHidden.size > 0);
       [...head.children].forEach((cell, j) => cell.querySelector('.scribe-library-hres')?.setAttribute('aria-valuenow', String(eff[j])));
-      // The integer scrollWidth can round away a sub-pixel overflow, which still gets an ellipsis.
-      const range = document.createRange();
-      for (const t of rows.querySelectorAll('.scribe-library-row .nm .t')) {
-        range.selectNodeContents(t);
-        const over = range.getBoundingClientRect().width - t.getBoundingClientRect().width;
-        t.classList.toggle('snug', over > 0 && over <= SNUG_OVERFLOW_PX);
-      }
+      colRows = new WeakSet();
+      markSnug(rows.querySelectorAll(':scope > .scribe-library-row'));
     };
     /**
      * Lay the stored widths out across the visible width.
@@ -5996,7 +6316,7 @@ export function createLibraryInstance(viewer, opts) {
       applyCols(eff);
       return eff;
     };
-    // Each row is its own grid, so all of them have to be read.
+    // Each row is its own grid, so every mounted row has to be measured.
     const measureFits = () => {
       // A cell left hidden by the previous pass measures zero, so every column has to be on screen before reading.
       colHidden = new Set();
@@ -6242,8 +6562,20 @@ export function createLibraryInstance(viewer, opts) {
       if (e.key === 'Enter') onHeaderActivate(e);
     });
     host.appendChild(head);
-    for (const item of listItems(shownDirs, shown, shownOthers)) rows.appendChild(buildListItem(item));
+    addBand(rows, listItems(shownDirs, shown, shownOthers), listItemKey, (item) => {
+      if (item[0] === 'dir') return `${item[1]}/`;
+      if (item[0] === 'doc') return item[1][0];
+      return item[0] === 'other' ? item[1] : '';
+    }, buildListItem, (node, item) => {
+      if (item[0] === 'head') node.textContent = item[1][1];
+      else if (item[0] === 'group') /** @type {HTMLElement} */ (node.querySelector('.t')).textContent = `${item[1].label} · ${item[1].docs.length}`;
+      else if (item[0] === 'dir') updateFolderRow(node, item[1]);
+      else if (item[0] === 'doc') updateRow(node, item[1][0], manifest?.docs[item[1][0]] ?? item[1][1]);
+    }, (item) => item[0] === 'head' || item[0] === 'group');
     host.appendChild(rows);
+    host.addEventListener('scroll', placeBandsSoon, { passive: true });
+    // Mount visible rows now so fitCols has rows to measure before render() finishes.
+    placeBands();
     fitCols();
     settleColsIfGrown();
     listColsRefit = () => {
@@ -6251,6 +6583,32 @@ export function createLibraryInstance(viewer, opts) {
       colFits = null;
       fitCols();
       settleColsIfGrown();
+    };
+    listRowsDrawn = () => {
+      const fresh = [...rows.querySelectorAll(':scope > .scribe-library-row')].filter((row) => !colRows.has(row));
+      if (!fresh.length) return;
+      const stored = colWidths[viewMode];
+      const grow = cols.map(() => 0);
+      if (stored && colLaid && !colSized[viewMode] && !colDragActive) {
+        for (const row of fresh) {
+          for (let j = 1; j < cols.length; j++) {
+            const cell = row.children[j];
+            if (cell && !colHidden.has(j)) grow[j] = Math.max(grow[j], cell.scrollWidth - cell.clientWidth);
+          }
+        }
+      }
+      if (!stored || !grow.some((n) => n > 0)) {
+        markSnug(fresh);
+        return;
+      }
+      grow.forEach((n, j) => {
+        if (n <= 0) return;
+        // One more pixel covers the fraction scrollWidth rounds away.
+        stored[j] += n + 1;
+        stored[0] = Math.max(cols[0].min, stored[0] - n - 1);
+      });
+      colFits = null;
+      projectCols(availCols());
     };
     // The sash and the window resize without a render, so width changes reach the columns through this observer.
     colsObserver?.disconnect();
@@ -6358,6 +6716,7 @@ export function createLibraryInstance(viewer, opts) {
           pdfFile = await store.readFile(relPath);
         } catch {
           entry.status = 'missing';
+          if (ingest) ingest.missing = null;
           saveManifestSoon();
           render();
           viewer._showToast(`Couldn't open “${titleOf(relPath)}” — the file is no longer at ${relPath}.`);
@@ -6454,6 +6813,7 @@ export function createLibraryInstance(viewer, opts) {
         pdfFile = await store.readFile(relPath);
       } catch {
         entry.status = 'missing';
+        if (ingest) ingest.missing = null;
         saveManifestSoon();
         render();
         viewer._showToast(`Couldn't open “${titleOf(relPath)}” — the file is no longer at ${relPath}.`);
@@ -6803,8 +7163,7 @@ export function createLibraryInstance(viewer, opts) {
   const indexingState = () => {
     if (!ingest) return 'idle';
     if (ingest.bulkPaused) return 'paused';
-    const task = ingest.current;
-    return ingest.discoveryLane.length || (task && task.kind !== 'recognize' && task.bulk) ? 'running' : 'idle';
+    return ingest.discoveryLane.length || ingest.inFlight.some((t) => t.bulk) ? 'running' : 'idle';
   };
   /** Redraw the Pause Indexing rows when the indexing state changes, and tell the desktop shell. */
   const syncIndexingMenu = () => {
@@ -6828,6 +7187,7 @@ export function createLibraryInstance(viewer, opts) {
   /** Draw the queue's state in the path bar, or give the bar back to the path. */
   const syncJob = () => {
     const task = ingest?.current ?? null;
+    const bulkInFlight = !!ingest?.inFlight.some((t) => t.bulk);
     const paused = !!ingest?.bulkPaused;
     const left = ingest?.pendingCount() ?? 0;
     /** @type {?{texts: string[], name: string, frac: number, alive: boolean, button: ?('pause'|'resume'|'stop'), disabled: boolean, resting: boolean}} */
@@ -6847,14 +7207,14 @@ export function createLibraryInstance(viewer, opts) {
       };
     } else if (task) {
       const { done, total } = taskCounts;
-      const verb = paused && task.bulk ? 'Pausing…' : 'Indexing';
+      const verb = paused && bulkInFlight ? 'Pausing…' : 'Indexing';
       job = {
         // Omit `done of total` while paused, since `total` includes the paused `discoveryLane` tasks.
         texts: paused ? [verb] : [`${verb} ${done} of ${total}`, `${done} of ${total}`, verb],
         name: task.relPath.split('/').pop() || task.relPath,
         frac: total ? done / total : 0,
         alive: paused,
-        button: paused ? 'resume' : (task.bulk || ingest?.discoveryLane.length ? 'pause' : null),
+        button: paused ? 'resume' : (bulkInFlight || ingest?.discoveryLane.length ? 'pause' : null),
         disabled: false,
         resting: false,
       };
@@ -6896,6 +7256,26 @@ export function createLibraryInstance(viewer, opts) {
     jobBtn.disabled = job.disabled;
     fitPathBar();
     syncIndexingMenu();
+  };
+  let jobTickRaf = 0;
+  let jobTickAgain = false;
+  /** Update the path-bar progress strip and search summary at most once per animation frame. */
+  const syncJobTick = () => {
+    if (jobTickRaf) {
+      jobTickAgain = true;
+      return;
+    }
+    syncJob();
+    results.syncSummary();
+    const frame = () => {
+      jobTickRaf = 0;
+      if (destroyed || !jobTickAgain) return;
+      jobTickAgain = false;
+      syncJob();
+      results.syncSummary();
+      jobTickRaf = requestAnimationFrame(frame);
+    };
+    jobTickRaf = requestAnimationFrame(frame);
   };
   /** Pause bulk indexing. */
   const pauseIndexing = () => {
@@ -8133,8 +8513,57 @@ export function createLibraryInstance(viewer, opts) {
   /** The copies the Just added row lists, newest first, each with the name of the directory it came from. @type {Array<{relPath: string, from: string}>} */
   let justAdded = [];
 
-  /** @type {?number} Trailing debounce for grid rebuilds during bulk indexing. */
+  /** @type {?number} Trailing debounce for redraws during bulk indexing. */
   let ingestRenderTimer = null;
+
+  /** Update mounted items and ancestor folders for `changedPaths` in place, falling back to `render()` when list membership or order changed. */
+  const drawChanged = () => {
+    if (renameEditing || drag.deferRender()) return;
+    const paths = [...changedPaths];
+    changedPaths.clear();
+    if (!visible || fullTextResults || !manifest || !paths.length) return;
+    let whole = storageOpen || Object.keys(manifest.docs).length !== lastListed.entries
+      || new Set(manifest.dirs ?? []).size !== lastListed.dirs || (manifest.others?.length ?? 0) !== lastListed.others;
+    if (!whole) {
+      if (!lastListed.at) lastListed.at = new Map(lastListed.docs.map(([p], i) => [p, i]));
+      const { docs, at } = lastListed;
+      for (const p of paths) {
+        const entry = manifest.docs[p];
+        const i = at.get(p);
+        if ((!!entry && browseListed(p)) !== (i !== undefined)) whole = true;
+        if (whole || !entry || i === undefined) continue;
+        const before = docs[i - 1];
+        const after = docs[i + 1];
+        whole = (!!before && compareListed(manifest.docs[before[0]] ?? before[1], entry, titleOf(before[0]), titleOf(p)) > 0)
+          || (!!after && compareListed(entry, manifest.docs[after[0]] ?? after[1], titleOf(p), titleOf(after[0])) > 0);
+      }
+    }
+    if (whole) {
+      render();
+      return;
+    }
+    const changed = new Set(paths);
+    /** @type {Set<string>} The folders above a changed document. */
+    const dirs = new Set();
+    for (const p of paths) for (let cut = p.lastIndexOf('/'); cut > 0; cut = p.lastIndexOf('/', cut - 1)) dirs.add(p.slice(0, cut));
+    tallying = true;
+    try {
+      for (const band of bands) {
+        const { update } = band;
+        if (!update) continue;
+        for (const el of /** @type {HTMLElement[]} */ ([...band.host.children])) {
+          const dir = el.dataset.dirTarget;
+          if (el.dataset.key === undefined || !(dir === undefined ? changed.has(el.dataset.relPath ?? '') : dirs.has(dir))) continue;
+          const item = band.items.slice(band.first, band.last + 1).find((it) => band.keyOf(it) === el.dataset.key);
+          if (item !== undefined) update(el, item);
+        }
+      }
+    } finally {
+      tallying = false;
+      dirStatsAll = null;
+    }
+    if (paths.some((p) => selectedPaths.has(p))) detailsSection.sync();
+  };
 
   const WARM_IDLE_MS = 30 * 1000;
   let lastInteraction = Date.now();
@@ -8314,8 +8743,7 @@ export function createLibraryInstance(viewer, opts) {
           }
           return;
         }
-        syncJob();
-        results.syncSummary();
+        syncJobTick();
         for (const rp of new Set([recognizingPath, wasRecognizing])) {
           if (!rp || receipts.get(rp)?.morphing) continue;
           for (const el of itemElems(rp)) {
@@ -8358,12 +8786,13 @@ export function createLibraryInstance(viewer, opts) {
             showRevertFeedback(relPath, 'restored', 3000);
           }
         }
-        // One rebuild per burst rather than per document, and never while results are shown.
+        // One redraw per burst rather than per document, and never while results are shown.
+        changedPaths.add(relPath);
         if (!visible || fullTextResults) return;
         if (ingestRenderTimer === null) {
           ingestRenderTimer = window.setTimeout(() => {
             ingestRenderTimer = null;
-            if (visible && !fullTextResults) render();
+            drawChanged();
           }, recognized ? 700 : 300);
         }
       },
@@ -8604,11 +9033,13 @@ export function createLibraryInstance(viewer, opts) {
         // The OCR file is copied in under the PDF's final name, so a PDF renamed by a name collision still pairs with it.
         const ocrName = filesNamedForPdf(file.name, names).ocrFiles[0];
         const ocrFile = ocrName ? files.find((f) => f.name === ocrName) : null;
+        /** @type {string|undefined} */
+        let ocrWritten;
         if (ocrFile) {
           const finalStem = relPath.slice(relPath.lastIndexOf('/') + 1).replace(/\.pdf$/i, '');
-          await store.importSourceFile(finalStem + ocrName.slice(file.name.replace(/\.pdf$/i, '').length), ocrFile, currentDir);
+          ocrWritten = (await store.importSourceFile(finalStem + ocrName.slice(file.name.replace(/\.pdf$/i, '').length), ocrFile, currentDir)).split('/').pop();
         }
-        await ingest.enqueue(relPath, { size: file.size, mtime: file.lastModified }, { bulk: true });
+        await ingest.enqueue(relPath, { size: file.size, mtime: file.lastModified }, { bulk: true, ocrName: ocrWritten });
         const sourcePath = String(shell?.pathForFile?.(file) || '').replace(/\\/g, '/');
         const sourceDir = sourcePath.slice(0, sourcePath.lastIndexOf('/'));
         justAdded.unshift({ relPath, from: sourceDir.slice(sourceDir.lastIndexOf('/') + 1) });
@@ -8766,7 +9197,7 @@ export function createLibraryInstance(viewer, opts) {
     closeMovePicker();
     const folderTabs = viewer._tabs.filter((t) => ownsTab(t) && (t.libraryHash || t.libraryRelPath));
     for (const tab of folderTabs) await saveTabIfDirty(tab);
-    ingest?.cancel();
+    ingest?.close();
     resetRunState();
     storageOpen = false;
     storageSizes = null;
@@ -9579,8 +10010,7 @@ export function createLibraryInstance(viewer, opts) {
     if (!hasWindow() || docEngaged) return;
     if (!((e.key === 'a' || e.key === 'A') && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey)) return;
     if (e.target instanceof Element && e.target.closest('input, textarea, [contenteditable="true"]')) return;
-    const paths = new Set([...body.querySelectorAll('.scribe-library-card[data-rel-path], .scribe-library-row[data-rel-path]')]
-      .map((el) => /** @type {HTMLElement} */(el).dataset.relPath ?? ''));
+    const paths = new Set(bands.flatMap((band) => band.items.map(band.pathOf)).filter(Boolean));
     if (!paths.size) return;
     e.preventDefault();
     e.stopPropagation();
@@ -9594,6 +10024,7 @@ export function createLibraryInstance(viewer, opts) {
   Object.assign(api, {
     // Only a spec reads the search client from the instance.
     engine,
+    placeBands: () => placeBands(),
     kind: opts.kind,
     libraryHash: opts.libraryHash ?? null,
     libraryOwner: opts.libraryOwner ?? null,
@@ -9765,10 +10196,13 @@ export function createLibraryInstance(viewer, opts) {
       releaseFolderLock?.();
       releaseFolderLock = null;
       closeCardMenu();
-      ingest?.cancel();
+      ingest?.close();
       resetRunState();
       detailsSection.destroy();
       resizeObserver.disconnect();
+      bandObserver.disconnect();
+      cancelAnimationFrame(bandPlaceRaf);
+      cancelAnimationFrame(jobTickRaf);
       fieldObserver.disconnect();
       barObserver.disconnect();
       colsObserver?.disconnect();

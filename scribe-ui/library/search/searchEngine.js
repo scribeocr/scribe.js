@@ -23,6 +23,10 @@ export const ENGINE_DEFAULTS = Object.freeze({
   maxOpenFiles: 48,
   mergeTarget: 30,
   mergeFactor: 10,
+  /** The most documents the engine holds before it writes them as one batch. */
+  batchDocs: 100,
+  /** The most word positions the engine holds before it writes the batch. */
+  batchPositions: 1000000,
   /**
    * The last word is read as a prefix too.
    * The pages holding a longer word in its place follow the pages holding it as typed.
@@ -322,11 +326,8 @@ export const createSearchEngine = (storage, settings = {}) => {
     const bytes = new TextEncoder().encode(JSON.stringify(manifest));
     manifestBytes = bytes.length;
     await storage.write(`gen-${String(manifest.generation).padStart(6, '0')}.json`, bytes);
-    const names = await storage.list();
-    for (const n of names) {
-      const m = /^gen-(\d+)\.json$/.exec(n);
-      if (m && Number(m[1]) < manifest.generation) await storage.remove(n).catch(() => {});
-    }
+    // Opening the index removes every generation but the one it reads, so the previous one is the only other on disk.
+    if (manifest.generation > 1) await storage.remove(`gen-${String(manifest.generation - 1).padStart(6, '0')}.json`).catch(() => {});
   };
   /** @param {ManifestSegment} seg */
   const readerOf = async (seg) => {
@@ -675,6 +676,7 @@ export const createSearchEngine = (storage, settings = {}) => {
    */
   const answer = async (query, bound, lower, job, hashes = null) => {
     await openIndex();
+    await writeBatch();
     const t0 = performance.now();
     /** @type {string[]} */
     const held = [];
@@ -770,15 +772,94 @@ export const createSearchEngine = (storage, settings = {}) => {
     }
   };
 
+  /**
+   * Documents whose postings are held and not yet written, by hash, in the order they were added.
+   * A document's page-record file is written when the document is added, so `records` names a file no manifest lists yet.
+   * @type {Map<string, {hash: string, pageCount: number, pageLengths: number[], positions: number, byTerm: Map<string, Map<number, number[]>>, records: string, recordBytes: number}>}
+   */
+  const batch = new Map();
+  let batchedPositions = 0;
+  /** @type {Promise<number>} The batch write under way, which the next one waits for. */
+  let batchWrite = Promise.resolve(0);
+  /**
+   * Write the batch as one segment and one manifest.
+   * @returns {Promise<number>} The segment's size in bytes, or 0 when no document was held.
+   */
+  const writeBatch = () => {
+    batchWrite = batchWrite.catch(() => 0).then(async () => {
+      if (!batch.size) return 0;
+      const taken = [...batch.values()];
+      batch.clear();
+      batchedPositions = 0;
+      let recorded = false;
+      try {
+        const docs = taken.map((d) => {
+          const live = findLive(d.hash);
+          return { ...d, ingestSeq: live ? live.seg.docs[live.ord].ingestSeq : manifest.nextIngestSeq++ };
+        }).sort((a, b) => a.ingestSeq - b.ingestSeq);
+        /** @type {Map<string, Array<{key: number, values: number[]}>>} */
+        const byTerm = new Map();
+        docs.forEach((d, ord) => {
+          for (const [term, termPages] of d.byTerm) {
+            let entries = byTerm.get(term);
+            if (!entries) {
+              entries = [];
+              byTerm.set(term, entries);
+            }
+            for (const [page, values] of termPages) entries.push({ key: ord * PAGE_KEY_SPAN + page, values });
+          }
+        });
+        const terms = [...byTerm.keys()].map((term) => ({ term, bytes: utf8Encode(term) })).sort((a, b) => compareBytes(a.bytes, b.bytes));
+        const termEntries = function* batchTerms() {
+          for (const { term, bytes } of terms) yield { bytes, entries: /** @type {Array<{key: number, values: number[]}>} */ (byTerm.get(term)) };
+        };
+        const segment = writeSegment(docs.map((d) => ({ hash: d.hash, pageCount: d.pageCount, pageLengths: d.pageLengths })), termEntries(), options.encoding);
+        const segName = `seg-${manifest.next++}.bin`;
+        await storage.write(segName, segment);
+        const oldRecords = docs.map((d) => tombstone(d.hash)).filter(Boolean);
+        manifest.segments.push({
+          name: segName,
+          bytes: segment.length,
+          docs: docs.map((d) => ({
+            hash: d.hash, pages: d.pageCount, records: d.records, recordBytes: d.recordBytes, ingestSeq: d.ingestSeq,
+          })),
+          dead: [],
+        });
+        recorded = true;
+        await writeManifest();
+        for (const name of oldRecords) await removeFile(/** @type {string} */ (name));
+        await readerOf(manifest.segments[manifest.segments.length - 1]);
+        await mergeDown();
+        recount();
+        return segment.length;
+      } catch (err) {
+        if (!recorded) {
+          for (const d of taken) {
+            if (batch.has(d.hash)) continue;
+            batch.set(d.hash, d);
+            batchedPositions += d.positions;
+          }
+        }
+        throw err;
+      }
+    });
+    return batchWrite;
+  };
+
   return {
     options,
     open: openIndex,
+    /** Write the documents the engine holds. */
+    flush: writeBatch,
 
     /**
      * Index or replace a document under `hash`.
+     * Its page records are written at once and its postings are held in a batch.
+     * The batch is written once it holds `batchDocs` documents or `batchPositions` word positions, at `flush`, and before any read of the index.
      * @param {string} hash
      * @param {Iterable<?import('./searchTokenizer.js').PageInput>|AsyncIterable<?import('./searchTokenizer.js').PageInput>} pages - Pages in 0-based order, with null for pages without text.
      * @returns {Promise<{pages: number, positions: number, tokens: number, unpositioned: number, markers: number, segmentBytes: number, recordBytes: number, ms: number}>}
+     *   `segmentBytes` is 0 unless this call wrote the batch.
      */
     async addDoc(hash, pages) {
       await openIndex();
@@ -827,43 +908,29 @@ export const createSearchEngine = (storage, settings = {}) => {
         }
       }
       const records = joinPageBlocks(blocks);
-      const terms = [...byTerm.keys()].map((term) => ({ term, bytes: utf8Encode(term) })).sort((a, b) => compareBytes(a.bytes, b.bytes));
-      const termEntries = function* docTerms() {
-        for (const { term, bytes } of terms) {
-          const termPages = /** @type {Map<number, number[]>} */ (byTerm.get(term));
-          yield { bytes, entries: [...termPages.entries()].map(([key, values]) => ({ key, values })) };
-        }
-      };
-      const segment = writeSegment([{ hash, pageCount: blocks.length, pageLengths }], termEntries(), options.encoding);
-      const k = manifest.next++;
-      const recordsName = `pr-${k}.bin`;
-      const segName = `seg-${k}.bin`;
+      const recordsName = `pr-${manifest.next++}.bin`;
       await storage.write(recordsName, records);
-      await storage.write(segName, segment);
-      const live = findLive(hash);
-      const ingestSeq = live ? live.seg.docs[live.ord].ingestSeq : manifest.nextIngestSeq++;
-      const oldRecords = tombstone(hash);
-      manifest.segments.push({
-        name: segName,
-        bytes: segment.length,
-        docs: [{
-          hash, pages: blocks.length, records: recordsName, recordBytes: records.length, ingestSeq,
-        }],
-        dead: [],
+      const replaced = batch.get(hash);
+      batchedPositions += positions - (replaced?.positions ?? 0);
+      batch.set(hash, {
+        hash, pageCount: blocks.length, pageLengths, positions, byTerm, records: recordsName, recordBytes: records.length,
       });
-      await writeManifest();
-      if (oldRecords) await removeFile(oldRecords);
-      await readerOf(manifest.segments[manifest.segments.length - 1]);
-      await mergeDown();
-      recount();
+      if (replaced) await removeFile(replaced.records);
+      const segmentBytes = batch.size >= options.batchDocs || batchedPositions >= options.batchPositions ? await writeBatch() : 0;
       return {
-        pages: blocks.length, positions, tokens, unpositioned, markers, segmentBytes: segment.length, recordBytes: records.length, ms: performance.now() - t0,
+        pages: blocks.length, positions, tokens, unpositioned, markers, segmentBytes, recordBytes: records.length, ms: performance.now() - t0,
       };
     },
 
     /** @param {string} hash */
     async removeDoc(hash) {
       await openIndex();
+      const held = batch.get(hash);
+      if (held) {
+        batch.delete(hash);
+        batchedPositions -= held.positions;
+        await removeFile(held.records);
+      }
       const oldRecords = tombstone(hash);
       if (!oldRecords) return;
       await writeManifest();
@@ -874,7 +941,7 @@ export const createSearchEngine = (storage, settings = {}) => {
 
     /** @param {string} hash */
     hasDoc(hash) {
-      return !!findLive(hash);
+      return batch.has(hash) || !!findLive(hash);
     },
 
     /**
@@ -911,6 +978,7 @@ export const createSearchEngine = (storage, settings = {}) => {
      */
     async snippets(hash, pages) {
       await openIndex();
+      await writeBatch();
       return Promise.all(pages.map(async (p) => {
         const { rec, boxes } = await readPage(hash, p.page);
         if (!rec) {
@@ -938,6 +1006,7 @@ export const createSearchEngine = (storage, settings = {}) => {
      */
     async find(hash, query, near = []) {
       await openIndex();
+      await writeBatch();
       const live = findLive(hash);
       if (!live) return { pages: [] };
       const { seg } = live;
@@ -1027,6 +1096,7 @@ export const createSearchEngine = (storage, settings = {}) => {
         manifestBytes,
         segments: liveSegments().length,
         generation: manifest.generation,
+        heldDocs: batch.size,
         docs,
         pages,
         terms,
@@ -1050,6 +1120,9 @@ export const createSearchEngine = (storage, settings = {}) => {
     },
 
     async reset() {
+      await batchWrite.catch(() => {});
+      batch.clear();
+      batchedPositions = 0;
       for (const name of [...open.keys()]) closeFile(name);
       readers.clear();
       // A file closed to stay under the cap keeps its bytes cached, and the files written from here on take the same names.
@@ -1065,7 +1138,9 @@ export const createSearchEngine = (storage, settings = {}) => {
       opened = Promise.resolve();
     },
 
-    close() {
+    /** Write the documents the engine holds, then close its files. */
+    async close() {
+      if (opened) await writeBatch();
       for (const name of [...open.keys()]) closeFile(name);
       readers.clear();
       chunks.clear();

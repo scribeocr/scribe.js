@@ -17,6 +17,8 @@ const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 
 const WATCHDOG_MS = 5000;
+/** How long after the last added document the engine is asked to write the batch it holds. */
+const IDLE_FLUSH_MS = 1000;
 const HANDLE_WAIT_MS = 2000;
 const HANDLE_TRIES = 3;
 const NOT_YET = Symbol('not yet');
@@ -110,6 +112,7 @@ const opfsStorage = (dir) => ({
 });
 
 let queue = Promise.resolve();
+let idleFlush = 0;
 
 /** @type {?{cancelled: boolean, pause: () => Promise<void>}} */
 let tiersJob = null;
@@ -145,7 +148,7 @@ globalThis.addEventListener('message', (e) => {
     try {
       let result = null;
       if (op === 'open') {
-        engine?.close();
+        await engine?.close();
         engine = null;
         let storage;
         if (args.libraryId === null) storage = memoryStorage();
@@ -158,7 +161,7 @@ globalThis.addEventListener('message', (e) => {
         try {
           await opened.open();
         } catch (err) {
-          opened.close();
+          await opened.close().catch(() => {});
           throw err;
         }
         engine = opened;
@@ -202,6 +205,8 @@ globalThis.addEventListener('message', (e) => {
             }
           }
         }()));
+        clearTimeout(idleFlush);
+        idleFlush = setTimeout(() => { queue = queue.then(() => engine?.flush().catch(() => {})); }, IDLE_FLUSH_MS);
       } else if (op === 'removeDoc') {
         await engine.removeDoc(args.hash);
       } else if (op === 'hasDoc') {
@@ -238,11 +243,14 @@ globalThis.addEventListener('message', (e) => {
       } else if (op === 'find') {
         result = await engine.find(args.hash, args.query, args.near || []);
       } else if (op === 'stats') {
+        await engine.flush();
         result = engine.stats();
+      } else if (op === 'flush') {
+        await engine.flush();
       } else if (op === 'reset') {
         await engine.reset();
       } else if (op === 'close') {
-        engine.close();
+        await engine.close();
         engine = null;
       } else {
         throw new Error(`Unknown search worker op ${op}`);

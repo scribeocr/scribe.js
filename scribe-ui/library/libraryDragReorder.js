@@ -599,13 +599,14 @@ export function createDragReorder({
   const updateGap = (d, force = false) => {
     if (!mainGridElem || !d.line) return;
     const cards = /** @type {HTMLElement[]} */ ([...mainGridElem.querySelectorAll(':scope > .scribe-library-card:not(.folder)')]);
-    const gap = gapAt(cards, d.lastX, d.lastY);
+    const among = gapAt(cards, d.lastX, d.lastY);
+    const gap = among + (cards.length ? Math.max(0, gridPaths.indexOf(cards[0].dataset.relPath ?? '')) : 0);
     if (gap !== d.gap && (force || d.sinceGap >= GAP_HYSTERESIS)) {
       d.gap = gap;
       d.sinceGap = 0;
-      const anchor = cards[Math.min(gap, cards.length - 1)];
+      const anchor = cards[Math.min(among, cards.length - 1)];
       if (anchor) {
-        const before = gap < cards.length;
+        const before = among < cards.length;
         d.line.style.left = `${before ? anchor.offsetLeft - 8 : anchor.offsetLeft + anchor.offsetWidth + 5}px`;
         d.line.style.top = `${anchor.offsetTop}px`;
         d.line.style.height = `${anchor.offsetHeight}px`;
@@ -814,6 +815,11 @@ export function createDragReorder({
       for (const p of d.carried) elemOf(p, d)?.classList.remove('dragging');
     };
     if (!d.ghost) {
+      release();
+      return;
+    }
+    if (!d.cardElem.isConnected) {
+      d.ghost.remove();
       release();
       return;
     }

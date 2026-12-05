@@ -11,6 +11,10 @@ const MAX_IDLE_LIVE = 2;
 const MAX_PIXEL_SOURCES = 3;
 /** How many page-image object URLs stay alive across all sessions. */
 const MAX_PAGE_URLS = 400;
+/** How many cover object URLs stay alive, beside those the page shows. */
+const MAX_COVER_URLS = 400;
+/** How far past `MAX_COVER_URLS` cover URLs accumulate before the oldest are revoked. */
+const COVER_URL_SLACK = 40;
 
 /**
  * An object URL over a copy of `blob`'s bytes.
@@ -88,6 +92,13 @@ export class DocSessions {
     this.rasterListeners = new Set();
     /** @type {Set<(hash: string, url: string) => void>} */
     this.coverListeners = new Set();
+    /** @type {Set<string>} The hashes with a cover URL, least recently used first. */
+    this.coverUse = new Set();
+    /**
+     * The hashes whose covers the page shows, which keep their URLs past the cap.
+     * @type {?(() => Set<string>)}
+     */
+    this.coversShown = null;
     /** Stored-raster writes run one at a time: a write holds the directory a read of the same document waits on. */
     this.writeQueue = Promise.resolve();
   }
@@ -306,7 +317,34 @@ export class DocSessions {
    * @returns {?string}
    */
   coverUrlNow(hash) {
-    return this.map.get(hash)?.coverUrl ?? null;
+    const url = this.map.get(hash)?.coverUrl ?? null;
+    if (url) {
+      this.coverUse.delete(hash);
+      this.coverUse.add(hash);
+    }
+    return url;
+  }
+
+  /**
+   * Mark `hash` as most recently used and revoke excess cover URLs not currently shown.
+   * @param {string} hash
+   */
+  #keepCover(hash) {
+    this.coverUse.delete(hash);
+    this.coverUse.add(hash);
+    if (this.coverUse.size <= MAX_COVER_URLS + COVER_URL_SLACK) return;
+    const shown = this.coversShown?.() ?? new Set();
+    for (const old of this.coverUse) {
+      if (this.coverUse.size <= MAX_COVER_URLS) break;
+      if (old === hash || shown.has(old)) continue;
+      const s = this.map.get(old);
+      if (s) {
+        if (s.coverUrl) URL.revokeObjectURL(s.coverUrl);
+        s.coverUrl = null;
+        s.coverPromise = null;
+      }
+      this.coverUse.delete(old);
+    }
   }
 
   /**
@@ -330,6 +368,7 @@ export class DocSessions {
           return now?.coverUrl ?? null;
         }
         now.coverUrl = url;
+        this.#keepCover(hash);
         return url;
       }).catch(() => null);
       s.coverPromise = p;
@@ -353,6 +392,7 @@ export class DocSessions {
     const url = URL.createObjectURL(blob);
     s.coverUrl = url;
     s.coverPromise = Promise.resolve(url);
+    this.#keepCover(hash);
     for (const listener of this.coverListeners) listener(hash, url);
     if (replaced) setTimeout(() => URL.revokeObjectURL(replaced), 0);
   }
@@ -545,6 +585,7 @@ export class DocSessions {
     }
     this.map.clear();
     this.urlOrder.length = 0;
+    this.coverUse.clear();
   }
 
   /** @param {?DocSession} keep - The session that must survive this pass. */

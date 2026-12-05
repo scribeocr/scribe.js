@@ -8,7 +8,7 @@ export const createSearchClient = (settings = {}) => {
   /** @type {?Worker} */
   let worker = null;
   let nextId = 1;
-  /** @type {Map<number, {resolve: (v: any) => void, reject: (e: Error) => void, timer: number}>} */
+  /** @type {Map<number, {resolve: (v: any) => void, reject: (e: Error) => void, timer: ReturnType<typeof setTimeout>}>} */
   const pending = new Map();
   /** @type {Map<number, (tiers: ?SearchResponse) => void>} */
   const tierHandlers = new Map();
@@ -16,6 +16,8 @@ export const createSearchClient = (settings = {}) => {
   let openArgs = null;
   let reopen = false;
   let terminated = false;
+  /** @type {Set<string>} Document hashes added since the last completed `flush`, `reset`, `close`, or worker replacement. */
+  const unwritten = new Set();
   /** @param {Error} err */
   const failAll = (err) => {
     for (const [, p] of pending) {
@@ -67,8 +69,8 @@ export const createSearchClient = (settings = {}) => {
       return;
     }
     const id = nextId++;
-    const limit = op === 'addDoc' || op === 'addRecords' || op === 'removeDoc' || op === 'open' || op === 'reset' ? INGEST_TIMEOUT_MS : QUERY_TIMEOUT_MS;
-    const timer = window.setTimeout(() => {
+    const limit = op === 'addDoc' || op === 'addRecords' || op === 'removeDoc' || op === 'open' || op === 'reset' || op === 'flush' ? INGEST_TIMEOUT_MS : QUERY_TIMEOUT_MS;
+    const timer = setTimeout(() => {
       if (!pending.has(id)) return;
       pending.delete(id);
       failAll(new Error(`search worker: ${op} did not answer in ${Math.round(limit / 1000)} s; the worker was replaced`));
@@ -76,6 +78,9 @@ export const createSearchClient = (settings = {}) => {
       worker?.terminate();
       spawn();
       reopen = openArgs !== null;
+      const lost = [...unwritten];
+      unwritten.clear();
+      if (lost.length) client.onLost?.(lost);
       reject(new Error(`search worker: ${op} did not answer in ${Math.round(limit / 1000)} s`));
     }, limit);
     pending.set(id, { resolve, reject, timer });
@@ -109,8 +114,10 @@ export const createSearchClient = (settings = {}) => {
     chain = run.catch(() => {});
     return run;
   };
-  return {
+  const client = {
     settings,
+    /** @type {?(hashes: string[]) => void} Called with buffered document hashes that may have been lost when a timed-out worker was replaced. */
+    onLost: null,
     /** @param {?string} libraryId - Null keeps the index in memory, for a surface with no storage of its own. */
     open: (libraryId) => {
       openArgs = { libraryId };
@@ -118,11 +125,20 @@ export const createSearchClient = (settings = {}) => {
     },
     /**
      * Index a document from its saved files.
+     * The index holds the document in a batch, and writes the batch at `flush`, when it is full, and before any search.
      * @param {string} hash
      * @param {Blob} records
      * @param {?Blob} work
      */
-    addDoc: (hash, records, work) => serial('addDoc', { hash, records, work }),
+    addDoc: (hash, records, work) => serial('addDoc', { hash, records, work }).then((added) => {
+      unwritten.add(hash);
+      return added;
+    }),
+    /**
+     * Flush any buffered documents in the search index to storage.
+     * @returns {Promise<void>}
+     */
+    flush: () => (unwritten.size ? serial('flush').then(() => unwritten.clear()) : Promise.resolve()),
     /**
      * Store a run of page records in the worker for `findRuns`.
      * Replaces any existing run under `hash`.
@@ -184,10 +200,10 @@ export const createSearchClient = (settings = {}) => {
      */
     findRuns: (runs, query) => serial('findRuns', { runs, query }),
     stats: () => serial('stats'),
-    reset: () => serial('reset'),
+    reset: () => serial('reset').then(() => unwritten.clear()),
     close: () => {
       openArgs = null;
-      return serial('close');
+      return serial('close').then(() => unwritten.clear());
     },
     terminate: () => {
       terminated = true;
@@ -196,6 +212,7 @@ export const createSearchClient = (settings = {}) => {
       worker = null;
     },
   };
+  return client;
 };
 
 /**

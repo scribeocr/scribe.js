@@ -445,6 +445,8 @@ export class LibraryStore {
     this.rasterBudget = RASTER_BUDGET_BYTES;
     /** Whether a trim is due at the ingest's next idle. */
     this.trimDue = false;
+    /** @type {?() => Promise<unknown>} Awaited before each manifest write. */
+    this.beforeManifestWrite = null;
   }
 
   static isSupported() {
@@ -766,6 +768,7 @@ export class LibraryStore {
 
   /** @param {LibraryManifest} manifest */
   async writeManifest(manifest) {
+    await this.beforeManifestWrite?.();
     await writeFileIn(/** @type {FileSystemDirectoryHandle} */ (this.dataDir), MANIFEST_FILE, new Blob([JSON.stringify(manifest)]));
   }
 
@@ -1453,10 +1456,11 @@ export class LibraryStore {
     this.rasterBytes = null;
   }
 
-  /** Delete the derived data: the search index, the thumbnails and the previews. */
+  /** Delete the regenerable files of the open root folder while keeping the `search` directory in place. */
   async deleteCaches() {
     const dataDir = /** @type {FileSystemDirectoryHandle} */ (this.dataDir);
-    await LibraryStore.deleteCachesUnder(dataDir);
+    // Removing `search` invalidates the directory handle held by the open search worker, breaking subsequent index writes.
+    await LibraryStore.deleteCachesUnder(dataDir, true);
     this.thumbsDir = await dataDir.getDirectoryHandle('thumbs', { create: true });
     this.pagesDir = await dataDir.getDirectoryHandle('pages', { create: true });
     this.rasterBytes = null;
@@ -1464,11 +1468,12 @@ export class LibraryStore {
 
   /**
    * @param {FileSystemDirectoryHandle} dataDir
+   * @param {boolean} [keepSearch] - Keep the `search` directory in place.
    */
-  static async deleteCachesUnder(dataDir) {
+  static async deleteCachesUnder(dataDir, keepSearch = false) {
     const names = [];
     // @ts-ignore - keys() is missing from lib.dom's FileSystemDirectoryHandle.
-    for await (const name of dataDir.keys()) if (name !== 'docs' && name !== MANIFEST_FILE && name !== FOLDER_FILE) names.push(name);
+    for await (const name of dataDir.keys()) if (name !== 'docs' && name !== MANIFEST_FILE && name !== FOLDER_FILE && !(keepSearch && name === 'search')) names.push(name);
     for (const name of names) await dataDir.removeEntry(name, { recursive: true }).catch(() => {});
   }
 
@@ -1602,30 +1607,37 @@ export class LibraryStore {
    * @param {LibraryManifest} manifest
    */
   async trimCaches(manifest) {
-    const entries = () => Object.values(manifest.docs);
-    const referenced = (/** @type {string} */ hash) => entries().some((e) => e.hash === hash);
-    const settled = !entries().some((e) => e.status === 'pending');
+    const entries = Object.values(manifest.docs);
+    const inUse = new Set(entries.map((e) => e.hash));
+    const settled = !entries.some((e) => e.status === 'pending');
     const { thumbsDir, pagesDir } = this;
+    // Yield a macrotask every 256 entries, since for-await alone stays on the microtask queue when iterator batches are already resolved.
     if (settled && thumbsDir) {
       const names = [];
+      let seen = 0;
       // @ts-ignore - keys() is missing from lib.dom's FileSystemDirectoryHandle.
-      for await (const name of thumbsDir.keys()) if (name.endsWith('.jpg')) names.push(name);
-      for (const name of names) if (!referenced(name.slice(0, -4))) await deleteFileIn(thumbsDir, name);
+      for await (const name of thumbsDir.keys()) {
+        if (name.endsWith('.jpg')) names.push(name);
+        if (++seen % 256 === 0) await new Promise((resolve) => { setTimeout(resolve); });
+      }
+      for (const name of names) if (!inUse.has(name.slice(0, -4))) await deleteFileIn(thumbsDir, name);
     }
     const recordsDir = settled ? await /** @type {FileSystemDirectoryHandle} */ (this.dataDir).getDirectoryHandle('records').catch(() => null) : null;
     if (recordsDir) {
       const names = [];
+      let seen = 0;
       for await (const name of recordsDir.keys()) {
         if (name.endsWith('.bin')) names.push(name);
+        if (++seen % 256 === 0) await new Promise((resolve) => { setTimeout(resolve); });
       }
       for (const name of names) {
-        if (!referenced(name.slice(0, -4))) await deleteFileIn(recordsDir, name);
+        if (!inUse.has(name.slice(0, -4))) await deleteFileIn(recordsDir, name);
       }
     }
     if (!pagesDir) return;
     /** @type {Map<string, number>} */
     const lastUse = new Map();
-    for (const e of entries()) if (e.hash) lastUse.set(e.hash, Math.max(lastUse.get(e.hash) || 0, e.lastOpened || 0, e.added || 0));
+    for (const e of entries) if (e.hash) lastUse.set(e.hash, Math.max(lastUse.get(e.hash) || 0, e.lastOpened || 0, e.added || 0));
     /** @type {Array<[string, FileSystemDirectoryHandle]>} */
     const dirs = [];
     // @ts-ignore - entries() is missing from lib.dom's FileSystemDirectoryHandle.
@@ -1634,7 +1646,7 @@ export class LibraryStore {
     const kept = [];
     let total = 0;
     for (const [hash, handle] of dirs) {
-      if (settled && !referenced(hash)) {
+      if (settled && !inUse.has(hash)) {
         await pagesDir.removeEntry(hash, { recursive: true }).catch(() => {});
         continue;
       }

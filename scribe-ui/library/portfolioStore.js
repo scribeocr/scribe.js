@@ -24,6 +24,8 @@ export class PortfolioStore {
     this.rasterBytes = null;
     this.rasterBudget = RASTER_BUDGET_BYTES;
     this.trimDue = false;
+    /** @type {?() => Promise<unknown>} Unused, since a portfolio writes no manifest. */
+    this.beforeManifestWrite = null;
     /** @type {Map<string, PortfolioMember>} */
     this.members = new Map();
     /** @type {Map<string, Promise<ArrayBuffer>>} Decoded bytes by attachment key, so ingest, preview and open decode each member once. */
@@ -284,11 +286,11 @@ export class PortfolioStore {
   /** @param {import('./libraryStore.js').LibraryManifest} manifest */
   async trimCaches(manifest) {
     const entries = Object.values(manifest.docs);
-    const referenced = (/** @type {string} */ hash) => entries.some((e) => e.hash === hash);
+    const inUse = new Set(entries.map((e) => e.hash));
     if (!entries.some((e) => e.status === 'pending')) {
       for (const map of [this.thumbs, this.rasters, this.pageThumbs, this.recordFiles]) {
         for (const hash of [...map.keys()]) {
-          if (!referenced(hash)) map.delete(hash);
+          if (!inUse.has(hash)) map.delete(hash);
         }
       }
     }
