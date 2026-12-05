@@ -94,6 +94,13 @@ export const folderNameProblem = (name) => {
  * @property {string[]} [others] - Every non-PDF file seen at the last folder scan, for the optional "Other files" listing.
  */
 
+/**
+ * One item a walk of the root folder found.
+ * @typedef {{relPath: string, name: string, kind: 'dir' | 'other' | 'gone'}
+ *   | {relPath: string, name: string, kind: 'file', size: number, mtime: number}
+ *   | {relPath: string, name: string, kind: 'unread', error: unknown}} WalkEntry
+ */
+
 /** @returns {Promise<IDBDatabase>} */
 const openIdb = () => new Promise((resolve, reject) => {
   const req = indexedDB.open(IDB_NAME, 1);
@@ -670,8 +677,13 @@ export class LibraryStore {
   /**
    * Open the folder's data directories in the site's storage, and its docs directory where the notes live.
    * Nothing is written into the folder, so a folder picked read-only opens.
+   * @throws {DOMException} When the root folder is gone or cannot be listed.
    */
   async init() {
+    // Verify the root folder is readable up front, since the .scribe lookup below catches all errors and would swallow a missing or unreadable root.
+    const entries = this.root.keys();
+    await entries.next();
+    await entries.return?.();
     const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR, { create: true });
     this.dataDir = await appRoot.getDirectoryHandle(this.id, { create: true });
     this.thumbsDir = await this.dataDir.getDirectoryHandle('thumbs', { create: true });
@@ -760,28 +772,48 @@ export class LibraryStore {
   /**
    * Walk the library folder, yielding every subdirectory and file and skipping dot-directories.
    * Entries of kind 'other' are for listing only and must never be ingested.
-   * @returns {AsyncGenerator<{relPath: string, name: string, kind: 'dir' | 'other'} | {relPath: string, name: string, kind: 'file', size: number, mtime: number}>}
+   * A subfolder or PDF that cannot be read is yielded as kind 'unread', and a subfolder deleted mid-walk as kind 'gone'.
+   * For a subfolder, either comes after its own 'dir' entry.
+   * @returns {AsyncGenerator<WalkEntry>}
+   * @throws {DOMException} When the root folder itself cannot be listed.
    */
   async* listFiles() {
     /**
      * @param {FileSystemDirectoryHandle} dir
      * @param {string} prefix
-     * @returns {AsyncGenerator<{relPath: string, name: string, kind: 'dir' | 'other'} | {relPath: string, name: string, kind: 'file', size: number, mtime: number}>}
+     * @returns {AsyncGenerator<WalkEntry>}
      */
     async function* walk(dir, prefix) {
       // @ts-ignore - entries() is missing from lib.dom's FileSystemDirectoryHandle.
       for await (const [name, handle] of dir.entries()) {
         if (name.startsWith('.')) continue;
+        const relPath = `${prefix}${name}`;
         if (handle.kind === 'directory') {
-          yield { relPath: `${prefix}${name}`, name, kind: 'dir' };
-          yield* walk(handle, `${prefix}${name}/`);
+          yield { relPath, name, kind: 'dir' };
+          try {
+            yield* walk(handle, `${relPath}/`);
+          } catch (err) {
+            yield err instanceof DOMException && err.name === 'NotFoundError' ? { relPath, name, kind: 'gone' } : {
+              relPath, name, kind: 'unread', error: err,
+            };
+          }
         } else if (name.toLowerCase().endsWith('.pdf')) {
-          const file = await handle.getFile();
+          let file;
+          try {
+            file = await handle.getFile();
+          } catch (err) {
+            if (!(err instanceof DOMException && err.name === 'NotFoundError')) {
+              yield {
+                relPath, name, kind: 'unread', error: err,
+              };
+            }
+            continue;
+          }
           yield {
-            relPath: `${prefix}${name}`, name, kind: 'file', size: file.size, mtime: file.lastModified,
+            relPath, name, kind: 'file', size: file.size, mtime: file.lastModified,
           };
         } else {
-          yield { relPath: `${prefix}${name}`, name, kind: 'other' };
+          yield { relPath, name, kind: 'other' };
         }
       }
     }

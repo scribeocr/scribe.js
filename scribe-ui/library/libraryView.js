@@ -2500,13 +2500,20 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
-   * Build the empty-state note for a list with nothing to show.
-   * @param {'filter' | 'dir'} note
+   * Build the empty-state note for a list with nothing to show, or the note for a subfolder the last walk could not list.
+   * @param {'filter' | 'dir' | 'unread'} note
    * @returns {HTMLDivElement}
    */
   const buildEmptyNote = (note) => {
     const empty = document.createElement('div');
     empty.className = 'scribe-library-empty';
+    if (note === 'unread') {
+      const err = ingest?.unreadable.get(currentDir);
+      const refused = err instanceof DOMException && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
+      empty.textContent = refused ? "Couldn't read this folder — access to it was refused." : "Couldn't read this folder.";
+      if (!refused && err instanceof Error) empty.title = err.message;
+      return empty;
+    }
     if (note !== 'filter') {
       empty.textContent = 'This folder is empty.';
       return empty;
@@ -3113,6 +3120,7 @@ export function createLibraryInstance(viewer, opts) {
     const emptyLib = !!manifest && !entries.length && !dirSet.size && !shownOthers.length;
     let emptyNote = '';
     if (!shown.length && !shownOthers.length && (filter || fieldFiltersOn())) emptyNote = 'filter';
+    else if (currentDir && !filter && !fieldFiltersOn() && ingest?.unreadable.has(currentDir)) emptyNote = 'unread';
     else if (currentDir && !shownDirs.length && !shown.length && !shownOthers.length) emptyNote = 'dir';
     searchInsideBtn.hidden = !store || !manifest || storageOpen || !!fullTextResults || !filter;
 
@@ -3301,6 +3309,7 @@ export function createLibraryInstance(viewer, opts) {
     }
 
     if (emptyLib) {
+      if (!ingest?.walked) return;
       const empty = document.createElement('div');
       empty.className = 'scribe-library-empty';
       empty.textContent = opts.emptyText ?? 'No PDFs in this folder yet. Drop files here or use “New › Add PDFs”.';
@@ -6711,11 +6720,26 @@ export function createLibraryInstance(viewer, opts) {
       }, 160);
     }, 10000);
   };
+  /** Whether the path bar is showing an indexing or recognition job. */
+  let jobShown = false;
+  /** Whether a walk of the store is under way. */
+  let walkRunning = false;
+  /** Whether the walk indicator's 300 ms delay has elapsed. */
+  let walkShown = false;
+  /** @type {number | undefined} */
+  let walkTimer;
   /**
    * Draw the running job in the path bar, or give the bar back to the path.
+   * With no job to draw, draws the walk status instead once its delay has elapsed.
    * @param {?{kind?: string, done: number, total: number, name: string, frac: number, alive: boolean, finishing: boolean, stopping: boolean}} job
    */
   const syncJob = (job) => {
+    jobShown = !!job;
+    if (!job && walkShown) {
+      job = {
+        kind: 'walk', done: 0, total: 0, name: '', frac: 0, alive: true, finishing: false, stopping: false,
+      };
+    }
     pathBar.classList.toggle('busy', !!job);
     // The job's elements are removed rather than hidden, so an idle bar's text is the path alone.
     if (!job) {
@@ -6742,8 +6766,10 @@ export function createLibraryInstance(viewer, opts) {
       jobArc.style.transition = '';
       jobHair.style.transition = '';
     }
-    jobCount.textContent = job.stopping ? 'Stopping…' : `${job.kind === 'recognize' ? 'Recognizing' : 'Indexing'} ${job.done} of ${job.total}`;
+    if (job.kind === 'walk') jobCount.textContent = 'Looking for PDFs…';
+    else jobCount.textContent = job.stopping ? 'Stopping…' : `${job.kind === 'recognize' ? 'Recognizing' : 'Indexing'} ${job.done} of ${job.total}`;
     jobName.textContent = job.name;
+    jobStop.hidden = job.kind === 'walk';
     // The Accurate tail cannot be interrupted.
     jobStop.disabled = job.finishing || job.stopping;
   };
@@ -6802,6 +6828,9 @@ export function createLibraryInstance(viewer, opts) {
     recognizeStopping = false;
     queueRun = { done: 0, failed: [], stopped: false };
     hideFailureNotice();
+    window.clearTimeout(walkTimer);
+    walkRunning = false;
+    walkShown = false;
     syncJob(null);
     if (ingestRenderTimer !== null) {
       window.clearTimeout(ingestRenderTimer);
@@ -7175,7 +7204,13 @@ export function createLibraryInstance(viewer, opts) {
     storageSizes = null;
     storageWork = null;
     storageInventory = null;
-    await ingest.scan();
+    if (store !== s || !ingest) return;
+    try {
+      await ingest.scan();
+    } catch (err) {
+      if (store === s) reportRootFailure('refresh', name, err);
+    }
+    if (store !== s || !ingest) return;
     render();
     ingest.start();
   };
@@ -7782,7 +7817,8 @@ export function createLibraryInstance(viewer, opts) {
     getEngineResponse: () => engineResponse,
     getEngineTiers: () => engineTiers,
     getEngineError: () => engineError,
-    indexing: () => !!ingest && (ingest.userLane.length > 0 || ingest.discoveryLane.length > 0 || (!!ingest.current && ingest.current.kind !== 'recognize')),
+    indexing: () => !!ingest && (!!ingest.walking || !!ingest.walkAfter || ingest.userLane.length > 0 || ingest.discoveryLane.length > 0
+      || (!!ingest.current && ingest.current.kind !== 'recognize')),
     openEntry: (relPath, entry, where, keep) => (keep
       ? openEntry(relPath, entry, { ...where, group: where.group ?? targetGroup() })
       : previewEntry(relPath, entry, where)),
@@ -8004,6 +8040,18 @@ export function createLibraryInstance(viewer, opts) {
     shell?.focusFolderWindow?.(s.id);
   };
   /**
+   * Tell the user a root folder could not be read.
+   * @param {string} verb - What could not be done to it, as in "Couldn't open".
+   * @param {string} name
+   * @param {unknown} err
+   */
+  const reportRootFailure = (verb, name, err) => {
+    const kind = err instanceof DOMException ? err.name : '';
+    let reason = err instanceof Error ? err.message.replace(/\.$/, '') : 'the folder is not available';
+    if (kind === 'NotAllowedError' || kind === 'SecurityError') reason = 'access to the folder was refused';
+    viewer._showToast(kind === 'NotFoundError' ? `“${name}” is no longer there.` : `Couldn't ${verb} “${name}” — ${reason}.`);
+  };
+  /**
    * @param {LibraryStore} s
    * @param {{resumed?: boolean}} [opts] - `resumed` marks a launch reopening its last folder: the user asked for nothing, so a failure reports nothing.
    */
@@ -8047,11 +8095,7 @@ export function createLibraryInstance(viewer, opts) {
       sessions.reset();
       releaseFolderLock?.();
       releaseFolderLock = null;
-      const gone = err instanceof DOMException && err.name === 'NotFoundError';
-      if (!resumed) {
-        viewer._showToast(gone ? `“${s.root.name}” is no longer there.`
-          : `Couldn't open “${s.root.name}” — ${err instanceof Error ? err.message.replace(/\.$/, '') : 'the folder is not available'}.`);
-      }
+      if (!resumed) reportRootFailure('open', s.root.name, err);
       render();
       syncHeadForStore();
       viewer._notifyMenuState();
@@ -8199,6 +8243,21 @@ export function createLibraryInstance(viewer, opts) {
       releaseLiveDoc: (hash, doc) => sessions.adoptLive(hash, doc),
       redrawLive: (doc) => { viewer._redrawRecognized(doc).catch(() => { }); },
       sessions,
+      onWalk: (walking) => {
+        if (store !== s || walking === walkRunning) return;
+        walkRunning = walking;
+        window.clearTimeout(walkTimer);
+        if (walking) {
+          walkTimer = window.setTimeout(() => {
+            walkShown = true;
+            if (!jobShown) syncJob(null);
+          }, 300);
+        } else {
+          walkShown = false;
+          if (!jobShown) syncJob(null);
+        }
+        results.syncSummary();
+      },
     });
     const prior = resumeRecord;
     resumeRecord = null;
@@ -8301,7 +8360,16 @@ export function createLibraryInstance(viewer, opts) {
     }
     // Recompute full vs. column mode once restoringDocs clears, in case every recorded tab failed to reopen.
     if (record && visible && !destroyed) applyForm({ render: false });
-    await ingest.scan();
+    try {
+      await ingest.scan();
+    } catch (err) {
+      // Like a root folder that fails to open, one that stops being readable during its first walk must not stay half-open.
+      if (destroyed || store !== s) return;
+      await closeFolder();
+      if (!resumed) reportRootFailure('open', s.root.name, err);
+      return;
+    }
+    if (destroyed || store !== s) return;
     render();
     ingest.start();
   };
@@ -9035,8 +9103,14 @@ export function createLibraryInstance(viewer, opts) {
 
   refreshBtn.addEventListener('click', async () => {
     // A scan over a half-renamed tree would mint duplicate entries, so refresh waits out any folder operation.
-    if (!ingest || fsOpBusy) return;
-    await ingest.scan();
+    if (!store || !ingest || fsOpBusy) return;
+    const s = store;
+    try {
+      await ingest.scan();
+    } catch (err) {
+      if (store === s) reportRootFailure('refresh', s.root.name, err);
+    }
+    if (store !== s || !ingest) return;
     render();
     ingest.start();
   });

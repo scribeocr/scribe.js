@@ -134,15 +134,28 @@ export class LibraryIngest {
    * @param {(hash: string, doc: import('../../js/containers/scribeDoc.js').ScribeDoc) => void} [callbacks.releaseLiveDoc] - Hands a copy taken through `liveDoc` back once recognition is over.
    * @param {(doc: import('../../js/containers/scribeDoc.js').ScribeDoc) => void} [callbacks.redrawLive] - Redraws any viewer tab showing `doc` after an aborted or failed run rolls back.
    * @param {import('./docSession.js').DocSessions} [callbacks.sessions] - The registry whose stored page thumbnails a copy opened for recognition is given, since a tab can adopt that copy.
+   * @param {(walking: boolean) => void} [callbacks.onWalk] - Fires with true as each walk starts, and with false once none is running or waiting.
    */
   constructor(store, manifest, {
-    engine, onProgress, onDocDone, recognizeGate, langs, recognizeMode, liveDoc, releaseLiveDoc, redrawLive, sessions,
+    engine, onProgress, onDocDone, recognizeGate, langs, recognizeMode, liveDoc, releaseLiveDoc, redrawLive, sessions, onWalk,
   }) {
     this.store = store;
     this.manifest = manifest;
     this.engine = engine;
     this.onProgress = onProgress;
     this.onDocDone = onDocDone;
+    this.onWalk = onWalk;
+    /** @type {?Promise<void>} The walk currently under way. */
+    this.walking = null;
+    /** @type {?Promise<void>} The walk that runs after the one under way, for the calls made during it. */
+    this.walkAfter = null;
+    /** Whether a walk has listed the whole root folder since this queue was made. */
+    this.walked = false;
+    /**
+     * Subfolders the last finished walk could not list, by path, each with its error.
+     * @type {Map<string, unknown>}
+     */
+    this.unreadable = new Map();
     this.recognizeGate = recognizeGate || null;
     this.langs = langs || null;
     this.recognizeMode = recognizeMode || null;
@@ -190,24 +203,60 @@ export class LibraryIngest {
   /**
    * Diff the folder against the manifest, queueing the work that new, vanished, and changed files imply.
    * An entry left `pending` by an interrupted ingest re-enqueues here, which is what makes the queue resumable across reloads.
+   * One walk runs at a time, and a call made during a walk is answered by a walk that starts after it.
+   * @returns {Promise<void>}
+   * @throws {DOMException} When the root folder cannot be listed, in which case nothing is applied.
    */
-  async scan() {
+  scan() {
+    if (this.walking) {
+      // The walk under way may already have passed folders that changed since the call.
+      this.walkAfter ??= this.walking.catch(() => {}).then(() => {
+        this.walkAfter = null;
+        return this.scan();
+      });
+      return this.walkAfter;
+    }
+    const walking = this._walk().finally(() => {
+      this.walking = null;
+      if (!this.walkAfter) this.onWalk?.(false);
+    });
+    this.walking = walking;
+    this.onWalk?.(true);
+    return walking;
+  }
+
+  /** List the whole root folder, then apply what it holds to the manifest and the queue in one turn. */
+  async _walk() {
     await this.store.details?.refresh().catch(() => {});
-    const seen = new Set();
+    /** @type {Map<string, {relPath: string, size: number, mtime: number}>} */
+    const files = new Map();
+    /** @type {Set<string>} */
+    const dirs = new Set();
+    /** @type {Set<string>} */
+    const others = new Set();
+    /** @type {Map<string, unknown>} */
+    const unreadable = new Map();
+    /** @type {Set<string>} */
+    const unreadFiles = new Set();
+    for await (const f of this.store.listFiles()) {
+      if (f.kind === 'dir') dirs.add(f.relPath);
+      else if (f.kind === 'other') others.add(f.relPath);
+      else if (f.kind === 'file') files.set(f.relPath, f);
+      else if (f.kind === 'unread') {
+        if (dirs.has(f.relPath)) unreadable.set(f.relPath, f.error);
+        else unreadFiles.add(f.relPath);
+      } else {
+        const inside = `${f.relPath}/`;
+        for (const found of [files, dirs, others, unreadable, unreadFiles]) {
+          for (const p of found.keys()) if (p === f.relPath || p.startsWith(inside)) found.delete(p);
+        }
+      }
+    }
+    const queued = new Set([...this.userLane, ...this.discoveryLane].map((t) => t.relPath));
+    if (this.current && this.current.kind !== 'recognize') queued.add(this.current.relPath);
     /** Hash by path for indexed documents confirmed unchanged on disk. @type {Map<string, string>} */
     const current = new Map();
-    const dirs = [];
-    const others = [];
-    for await (const f of this.store.listFiles()) {
-      if (f.kind === 'dir') {
-        dirs.push(f.relPath);
-        continue;
-      }
-      if (f.kind === 'other') {
-        others.push(f.relPath);
-        continue;
-      }
-      seen.add(f.relPath);
+    for (const f of files.values()) {
       const entry = this.manifest.docs[f.relPath];
       if (!entry) {
         this.manifest.docs[f.relPath] = {
@@ -221,19 +270,19 @@ export class LibraryIngest {
         };
         this.discoveryLane.push({ relPath: f.relPath, kind: 'ingest' });
       } else if (entry.status === 'pending') {
-        this.discoveryLane.push({ relPath: f.relPath, kind: 'ingest' });
+        if (!queued.has(f.relPath)) this.discoveryLane.push({ relPath: f.relPath, kind: 'ingest' });
       } else if (entry.status === 'missing') {
         // The file is back at its old path.
         entry.status = entry.hash ? 'indexed' : 'pending';
-        this.discoveryLane.push({ relPath: f.relPath, kind: entry.hash ? 'verify' : 'ingest' });
+        if (!queued.has(f.relPath)) this.discoveryLane.push({ relPath: f.relPath, kind: entry.hash ? 'verify' : 'ingest' });
       } else if (entry.status === 'error' && entry.errorKind === 'interrupted' && !entry.retried) {
         // A crash or timeout is worth one automatic retry.
         // A deterministic parse failure would just fail again.
         entry.retried = true;
         entry.status = 'pending';
-        this.discoveryLane.push({ relPath: f.relPath, kind: 'ingest' });
+        if (!queued.has(f.relPath)) this.discoveryLane.push({ relPath: f.relPath, kind: 'ingest' });
       } else if (entry.size !== f.size || entry.mtime !== f.mtime) {
-        this.discoveryLane.push({ relPath: f.relPath, kind: 'verify' });
+        if (!queued.has(f.relPath)) this.discoveryLane.push({ relPath: f.relPath, kind: 'verify' });
       } else if (entry.status === 'indexed' && entry.hash) {
         current.set(f.relPath, entry.hash);
       }
@@ -242,13 +291,29 @@ export class LibraryIngest {
         this.recognizeLane.push({ relPath: f.relPath, kind: 'recognize', explicit: false });
       }
     }
-    for (const [relPath, entry] of Object.entries(this.manifest.docs)) {
-      if (!seen.has(relPath) && entry.status !== 'missing') entry.status = 'missing';
+    // A new PDF that cannot be read is listed and queued, so its ingest records the failure.
+    for (const relPath of unreadFiles) {
+      // A known one keeps its record, since a verify would mark it missing.
+      if (this.manifest.docs[relPath]) continue;
+      this.manifest.docs[relPath] = {
+        hash: '', size: 0, mtime: 0, pageCount: 0, added: Date.now(), lastOpened: 0, status: 'pending',
+      };
+      this.discoveryLane.push({ relPath, kind: 'ingest' });
     }
+    const unreadInside = [...unreadable.keys()].map((d) => `${d}/`);
+    for (const [relPath, entry] of Object.entries(this.manifest.docs)) {
+      if (files.has(relPath) || unreadFiles.has(relPath) || entry.status === 'missing' || unreadInside.some((d) => relPath.startsWith(d))) continue;
+      entry.status = 'missing';
+    }
+    for (const p of this.manifest.dirs ?? []) if (unreadInside.some((d) => p.startsWith(d))) dirs.add(p);
+    for (const p of this.manifest.others ?? []) if (unreadInside.some((d) => p.startsWith(d))) others.add(p);
+    this.manifest.dirs = [...dirs].sort();
+    this.manifest.others = [...others].sort();
+    this.unreadable = unreadable;
+    this.walked = true;
     await this.store.details?.fillHashes(current).catch(() => {});
-    this.manifest.dirs = dirs.sort();
-    this.manifest.others = others.sort();
-    await this.store.writeManifest(this.manifest);
+    // Callers treat a rejected scan as an unreadable root folder.
+    await this.store.writeManifest(this.manifest).catch(() => {});
     this.store.trimDue = true;
   }
 
