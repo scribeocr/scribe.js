@@ -740,6 +740,29 @@ function boxDownsampleRgba(rgba, width, height, outW, outH) {
  */
 const REDUCED_DECODE_MARGIN = 2;
 
+/**
+ * Wavelet levels to drop when decoding a JPEG 2000 image of `width` x `height` for a draw bounded by `maxW` x `maxH`.
+ * @param {number} width
+ * @param {number} height
+ * @param {number} maxW - 0 for no bound.
+ * @param {number} maxH - 0 for no bound.
+ * @returns {number}
+ */
+function jpxReduceLevels(width, height, maxW, maxH) {
+  let reduceLevels = 0;
+  if (maxW && maxH) {
+    let rw = width;
+    let rh = height;
+    // Keep the decode at >= sqrt2 x the draw size, because wavelet reduction to at-or-below the draw size renders scanned text visibly softer than area-downscaling a larger decode.
+    while (reduceLevels < 5 && rw / 2 >= maxW * 1.41 && rh / 2 >= maxH * 1.41) {
+      rw = Math.floor(rw / 2);
+      rh = Math.floor(rh / 2);
+      reduceLevels++;
+    }
+  }
+  return reduceLevels;
+}
+
 const BYTE_BIT_COUNTS = new Uint8Array(256);
 for (let i = 1; i < 256; i++) BYTE_BIT_COUNTS[i] = (i & 1) + BYTE_BIT_COUNTS[i >> 1];
 
@@ -815,42 +838,56 @@ const DECODED_IMAGE_CACHE_BUDGET = 64 * 1024 * 1024;
  */
 const DECODED_IMAGE_MIN_DECODE_MS = 15;
 
+/** Admission threshold for a JPEG 2000 decode, in decoded pixels plus twice the codestream's bytes. */
+const DECODED_IMAGE_MIN_JPX_COST = 70000;
+
 /** Memory budget for the doc-wide Type 3 glyph bitmap cache (`objCache.type3GlyphBitmapCache`). */
 const TYPE3_GLYPH_CACHE_BUDGET = 16 * 1024 * 1024;
 
 /**
- * Cache key for a decoded image. Plain images are shareable by objNum.
- * Image masks bake the per-draw fill colour into the bitmap, so they key on both.
- * @param {number} objNum
- * @param {boolean} isMask
- * @param {string} [fillColor]
+ * Doc-wide cache key for a decoded image bitmap.
+ * @param {import('./parsePdfImages.js').ImageInfo} imageInfo
+ * @param {string} fillColor
+ * @param {number} maxW - Draw width bound, or 0 when unreduced.
+ * @param {number} maxH - Draw height bound, or 0 when unreduced.
  * @returns {string}
  */
-function decodedImageKey(objNum, isMask, fillColor) {
-  return isMask ? `${objNum}|${fillColor}` : `${objNum}`;
+function decodedImageKey(imageInfo, fillColor, maxW, maxH) {
+  const key = imageInfo.imageMask ? `${imageInfo.objNum}|${fillColor}` : `${imageInfo.objNum}`;
+  if (!maxW || !maxH) return key;
+  if (imageInfo.filter === 'JPXDecode') {
+    const levels = jpxReduceLevels(imageInfo.width, imageInfo.height, maxW, maxH);
+    const sMaskW = imageInfo.sMaskWidth || 0;
+    const sMaskH = imageInfo.sMaskHeight || 0;
+    // The bound changes a JPEG 2000 decode only by the wavelet levels it drops, unless a soft mask larger than the decode caps the composite at the bound.
+    if (!((sMaskW > Math.floor(imageInfo.width / 2 ** levels) || sMaskH > Math.floor(imageInfo.height / 2 ** levels))
+      && (sMaskW > maxW * REDUCED_DECODE_MARGIN || sMaskH > maxH * REDUCED_DECODE_MARGIN))) return `${key}@${levels}`;
+  }
+  return `${key}@${maxW}x${maxH}`;
 }
 
 /**
- * Insert a decoded ImageBitmap into the doc-wide cache, evicting by lowest recompute-value-per-byte (decodeMs / bytes) first.
- * This means the images cheapest to regenerate per unit memory are evicted before the expensive ones.
- * Closes any prior bitmap held under the same key.
+ * Inserts a decoded ImageBitmap into the doc-wide cache, closing any prior bitmap under `key`.
  * @param {ObjectCache} objCache
  * @param {string} key
  * @param {*} bitmap
- * @param {number} maxW @param {number} maxH @param {number} bytes @param {number} decodeMs
+ * @param {number} bytes
+ * @param {number} decodeMs
+ * @param {boolean} refuseOverBudget - Skip caching and evict nothing when `bytes` exceeds the cache budget.
+ * @returns {boolean} Whether the bitmap was cached.
  */
-function putDecodedImage(objCache, key, bitmap, maxW, maxH, bytes, decodeMs) {
+function putDecodedImage(objCache, key, bitmap, bytes, decodeMs, refuseOverBudget) {
   const cache = objCache.decodedImageCache;
+  const budget = objCache.decodedImageCacheBudget ?? DECODED_IMAGE_CACHE_BUDGET;
+  if (refuseOverBudget && bytes > budget) return false;
   const prev = cache.get(key);
   if (prev) {
     ca.closeDrawable(prev.bitmap);
     objCache.decodedImageCacheBytes -= prev.bytes;
   }
-  cache.set(key, {
-    bitmap, maxW, maxH, bytes, decodeMs,
-  });
+  cache.set(key, { bitmap, bytes, decodeMs });
   objCache.decodedImageCacheBytes += bytes;
-  while (objCache.decodedImageCacheBytes > (objCache.decodedImageCacheBudget ?? DECODED_IMAGE_CACHE_BUDGET) && cache.size > 1) {
+  while (objCache.decodedImageCacheBytes > budget && cache.size > 1) {
     let evictKey = null;
     let worstDensity = Infinity;
     for (const [k, e] of cache) {
@@ -865,6 +902,7 @@ function putDecodedImage(objCache, key, bitmap, maxW, maxH, bytes, decodeMs) {
     objCache.decodedImageCacheBytes -= evicted.bytes;
     cache.delete(evictKey);
   }
+  return true;
 }
 
 /**
@@ -1133,33 +1171,24 @@ async function imageInfoToBitmap(imageInfo, objCache, maxW = 0, maxH = 0, roi = 
 
   if (filter === 'JPXDecode') {
     const { decodeJPX } = await import('./codecs/decodeJPX.js');
-    // Keep the decode at >= sqrt2 x the draw size, because wavelet reduction to at-or-below the draw size renders scanned text visibly softer than area-downscaling a larger decode.
-    let reduceLevels = 0;
-    if (maxW && maxH) {
-      let rw = imageInfo.width;
-      let rh = imageInfo.height;
-      while (reduceLevels < 5 && rw / 2 >= maxW * 1.41 && rh / 2 >= maxH * 1.41) {
-        rw = Math.floor(rw / 2);
-        rh = Math.floor(rh / 2);
-        reduceLevels++;
-      }
-    }
+    const reduceLevels = jpxReduceLevels(imageInfo.width, imageInfo.height, maxW, maxH);
+    const expectedComponents = (colorSpace === 'DeviceGray' || colorSpace === 'CalGray') ? 1
+      : (colorSpace === 'DeviceRGB' || colorSpace === 'CalRGB') ? 3
+        : (colorSpace === 'DeviceCMYK') ? 4 : 0;
     // A PDF /Indexed colour space overrides any internal JP2 palette and needs the raw index samples, so skip the internal expansion.
-    const decoded = decodeJPX(imageData, reduceLevels, !imageInfo.palette);
+    const decoded = decodeJPX(imageData, reduceLevels, !imageInfo.palette, expectedComponents === 1 || expectedComponents === 3);
     if (!decoded) return null;
     const w = decoded.width;
     const h = decoded.height;
     const components = decoded.components;
     const pixels = decoded.pixelData;
 
-    // A JPX codestream may carry one component more than the PDF color space expects, and that extra component is alpha.
-    const expectedComponents = (colorSpace === 'DeviceGray' || colorSpace === 'CalGray') ? 1
-      : (colorSpace === 'DeviceRGB' || colorSpace === 'CalRGB') ? 3
-        : (colorSpace === 'DeviceCMYK') ? 4 : 0;
     const hasJpxAlpha = expectedComponents > 0 && components === expectedComponents + 1;
 
-    const rgbaData = new Uint8ClampedArray(w * h * 4);
-    if (colorSpace === 'DeviceN' && imageInfo.deviceNTintCS
+    const rgbaData = decoded.rgba ? pixels : new Uint8ClampedArray(w * h * 4);
+    if (decoded.rgba) {
+      // Skip raw-component expansion, which decoded.components === 4 would enter.
+    } else if (colorSpace === 'DeviceN' && imageInfo.deviceNTintCS
         && components === imageInfo.deviceNTintCS.nInputs) {
       const rgb = tintSamplesToRgb(imageInfo.deviceNTintCS, pixels, components, w * h);
       if (rgb) {
@@ -7069,23 +7098,31 @@ export async function renderPdfPageAsImage(
         const maskFillColor = op.fillColor;
         let maxW = Math.ceil(Math.hypot(op.ctm[0], op.ctm[1]) * scale - 0.001);
         let maxH = Math.ceil(Math.hypot(op.ctm[2], op.ctm[3]) * scale - 0.001);
-        // An image no larger than its drawn size decodes at its own size, so it takes no bound and one decode serves every such placement.
-        if (imageInfo.width <= maxW && imageInfo.height <= maxH && (imageInfo.sMaskWidth || 0) <= maxW && (imageInfo.sMaskHeight || 0) <= maxH) {
+        // Zero maxW/maxH when no reduced-decode gate can fire (leaving oversampled CMYK JPEGs bounded), so full-size decodes share one cache key across zooms.
+        const isJpx = imageInfo.filter === 'JPXDecode';
+        const sMaskW = imageInfo.sMaskWidth || 0;
+        const sMaskH = imageInfo.sMaskHeight || 0;
+        const drawnArea = Math.min(imageInfo.width, maxW) * Math.min(imageInfo.height, maxH);
+        const reduced = ((isJpx || imageInfo.filter === 'DCTDecode') && (sMaskW > imageInfo.width || sMaskH > imageInfo.height)
+            && (sMaskW > maxW * REDUCED_DECODE_MARGIN || sMaskH > maxH * REDUCED_DECODE_MARGIN))
+          || ((imageInfo.width > maxW || imageInfo.height > maxH) && ((isJpx && jpxReduceLevels(imageInfo.width, imageInfo.height, maxW, maxH) > 0)
+            || ((imageInfo.imageMask || imageInfo.bitsPerComponent === 1) && imageInfo.width * imageInfo.height >= drawnArea * 16)
+            || (!isJpx && imageInfo.filter !== 'DCTDecode' && imageInfo.width * imageInfo.height >= 40e6 && imageInfo.width * imageInfo.height >= drawnArea * 2)
+            || (imageInfo.filter === 'DCTDecode' && imageInfo.colorSpace === 'DeviceCMYK')));
+        if (!reduced) {
           maxW = 0;
           maxH = 0;
         }
         // Fall back to the doc-wide decoded-image cache when the per-page bitmapCache misses.
         // Its key is the objNum (stable across pages, unlike the per-page `op.name`), so a bitmap decoded for this image on another page can be reused.
-        // Masks additionally key on the fill colour (see decodedImageKey).
-        // Either cache serves a placement only with a bitmap decoded for the same bound, so a reduced decode never stands in for a larger placement.
         const docImgCache = objCache && objCache.decodedImageCache;
         const canDocCache = !!docImgCache && imageInfo.objNum != null;
-        const docKey = canDocCache ? decodedImageKey(imageInfo.objNum, imageInfo.imageMask, maskFillColor) : '';
+        const docKey = canDocCache ? decodedImageKey(imageInfo, maskFillColor, maxW, maxH) : '';
         const pageKey = `${op.name}|${maxW}x${maxH}`;
         let cachedBitmap = bitmapCache.get(pageKey);
         if (!cachedBitmap && canDocCache) {
           const dc = docImgCache.get(docKey);
-          if (dc && dc.maxW === maxW && dc.maxH === maxH) cachedBitmap = dc.bitmap;
+          if (dc) cachedBitmap = dc.bitmap;
         }
         // The image's visible region in image-pixel coordinates, so the expensive pure-JS CMYK JPEG decode can skip pixels clipped off the page canvas.
         let imageRoi = null;
@@ -7231,10 +7268,16 @@ export async function renderPdfPageAsImage(
         rCtx.restore();
 
         if (!cachedBitmap) {
+          let costly = decodeMs >= DECODED_IMAGE_MIN_DECODE_MS;
+          if (imageInfo.filter === 'JPXDecode' && imageInfo.imageData) {
+            const levels = jpxReduceLevels(imageInfo.width, imageInfo.height, maxW, maxH);
+            const decodedPx = Math.floor(imageInfo.width / 2 ** levels) * Math.floor(imageInfo.height / 2 ** levels);
+            costly = decodedPx + 2 * imageInfo.imageData.length >= DECODED_IMAGE_MIN_JPX_COST;
+          }
           // Neither cache keys on a region or a decode scale, so a region-of-interest or scaled decode goes in neither.
-          if (canDocCache && !imageRoi && decodeScale === 1 && decodeMs >= DECODED_IMAGE_MIN_DECODE_MS) {
-            const bytes = (bitmap.width || canvasWidth) * (bitmap.height || canvasHeight) * 4;
-            putDecodedImage(objCache, docKey, bitmap, maxW, maxH, bytes, decodeMs);
+          const bytes = (bitmap.width || canvasWidth) * (bitmap.height || canvasHeight) * 4;
+          if (canDocCache && !imageRoi && decodeScale === 1 && costly
+            && putDecodedImage(objCache, docKey, bitmap, bytes, decodeMs, imageInfo.filter === 'JPXDecode')) {
             // Admitted to the doc cache, so this decode will be a cache hit on a re-render.
             perf.decodeMs += decodeMs;
           } else if (!imageInfo.imageMask && !imageRoi && decodeScale === 1 && imageDrawCounts.get(op.name) > 1) {

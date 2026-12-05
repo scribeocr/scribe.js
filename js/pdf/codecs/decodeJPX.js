@@ -4,7 +4,7 @@
  * Adapted from Mozilla pdf.js (Apache 2.0 license).
  */
 
-import { ArithmeticDecoder } from './decodeMQ.js';
+import { ArithmeticDecoder, QeTable } from './decodeMQ.js';
 
 /**
  * Decode JPEG 2000 (JPX) image data to raw pixels.
@@ -14,11 +14,14 @@ import { ArithmeticDecoder } from './decodeMQ.js';
  *   Capped at the smallest decomposition-level count any tile-component declares.
  * @param {boolean} [applyInternalPalette] - Expand an internal JP2 Palette box (pclr) into its output channels.
  *   Pass false when a PDF /Indexed colour space overrides the JP2 palette (raw indices are wanted).
+ * @param {boolean} [rgba] - Return a gray or RGB image as RGBA, with a gray sample in red, green and blue and alpha 255.
+ *   Only an image of one or three components with no subsampling, no image or tile offset and no internal palette is converted.
+ *   Any other image keeps its raw components, and the result's `rgba` field says which form was returned.
  */
-export function decodeJPX(data, reduceLevels = 0, applyInternalPalette = true) {
+export function decodeJPX(data, reduceLevels = 0, applyInternalPalette = true, rgba = false) {
   const jpx = new JpxImage();
   try {
-    jpx.parse(data, reduceLevels);
+    jpx.parse(data, reduceLevels, rgba);
   } catch (_e) {
     console.warn('[decodeJPX] Failed to parse JPEG 2000 image data — skipping corrupt image.');
     return null;
@@ -27,26 +30,34 @@ export function decodeJPX(data, reduceLevels = 0, applyInternalPalette = true) {
     console.warn('[decodeJPX] JPEG 2000 image produced no tiles — skipping corrupt image.');
     return null;
   }
+  // A palette box that follows the codestream is read after the RGBA choice, so decode again for the raw samples it expands.
+  if (jpx.rgba && jpx.palette) return decodeJPX(data, reduceLevels, applyInternalPalette);
 
   const width = jpx.width;
   const height = jpx.height;
-  const components = jpx.componentsCount;
-  const pixelData = new Uint8ClampedArray(width * height * components);
+  const components = jpx.rgba ? 4 : jpx.componentsCount;
+  let pixelData;
+  if (jpx.tiles.length === 1 && jpx.tiles[0].left === 0 && jpx.tiles[0].top === 0
+    && jpx.tiles[0].width === width && jpx.tiles[0].height === height) {
+    pixelData = jpx.tiles[0].items;
+  } else {
+    pixelData = new Uint8ClampedArray(width * height * components);
 
-  // Assemble tiles into single pixel buffer
-  for (let t = 0; t < jpx.tiles.length; t++) {
-    const tile = jpx.tiles[t];
-    const tileLeft = tile.left;
-    const tileTop = tile.top;
-    const tileWidth = tile.width;
-    const tileItems = tile.items;
-    const rowBytes = tileWidth * components;
+    for (let t = 0; t < jpx.tiles.length; t++) {
+      const tile = jpx.tiles[t];
+      const tileLeft = tile.left;
+      const tileTop = tile.top;
+      const tileWidth = tile.width;
+      const tileItems = tile.items;
+      const rowBytes = tileWidth * components;
 
-    for (let y = 0; y < tile.height; y++) {
-      const destRow = (tileTop + y) * width * components;
-      const srcRow = y * rowBytes;
-      for (let x = 0; x < rowBytes; x++) {
-        pixelData[destRow + (tileLeft * components) + x] = tileItems[srcRow + x];
+      for (let y = 0; y < tile.height; y++) {
+        const destRow = (tileTop + y) * width * components;
+        const srcRow = y * rowBytes;
+        const count = Math.min(rowBytes, pixelData.length - destRow - tileLeft * components);
+        if (count > 0) {
+          pixelData.set(tileItems.subarray(srcRow, srcRow + count), destRow + tileLeft * components);
+        }
       }
     }
   }
@@ -82,7 +93,7 @@ export function decodeJPX(data, reduceLevels = 0, applyInternalPalette = true) {
   }
 
   return {
-    width, height, components, pixelData, precision: jpx.componentsPrecision,
+    width, height, components, pixelData, precision: jpx.componentsPrecision, rgba: jpx.rgba,
   };
 }
 
@@ -121,11 +132,11 @@ class JpxImage {
     this.failOnCorruptedImage = false;
   }
 
-  parse(data, reduceLevels = 0) {
+  parse(data, reduceLevels = 0, rgba = false) {
     const head = readUint16(data, 0);
     // No box header, immediate start of codestream (SOC)
     if (head === 0xff4f) {
-      this.parseCodestream(data, 0, data.length, reduceLevels);
+      this.parseCodestream(data, 0, data.length, reduceLevels, rgba);
       return;
     }
 
@@ -210,7 +221,7 @@ class JpxImage {
           break;
         }
         case 0x6a703263: // 'jp2c'
-          this.parseCodestream(data, position, position + dataLength, reduceLevels);
+          this.parseCodestream(data, position, position + dataLength, reduceLevels, rgba);
           break;
         case 0x6a502020: // 'jP\024\024'
           if (readUint32(data, position) !== 0x0d0a870a) {
@@ -267,7 +278,7 @@ class JpxImage {
     throw new JpxError('No size marker found in JPX stream');
   }
 
-  parseCodestream(data, start, end, reduceLevels = 0) {
+  parseCodestream(data, start, end, reduceLevels = 0, rgba = false) {
     const context = {};
     let doNotRecover = false;
     try {
@@ -475,6 +486,10 @@ class JpxImage {
             tile.index = readUint16(data, position + 2);
             tile.length = readUint32(data, position + 4);
             tile.dataEnd = tile.length + position - 2;
+            if (tile.length === 0) {
+              // A.4.2: a length of 0 marks the codestream's last tile-part, which runs to the EOC marker.
+              tile.dataEnd = readUint16(data, end - 2) === 0xffd9 ? end - 2 : end;
+            }
             tile.partIndex = data[position + 8];
             tile.partsCount = data[position + 9];
 
@@ -497,6 +512,9 @@ class JpxImage {
 
             // moving to the end of the data
             length = tile.dataEnd - position;
+            if (length < 0) {
+              throw new JpxError('Tile-part length ends before its data');
+            }
             parseTilePackets(context, data, position, length);
             break;
           case 0xff53: // Coding style component (COC)
@@ -532,7 +550,12 @@ class JpxImage {
         }
       }
     }
-    this.tiles = transformComponents(context, effectiveReduce);
+    // Nonzero origins can leave uncovered zero-alpha pixels in pixelData, and subsampling gives components different plane sizes.
+    const siz = context.SIZ;
+    this.rgba = rgba && !this.palette && (siz.Csiz === 1 || siz.Csiz === 3)
+      && siz.XOsiz === 0 && siz.YOsiz === 0 && siz.XTOsiz === 0 && siz.YTOsiz === 0
+      && context.components.every((c) => c.XRsiz === 1 && c.YRsiz === 1);
+    this.tiles = transformComponents(context, effectiveReduce, this.rgba);
     this.width = context.SIZ.Xsiz - context.SIZ.XOsiz;
     this.height = context.SIZ.Ysiz - context.SIZ.YOsiz;
     if (effectiveReduce > 0) {
@@ -1382,6 +1405,9 @@ function parseTilePackets(context, data, offset, dataLength) {
             if (valueReady) {
               break;
             }
+          } else if (offset + position > data.length) {
+            // Past the end of the data every bit reads 0, and this loop would wait for a 1 forever.
+            return position;
           } else {
             zeroBitPlanesTree.incrementValue();
           }
@@ -1457,6 +1483,8 @@ function copyCoefficients(
   verticallyCausalContext,
   xParity,
   yParity,
+  rowsCoded,
+  blockState,
 ) {
   const x0 = subband.tbx0;
   const y0 = subband.tby0;
@@ -1464,7 +1492,9 @@ function copyCoefficients(
   const codeblocks = subband.codeblocks;
   // Detail bands sit opposite the LL band's parity within the level array.
   const right = subband.type.charAt(0) === 'H' ? 1 - xParity : xParity;
-  const bottom = (subband.type.charAt(1) === 'H' ? 1 - yParity : yParity) * levelWidth;
+  const rowParity = subband.type.charAt(1) === 'H' ? 1 - yParity : yParity;
+  const bottom = rowParity * levelWidth;
+  const rowBit = subband.type.charAt(0) === 'H' ? 1 : 2;
 
   for (let i = 0, ii = codeblocks.length; i < ii; ++i) {
     const codeblock = codeblocks[i];
@@ -1477,13 +1507,19 @@ function copyCoefficients(
       continue;
     }
 
+    if (rowsCoded !== null) {
+      for (let r = 4 + 2 * (codeblock.tby0_ - y0) + rowParity, rr = 4 + 2 * (codeblock.tby1_ - y0); r < rr; r += 2) {
+        rowsCoded[r] |= rowBit;
+      }
+    }
+
     const bitModel = new BitModel(
       blockWidth,
       blockHeight,
       codeblock.subbandType,
-      codeblock.zeroBitPlanes,
       mb,
       verticallyCausalContext,
+      blockState,
     );
     let currentCodingpassType = 2; // first bit plane starts from cleanup
 
@@ -1540,13 +1576,13 @@ function copyCoefficients(
       }
       switch (currentCodingpassType) {
         case 0:
-          bitModel.runSignificancePropagationPass();
+          significancePass(bitModel);
           break;
         case 1:
-          bitModel.runMagnitudeRefinementPass();
+          refinementPass(bitModel);
           break;
         case 2:
-          bitModel.runCleanupPass();
+          cleanupPass(bitModel);
           if (segmentationSymbolUsed) {
             bitModel.checkSegmentationSymbol();
           }
@@ -1557,24 +1593,28 @@ function copyCoefficients(
     }
 
     let offset = codeblock.tbx0_ - x0 + (codeblock.tby0_ - y0) * width;
-    const sign = bitModel.coefficentsSign;
+    const flags = bitModel.flags;
     const magnitude = bitModel.coefficentsMagnitude;
-    const bitsDecoded = bitModel.bitsDecoded;
+    const stride = bitModel.stride;
+    // The first bit-plane runs cleanup alone, so Math.ceil(pass / 3) counts completed cleanup passes and PROCESSED marks coefficients coded in an unfinished trailing plane.
+    const planesBase = (codeblock.zeroBitPlanes & 0xff) + Math.ceil(pass / 3);
+    const openPlane = pass % 3 !== 1 ? 1 : 0;
     const magnitudeCorrection = reversible ? 0 : 0.5;
     let n;
-    position = 0;
     const interleave = subband.type !== 'LL';
     for (let j = 0; j < blockHeight; j++) {
       const row = (offset / width) | 0; // row in the non-interleaved subband
       const levelOffset = 2 * row * (levelWidth - width) + right + bottom;
+      position = (j + 1) * stride + 1;
       for (let k = 0; k < blockWidth; k++) {
         n = magnitude[position];
         if (n !== 0) {
           n = (n + magnitudeCorrection) * delta;
-          if (sign[position] !== 0) {
+          const word = flags[position];
+          if ((word & SIGN) !== 0) {
             n = -n;
           }
-          const nb = bitsDecoded[position];
+          const nb = (planesBase + ((word & PROCESSED) === 0 ? 0 : openPlane)) & 0xff;
           const pos = interleave ? levelOffset + (offset << 1) : offset;
           if (reversible && nb >= mb) {
             coefficients[pos] = n;
@@ -1590,7 +1630,7 @@ function copyCoefficients(
   }
 }
 
-function transformTile(context, tile, c, reduceLevels = 0) {
+function transformTile(context, tile, c, reduceLevels = 0, hold = false) {
   const component = tile.components[c];
   const codingStyleParameters = component.codingStyleParameters;
   const quantizationParameters = component.quantizationParameters;
@@ -1614,6 +1654,37 @@ function transformTile(context, tile, c, reduceLevels = 0) {
   // Skip the finest resolution levels a downscaled draw discards,
   // so their coefficients are never entropy-decoded.
   const keptLevels = decompositionLevelsCount - Math.min(reduceLevels, decompositionLevelsCount);
+  let detailCoded = false;
+  for (let i = 1; i <= keptLevels && !detailCoded; i++) {
+    detailCoded = component.resolutions[i].subbands.some((subband) => subband.codeblocks.some((codeblock) => codeblock.data !== undefined));
+  }
+
+  let wordCount = 0;
+  let columnCount = 0;
+  for (let i = 0; i <= keptLevels; i++) {
+    const subbands = component.resolutions[i].subbands;
+    for (let j = 0, jj = subbands.length; j < jj; j++) {
+      const codeblocks = subbands[j].codeblocks;
+      for (let k = 0, kk = codeblocks.length; k < kk; k++) {
+        const codeblock = codeblocks[k];
+        if (codeblock.data !== undefined) {
+          const stride = codeblock.tbx1_ - codeblock.tbx0_ + 2;
+          const paddedHeight = (codeblock.tby1_ - codeblock.tby0_ + 3) & ~3;
+          wordCount = Math.max(wordCount, stride * (paddedHeight + 2));
+          columnCount = Math.max(columnCount, stride * ((paddedHeight >> 2) + 2));
+        }
+      }
+    }
+  }
+  let blockState = null;
+  if (wordCount > 0) {
+    blockState = {
+      magnitudes: new Uint32Array(wordCount),
+      flags: new Uint16Array(wordCount),
+      columns: new Uint8Array(columnCount),
+    };
+  }
+
   for (let i = 0; i <= keptLevels; i++) {
     const resolution = component.resolutions[i];
 
@@ -1623,6 +1694,9 @@ function transformTile(context, tile, c, reduceLevels = 0) {
     // An odd resolution-level origin shifts the interleave/lifting layout.
     const xParity = resolution.trx0 & 1;
     const yParity = resolution.try0 & 1;
+    // Per-row coded-detail flags at entry 4 + r, with four entries on each side for mirrored border rows.
+    // Bit 1 marks coded horizontally high-pass samples (HL/HH) and bit 2 marks coded vertically high-pass low-pass samples (LH).
+    const rowsCoded = i > 0 ? new Uint8Array(height + 8) : null;
 
     for (let j = 0, jj = resolution.subbands.length; j < jj; j++) {
       let mu;
@@ -1659,6 +1733,8 @@ function transformTile(context, tile, c, reduceLevels = 0) {
         verticallyCausalContext,
         xParity,
         yParity,
+        rowsCoded,
+        blockState,
       );
     }
     subbandCoefficients.push({
@@ -1667,10 +1743,52 @@ function transformTile(context, tile, c, reduceLevels = 0) {
       items: coefficients,
       u0: resolution.trx0,
       v0: resolution.try0,
+      rowsCoded,
     });
+
+    // With constant LL coefficients and no coded detail, each 1D lifting pass produces one value at even indices and one at odd indices.
+    // Probe both parities with a two-sample pass at each level and fill the tile directly only when they stay bitwise equal.
+    if (i === 0 && keptLevels > 0 && !detailCoded) {
+      let value = coefficients.length > 0 ? coefficients[0] : 0;
+      let flat = true;
+      for (let k = 1; k < coefficients.length && flat; k++) {
+        flat = Object.is(coefficients[k], value);
+      }
+      if (flat) {
+        const pair = new Float32Array(10);
+        for (let level = 1; level <= keptLevels && flat; level++) {
+          const low = component.resolutions[level - 1];
+          const top = component.resolutions[level];
+          if (low.trx1 === low.trx0 || low.try1 === low.try0) {
+            value = 0;
+          }
+          for (const size of [top.trx1 - top.trx0, top.try1 - top.try0]) {
+            if (size > 1 && flat) {
+              pair.fill(0);
+              pair[4] = value;
+              transform.extend(pair, 4, 2);
+              transform.filter(pair, 4, 2, 0);
+              flat = Object.is(pair[4], pair[5]);
+              value = pair[4];
+            }
+          }
+        }
+      }
+      if (flat) {
+        const top = component.resolutions[keptLevels];
+        return {
+          left: top.trx0,
+          top: top.try0,
+          width: top.trx1 - top.trx0,
+          height: top.try1 - top.try0,
+          items: new Float32Array((top.trx1 - top.trx0) * (top.try1 - top.try0)).fill(value),
+          lifting: null,
+        };
+      }
+    }
   }
 
-  const result = transform.calculate(subbandCoefficients);
+  const result = transform.calculate(subbandCoefficients, hold);
   // Place the tile at the kept top level's origin, ceil(tcx0 / 2^discarded) per B-14; with nothing discarded that is exactly tcx0.
   const topResolution = component.resolutions[keptLevels];
   return {
@@ -1679,22 +1797,149 @@ function transformTile(context, tile, c, reduceLevels = 0) {
     width: result.width,
     height: result.height,
     items: result.items,
+    // Null when !hold, and also when keptLevels === 0 or height === 1 ran no ring passes.
+    lifting: transform.s <= transform.last ? transform : null,
   };
 }
 
-function transformComponents(context, reduceLevels = 0) {
+/**
+ * Writes `count` pixels of three components through the inverse component transform, level shift, and clamp.
+ * @param {Float32Array} y0items
+ * @param {number} start0
+ * @param {Float32Array} y1items
+ * @param {number} start1
+ * @param {Float32Array} y2items
+ * @param {number} start2
+ * @param {number} count
+ * @param {Uint8ClampedArray} out
+ * @param {number} pos
+ * @param {number} skip - Bytes of extra components between pixels when `!rgba`.
+ * @param {number} offset - Level shift.
+ * @param {number} shift - Right shift to 8 bits.
+ * @param {boolean} reversible
+ * @param {boolean} rgba - Write alpha 255 as each pixel's fourth byte and ignore `skip`.
+ */
+function componentTransformSamples(y0items, start0, y1items, start1, y2items, start2, count, out, pos, skip, offset, shift, reversible, rgba) {
+  if (rgba) {
+    if (!reversible) {
+      for (let j = 0; j < count; j++) {
+        const y0 = y0items[start0 + j] + offset;
+        const y1 = y1items[start1 + j];
+        const y2 = y2items[start2 + j];
+        out[pos++] = (y0 + 1.402 * y2) >> shift;
+        out[pos++] = (y0 - 0.34413 * y1 - 0.71414 * y2) >> shift;
+        out[pos++] = (y0 + 1.772 * y1) >> shift;
+        out[pos++] = 255;
+      }
+    } else {
+      for (let j = 0; j < count; j++) {
+        const y0 = y0items[start0 + j] + offset;
+        const y1 = y1items[start1 + j];
+        const y2 = y2items[start2 + j];
+        const g = y0 - ((y2 + y1) >> 2);
+        out[pos++] = (g + y2) >> shift;
+        out[pos++] = g >> shift;
+        out[pos++] = (g + y1) >> shift;
+        out[pos++] = 255;
+      }
+    }
+  } else if (!reversible) {
+    for (let j = 0; j < count; j++, pos += skip) {
+      const y0 = y0items[start0 + j] + offset;
+      const y1 = y1items[start1 + j];
+      const y2 = y2items[start2 + j];
+      out[pos++] = (y0 + 1.402 * y2) >> shift;
+      out[pos++] = (y0 - 0.34413 * y1 - 0.71414 * y2) >> shift;
+      out[pos++] = (y0 + 1.772 * y1) >> shift;
+    }
+  } else {
+    for (let j = 0; j < count; j++, pos += skip) {
+      const y0 = y0items[start0 + j] + offset;
+      const y1 = y1items[start1 + j];
+      const y2 = y2items[start2 + j];
+      const g = y0 - ((y2 + y1) >> 2);
+      out[pos++] = (g + y2) >> shift;
+      out[pos++] = g >> shift;
+      out[pos++] = (g + y1) >> shift;
+    }
+  }
+}
+
+/**
+ * Writes `count` single-component samples through the level shift and clamp.
+ * @param {Float32Array} items
+ * @param {number} start
+ * @param {number} count
+ * @param {Uint8ClampedArray} out
+ * @param {number} pos
+ * @param {number} step - Byte stride between output samples.
+ * @param {number} offset - Level shift.
+ * @param {number} shift - Right shift to 8 bits, or negative for a left shift.
+ * @param {boolean} rgba - Expand each sample into RGB plus alpha 255.
+ */
+function levelShiftSamples(items, start, count, out, pos, step, offset, shift, rgba) {
+  if (rgba) {
+    if (shift < 0) {
+      for (let j = start, jj = start + count; j < jj; j++, pos += step) {
+        const v = (items[j] + offset) << -shift;
+        out[pos] = v;
+        out[pos + 1] = v;
+        out[pos + 2] = v;
+        out[pos + 3] = 255;
+      }
+    } else {
+      for (let j = start, jj = start + count; j < jj; j++, pos += step) {
+        const v = (items[j] + offset) >> shift;
+        out[pos] = v;
+        out[pos + 1] = v;
+        out[pos + 2] = v;
+        out[pos + 3] = 255;
+      }
+    }
+  } else if (shift < 0) {
+    for (let j = start, jj = start + count; j < jj; j++, pos += step) {
+      out[pos] = (items[j] + offset) << -shift;
+    }
+  } else {
+    for (let j = start, jj = start + count; j < jj; j++, pos += step) {
+      out[pos] = (items[j] + offset) >> shift;
+    }
+  }
+}
+
+function transformComponents(context, reduceLevels = 0, rgba = false) {
   const siz = context.SIZ;
   const components = context.components;
   const componentsCount = siz.Csiz;
+  const pixelStride = rgba ? 4 : componentsCount;
   const resultImages = [];
   for (let i = 0, ii = context.tiles.length; i < ii; i++) {
     const tile = context.tiles[i];
+    // Defer the final vertical pass so the loops below convert each finished row straight from the ring.
+    // Under MCT one loop schedule advances all three components together, so they must share the top level's bounds and filter.
+    let held = componentsCount;
+    if (tile.codingStyleDefaultParameters.multipleComponentTransform) {
+      const coding0 = tile.components[0].codingStyleParameters;
+      const levels = coding0.decompositionLevelsCount;
+      const top0 = tile.components[0].resolutions[levels - Math.min(reduceLevels, levels)];
+      held = componentsCount >= 3 && components[0].precision >= 8 ? 3 : 0;
+      for (let c = 1; c < held; c++) {
+        const coding = tile.components[c].codingStyleParameters;
+        const top = tile.components[c].resolutions[levels - Math.min(reduceLevels, levels)];
+        if (coding.decompositionLevelsCount !== levels || coding.reversibleTransformation !== coding0.reversibleTransformation
+          || top.trx0 !== top0.trx0 || top.trx1 !== top0.trx1 || top.try0 !== top0.try0 || top.try1 !== top0.try1) {
+          held = 0;
+        }
+      }
+    }
     const transformedTiles = [];
     for (let c = 0; c < componentsCount; c++) {
-      transformedTiles[c] = transformTile(context, tile, c, reduceLevels);
+      transformedTiles[c] = transformTile(context, tile, c, reduceLevels, c < held);
     }
     const tile0 = transformedTiles[0];
-    const out = new Uint8ClampedArray(tile0.items.length * componentsCount);
+    // An RGBA pixel's four bytes take the place of the first component's 4-byte sample, so the RGBA tile is written over that component's plane.
+    // Every route below reads a pixel's sample, or loads its row into the lifting ring, before it writes the pixel.
+    const out = rgba ? new Uint8ClampedArray(tile0.items.buffer) : new Uint8ClampedArray(tile0.items.length * componentsCount);
     const result = {
       left: tile0.left,
       top: tile0.top,
@@ -1722,7 +1967,7 @@ function transformComponents(context, reduceLevels = 0) {
       shift = components[0].precision - 8;
 
       const component0 = tile.components[0];
-      const alpha01 = componentsCount - 3;
+      const alpha01 = pixelStride - 3;
       jj = y0items.length;
       if (shift < 0) {
         // precision < 8: left-shift to expand to 8-bit range
@@ -1754,29 +1999,38 @@ function transformComponents(context, reduceLevels = 0) {
             out[pos] = (ycItems[j] + halfRange) << leftShift;
           }
         }
+        if (rgba) {
+          for (pos = 3; pos < out.length; pos += 4) out[pos] = 255;
+        }
       } else {
         offset = (128 << shift) + 0.5;
-        if (!component0.codingStyleParameters.reversibleTransformation) {
-          // inverse irreversible multiple component transform
-          for (j = 0; j < jj; j++, pos += alpha01) {
-            y0 = y0items[j] + offset;
-            y1 = y1items[j];
-            y2 = y2items[j];
-            out[pos++] = (y0 + 1.402 * y2) >> shift;
-            out[pos++] = (y0 - 0.34413 * y1 - 0.71414 * y2) >> shift;
-            out[pos++] = (y0 + 1.772 * y1) >> shift;
+        const reversible = component0.codingStyleParameters.reversibleTransformation;
+        const lifting0 = transformedTiles[0].lifting;
+        const lifting1 = transformedTiles[1].lifting;
+        const lifting2 = transformedTiles[2].lifting;
+        const lead = lifting0 || lifting1 || lifting2;
+        if (lead) {
+          // Each advance(false) finishes up to row s - edgeRows and increments s by 2, so row r is ready once s - 2 >= r + edgeRows.
+          const width = tile0.width;
+          for (let q = 0; q < lead.height; q++) {
+            const r = q + lead.yParity;
+            while (lead.s <= lead.last && lead.s - 2 < r + lead.edgeRows) {
+              if (lifting0) lifting0.advance(false);
+              if (lifting1) lifting1.advance(false);
+              if (lifting2) lifting2.advance(false);
+            }
+            componentTransformSamples(
+              lifting0 ? lifting0.rows[r & RING_MASK] : y0items,
+              lifting0 ? RING_PADDING : q * width,
+              lifting1 ? lifting1.rows[r & RING_MASK] : y1items,
+              lifting1 ? RING_PADDING : q * width,
+              lifting2 ? lifting2.rows[r & RING_MASK] : y2items,
+              lifting2 ? RING_PADDING : q * width,
+              width, out, q * width * pixelStride, alpha01, offset, shift, reversible, rgba,
+            );
           }
         } else {
-          // inverse reversible multiple component transform
-          for (j = 0; j < jj; j++, pos += alpha01) {
-            y0 = y0items[j] + offset;
-            y1 = y1items[j];
-            y2 = y2items[j];
-            const g = y0 - ((y2 + y1) >> 2);
-            out[pos++] = (g + y2) >> shift;
-            out[pos++] = g >> shift;
-            out[pos++] = (g + y1) >> shift;
-          }
+          componentTransformSamples(y0items, 0, y1items, 0, y2items, 0, jj, out, 0, alpha01, offset, shift, reversible, rgba);
         }
         for (let cExtra = 3; cExtra < componentsCount; cExtra++) {
           const ycItems = transformedTiles[cExtra].items;
@@ -1789,21 +2043,19 @@ function transformComponents(context, reduceLevels = 0) {
       // no multi-component transform
       for (let c = 0; c < componentsCount; c++) {
         const items = transformedTiles[c].items;
+        const lifting = transformedTiles[c].lifting;
         shift = components[c].precision - 8;
-        if (shift < 0) {
-          // precision < 8: left-shift to expand to 8-bit range
-          const leftShift = -shift;
-          const halfRange = 1 << (components[c].precision - 1);
-          for (pos = c, j = 0, jj = items.length; j < jj; j++) {
-            out[pos] = (items[j] + halfRange) << leftShift;
-            pos += componentsCount;
+        offset = shift < 0 ? 1 << (components[c].precision - 1) : (128 << shift) + 0.5;
+        if (lifting) {
+          for (let q = 0; q < lifting.height; q++) {
+            const r = q + lifting.yParity;
+            while (lifting.s <= lifting.last && lifting.s - 2 < r + lifting.edgeRows) {
+              lifting.advance(false);
+            }
+            levelShiftSamples(lifting.rows[r & RING_MASK], RING_PADDING, lifting.width, out, c + q * lifting.width * pixelStride, pixelStride, offset, shift, rgba && c === 0);
           }
         } else {
-          offset = (128 << shift) + 0.5;
-          for (pos = c, j = 0, jj = items.length; j < jj; j++) {
-            out[pos] = (items[j] + offset) >> shift;
-            pos += componentsCount;
-          }
+          levelShiftSamples(items, 0, items.length, out, c, pixelStride, offset, shift, rgba && c === 0);
         }
       }
     }
@@ -1991,10 +2243,38 @@ const HHContextLabel = new Uint8Array([
   8, 0, 8, 8, 8, 0, 8, 8, 8, 0, 0, 0, 0, 0, 8, 8, 8, 0, 8, 8, 8, 0, 8, 8, 8,
 ]);
 
+/** The flag-word bit of a negative coefficient. */
+const SIGN = 1;
+/** The flag-word bit of a coefficient whose magnitude is nonzero. */
+const SIGNIFICANT = 2;
+/** The flag-word bit of a coefficient coded in this bit-plane's significance pass or refined in its refinement pass, which its cleanup pass clears. */
+const PROCESSED = 4;
+/** The flag-word bit of a significant coefficient that is not yet refined. */
+const FIRST_REFINE = 8;
+/** The flag-word bit of a row below the block that fills its last stripe to four rows, which no pass codes. */
+const PADDING = 16;
+/**
+ * The byte of a flag word that the context label tables index, in bits 8 to 15.
+ * It counts the significant horizontal neighbors (0x01 each), vertical ones (0x04 each) and diagonal ones (0x10 each).
+ */
+const NEIGHBORS = 0xff00;
+/** The bit of the neighbor-count byte that marks the coefficient itself significant, which is never cleared. */
+const SELF_SIGNIFICANT = 0x8000;
+
+/**
+ * The sign-bit context of Table D.3 as (label << 1) | xorBit, where xorBit is the bit the decision is XORed with.
+ * The index holds the SIGN and SIGNIFICANT bits of the left (bits 0 and 1), right (2 and 3), upper (4 and 5) and lower (6 and 7) neighbors' flag words.
+ */
+const SignContextLabel = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  const [left, right, up, down] = [i, i >> 2, i >> 4, i >> 6].map((bits) => ((bits & SIGNIFICANT) === 0 ? 0 : 1 - 2 * (bits & SIGN)));
+  const contribution = 3 * Math.max(-1, Math.min(1, left + right)) + Math.max(-1, Math.min(1, up + down));
+  SignContextLabel[i] = contribution >= 0 ? (9 + contribution) << 1 : ((9 - contribution) << 1) | 1;
+}
+
 class BitModel {
-  constructor(width, height, subband, zeroBitPlanes, mb, verticallyCausalContext) {
+  constructor(width, height, subband, mb, verticallyCausalContext, blockState) {
     this.width = width;
-    this.height = height;
     this.verticallyCausalContext = verticallyCausalContext;
 
     let contextLabelTable;
@@ -2007,30 +2287,21 @@ class BitModel {
     }
     this.contextLabelTable = contextLabelTable;
 
-    const coefficientCount = width * height;
-
-    // coefficients outside the encoding region treated as insignificant
-    // add border state cells for significanceState
-    this.neighborsSignificance = new Uint8Array(coefficientCount);
-    this.coefficentsSign = new Uint8Array(coefficientCount);
-    let coefficentsMagnitude;
-    if (mb > 14) {
-      coefficentsMagnitude = new Uint32Array(coefficientCount);
-    } else if (mb > 6) {
-      coefficentsMagnitude = new Uint16Array(coefficientCount);
-    } else {
-      coefficentsMagnitude = new Uint8Array(coefficientCount);
-    }
-    this.coefficentsMagnitude = coefficentsMagnitude;
-    this.processingFlags = new Uint8Array(coefficientCount);
-
-    const bitsDecoded = new Uint8Array(coefficientCount);
-    if (zeroBitPlanes !== 0) {
-      for (let i = 0; i < coefficientCount; i++) {
-        bitsDecoded[i] = zeroBitPlanes;
-      }
-    }
-    this.bitsDecoded = bitsDecoded;
+    // One word per coefficient, with a border column on each side and a border row above and below that no pass codes, so reading or marking a neighbor needs no edge test.
+    const stride = width + 2;
+    const paddedHeight = (height + 3) & ~3;
+    const wordCount = stride * (paddedHeight + 2);
+    // One byte per column of each four-row stripe, on a grid with a border column on each side and a border stripe above and below.
+    // It is set once a coefficient of that stripe column is significant or has a significant neighbor, and the significance pass skips the column until then.
+    const columnCount = stride * ((paddedHeight >> 2) + 2);
+    this.stride = stride;
+    this.paddedHeight = paddedHeight;
+    // A magnitude wraps at 8, 16 or 32 bits by Mb, which only a damaged block that codes more bit-planes than its Mb allows can reach.
+    this.magnitudeMask = mb > 14 ? 0xffffffff : mb > 6 ? 0xffff : 0xff;
+    this.flags = blockState.flags.fill(0, 0, wordCount);
+    this.coefficentsMagnitude = blockState.magnitudes.fill(0, 0, wordCount);
+    this.columns = blockState.columns.fill(0, 0, columnCount);
+    this.flags.fill(PADDING, (height + 1) * stride, (paddedHeight + 1) * stride);
 
     this.reset();
   }
@@ -2047,301 +2318,10 @@ class BitModel {
     this.contexts[RUNLENGTH_CONTEXT] = (3 << 1) | 0;
   }
 
-  setNeighborsSignificance(row, column, index) {
-    const neighborsSignificance = this.neighborsSignificance;
-    const width = this.width;
-    const height = this.height;
-    const left = column > 0;
-    const right = column + 1 < width;
-    let i;
-
-    // D.7: in vertically-causal mode a coefficient at the top of a stripe does
-    // not propagate its significance up into the previous (already-scanned)
-    // stripe, so coefficients there see the next stripe as insignificant.
-    if (row > 0 && !(this.verticallyCausalContext && (row & 3) === 0)) {
-      i = index - width;
-      if (left) {
-        neighborsSignificance[i - 1] += 0x10;
-      }
-      if (right) {
-        neighborsSignificance[i + 1] += 0x10;
-      }
-      neighborsSignificance[i] += 0x04;
-    }
-
-    if (row + 1 < height) {
-      i = index + width;
-      if (left) {
-        neighborsSignificance[i - 1] += 0x10;
-      }
-      if (right) {
-        neighborsSignificance[i + 1] += 0x10;
-      }
-      neighborsSignificance[i] += 0x04;
-    }
-
-    if (left) {
-      neighborsSignificance[index - 1] += 0x01;
-    }
-    if (right) {
-      neighborsSignificance[index + 1] += 0x01;
-    }
-    neighborsSignificance[index] |= 0x80;
-  }
-
-  runSignificancePropagationPass() {
-    const decoder = this.decoder;
-    const width = this.width;
-    const height = this.height;
-    const coefficentsMagnitude = this.coefficentsMagnitude;
-    const coefficentsSign = this.coefficentsSign;
-    const neighborsSignificance = this.neighborsSignificance;
-    const processingFlags = this.processingFlags;
-    const contexts = this.contexts;
-    const labels = this.contextLabelTable;
-    const bitsDecoded = this.bitsDecoded;
-    const processedInverseMask = ~1;
-    const processedMask = 1;
-    const firstMagnitudeBitMask = 2;
-
-    for (let i0 = 0; i0 < height; i0 += 4) {
-      for (let j = 0; j < width; j++) {
-        let index = i0 * width + j;
-        for (let i1 = 0; i1 < 4; i1++, index += width) {
-          const i = i0 + i1;
-          if (i >= height) {
-            break;
-          }
-          // clear processed flag first
-          processingFlags[index] &= processedInverseMask;
-
-          if (
-            coefficentsMagnitude[index]
-            || !neighborsSignificance[index]
-          ) {
-            continue;
-          }
-
-          const contextLabel = labels[neighborsSignificance[index]];
-          const decision = decoder.readBit(contexts, contextLabel);
-          if (decision) {
-            const sign = this.decodeSignBit(i, j, index);
-            coefficentsSign[index] = sign;
-            coefficentsMagnitude[index] = 1;
-            this.setNeighborsSignificance(i, j, index);
-            processingFlags[index] |= firstMagnitudeBitMask;
-          }
-          bitsDecoded[index]++;
-          processingFlags[index] |= processedMask;
-        }
-      }
-    }
-  }
-
-  decodeSignBit(row, column, index) {
-    const width = this.width;
-    const height = this.height;
-    const coefficentsMagnitude = this.coefficentsMagnitude;
-    const coefficentsSign = this.coefficentsSign;
-    let contribution;
-    let sign0;
-    let sign1;
-    let significance1;
-    let contextLabel;
-    let decoded;
-
-    // calculate horizontal contribution
-    significance1 = column > 0 && coefficentsMagnitude[index - 1] !== 0;
-    if (column + 1 < width && coefficentsMagnitude[index + 1] !== 0) {
-      sign1 = coefficentsSign[index + 1];
-      if (significance1) {
-        sign0 = coefficentsSign[index - 1];
-        contribution = 1 - sign1 - sign0;
-      } else {
-        contribution = 1 - sign1 - sign1;
-      }
-    } else if (significance1) {
-      sign0 = coefficentsSign[index - 1];
-      contribution = 1 - sign0 - sign0;
-    } else {
-      contribution = 0;
-    }
-    const horizontalContribution = 3 * contribution;
-
-    // calculate vertical contribution and combine with the horizontal
-    // D.7: in vertically-causal mode the neighbor below a stripe's bottom row
-    // lies in the next stripe and is treated as insignificant.
-    const belowInScope = row + 1 < height
-      && !(this.verticallyCausalContext && (row & 3) === 3);
-    significance1 = row > 0 && coefficentsMagnitude[index - width] !== 0;
-    if (belowInScope && coefficentsMagnitude[index + width] !== 0) {
-      sign1 = coefficentsSign[index + width];
-      if (significance1) {
-        sign0 = coefficentsSign[index - width];
-        contribution = 1 - sign1 - sign0 + horizontalContribution;
-      } else {
-        contribution = 1 - sign1 - sign1 + horizontalContribution;
-      }
-    } else if (significance1) {
-      sign0 = coefficentsSign[index - width];
-      contribution = 1 - sign0 - sign0 + horizontalContribution;
-    } else {
-      contribution = horizontalContribution;
-    }
-
-    if (contribution >= 0) {
-      contextLabel = 9 + contribution;
-      decoded = this.decoder.readBit(this.contexts, contextLabel);
-    } else {
-      contextLabel = 9 - contribution;
-      decoded = this.decoder.readBit(this.contexts, contextLabel) ^ 1;
-    }
-    return decoded;
-  }
-
-  runMagnitudeRefinementPass() {
-    const decoder = this.decoder;
-    const width = this.width;
-    const height = this.height;
-    const coefficentsMagnitude = this.coefficentsMagnitude;
-    const neighborsSignificance = this.neighborsSignificance;
-    const contexts = this.contexts;
-    const bitsDecoded = this.bitsDecoded;
-    const processingFlags = this.processingFlags;
-    const processedMask = 1;
-    const firstMagnitudeBitMask = 2;
-    const length = width * height;
-    const width4 = width * 4;
-
-    for (let index0 = 0, indexNext; index0 < length; index0 = indexNext) {
-      indexNext = Math.min(length, index0 + width4);
-      for (let j = 0; j < width; j++) {
-        for (let index = index0 + j; index < indexNext; index += width) {
-          // significant but not those that have just become
-          if (
-            !coefficentsMagnitude[index]
-            || (processingFlags[index] & processedMask) !== 0
-          ) {
-            continue;
-          }
-
-          let contextLabel = 16;
-          if ((processingFlags[index] & firstMagnitudeBitMask) !== 0) {
-            processingFlags[index] ^= firstMagnitudeBitMask;
-            // first refinement
-            const significance = neighborsSignificance[index] & 127;
-            contextLabel = significance === 0 ? 15 : 14;
-          }
-
-          const bit = decoder.readBit(contexts, contextLabel);
-          coefficentsMagnitude[index] = (coefficentsMagnitude[index] << 1) | bit;
-          bitsDecoded[index]++;
-          processingFlags[index] |= processedMask;
-        }
-      }
-    }
-  }
-
-  runCleanupPass() {
-    const decoder = this.decoder;
-    const width = this.width;
-    const height = this.height;
-    const neighborsSignificance = this.neighborsSignificance;
-    const coefficentsMagnitude = this.coefficentsMagnitude;
-    const coefficentsSign = this.coefficentsSign;
-    const contexts = this.contexts;
-    const labels = this.contextLabelTable;
-    const bitsDecoded = this.bitsDecoded;
-    const processingFlags = this.processingFlags;
-    const processedMask = 1;
-    const firstMagnitudeBitMask = 2;
-    const oneRowDown = width;
-    const twoRowsDown = width * 2;
-    const threeRowsDown = width * 3;
-    let iNext;
-    for (let i0 = 0; i0 < height; i0 = iNext) {
-      iNext = Math.min(i0 + 4, height);
-      const indexBase = i0 * width;
-      const checkAllEmpty = i0 + 3 < height;
-      for (let j = 0; j < width; j++) {
-        const index0 = indexBase + j;
-        // using the property: labels[neighborsSignificance[index]] === 0
-        // when neighborsSignificance[index] === 0
-        const allEmpty = checkAllEmpty
-          && processingFlags[index0] === 0
-          && processingFlags[index0 + oneRowDown] === 0
-          && processingFlags[index0 + twoRowsDown] === 0
-          && processingFlags[index0 + threeRowsDown] === 0
-          && neighborsSignificance[index0] === 0
-          && neighborsSignificance[index0 + oneRowDown] === 0
-          && neighborsSignificance[index0 + twoRowsDown] === 0
-          && neighborsSignificance[index0 + threeRowsDown] === 0;
-        let i1 = 0;
-        let index = index0;
-        let i = i0;
-        let sign;
-        if (allEmpty) {
-          const hasSignificantCoefficent = decoder.readBit(
-            contexts,
-            RUNLENGTH_CONTEXT,
-          );
-          if (!hasSignificantCoefficent) {
-            bitsDecoded[index0]++;
-            bitsDecoded[index0 + oneRowDown]++;
-            bitsDecoded[index0 + twoRowsDown]++;
-            bitsDecoded[index0 + threeRowsDown]++;
-            continue;
-          }
-          i1 = (decoder.readBit(contexts, UNIFORM_CONTEXT) << 1)
-            | decoder.readBit(contexts, UNIFORM_CONTEXT);
-          if (i1 !== 0) {
-            i = i0 + i1;
-            index += i1 * width;
-          }
-
-          sign = this.decodeSignBit(i, j, index);
-          coefficentsSign[index] = sign;
-          coefficentsMagnitude[index] = 1;
-          this.setNeighborsSignificance(i, j, index);
-          processingFlags[index] |= firstMagnitudeBitMask;
-
-          index = index0;
-          for (let i2 = i0; i2 <= i; i2++, index += width) {
-            bitsDecoded[index]++;
-          }
-
-          i1++;
-        }
-        for (i = i0 + i1; i < iNext; i++, index += width) {
-          if (
-            coefficentsMagnitude[index]
-            || (processingFlags[index] & processedMask) !== 0
-          ) {
-            continue;
-          }
-
-          const contextLabel = labels[neighborsSignificance[index]];
-          const decision = decoder.readBit(contexts, contextLabel);
-          if (decision === 1) {
-            sign = this.decodeSignBit(i, j, index);
-            coefficentsSign[index] = sign;
-            coefficentsMagnitude[index] = 1;
-            this.setNeighborsSignificance(i, j, index);
-            processingFlags[index] |= firstMagnitudeBitMask;
-          }
-          bitsDecoded[index]++;
-        }
-      }
-    }
-  }
-
   checkSegmentationSymbol() {
     const decoder = this.decoder;
     const contexts = this.contexts;
-    // Segmentation symbol (spec D.5): with segmentation enabled,
-    // each cleanup pass ends with a 4-bit 0xA symbol coded under the UNIFORM context.
-    // It carries no coefficient data, so consume its bits to keep the decoder aligned for the next bit-plane.
-    // It is only an error-detection aid, so the value is read but not validated.
+    // Spec D.5 appends a 4-bit 0xA error-detection symbol in UNIFORM_CONTEXT to each cleanup pass, consumed here without validation to keep the stream aligned.
     decoder.readBit(contexts, UNIFORM_CONTEXT);
     decoder.readBit(contexts, UNIFORM_CONTEXT);
     decoder.readBit(contexts, UNIFORM_CONTEXT);
@@ -2349,11 +2329,779 @@ class BitModel {
   }
 }
 
+/**
+ * Marks the coefficient at `index` significant in its eight neighbors' flag words, and sets the byte of every stripe column that holds one of them.
+ * The caller sets the coefficient's own word.
+ * @param {BitModel} bitModel
+ * @param {number} row - The coefficient's row in the block.
+ * @param {number} index - Its index on the bordered grid.
+ */
+function markSignificant(bitModel, row, index) {
+  const flags = bitModel.flags;
+  const stride = bitModel.stride;
+  let i;
+
+  // D.7: in vertically causal mode, contexts in the stripe above ignore neighbors across the stripe boundary below.
+  if (!(bitModel.verticallyCausalContext && (row & 3) === 0)) {
+    i = index - stride;
+    flags[i - 1] += 0x1000;
+    flags[i + 1] += 0x1000;
+    flags[i] += 0x0400;
+  }
+
+  i = index + stride;
+  flags[i - 1] += 0x1000;
+  flags[i + 1] += 0x1000;
+  flags[i] += 0x0400;
+
+  flags[index - 1] += 0x0100;
+  flags[index + 1] += 0x0100;
+
+  const columns = bitModel.columns;
+  let c = ((row >> 2) + 1 - (row + 1)) * stride + index;
+  columns[c - 1] = 1;
+  columns[c] = 1;
+  columns[c + 1] = 1;
+  if ((row & 3) === 0 && !bitModel.verticallyCausalContext) {
+    c -= stride;
+    columns[c - 1] = 1;
+    columns[c] = 1;
+    columns[c + 1] = 1;
+  } else if ((row & 3) === 3) {
+    c += stride;
+    columns[c - 1] = 1;
+    columns[c] = 1;
+    columns[c + 1] = 1;
+  }
+}
+
+/**
+ * The sign-bit context of the coefficient at `index` (Table D.3) as (label << 1) | xorBit, where the decoded bit XORed with xorBit is the sign.
+ * @param {BitModel} bitModel
+ * @param {number} row - The coefficient's row in the block.
+ * @param {number} index - Its index on the bordered grid.
+ * @returns {number}
+ */
+function signContext(bitModel, row, index) {
+  const flags = bitModel.flags;
+  const stride = bitModel.stride;
+  const signBits = SIGN | SIGNIFICANT;
+  const below = bitModel.verticallyCausalContext && (row & 3) === 3 ? 0 : flags[index + stride];
+  return SignContextLabel[
+    (flags[index - 1] & signBits)
+    | ((flags[index + 1] & signBits) << 2)
+    | ((flags[index - stride] & signBits) << 4)
+    | ((below & signBits) << 6)
+  ];
+}
+
+// Caching decoder registers in locals timed faster in cleanupPass and slower in significancePass and refinementPass.
+const MQ_QE = QeTable.qe;
+const MQ_NMPS = QeTable.nmps;
+const MQ_NLPS = QeTable.nlps;
+const MQ_SWITCH = QeTable.switchFlag;
+
+function significancePass(bitModel) {
+  const decoder = bitModel.decoder;
+  const data = decoder.data;
+  const dataEnd = decoder.dataEnd;
+  let cx;
+  let qe;
+  let state;
+  let mps;
+  let bit;
+  let shift;
+  const width = bitModel.width;
+  const stride = bitModel.stride;
+  const paddedHeight = bitModel.paddedHeight;
+  const flags = bitModel.flags;
+  const coefficentsMagnitude = bitModel.coefficentsMagnitude;
+  const contexts = bitModel.contexts;
+  const labels = bitModel.contextLabelTable;
+  const columns = bitModel.columns;
+
+  for (let i0 = 0; i0 < paddedHeight; i0 += 4) {
+    const stripeStart = (i0 + 1) * stride + 1;
+    const columnStart = ((i0 >> 2) + 1) * stride + 1;
+    for (let j = 0; j < width; j++) {
+      if (columns[columnStart + j] === 0) {
+        continue;
+      }
+      let index = stripeStart + j;
+      for (let i1 = 0; i1 < 4; i1++, index += stride) {
+        const word = flags[index];
+        if ((word & (SIGNIFICANT | PADDING)) !== 0 || (word & NEIGHBORS) === 0) {
+          continue;
+        }
+
+        const contextLabel = labels[word >> 8];
+        cx = contexts[contextLabel];
+        qe = MQ_QE[cx >> 1];
+        decoder.a -= qe;
+        if (decoder.chigh >= qe && (decoder.a & 0x8000) !== 0) {
+          decoder.chigh -= qe;
+          bit = cx & 1;
+        } else {
+          state = cx >> 1;
+          mps = cx & 1;
+          if (decoder.chigh < qe) {
+            if (decoder.a < qe) {
+              bit = mps;
+              state = MQ_NMPS[state];
+            } else {
+              bit = mps ^ 1;
+              if (MQ_SWITCH[state] === 1) mps = bit;
+              state = MQ_NLPS[state];
+            }
+            decoder.a = qe;
+          } else {
+            decoder.chigh -= qe;
+            if (decoder.a < qe) {
+              bit = mps ^ 1;
+              if (MQ_SWITCH[state] === 1) mps = bit;
+              state = MQ_NLPS[state];
+            } else {
+              bit = mps;
+              state = MQ_NMPS[state];
+            }
+          }
+          contexts[contextLabel] = state << 1 | mps;
+          shift = Math.clz32(decoder.a) - 16;
+          decoder.a <<= shift;
+          while (shift > decoder.ct) {
+            decoder.chigh = ((decoder.chigh << decoder.ct) & 0xffff) | (decoder.clow >> (16 - decoder.ct));
+            decoder.clow = (decoder.clow << decoder.ct) & 0xffff;
+            shift -= decoder.ct;
+            if (data[decoder.bp] === 0xff) {
+              if (data[decoder.bp + 1] > 0x8f) {
+                decoder.clow += 0xff00;
+                decoder.ct = 8;
+              } else {
+                decoder.bp++;
+                decoder.clow += data[decoder.bp] << 9;
+                decoder.ct = 7;
+              }
+            } else {
+              decoder.bp++;
+              decoder.clow += decoder.bp < dataEnd ? data[decoder.bp] << 8 : 0xff00;
+              decoder.ct = 8;
+            }
+            if (decoder.clow > 0xffff) {
+              decoder.chigh += decoder.clow >> 16;
+              decoder.clow &= 0xffff;
+            }
+          }
+          decoder.chigh = ((decoder.chigh << shift) & 0xffff) | (decoder.clow >> (16 - shift));
+          decoder.clow = (decoder.clow << shift) & 0xffff;
+          decoder.ct -= shift;
+        }
+        if (bit === 1) {
+          const i = i0 + i1;
+          const signContextLabel = signContext(bitModel, i, index);
+          const signLabel = signContextLabel >> 1;
+          cx = contexts[signLabel];
+          qe = MQ_QE[cx >> 1];
+          decoder.a -= qe;
+          if (decoder.chigh >= qe && (decoder.a & 0x8000) !== 0) {
+            decoder.chigh -= qe;
+            bit = cx & 1;
+          } else {
+            state = cx >> 1;
+            mps = cx & 1;
+            if (decoder.chigh < qe) {
+              if (decoder.a < qe) {
+                bit = mps;
+                state = MQ_NMPS[state];
+              } else {
+                bit = mps ^ 1;
+                if (MQ_SWITCH[state] === 1) mps = bit;
+                state = MQ_NLPS[state];
+              }
+              decoder.a = qe;
+            } else {
+              decoder.chigh -= qe;
+              if (decoder.a < qe) {
+                bit = mps ^ 1;
+                if (MQ_SWITCH[state] === 1) mps = bit;
+                state = MQ_NLPS[state];
+              } else {
+                bit = mps;
+                state = MQ_NMPS[state];
+              }
+            }
+            contexts[signLabel] = state << 1 | mps;
+            shift = Math.clz32(decoder.a) - 16;
+            decoder.a <<= shift;
+            while (shift > decoder.ct) {
+              decoder.chigh = ((decoder.chigh << decoder.ct) & 0xffff) | (decoder.clow >> (16 - decoder.ct));
+              decoder.clow = (decoder.clow << decoder.ct) & 0xffff;
+              shift -= decoder.ct;
+              if (data[decoder.bp] === 0xff) {
+                if (data[decoder.bp + 1] > 0x8f) {
+                  decoder.clow += 0xff00;
+                  decoder.ct = 8;
+                } else {
+                  decoder.bp++;
+                  decoder.clow += data[decoder.bp] << 9;
+                  decoder.ct = 7;
+                }
+              } else {
+                decoder.bp++;
+                decoder.clow += decoder.bp < dataEnd ? data[decoder.bp] << 8 : 0xff00;
+                decoder.ct = 8;
+              }
+              if (decoder.clow > 0xffff) {
+                decoder.chigh += decoder.clow >> 16;
+                decoder.clow &= 0xffff;
+              }
+            }
+            decoder.chigh = ((decoder.chigh << shift) & 0xffff) | (decoder.clow >> (16 - shift));
+            decoder.clow = (decoder.clow << shift) & 0xffff;
+            decoder.ct -= shift;
+          }
+          coefficentsMagnitude[index] = 1;
+          markSignificant(bitModel, i, index);
+          flags[index] = (word & ~SIGN) | (bit ^ (signContextLabel & 1)) | SIGNIFICANT | FIRST_REFINE | PROCESSED
+            | SELF_SIGNIFICANT;
+        } else {
+          flags[index] = word | PROCESSED;
+        }
+      }
+    }
+  }
+}
+
+function refinementPass(bitModel) {
+  const decoder = bitModel.decoder;
+  const data = decoder.data;
+  const dataEnd = decoder.dataEnd;
+  let cx;
+  let qe;
+  let state;
+  let mps;
+  let bit;
+  let shift;
+  const width = bitModel.width;
+  const stride = bitModel.stride;
+  const paddedHeight = bitModel.paddedHeight;
+  const flags = bitModel.flags;
+  const coefficentsMagnitude = bitModel.coefficentsMagnitude;
+  const magnitudeMask = bitModel.magnitudeMask;
+  const contexts = bitModel.contexts;
+
+  for (let i0 = 0; i0 < paddedHeight; i0 += 4) {
+    const stripeStart = (i0 + 1) * stride + 1;
+    for (let j = 0; j < width; j++) {
+      let index = stripeStart + j;
+      for (let i1 = 0; i1 < 4; i1++, index += stride) {
+        let word = flags[index];
+        if ((word & (SIGNIFICANT | PROCESSED)) !== SIGNIFICANT) {
+          continue;
+        }
+
+        // Table D.4
+        let contextLabel = 16;
+        if ((word & FIRST_REFINE) !== 0) {
+          contextLabel = (word & (NEIGHBORS ^ SELF_SIGNIFICANT)) === 0 ? 15 : 14;
+        }
+        cx = contexts[contextLabel];
+        qe = MQ_QE[cx >> 1];
+        decoder.a -= qe;
+        if (decoder.chigh >= qe && (decoder.a & 0x8000) !== 0) {
+          decoder.chigh -= qe;
+          bit = cx & 1;
+        } else {
+          state = cx >> 1;
+          mps = cx & 1;
+          if (decoder.chigh < qe) {
+            if (decoder.a < qe) {
+              bit = mps;
+              state = MQ_NMPS[state];
+            } else {
+              bit = mps ^ 1;
+              if (MQ_SWITCH[state] === 1) mps = bit;
+              state = MQ_NLPS[state];
+            }
+            decoder.a = qe;
+          } else {
+            decoder.chigh -= qe;
+            if (decoder.a < qe) {
+              bit = mps ^ 1;
+              if (MQ_SWITCH[state] === 1) mps = bit;
+              state = MQ_NLPS[state];
+            } else {
+              bit = mps;
+              state = MQ_NMPS[state];
+            }
+          }
+          contexts[contextLabel] = state << 1 | mps;
+          shift = Math.clz32(decoder.a) - 16;
+          decoder.a <<= shift;
+          while (shift > decoder.ct) {
+            decoder.chigh = ((decoder.chigh << decoder.ct) & 0xffff) | (decoder.clow >> (16 - decoder.ct));
+            decoder.clow = (decoder.clow << decoder.ct) & 0xffff;
+            shift -= decoder.ct;
+            if (data[decoder.bp] === 0xff) {
+              if (data[decoder.bp + 1] > 0x8f) {
+                decoder.clow += 0xff00;
+                decoder.ct = 8;
+              } else {
+                decoder.bp++;
+                decoder.clow += data[decoder.bp] << 9;
+                decoder.ct = 7;
+              }
+            } else {
+              decoder.bp++;
+              decoder.clow += decoder.bp < dataEnd ? data[decoder.bp] << 8 : 0xff00;
+              decoder.ct = 8;
+            }
+            if (decoder.clow > 0xffff) {
+              decoder.chigh += decoder.clow >> 16;
+              decoder.clow &= 0xffff;
+            }
+          }
+          decoder.chigh = ((decoder.chigh << shift) & 0xffff) | (decoder.clow >> (16 - shift));
+          decoder.clow = (decoder.clow << shift) & 0xffff;
+          decoder.ct -= shift;
+        }
+        const magnitude = ((coefficentsMagnitude[index] << 1) | bit) & magnitudeMask;
+        coefficentsMagnitude[index] = magnitude;
+        word = (word & ~FIRST_REFINE) | PROCESSED;
+        // A magnitude that overflows to 0 makes the coefficient insignificant again, which only a damaged block can reach.
+        if (magnitude === 0) {
+          word ^= SIGNIFICANT;
+        }
+        flags[index] = word;
+      }
+    }
+  }
+}
+
+function cleanupPass(bitModel) {
+  const decoder = bitModel.decoder;
+  const data = decoder.data;
+  const dataEnd = decoder.dataEnd;
+  let a = decoder.a;
+  let chigh = decoder.chigh;
+  let clow = decoder.clow;
+  let ct = decoder.ct;
+  let bp = decoder.bp;
+  let cx;
+  let qe;
+  let state;
+  let mps;
+  let bit;
+  let shift;
+  const width = bitModel.width;
+  const stride = bitModel.stride;
+  const paddedHeight = bitModel.paddedHeight;
+  const flags = bitModel.flags;
+  const coefficentsMagnitude = bitModel.coefficentsMagnitude;
+  const contexts = bitModel.contexts;
+  const labels = bitModel.contextLabelTable;
+  const oneRowDown = stride;
+  const twoRowsDown = stride * 2;
+  const threeRowsDown = stride * 3;
+  // A PADDING row keeps a short last stripe off the run-length path, which needs four coefficients in the column.
+  const runBlockers = NEIGHBORS | PROCESSED | FIRST_REFINE | PADDING;
+  for (let i0 = 0; i0 < paddedHeight; i0 += 4) {
+    const stripeStart = (i0 + 1) * stride + 1;
+    for (let j = 0; j < width; j++) {
+      const index0 = stripeStart + j;
+      let i1 = 0;
+      let index = index0;
+      if (
+        ((flags[index0] | flags[index0 + oneRowDown] | flags[index0 + twoRowsDown] | flags[index0 + threeRowsDown])
+          & runBlockers) === 0
+      ) {
+        cx = contexts[RUNLENGTH_CONTEXT];
+        qe = MQ_QE[cx >> 1];
+        a -= qe;
+        if (chigh >= qe && (a & 0x8000) !== 0) {
+          chigh -= qe;
+          bit = cx & 1;
+        } else {
+          state = cx >> 1;
+          mps = cx & 1;
+          if (chigh < qe) {
+            if (a < qe) {
+              bit = mps;
+              state = MQ_NMPS[state];
+            } else {
+              bit = mps ^ 1;
+              if (MQ_SWITCH[state] === 1) mps = bit;
+              state = MQ_NLPS[state];
+            }
+            a = qe;
+          } else {
+            chigh -= qe;
+            if (a < qe) {
+              bit = mps ^ 1;
+              if (MQ_SWITCH[state] === 1) mps = bit;
+              state = MQ_NLPS[state];
+            } else {
+              bit = mps;
+              state = MQ_NMPS[state];
+            }
+          }
+          contexts[RUNLENGTH_CONTEXT] = state << 1 | mps;
+          shift = Math.clz32(a) - 16;
+          a <<= shift;
+          while (shift > ct) {
+            chigh = ((chigh << ct) & 0xffff) | (clow >> (16 - ct));
+            clow = (clow << ct) & 0xffff;
+            shift -= ct;
+            if (data[bp] === 0xff) {
+              if (data[bp + 1] > 0x8f) {
+                clow += 0xff00;
+                ct = 8;
+              } else {
+                bp++;
+                clow += data[bp] << 9;
+                ct = 7;
+              }
+            } else {
+              bp++;
+              clow += bp < dataEnd ? data[bp] << 8 : 0xff00;
+              ct = 8;
+            }
+            if (clow > 0xffff) {
+              chigh += clow >> 16;
+              clow &= 0xffff;
+            }
+          }
+          chigh = ((chigh << shift) & 0xffff) | (clow >> (16 - shift));
+          clow = (clow << shift) & 0xffff;
+          ct -= shift;
+        }
+        if (bit === 0) {
+          continue;
+        }
+        for (let u = 0; u < 2; u++) {
+          cx = contexts[UNIFORM_CONTEXT];
+          qe = MQ_QE[cx >> 1];
+          a -= qe;
+          if (chigh >= qe && (a & 0x8000) !== 0) {
+            chigh -= qe;
+            bit = cx & 1;
+          } else {
+            state = cx >> 1;
+            mps = cx & 1;
+            if (chigh < qe) {
+              if (a < qe) {
+                bit = mps;
+                state = MQ_NMPS[state];
+              } else {
+                bit = mps ^ 1;
+                if (MQ_SWITCH[state] === 1) mps = bit;
+                state = MQ_NLPS[state];
+              }
+              a = qe;
+            } else {
+              chigh -= qe;
+              if (a < qe) {
+                bit = mps ^ 1;
+                if (MQ_SWITCH[state] === 1) mps = bit;
+                state = MQ_NLPS[state];
+              } else {
+                bit = mps;
+                state = MQ_NMPS[state];
+              }
+            }
+            contexts[UNIFORM_CONTEXT] = state << 1 | mps;
+            shift = Math.clz32(a) - 16;
+            a <<= shift;
+            while (shift > ct) {
+              chigh = ((chigh << ct) & 0xffff) | (clow >> (16 - ct));
+              clow = (clow << ct) & 0xffff;
+              shift -= ct;
+              if (data[bp] === 0xff) {
+                if (data[bp + 1] > 0x8f) {
+                  clow += 0xff00;
+                  ct = 8;
+                } else {
+                  bp++;
+                  clow += data[bp] << 9;
+                  ct = 7;
+                }
+              } else {
+                bp++;
+                clow += bp < dataEnd ? data[bp] << 8 : 0xff00;
+                ct = 8;
+              }
+              if (clow > 0xffff) {
+                chigh += clow >> 16;
+                clow &= 0xffff;
+              }
+            }
+            chigh = ((chigh << shift) & 0xffff) | (clow >> (16 - shift));
+            clow = (clow << shift) & 0xffff;
+            ct -= shift;
+          }
+          i1 = (i1 << 1) | bit;
+        }
+        index += i1 * stride;
+
+        const word = flags[index];
+        const signContextLabel = signContext(bitModel, i0 + i1, index);
+        const signLabel = signContextLabel >> 1;
+        cx = contexts[signLabel];
+        qe = MQ_QE[cx >> 1];
+        a -= qe;
+        if (chigh >= qe && (a & 0x8000) !== 0) {
+          chigh -= qe;
+          bit = cx & 1;
+        } else {
+          state = cx >> 1;
+          mps = cx & 1;
+          if (chigh < qe) {
+            if (a < qe) {
+              bit = mps;
+              state = MQ_NMPS[state];
+            } else {
+              bit = mps ^ 1;
+              if (MQ_SWITCH[state] === 1) mps = bit;
+              state = MQ_NLPS[state];
+            }
+            a = qe;
+          } else {
+            chigh -= qe;
+            if (a < qe) {
+              bit = mps ^ 1;
+              if (MQ_SWITCH[state] === 1) mps = bit;
+              state = MQ_NLPS[state];
+            } else {
+              bit = mps;
+              state = MQ_NMPS[state];
+            }
+          }
+          contexts[signLabel] = state << 1 | mps;
+          shift = Math.clz32(a) - 16;
+          a <<= shift;
+          while (shift > ct) {
+            chigh = ((chigh << ct) & 0xffff) | (clow >> (16 - ct));
+            clow = (clow << ct) & 0xffff;
+            shift -= ct;
+            if (data[bp] === 0xff) {
+              if (data[bp + 1] > 0x8f) {
+                clow += 0xff00;
+                ct = 8;
+              } else {
+                bp++;
+                clow += data[bp] << 9;
+                ct = 7;
+              }
+            } else {
+              bp++;
+              clow += bp < dataEnd ? data[bp] << 8 : 0xff00;
+              ct = 8;
+            }
+            if (clow > 0xffff) {
+              chigh += clow >> 16;
+              clow &= 0xffff;
+            }
+          }
+          chigh = ((chigh << shift) & 0xffff) | (clow >> (16 - shift));
+          clow = (clow << shift) & 0xffff;
+          ct -= shift;
+        }
+        coefficentsMagnitude[index] = 1;
+        markSignificant(bitModel, i0 + i1, index);
+        flags[index] = (word & ~SIGN) | (bit ^ (signContextLabel & 1)) | SIGNIFICANT | FIRST_REFINE | SELF_SIGNIFICANT;
+
+        i1++;
+        index += stride;
+      }
+      for (; i1 < 4; i1++, index += stride) {
+        const word = flags[index];
+        if ((word & (SIGNIFICANT | PROCESSED | PADDING)) !== 0) {
+          flags[index] = word & ~PROCESSED;
+          continue;
+        }
+
+        const contextLabel = labels[word >> 8];
+        cx = contexts[contextLabel];
+        qe = MQ_QE[cx >> 1];
+        a -= qe;
+        if (chigh >= qe && (a & 0x8000) !== 0) {
+          chigh -= qe;
+          bit = cx & 1;
+        } else {
+          state = cx >> 1;
+          mps = cx & 1;
+          if (chigh < qe) {
+            if (a < qe) {
+              bit = mps;
+              state = MQ_NMPS[state];
+            } else {
+              bit = mps ^ 1;
+              if (MQ_SWITCH[state] === 1) mps = bit;
+              state = MQ_NLPS[state];
+            }
+            a = qe;
+          } else {
+            chigh -= qe;
+            if (a < qe) {
+              bit = mps ^ 1;
+              if (MQ_SWITCH[state] === 1) mps = bit;
+              state = MQ_NLPS[state];
+            } else {
+              bit = mps;
+              state = MQ_NMPS[state];
+            }
+          }
+          contexts[contextLabel] = state << 1 | mps;
+          shift = Math.clz32(a) - 16;
+          a <<= shift;
+          while (shift > ct) {
+            chigh = ((chigh << ct) & 0xffff) | (clow >> (16 - ct));
+            clow = (clow << ct) & 0xffff;
+            shift -= ct;
+            if (data[bp] === 0xff) {
+              if (data[bp + 1] > 0x8f) {
+                clow += 0xff00;
+                ct = 8;
+              } else {
+                bp++;
+                clow += data[bp] << 9;
+                ct = 7;
+              }
+            } else {
+              bp++;
+              clow += bp < dataEnd ? data[bp] << 8 : 0xff00;
+              ct = 8;
+            }
+            if (clow > 0xffff) {
+              chigh += clow >> 16;
+              clow &= 0xffff;
+            }
+          }
+          chigh = ((chigh << shift) & 0xffff) | (clow >> (16 - shift));
+          clow = (clow << shift) & 0xffff;
+          ct -= shift;
+        }
+        if (bit === 1) {
+          const signContextLabel = signContext(bitModel, i0 + i1, index);
+          const signLabel = signContextLabel >> 1;
+          cx = contexts[signLabel];
+          qe = MQ_QE[cx >> 1];
+          a -= qe;
+          if (chigh >= qe && (a & 0x8000) !== 0) {
+            chigh -= qe;
+            bit = cx & 1;
+          } else {
+            state = cx >> 1;
+            mps = cx & 1;
+            if (chigh < qe) {
+              if (a < qe) {
+                bit = mps;
+                state = MQ_NMPS[state];
+              } else {
+                bit = mps ^ 1;
+                if (MQ_SWITCH[state] === 1) mps = bit;
+                state = MQ_NLPS[state];
+              }
+              a = qe;
+            } else {
+              chigh -= qe;
+              if (a < qe) {
+                bit = mps ^ 1;
+                if (MQ_SWITCH[state] === 1) mps = bit;
+                state = MQ_NLPS[state];
+              } else {
+                bit = mps;
+                state = MQ_NMPS[state];
+              }
+            }
+            contexts[signLabel] = state << 1 | mps;
+            shift = Math.clz32(a) - 16;
+            a <<= shift;
+            while (shift > ct) {
+              chigh = ((chigh << ct) & 0xffff) | (clow >> (16 - ct));
+              clow = (clow << ct) & 0xffff;
+              shift -= ct;
+              if (data[bp] === 0xff) {
+                if (data[bp + 1] > 0x8f) {
+                  clow += 0xff00;
+                  ct = 8;
+                } else {
+                  bp++;
+                  clow += data[bp] << 9;
+                  ct = 7;
+                }
+              } else {
+                bp++;
+                clow += bp < dataEnd ? data[bp] << 8 : 0xff00;
+                ct = 8;
+              }
+              if (clow > 0xffff) {
+                chigh += clow >> 16;
+                clow &= 0xffff;
+              }
+            }
+            chigh = ((chigh << shift) & 0xffff) | (clow >> (16 - shift));
+            clow = (clow << shift) & 0xffff;
+            ct -= shift;
+          }
+          coefficentsMagnitude[index] = 1;
+          markSignificant(bitModel, i0 + i1, index);
+          flags[index] = (word & ~SIGN) | (bit ^ (signContextLabel & 1)) | SIGNIFICANT | FIRST_REFINE | SELF_SIGNIFICANT;
+        }
+      }
+    }
+  }
+  decoder.a = a;
+  decoder.chigh = chigh;
+  decoder.clow = clow;
+  decoder.ct = ct;
+  decoder.bp = bp;
+}
+
+/** Index mask for the transform's 16-row ring buffer. */
+const RING_MASK = 15;
+/** Mirrored-border sample count on each side of a ring row. */
+const RING_PADDING = 4;
+
 class Transform {
-  calculate(subbands) {
+  constructor() {
+    /** The 16 padded row buffers of the lifting ring. */
+    this.rows = null;
+    /** The samples of the level that `iterate` set up. */
+    this.items = null;
+    this.width = 0;
+    this.height = 0;
+    this.xParity = 0;
+    this.yParity = 0;
+    /** Odd parity-shifted row index of the next vertical lifting step (even indices hold low-pass rows). */
+    this.s = 0;
+    /** Final odd row index for the current level's vertical lifting steps. */
+    this.last = -1;
+    /** Highest parity-shifted row index reached by the ring loader. */
+    this.loaded = 0;
+    /** Source level row mirrored into each of the four border rows above and four below. */
+    this.mirror = new Int32Array(8);
+    /** Per-row coded-detail flags for the current level, with border rows mirrored into the four entries on each side. */
+    this.coded = null;
+    /** Whether the previous odd row (s - 2) is all zero. */
+    this.zeroAbove = false;
+  }
+
+  /**
+   * Runs the inverse wavelet transform over the levels of a tile-component.
+   * @param {Array<Object>} subbands
+   * @param {boolean} hold - Leave the final level's vertical steps to the caller via `advance`.
+   */
+  calculate(subbands, hold) {
     let ll = subbands[0];
-    for (let i = 1, ii = subbands.length; i < ii; i++) {
-      ll = this.iterate(ll, subbands[i]);
+    const ii = subbands.length;
+    if (ii > 1) {
+      this.rows = [];
+      for (let i = 0; i <= RING_MASK; i++) {
+        this.rows.push(new Float32Array(subbands[ii - 1].width + 2 * RING_PADDING));
+      }
+    }
+    for (let i = 1; i < ii; i++) {
+      ll = this.iterate(ll, subbands[i], hold && i === ii - 1);
     }
     return ll;
   }
@@ -2373,7 +3121,7 @@ class Transform {
     buffer[j2] = buffer[i2];
   }
 
-  iterate(ll, hl_lh_hh) {
+  iterate(ll, hl_lh_hh, hold) {
     const llWidth = ll.width;
     const llHeight = ll.height;
     let llItems = ll.items;
@@ -2400,7 +3148,6 @@ class Transform {
     llItems = ll.items = null;
 
     const bufferPadding = 4;
-    const rowBuffer = new Float32Array(width + 2 * bufferPadding);
 
     if (width === 1) {
       // 1D_SR length-one case (T.800 F.3.6).
@@ -2409,34 +3156,13 @@ class Transform {
           items[k] *= 0.5;
         }
       }
-    } else {
-      for (v = 0, k = 0; v < height; v++, k += width) {
-        rowBuffer.set(items.subarray(k, k + width), bufferPadding);
-
-        this.extend(rowBuffer, bufferPadding, width);
-        this.filter(rowBuffer, bufferPadding, width, xParity);
-
-        items.set(
-          rowBuffer.subarray(bufferPadding, bufferPadding + width),
-          k,
-        );
-      }
+    } else if (height === 1) {
+      const rowBuffer = new Float32Array(width + 2 * bufferPadding);
+      rowBuffer.set(items.subarray(0, width), bufferPadding);
+      this.extend(rowBuffer, bufferPadding, width);
+      this.filter(rowBuffer, bufferPadding, width, xParity);
+      items.set(rowBuffer.subarray(bufferPadding, bufferPadding + width), 0);
     }
-
-    // Accesses to the items array can take long, because it may not fit into
-    // CPU cache and has to be fetched from main memory. Since subsequent
-    // accesses to the items array are not local when reading columns, we
-    // have a cache miss every time. To reduce cache misses, get up to
-    // 'numBuffers' items at a time and store them into the individual
-    // buffers. The colBuffers should be small enough to fit into CPU cache.
-    let numBuffers = 16;
-    const colBuffers = [];
-    for (i = 0; i < numBuffers; i++) {
-      colBuffers.push(new Float32Array(height + 2 * bufferPadding));
-    }
-    let b;
-    let currentBuffer = 0;
-    const ll_ = bufferPadding + height;
 
     if (height === 1) {
       // 1D_SR length-one case (T.800 F.3.6).
@@ -2446,32 +3172,26 @@ class Transform {
         }
       }
     } else {
-      for (u = 0; u < width; u++) {
-        // if we ran out of buffers, copy several image columns at once
-        if (currentBuffer === 0) {
-          numBuffers = Math.min(width - u, numBuffers);
-          for (k = u, l = bufferPadding; l < ll_; k += width, l++) {
-            for (b = 0; b < numBuffers; b++) {
-              colBuffers[b][l] = items[k + b];
-            }
-          }
-          currentBuffer = numBuffers;
-        }
-
-        currentBuffer--;
-        const buffer = colBuffers[currentBuffer];
-        this.extend(buffer, bufferPadding, height);
-        this.filter(buffer, bufferPadding, height, yParity);
-
-        // If this is last buffer in this group of buffers, flush all buffers.
-        if (currentBuffer === 0) {
-          k = u - numBuffers + 1;
-          for (l = bufferPadding; l < ll_; k += width, l++) {
-            for (b = 0; b < numBuffers; b++) {
-              items[k + b] = colBuffers[b][l];
-            }
-          }
-        }
+      // Parity-shifted row s maps to row s - yParity of items, and m matches filter's odd-sample span down a column of this height.
+      const m = (height - ((yParity + height) & 1) + yParity) >> 1;
+      this.items = items;
+      this.width = width;
+      this.height = height;
+      this.xParity = xParity;
+      this.yParity = yParity;
+      this.s = -this.edgeRows;
+      this.last = 2 * m + this.edgeRows;
+      const coded = hl_lh_hh.rowsCoded;
+      this.coded = coded;
+      this.zeroAbove = false;
+      for (k = 0; k < 8; k++) {
+        l = ((k < 4 ? k - 4 : height + k - 4) % (2 * height - 2) + 2 * height - 2) % (2 * height - 2);
+        this.mirror[k] = l < height ? l : 2 * height - 2 - l;
+        coded[k < 4 ? k : height + k] = coded[4 + this.mirror[k]];
+      }
+      this.loaded = yParity - 1;
+      while (!hold && this.s <= this.last) {
+        this.advance(true);
       }
     }
 
@@ -2481,9 +3201,354 @@ class Transform {
       items,
     };
   }
+
+  /**
+   * Advances vertical lifting by one odd row s, finishing rows s - edgeRows - 1 and s - edgeRows in the ring.
+   * @param {boolean} writeBack - Copy the finished rows back into `this.items`.
+   */
+  advance(writeBack) {
+    const s = this.s;
+    const rows = this.rows;
+    const items = this.items;
+    const width = this.width;
+    const height = this.height;
+    const yParity = this.yParity;
+    const edge = this.edgeRows;
+    const coded = this.coded;
+    // Load up to row s, plus rows up to 2 * yParity + edge on the first call so top-border mirror slots are populated.
+    const need = Math.min(yParity + height - 1, Math.max(s, 2 * yParity + edge));
+    while (this.loaded < need) {
+      this.loaded++;
+      const l = this.loaded - yParity;
+      const flags = coded[4 + l];
+      // An uncoded odd row stays all zero after horizontal lifting, so skip loading its stale ring slot.
+      if ((this.loaded & 1) !== 0 && flags === 0) {
+        continue;
+      }
+      const row = rows[this.loaded & RING_MASK];
+      row.set(items.subarray(l * width, l * width + width), RING_PADDING);
+      if (width > 1) {
+        this.extend(row, RING_PADDING, width);
+        if ((flags & 1) !== 0) {
+          this.filterFused(row, RING_PADDING, width, this.xParity);
+        } else {
+          this.filterZeroDetail(row, RING_PADDING, width, this.xParity);
+        }
+      }
+      for (let k = 0; k < 4 && l < 5; k++) {
+        if (this.mirror[k] === l && k - 4 + yParity >= -edge) {
+          rows[(k - 4 + yParity) & RING_MASK].set(row.subarray(RING_PADDING, RING_PADDING + width), RING_PADDING);
+        }
+      }
+    }
+    // Bottom-border mirror slots must copy rows s - 1 and s after horizontal lifting and before vertical steps modify them in place.
+    // Mirroring writes up to 8 rows ahead while finished rows sit up to 4 rows behind, which fits without collision in the 16-row ring.
+    for (let r = s - 1; r <= s; r++) {
+      const l = r - yParity;
+      for (let k = 4; k < 8 && l > height - 6 && l < height; k++) {
+        if (this.mirror[k] === l && height + k - 4 + yParity <= this.last && ((r & 1) === 0 || coded[4 + l] !== 0)) {
+          rows[(height + k - 4 + yParity) & RING_MASK].set(rows[r & RING_MASK].subarray(RING_PADDING, RING_PADDING + width), RING_PADDING);
+        }
+      }
+    }
+    // Odd-row reads are skipped only when both s and s - 2 are uncoded, and a prior both-zero pair left s - 2 stale too.
+    const zero = coded[4 + s - yParity] === 0;
+    const zeroAbove = this.zeroAbove;
+    this.zeroAbove = zero;
+    if (zero !== zeroAbove) {
+      rows[(zero ? s : s - 2) & RING_MASK].fill(0);
+    }
+    if (s >= edge + 2) {
+      this.liftRowsFused(rows, s, RING_PADDING + width, zero && zeroAbove);
+    } else {
+      this.liftRows(rows, s, RING_PADDING + width, zero, zeroAbove);
+    }
+    if (writeBack) {
+      for (let r = s - edge - 1; r <= s - edge; r++) {
+        const l = r - yParity;
+        if (l >= 0 && l < height) {
+          items.set(rows[r & RING_MASK].subarray(RING_PADDING, RING_PADDING + width), l * width);
+        }
+      }
+    }
+    this.s = s + 2;
+  }
+}
+
+/**
+ * Runs the opening vertical irreversible lifting steps at odd row s (s < 5), where `filter` has not yet started every step.
+ * @param {Array<Float32Array>} rows
+ * @param {number} s
+ * @param {number} end - Index past the row's last sample.
+ * @param {boolean} zero - Whether row s is uncoded (all zero).
+ * @param {boolean} zeroAbove - Whether row s - 2 is uncoded (all zero).
+ */
+function liftRowsIrreversible(rows, s, end, zero, zeroAbove) {
+  const beta = -0.052980118572961;
+  const gamma = 0.882911075530934;
+  const delta = 0.443506852043971;
+  const K = 1.230174104914001;
+  const K_ = 1 / K;
+  let i;
+  let up;
+  let x = rows[s & RING_MASK];
+  let down;
+
+  // step 2
+  if (!zero) {
+    for (i = RING_PADDING; i < end; i++) {
+      x[i] *= K_;
+    }
+  }
+
+  // step 1 & 3
+  if (s >= -1) {
+    up = rows[(s - 2) & RING_MASK];
+    down = x;
+    x = rows[(s - 1) & RING_MASK];
+    // The two subtractions keep `filter`'s order, which alternates down the column, so that each sample rounds as it does there.
+    if (zero && zeroAbove) {
+      for (i = RING_PADDING; i < end; i++) {
+        x[i] *= K;
+      }
+    } else if (((s + 1) & 3) === 0) {
+      for (i = RING_PADDING; i < end; i++) {
+        x[i] = K * x[i] - delta * up[i] - delta * down[i];
+      }
+    } else {
+      for (i = RING_PADDING; i < end; i++) {
+        x[i] = K * x[i] - delta * down[i] - delta * up[i];
+      }
+    }
+  }
+
+  // step 4
+  if (s >= 1) {
+    up = rows[(s - 3) & RING_MASK];
+    x = rows[(s - 2) & RING_MASK];
+    down = rows[(s - 1) & RING_MASK];
+    if (zeroAbove) {
+      for (i = RING_PADDING; i < end; i++) {
+        x[i] = 0 - (gamma * up[i] + gamma * down[i]);
+      }
+    } else {
+      for (i = RING_PADDING; i < end; i++) {
+        x[i] -= gamma * up[i] + gamma * down[i];
+      }
+    }
+  }
+
+  // step 5
+  if (s >= 3) {
+    up = rows[(s - 4) & RING_MASK];
+    x = rows[(s - 3) & RING_MASK];
+    down = rows[(s - 2) & RING_MASK];
+    for (i = RING_PADDING; i < end; i++) {
+      x[i] -= beta * up[i] + beta * down[i];
+    }
+  }
+}
+
+/**
+ * Runs all vertical irreversible lifting steps in a single column pass at odd row s (s >= 5).
+ * @param {Array<Float32Array>} rows
+ * @param {number} s
+ * @param {number} end - Index past the row's last sample.
+ * @param {boolean} zero - Whether rows s and s - 2 are both uncoded (all zero).
+ */
+function liftRowsFusedIrreversible(rows, s, end, zero) {
+  const alpha = -1.586134342059924;
+  const beta = -0.052980118572961;
+  const gamma = 0.882911075530934;
+  const delta = 0.443506852043971;
+  const K = 1.230174104914001;
+  const K_ = 1 / K;
+  // A value a later step reads stays in a local, rounded to single precision as the store to its row would round it.
+  // The two full loops below differ in the order of step 1 & 3's subtractions, which alternates down the column as it does in `filter`.
+  const fround = Math.fround;
+  const r0 = rows[s & RING_MASK];
+  const r1 = rows[(s - 1) & RING_MASK];
+  const r2 = rows[(s - 2) & RING_MASK];
+  const r3 = rows[(s - 3) & RING_MASK];
+  const r4 = rows[(s - 4) & RING_MASK];
+  const r5 = rows[(s - 5) & RING_MASK];
+  if (zero) {
+    for (let i = RING_PADDING; i < end; i++) {
+      const x3 = r3[i];
+      const x4 = r4[i];
+      const x5 = r5[i];
+      const step3 = fround(K * r1[i]);
+      const step4 = fround(0 - (gamma * x3 + gamma * step3));
+      const step5 = fround(x3 - (beta * x4 + beta * step4));
+      r1[i] = step3;
+      r2[i] = step4;
+      r3[i] = step5;
+      r4[i] = x4 - (alpha * x5 + alpha * step5);
+    }
+  } else if (((s + 1) & 3) === 0) {
+    for (let i = RING_PADDING; i < end; i++) {
+      const x2 = r2[i];
+      const x3 = r3[i];
+      const x4 = r4[i];
+      const x5 = r5[i];
+      const step2 = fround(r0[i] * K_);
+      const step3 = fround(K * r1[i] - delta * x2 - delta * step2);
+      const step4 = fround(x2 - (gamma * x3 + gamma * step3));
+      const step5 = fround(x3 - (beta * x4 + beta * step4));
+      r0[i] = step2;
+      r1[i] = step3;
+      r2[i] = step4;
+      r3[i] = step5;
+      r4[i] = x4 - (alpha * x5 + alpha * step5);
+    }
+  } else {
+    for (let i = RING_PADDING; i < end; i++) {
+      const x2 = r2[i];
+      const x3 = r3[i];
+      const x4 = r4[i];
+      const x5 = r5[i];
+      const step2 = fround(r0[i] * K_);
+      const step3 = fround(K * r1[i] - delta * step2 - delta * x2);
+      const step4 = fround(x2 - (gamma * x3 + gamma * step3));
+      const step5 = fround(x3 - (beta * x4 + beta * step4));
+      r0[i] = step2;
+      r1[i] = step3;
+      r2[i] = step4;
+      r3[i] = step5;
+      r4[i] = x4 - (alpha * x5 + alpha * step5);
+    }
+  }
+}
+
+/**
+ * Runs the irreversible `filter` over a line in one pass.
+ * @param {Float32Array} x
+ * @param {number} offset
+ * @param {number} length
+ * @param {number} i0Parity - Parity of the line's origin.
+ */
+function filterFusedIrreversible(x, offset, length, i0Parity) {
+  offset |= 0;
+  i0Parity &= 1;
+  const i1Parity = (i0Parity + length) & 1;
+  const m = (length - i1Parity + i0Parity) >> 1;
+  const o = offset - i0Parity;
+
+  const alpha = -1.586134342059924;
+  const beta = -0.052980118572961;
+  const gamma = 0.882911075530934;
+  const delta = 0.443506852043971;
+  const K = 1.230174104914001;
+  const K_ = 1 / K;
+  // Round each step's output to single precision as storing into `x` between passes in `filter` does.
+  const fround = Math.fround;
+
+  // A front moves along the even samples: at front j, step 2 scales sample j + 1, step 1 & 3 updates j, step 4 updates j - 1, step 5 j - 2 and step 6 j - 3.
+  const scaledM3 = fround(x[o - 3] * K_);
+  const scaledM1 = fround(x[o - 1] * K_);
+  const scaled1 = fround(x[o + 1] * K_);
+  const scaled3 = fround(x[o + 3] * K_);
+  const step3M2 = fround(K * x[o - 2] - delta * scaledM3 - delta * scaledM1);
+  const step3At0 = fround(K * x[o] - delta * scaled1 - delta * scaledM1);
+  const step3At2 = fround(K * x[o + 2] - delta * scaled1 - delta * scaled3);
+  const step4M1 = fround(scaledM1 - (gamma * step3M2 + gamma * step3At0));
+  const step4At1 = fround(scaled1 - (gamma * step3At0 + gamma * step3At2));
+  const step5At0 = fround(step3At0 - (beta * step4M1 + beta * step4At1));
+  x[o] = step5At0;
+
+  let scaled = scaled3;
+  let deltaLeft = delta * scaled3;
+  let step3 = step3At2;
+  let gammaLeft = gamma * step3At2;
+  let step4 = step4At1;
+  let betaLeft = beta * step4At1;
+  let alphaLeft = alpha * step5At0;
+  // Step 1 & 3 subtracts its neighbors in `filter`'s order, which alternates along the line.
+  let rightFirst = true;
+  for (let j = o + 4, jEnd = o + 2 * m + 2; j <= jEnd; j += 2) {
+    const nextScaled = fround(x[j + 1] * K_);
+    const deltaRight = delta * nextScaled;
+    const nextStep3 = fround(rightFirst ? K * x[j] - deltaRight - deltaLeft : K * x[j] - deltaLeft - deltaRight);
+    const gammaRight = gamma * nextStep3;
+    const nextStep4 = fround(scaled - (gammaLeft + gammaRight));
+    const betaRight = beta * nextStep4;
+    const step5 = fround(step3 - (betaLeft + betaRight));
+    const alphaRight = alpha * step5;
+    x[j - 3] = step4 - (alphaLeft + alphaRight);
+    x[j - 2] = step5;
+    scaled = nextScaled;
+    deltaLeft = deltaRight;
+    step3 = nextStep3;
+    gammaLeft = gammaRight;
+    step4 = nextStep4;
+    betaLeft = betaRight;
+    alphaLeft = alphaRight;
+    rightFirst = !rightFirst;
+  }
+}
+
+/**
+ * Runs `filterFusedIrreversible` over a line whose high-pass samples are all zero.
+ * @param {Float32Array} x
+ * @param {number} offset
+ * @param {number} length
+ * @param {number} i0Parity - Parity of the line's origin.
+ */
+function filterZeroDetailIrreversible(x, offset, length, i0Parity) {
+  offset |= 0;
+  i0Parity &= 1;
+  const i1Parity = (i0Parity + length) & 1;
+  const m = (length - i1Parity + i0Parity) >> 1;
+  const o = offset - i0Parity;
+
+  const alpha = -1.586134342059924;
+  const beta = -0.052980118572961;
+  const gamma = 0.882911075530934;
+  const K = 1.230174104914001;
+  const fround = Math.fround;
+
+  const step3M2 = fround(K * x[o - 2]);
+  const step3At0 = fround(K * x[o]);
+  const step3At2 = fround(K * x[o + 2]);
+  const step4M1 = fround(0 - (gamma * step3M2 + gamma * step3At0));
+  const step4At1 = fround(0 - (gamma * step3At0 + gamma * step3At2));
+  const step5At0 = fround(step3At0 - (beta * step4M1 + beta * step4At1));
+  x[o] = step5At0;
+
+  let step3 = step3At2;
+  let gammaLeft = gamma * step3At2;
+  let step4 = step4At1;
+  let betaLeft = beta * step4At1;
+  let alphaLeft = alpha * step5At0;
+  for (let j = o + 4, jEnd = o + 2 * m + 2; j <= jEnd; j += 2) {
+    const nextStep3 = fround(K * x[j]);
+    const gammaRight = gamma * nextStep3;
+    const nextStep4 = fround(0 - (gammaLeft + gammaRight));
+    const betaRight = beta * nextStep4;
+    const step5 = fround(step3 - (betaLeft + betaRight));
+    const alphaRight = alpha * step5;
+    x[j - 3] = step4 - (alphaLeft + alphaRight);
+    x[j - 2] = step5;
+    step3 = nextStep3;
+    gammaLeft = gammaRight;
+    step4 = nextStep4;
+    betaLeft = betaRight;
+    alphaLeft = alphaRight;
+  }
 }
 
 class IrreversibleTransform extends Transform {
+  /** How far past each edge `filter` reaches, in samples. */
+  edgeRows = 3;
+
+  liftRows = liftRowsIrreversible;
+
+  liftRowsFused = liftRowsFusedIrreversible;
+
+  filterFused = filterFusedIrreversible;
+
+  filterZeroDetail = filterZeroDetailIrreversible;
+
   // i0Parity = parity of the first coefficient's reference-grid index.
   // An odd start shifts every lifting step.
   filter(x, offset, length, i0Parity) {
@@ -2577,7 +3642,120 @@ class IrreversibleTransform extends Transform {
   }
 }
 
+/**
+ * Runs the opening vertical reversible lifting step at odd row s (s < 3).
+ * @param {Array<Float32Array>} rows
+ * @param {number} s
+ * @param {number} end - Index past the row's last sample.
+ * @param {boolean} zero - Whether row s is uncoded (all zero).
+ * @param {boolean} zeroAbove - Whether row s - 2 is uncoded (all zero).
+ */
+function liftRowsReversible(rows, s, end, zero, zeroAbove) {
+  let i;
+  let up;
+  let x;
+  let down;
+
+  if (s >= 1 && !(zero && zeroAbove)) {
+    up = rows[(s - 2) & RING_MASK];
+    x = rows[(s - 1) & RING_MASK];
+    down = rows[s & RING_MASK];
+    for (i = RING_PADDING; i < end; i++) {
+      x[i] -= (up[i] + down[i] + 2) >> 2;
+    }
+  }
+}
+
+/**
+ * Runs both vertical reversible lifting steps in a single column pass at odd row s (s >= 3).
+ * @param {Array<Float32Array>} rows
+ * @param {number} s
+ * @param {number} end - Index past the row's last sample.
+ * @param {boolean} zero - Whether rows s and s - 2 are both uncoded (all zero).
+ */
+function liftRowsFusedReversible(rows, s, end, zero) {
+  // The even row's new value stays in a local, rounded to single precision as the store to its row would round it.
+  const fround = Math.fround;
+  const r0 = rows[s & RING_MASK];
+  const r1 = rows[(s - 1) & RING_MASK];
+  const r2 = rows[(s - 2) & RING_MASK];
+  const r3 = rows[(s - 3) & RING_MASK];
+  if (zero) {
+    for (let i = RING_PADDING; i < end; i++) {
+      r2[i] = (r3[i] + r1[i]) >> 1;
+    }
+  } else {
+    for (let i = RING_PADDING; i < end; i++) {
+      const odd = r2[i];
+      const above = r3[i];
+      const even = fround(r1[i] - ((odd + r0[i] + 2) >> 2));
+      r1[i] = even;
+      r2[i] = odd + ((above + even) >> 1);
+    }
+  }
+}
+
+/**
+ * Runs the reversible `filter` over a line in one pass.
+ * @param {Float32Array} x
+ * @param {number} offset
+ * @param {number} length
+ * @param {number} i0Parity - Parity of the line's origin.
+ */
+function filterFusedReversible(x, offset, length, i0Parity) {
+  offset |= 0;
+  i0Parity &= 1;
+  const i1Parity = (i0Parity + length) & 1;
+  const m = (length - i1Parity + i0Parity) >> 1;
+  const o = offset - i0Parity;
+  const e = o + 2 * m;
+  let left;
+  let right = x[o + 1];
+  // Each updated even sample is read back from the row, which rounds it to single precision.
+  x[o] -= (x[o - 1] + right + 2) >> 2;
+  let evenLeft = x[o];
+  for (let j = o + 2; j <= e; j += 2) {
+    left = right;
+    right = x[j + 1];
+    x[j] -= (left + right + 2) >> 2;
+    const even = x[j];
+    x[j - 1] = left + ((evenLeft + even) >> 1);
+    evenLeft = even;
+  }
+}
+
+/**
+ * Runs the reversible `filter` over a line whose high-pass samples are all zero.
+ * @param {Float32Array} x
+ * @param {number} offset
+ * @param {number} length
+ * @param {number} i0Parity - Parity of the line's origin.
+ */
+function filterZeroDetailReversible(x, offset, length, i0Parity) {
+  offset |= 0;
+  i0Parity &= 1;
+  const i1Parity = (i0Parity + length) & 1;
+  const m = (length - i1Parity + i0Parity) >> 1;
+  let j;
+  let n;
+
+  for (j = offset + 1 - i0Parity, n = m; n--; j += 2) {
+    x[j] = (x[j - 1] + x[j + 1]) >> 1;
+  }
+}
+
 class ReversibleTransform extends Transform {
+  /** How far past each edge `filter` reaches, in samples. */
+  edgeRows = 1;
+
+  liftRows = liftRowsReversible;
+
+  liftRowsFused = liftRowsFusedReversible;
+
+  filterFused = filterFusedReversible;
+
+  filterZeroDetail = filterZeroDetailReversible;
+
   // i0Parity = parity of the first coefficient's reference-grid index.
   // An odd start shifts the lifting updates left by one.
   filter(x, offset, length, i0Parity) {

@@ -48,7 +48,7 @@ export class ObjectCache {
     /** @type {Map<number, Uint8Array>} */
     this.streamBytesCache = new Map();
     this.streamBytesCacheBytes = 0;
-    /** @type {Map<string, { bitmap: *, maxW: number, maxH: number, bytes: number, decodeMs: number }>} */
+    /** @type {Map<string, { bitmap: *, bytes: number, decodeMs: number }>} */
     this.decodedImageCache = new Map();
     this.decodedImageCacheBytes = 0;
     /** @type {?number} */
