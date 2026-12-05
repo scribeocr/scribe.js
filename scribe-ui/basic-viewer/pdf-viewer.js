@@ -4266,6 +4266,8 @@ class ScribePDFViewer {
     if (lib?.connected?.()) {
       if (lib.ownsTab?.(tab)) {
         if (lib.showTab) rows.push({ sep: true }, { label: 'Show in Folder', onPick: () => lib.showTab?.(tab) });
+        const fileManagerRow = lib.fileManagerRow?.(tab);
+        if (fileManagerRow) rows.push(fileManagerRow);
       } else if (lib.copyTabIntoFolder) {
         rows.push({ sep: true }, { label: `Copy into ${lib.folderName?.() || 'Folder'}`, onPick: () => lib.copyTabIntoFolder?.(tab, null) });
       }

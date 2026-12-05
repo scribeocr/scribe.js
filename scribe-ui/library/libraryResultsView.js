@@ -129,6 +129,19 @@ export function createResultsView({
     const byHash = new Map();
     // Two identical files share a hash, and a hit on it is listed under a path the filter lets through.
     if (manifest) for (const [relPath, e] of Object.entries(manifest.docs)) if (!allowed || allowed.has(relPath)) byHash.set(e.hash, { relPath, entry: e });
+    /**
+     * Find where a listed document is now.
+     * @param {{relPath: string, entry: import('./libraryStore.js').LibraryDocEntry, hash: string}} listed
+     * @returns {{relPath: string, entry: import('./libraryStore.js').LibraryDocEntry}}
+     */
+    const whereNow = (listed) => {
+      const manifestNow = getManifest();
+      if (!manifestNow) return listed;
+      const { docs } = manifestNow;
+      // The listed path is tried first, because two identical files share a hash.
+      const relPath = docs[listed.relPath] ? listed.relPath : Object.keys(docs).find((p) => docs[p].hash === listed.hash) ?? listed.relPath;
+      return { relPath, entry: docs[relPath] ?? listed.entry };
+    };
 
     /**
      * @type {Array<{relPath: string, entry: import('./libraryStore.js').LibraryDocEntry, hash: string, pageN: number, count: number, row: HTMLElement,
@@ -153,9 +166,10 @@ export function createResultsView({
         return;
       }
       const h = hits[active];
+      const now = whereNow(h);
       opening = true;
       try {
-        await openEntry(h.relPath, h.entry, {
+        await openEntry(now.relPath, now.entry, {
           pageN: h.pageN,
           query: fullTextQuery,
           near: h.lowerTier && h.marks ? [{
@@ -219,12 +233,12 @@ export function createResultsView({
         openActive(true);
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && active >= 0 && window.getSelection()?.isCollapsed !== false) {
         e.preventDefault();
-        navigator.clipboard?.writeText(titleOf(hits[active].relPath)).catch(() => { });
+        navigator.clipboard?.writeText(titleOf(whereNow(hits[active]).relPath)).catch(() => { });
       } else if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && active >= 0) {
         e.preventDefault();
         const hit = hits[active];
         const rect = hit.row.getBoundingClientRect();
-        openCardMenu(rect.left + 40, rect.top + 20, hit.relPath, hit.row, (group) => keepHit(hit, group));
+        openCardMenu(rect.left + 40, rect.top + 20, whereNow(hit).relPath, hit.row, (group) => keepHit(hit, group));
       }
     });
     wrap.addEventListener('copy', (e) => {
@@ -444,7 +458,7 @@ export function createResultsView({
       });
       row.addEventListener('contextmenu', (e) => {
         e.preventDefault();
-        openCardMenu(e.clientX, e.clientY, hit.relPath, row, (group) => keepHit(hit, group));
+        openCardMenu(e.clientX, e.clientY, whereNow(hit).relPath, row, (group) => keepHit(hit, group));
       });
       /** @type {ThumbItem} */
       const thumb = {
@@ -621,9 +635,15 @@ export function createResultsView({
       const meta = document.createElement('span');
       meta.className = 'm';
       head.append(name, ' ', meta);
+      // macOS selects the word under a right-click before `contextmenu` fires, so whether the user had selected text is read at the press.
+      let hadSelection = false;
+      head.addEventListener('pointerdown', () => { hadSelection = window.getSelection()?.isCollapsed === false; });
       head.addEventListener('contextmenu', (e) => {
-        // The system's own menu stays available only for copying selected text.
-        if (window.getSelection()?.isCollapsed !== false) e.preventDefault();
+        if (hadSelection) return;
+        e.preventDefault();
+        window.getSelection()?.removeAllRanges();
+        const top = hits.find((h) => h.hash === d.hash);
+        if (top) openCardMenu(e.clientX, e.clientY, whereNow(d).relPath, head, (group) => keepHit(top, group));
       });
       wrap.insertBefore(head, before);
       /** @type {DocGroup} */

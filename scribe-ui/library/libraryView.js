@@ -147,6 +147,8 @@ const RESUME_STORAGE_KEY = 'scribe-library-resume';
  *   => Promise<?{tab: Object, changed: boolean}>} [openByHash]
  *   Document library only: open the folder's document with this hash into the group `target` names, and return its tab.
  *   With no such hash it opens the document at `path` and sets `changed`.
+ * @property {(tab: {libraryRelPath?: string, libraryHash?: string}) => ?{label: string, disabled: boolean, onPick: () => void}} [fileManagerRow]
+ *   Document library only: the row of a tab's context menu that shows the tab's document in the system's file manager.
  * @property {() => void} positionSurface Lay the surface over its area again, after the top bars change.
  * @property {() => void} show
  * @property {() => void} hide
@@ -533,6 +535,7 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-rdoc .m { font-weight: 400; color: var(--scribe-ink-3); font-size: 12px; overflow-wrap: anywhere; cursor: text; }
 .scribe-pdf-viewer .scribe-library-rdoc .t { overflow-wrap: anywhere; cursor: text; }
 .scribe-pdf-viewer .scribe-library-hit.context { outline: 1px solid var(--scribe-accent); outline-offset: -1px; }
+.scribe-pdf-viewer .scribe-library-rdoc.context { outline: 1px solid var(--scribe-accent); outline-offset: -1px; }
 .scribe-pdf-viewer .scribe-library-hit { display: flex; gap: 10px; padding: 6px 12px 6px 16px; cursor: pointer; align-items: flex-start; }
 .scribe-pdf-viewer .scribe-library-hit:hover { background: var(--scribe-hover); }
 .scribe-pdf-viewer .scribe-library-hit.on { background: var(--scribe-active); box-shadow: inset 2px 0 0 var(--scribe-accent); }
@@ -1170,6 +1173,19 @@ export function createLibraryInstance(viewer, opts) {
   let store = null;
   /** @type {?import('./libraryStore.js').LibraryManifest} */
   let manifest = null;
+  /**
+   * Find the path of a tab's document in the manifest.
+   * @param {?{libraryRelPath?: string, libraryHash?: string}} tab
+   * @returns {string|undefined}
+   */
+  const tabRelPath = (tab) => {
+    const relPath = tab?.libraryRelPath;
+    const hash = tab?.libraryHash;
+    if (!manifest || !hash || (relPath && manifest.docs[relPath])) return relPath;
+    const { docs } = manifest;
+    // A drag into a subfolder or a rename outside the app leaves the tab's own path stale.
+    return Object.keys(docs).find((p) => docs[p].hash === hash) ?? relPath;
+  };
   const engine = createSearchClient(opts.engineSettings || {});
   /** @type {?import('./search/searchClient.js').SearchResponse} */
   let engineResponse = null;
@@ -3527,9 +3543,7 @@ export function createLibraryInstance(viewer, opts) {
     if (manifest && !(visible && form === 'full')) {
       for (const tab of viewer._tabs) {
         if (!ownsTab(tab) || !tab.doc || !viewer._viewerShowing(tab.doc)) continue;
-        let relPath = tab.libraryRelPath;
-        // A drag into a folder or a rename outside the app leaves the tab's path stale.
-        if ((!relPath || !manifest.docs[relPath]) && tab.libraryHash) relPath = Object.keys(manifest.docs).find((p) => manifest.docs[p].hash === tab.libraryHash) ?? relPath;
+        const relPath = tabRelPath(tab);
         if (relPath && manifest.docs[relPath]) showingPaths.add(relPath);
       }
     }
@@ -4114,6 +4128,29 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
+   * Show a file of the root folder in the system's file manager.
+   * @param {string} relPath
+   */
+  const showInFileManager = async (relPath) => {
+    const from = store;
+    if (!from) return;
+    try {
+      await from.readFile(relPath);
+    } catch {
+      const entry = store === from ? manifest?.docs[relPath] : null;
+      if (entry) {
+        entry.status = 'missing';
+        if (ingest) ingest.missing = null;
+        saveManifestSoon();
+        render();
+      }
+      viewer._showToast(`Couldn't show “${titleOf(relPath)}” — the file is no longer at ${relPath}.`);
+      return;
+    }
+    shell.revealFile(from.id, relPath);
+  };
+
+  /**
    * Open the context menu at the cursor for the doc at `relPath`, or for a folder when the key carries a trailing slash.
    * When a doc card is part of a 2+ selection, the actions apply to every selected document.
    * @param {number} clientX
@@ -4121,7 +4158,7 @@ export function createLibraryInstance(viewer, opts) {
    * @param {string} relPath
    * @param {HTMLElement} card
    * @param {(group: number) => void} [openHit] - Given for a search result, it opens the result's page as a tab that stays, in that editor group.
-   *   The menu then offers only Open and Copy name.
+   *   The menu then offers only Open, Copy name and the file manager item.
    */
   const openCardMenu = (clientX, clientY, relPath, card, openHit) => {
     if (!store || !manifest) return;
@@ -4195,12 +4232,22 @@ export function createLibraryInstance(viewer, opts) {
           : `Cancel text recognition (${queued.length} of ${docPaths.length})`;
       addItem(label, false, () => cancelRecognition(queued));
     };
+    /**
+     * Add the item that shows the file at `path` in the system's file manager.
+     * @param {string} path
+     */
+    const addFileManagerItem = (path) => {
+      if (!canReveal) return;
+      const item = addItem(revealLabel, false, () => showInFileManager(path));
+      if (manifest?.docs[path]?.status === 'missing') item.classList.add('disabled');
+    };
     const split = !!viewer._rightGroup && !viewer._phoneUi;
     const sideName = (/** @type {number} */ g) => (g === 1 ? 'Right' : 'Left');
     if (openHit) {
       addItem(split ? `Open on the ${sideName(targetGroup())}` : 'Open', false, () => openHit(targetGroup()));
       if (split) addItem(`Open on the ${sideName(sideGroup())}`, false, () => openHit(sideGroup()));
       addItem('Copy name', false, () => navigator.clipboard?.writeText(titleOf(relPath)).catch(() => { }));
+      addFileManagerItem(relPath);
     } else if (relPath.endsWith('/')) {
       addItem('Open', false, () => openDir(relPath.slice(0, -1)));
       if (!readOnly) addItem('Rename', false, () => startFolderRename(relPath.slice(0, -1), card));
@@ -4243,7 +4290,7 @@ export function createLibraryInstance(viewer, opts) {
       addIndexItem(paths);
       addRecognizeItem(paths);
       addCancelRecognizeItem(paths);
-      if (canReveal && all.length === 1) addItem(revealLabel, false, () => { if (store) shell.revealFile(store.id, all[0]); });
+      if (all.length === 1) addFileManagerItem(all[0]);
       const single = paths.length === 1 && !otherPaths.length ? manifest.docs[paths[0]] : null;
       const revertPath = single && single.status === 'indexed' && single.hash && (single.editedAt || single.recognizedAt) ? paths[0] : null;
       const canRemove = isLibrary && paths.length > 0 && !otherPaths.length;
@@ -9141,11 +9188,7 @@ export function createLibraryInstance(viewer, opts) {
    */
   const showTab = (tab) => {
     if (!store || !manifest) return;
-    let relPath = tab?.libraryRelPath;
-    // A drag into a folder or a rename outside the app leaves the tab's path stale, so the document is looked up by its hash.
-    if ((!relPath || !manifest.docs[relPath]) && tab?.libraryHash) {
-      relPath = Object.keys(manifest.docs).find((p) => manifest.docs[p].hash === tab.libraryHash) ?? relPath;
-    }
+    const relPath = tabRelPath(tab);
     const entry = relPath ? manifest.docs[relPath] : null;
     if (!relPath || !entry) {
       viewer._showToast(`Couldn't find “${tab?.name ?? 'the document'}” in ${store.root.name}.`);
@@ -9170,6 +9213,17 @@ export function createLibraryInstance(viewer, opts) {
     selectedPaths.add(relPath);
     selAnchor = relPath;
     render({ revealSelection: true });
+  };
+
+  /**
+   * Build the row of a tab's context menu that shows the tab's document in the system's file manager.
+   * @param {{libraryRelPath?: string, libraryHash?: string}} tab
+   * @returns {?{label: string, disabled: boolean, onPick: () => void}}
+   */
+  const fileManagerRow = (tab) => {
+    const relPath = tabRelPath(tab);
+    if (!store || !shell?.revealFile || !folderDirs.has(store.id) || !relPath) return null;
+    return { label: revealLabel, disabled: manifest?.docs[relPath]?.status === 'missing', onPick: () => { showInFileManager(relPath); } };
   };
 
   // --- Event wiring -------------------------------------------------------
@@ -10073,6 +10127,7 @@ export function createLibraryInstance(viewer, opts) {
       copyTabIntoFolder,
       openDroppedFromFolder,
       showTab,
+      fileManagerRow,
       openByHash,
     } : {}),
     positionSurface,
