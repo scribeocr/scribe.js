@@ -100,6 +100,12 @@ const dedupHash = (a, b, c) => (Math.imul(a, 73856093) ^ Math.imul(b, 19349663) 
 const SAME_TM_LOOKBACK = 500;
 const sameTmRing = new Float64Array(SAME_TM_LOOKBACK);
 let anchorBaselineScratch = new Float64Array(512);
+let bucketCellKeys = new Float64Array(0);
+let bucketCellGens = new Uint16Array(0);
+let bucketCellHeads = new Int32Array(0);
+let bucketCellTails = new Int32Array(0);
+let bucketNextGlyph = new Int32Array(0);
+let bucketTableGen = 0;
 
 // Glyphs of one font share these fontInfo objects, so never mutate a glyph's fontInfo.
 /** @type {WeakMap<object, Array<object|undefined>>} */
@@ -887,41 +893,82 @@ function extractFormXObjectText(containerObjText, containerTokens, parentFonts, 
 }
 
 /**
- * @typedef {{ printable: number, printableVis: number, pua: number, control: number, controlVis: number, visibleAll: number }} CharStats
+ * @typedef {{ printable: number, printableVis: number, pua: number, control: number, controlVis: number, visibleAll: number,
+ *   longestBrokenRun: number, printableVisNonBroken: number, bodyReadableChars: number, mathFontGlyphs: number, mathCharGlyphs: number }} CharStats
  */
 
 /**
  * Categorize positioned characters for type-detection scoring.
+ * The tallies from `longestBrokenRun` on are counted only when the body band is given, and are 0 otherwise.
  * @param {Array<PositionedChar>} chars
+ * @param {number} [bodyTop] - Top of the band `bodyReadableChars` counts in.
+ * @param {number} [bodyBottom] - Bottom of that band.
  * @returns {CharStats}
  */
-function scorePageChars(chars) {
+function scorePageChars(chars, bodyTop, bodyBottom) {
   let printable = 0;
   let printableVis = 0;
   let pua = 0;
   let control = 0;
   let controlVis = 0;
   let visibleAll = 0;
+  const tally = bodyTop !== undefined;
+  let longestBrokenRun = 0;
+  let brokenRun = 0;
+  let printableVisNonBroken = 0;
+  let bodyReadableChars = 0;
+  let mathFontGlyphs = 0;
+  let mathCharGlyphs = 0;
+  let runFont = null;
+  let runBroken = false;
+  /** @type {boolean|undefined} */
+  let runMathFont;
   for (let chI = 0; chI < chars.length; chI++) {
     const ch = chars[chI];
+    if (tally) {
+      const font = ch._font;
+      if (font !== runFont) {
+        runFont = font;
+        runBroken = brokenToUnicodeFont(font);
+        runMathFont = undefined;
+      }
+      if (runBroken) {
+        brokenRun++;
+        if (brokenRun > longestBrokenRun) longestBrokenRun = brokenRun;
+      } else {
+        brokenRun = 0;
+      }
+    }
     const codePoint = ch.text.codePointAt(0);
     if (codePoint === undefined) continue;
-    if (codePoint >= 33 && codePoint <= 127) {
+    const readable = tally && !runBroken && !ch.invisible;
+    if (readable) {
+      // Without a font object, isMathFontChar tests the glyph's own baseName.
+      if (runMathFont === undefined || !runFont || typeof runFont !== 'object') runMathFont = isMathFontChar(ch);
+      if (runMathFont) mathFontGlyphs++;
+      // The pattern matches nothing below U+2102.
+      if ((codePoint >= 0x2102 || ch.text.length !== 1) && MATH_CHAR_RE.test(ch.text)) mathCharGlyphs++;
+    }
+    if ((codePoint >= 33 && codePoint <= 127) || (codePoint >= 161 && !(codePoint >= 0xE000 && codePoint <= 0xF8FF))) {
       printable++;
-      if (!ch.invisible) { printableVis++; visibleAll++; }
+      if (!ch.invisible) {
+        printableVis++;
+        visibleAll++;
+        if (readable) {
+          printableVisNonBroken++;
+          if (ch.y >= bodyTop && ch.y <= /** @type {number} */ (bodyBottom)) bodyReadableChars++;
+        }
+      }
     } else if (codePoint >= 0xE000 && codePoint <= 0xF8FF) {
       pua++;
       if (!ch.invisible) visibleAll++;
-    } else if (codePoint >= 161) {
-      printable++;
-      if (!ch.invisible) { printableVis++; visibleAll++; }
     } else if (codePoint < 32 || codePoint === 65533) {
       control++;
       if (!ch.invisible) { controlVis++; visibleAll++; }
     }
   }
   return {
-    printable, printableVis, pua, control, controlVis, visibleAll,
+    printable, printableVis, pua, control, controlVis, visibleAll, longestBrokenRun, printableVisNonBroken, bodyReadableChars, mathFontGlyphs, mathCharGlyphs,
   };
 }
 
@@ -1469,122 +1516,113 @@ export function parseSinglePage(page, objCache, n, dpi, type3GlyphMappings, dest
   );
   for (let ci = 0; ci < formChars.length; ci++) chars.push(formChars[ci]);
 
-  // Producers place slug metadata outside the CropBox, which must not reach the extracted text.
-  for (let i = chars.length - 1; i >= 0; i--) {
-    const ch = chars[i];
-    const margin = ch.fontSize || 0;
-    if (ch.x + margin < 0 || ch.x > pageWidth + margin
-        || ch.y + margin < 0 || ch.y > pageHeight + margin) {
-      chars.splice(i, 1);
+  // Keep filterPageChars and measureCharStats out of parseSinglePage's frame so V8 optimizes the dedupe's glyph loop without waiting to compile all of parseSinglePage.
+  const filterPageChars = (/** @type {Array<PositionedChar>} */ pageChars, /** @type {number} */ pageW, /** @type {number} */ pageH) => {
+    // The dedup bucket scales with font size because narrow adjacent chars can sit less than 1 unit apart.
+    const DEDUP_COORD_OFF = 33554432; // 2^25, biases bucket indices non-negative and sits above any index the 0.25 minimum bucket size can produce
+    const DEDUP_COORD_MUL = 67108864; // 2^26, spaces the x bucket above the y bucket so the two never overlap
+    if (!dedupBucketFilter) dedupBucketFilter = new PresenceFilter();
+    const bucketFilter = dedupBucketFilter;
+    bucketFilter.next();
+    let tableSize = 256;
+    while (tableSize < pageChars.length * 2) tableSize *= 2;
+    if (bucketCellKeys.length < tableSize) {
+      bucketCellKeys = new Float64Array(tableSize);
+      bucketCellGens = new Uint16Array(tableSize);
+      bucketCellHeads = new Int32Array(tableSize);
+      bucketCellTails = new Int32Array(tableSize);
+      bucketNextGlyph = new Int32Array(tableSize);
     }
-  }
-
-  // The dedup bucket scales with font size because narrow adjacent chars can sit less than 1 unit apart.
-  // A 3x3 neighborhood check catches positions that straddle a bucket boundary.
-  // The (x, y) bucket packs into one integer Map key rather than a per-char string, avoiding that allocation.
-  const DEDUP_COORD_OFF = 33554432; // 2^25, biases bucket indices non-negative and sits above any index the 0.25 minimum bucket size can produce
-  const DEDUP_COORD_MUL = 67108864; // 2^26, spaces the x bucket above the y bucket so the two never overlap
-  /** @type {Map<number, PositionedChar | PositionedChar[]>} */
-  const seenByBucket = new Map();
-  if (!dedupBucketFilter) dedupBucketFilter = new PresenceFilter();
-  const bucketFilter = dedupBucketFilter;
-  bucketFilter.next();
-  /** @type {Array<PositionedChar>} */
-  const dedupedChars = [];
-  /** @type {?Map<PositionedChar, PositionedChar>} */
-  let shownCopies = null;
-  const classOf = (/** @type {PositionedChar} */ g) => Math.round(g.fontSize * 10) * 4 + (g.fontInfo.bold ? 2 : 0) + (g.fontInfo.italic ? 1 : 0);
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i];
-    const flagsSize = classOf(ch);
-    const bucketSize = Math.max(0.25, ch.fontSize * 0.05);
-    const xb = Math.round(ch.x / bucketSize);
-    const yb = Math.round(ch.y / bucketSize);
-    let occupied = false;
-    for (let dx = -1; dx <= 1 && !occupied; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        if (bucketFilter.has(dedupHash(xb + dx, yb + dy, 0))) { occupied = true; break; }
+    bucketTableGen++;
+    if (bucketTableGen > 65535) { bucketCellGens.fill(0); bucketTableGen = 1; }
+    const cellKeys = bucketCellKeys;
+    const cellGens = bucketCellGens;
+    const cellHeads = bucketCellHeads;
+    const cellTails = bucketCellTails;
+    const nextGlyph = bucketNextGlyph;
+    const tableGen = bucketTableGen;
+    const tableMask = tableSize - 1;
+    const tableShift = Math.clz32(tableMask);
+    /** @type {Array<PositionedChar>} */
+    const dedupedChars = [];
+    const classOf = (/** @type {PositionedChar} */ g) => Math.round(g.fontSize * 10) * 4 + (g.fontInfo.bold ? 2 : 0) + (g.fontInfo.italic ? 1 : 0);
+    for (let i = 0; i < pageChars.length; i++) {
+      const ch = pageChars[i];
+      // Producers place slug metadata outside the CropBox, which must not reach the extracted text.
+      const margin = ch.fontSize || 0;
+      if (ch.x + margin < 0 || ch.x > pageW + margin
+          || ch.y + margin < 0 || ch.y > pageH + margin) continue;
+      const flagsSize = classOf(ch);
+      const bucketSize = Math.max(0.25, ch.fontSize * 0.05);
+      const xb = Math.round(ch.x / bucketSize);
+      const yb = Math.round(ch.y / bucketSize);
+      let occupied = false;
+      for (let dx = -1; dx <= 1 && !occupied; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          if (bucketFilter.has(dedupHash(xb + dx, yb + dy, 0))) { occupied = true; break; }
+        }
       }
-    }
-    /** @type {?PositionedChar} */
-    let dupOf = null;
-    if (occupied) {
-      for (let dx = -1; dx <= 1 && !dupOf; dx++) {
-        for (let dy = -1; dy <= 1 && !dupOf; dy++) {
-          const placed = seenByBucket.get((xb + dx + DEDUP_COORD_OFF) * DEDUP_COORD_MUL + (yb + dy + DEDUP_COORD_OFF));
-          if (!placed) continue;
-          if (Array.isArray(placed)) {
-            for (let k = 0; k < placed.length; k++) {
-              const g = placed[k];
-              if (g.text === ch.text && g.fontInfo.familyName === ch.fontInfo.familyName && classOf(g) === flagsSize) { dupOf = g; break; }
-            }
-          } else if (placed.text === ch.text && placed.fontInfo.familyName === ch.fontInfo.familyName && classOf(placed) === flagsSize) {
-            dupOf = placed;
+      // Even on a filter miss, probe (0, 0) to set ownKey and ownSlot for insertion below.
+      const reach = occupied ? 1 : 0;
+      let dupIdx = -1;
+      let ownKey = 0;
+      let ownSlot = 0;
+      for (let dx = -reach; dx <= reach && dupIdx < 0; dx++) {
+        for (let dy = -reach; dy <= reach && dupIdx < 0; dy++) {
+          const key = (xb + dx + DEDUP_COORD_OFF) * DEDUP_COORD_MUL + (yb + dy + DEDUP_COORD_OFF);
+          // Shift down the top bits rather than masking low bits, since xb's low bits sit in bits 26..31 and never affect lower product bits.
+          let slot = Math.imul((key | 0) ^ Math.imul((key / 4294967296) | 0, 0x9E3779B1), 0x9E3779B1) >>> tableShift;
+          for (; cellGens[slot] === tableGen; slot = (slot + 1) & tableMask) {
+            const k = cellKeys[slot];
+            if (k === key || (Number.isNaN(k) && Number.isNaN(key))) break;
+          }
+          if (dx === 0 && dy === 0) { ownKey = key; ownSlot = slot; }
+          if (!occupied || cellGens[slot] !== tableGen) continue;
+          for (let g = cellHeads[slot]; g >= 0; g = nextGlyph[g]) {
+            const placed = dedupedChars[g];
+            if (placed.text === ch.text && placed.fontInfo.familyName === ch.fontInfo.familyName && classOf(placed) === flagsSize) { dupIdx = g; break; }
           }
         }
       }
-    }
-    if (dupOf) {
-      if (dupOf.invisible && !ch.invisible) {
-        // The kept copy sits in the bucket of its own position.
-        const dupBucketSize = Math.max(0.25, dupOf.fontSize * 0.05);
-        const dupKey = (Math.round(dupOf.x / dupBucketSize) + DEDUP_COORD_OFF) * DEDUP_COORD_MUL + (Math.round(dupOf.y / dupBucketSize) + DEDUP_COORD_OFF);
-        const placed = seenByBucket.get(dupKey);
-        if (Array.isArray(placed)) placed[placed.indexOf(dupOf)] = ch;
-        else seenByBucket.set(dupKey, ch);
-        if (!shownCopies) shownCopies = new Map();
-        shownCopies.set(dupOf, ch);
+      if (dupIdx >= 0) {
+        if (dedupedChars[dupIdx].invisible && !ch.invisible) dedupedChars[dupIdx] = ch;
+        continue;
       }
-      continue;
+      const idx = dedupedChars.length;
+      if (cellGens[ownSlot] === tableGen) {
+        nextGlyph[cellTails[ownSlot]] = idx;
+      } else {
+        cellGens[ownSlot] = tableGen;
+        cellKeys[ownSlot] = ownKey;
+        cellHeads[ownSlot] = idx;
+      }
+      cellTails[ownSlot] = idx;
+      nextGlyph[idx] = -1;
+      bucketFilter.add(dedupHash(xb, yb, 0));
+      dedupedChars.push(ch);
     }
-    const bucketKey = (xb + DEDUP_COORD_OFF) * DEDUP_COORD_MUL + (yb + DEDUP_COORD_OFF);
-    const placed = seenByBucket.get(bucketKey);
-    if (!placed) seenByBucket.set(bucketKey, ch);
-    else if (Array.isArray(placed)) placed.push(ch);
-    else seenByBucket.set(bucketKey, [placed, ch]);
-    bucketFilter.add(dedupHash(xb, yb, 0));
-    dedupedChars.push(ch);
-  }
-  if (shownCopies) {
-    for (let i = 0; i < dedupedChars.length; i++) {
-      const shown = shownCopies.get(dedupedChars[i]);
-      if (shown) dedupedChars[i] = shown;
-    }
-  }
-  chars = dedupedChars;
+    return dedupedChars;
+  };
+  chars = filterPageChars(chars, pageWidth, pageHeight);
 
-  const charStats = scorePageChars(chars);
+  const measureCharStats = (/** @type {Array<PositionedChar>} */ pageChars, /** @type {number} */ pageH) => {
+    // bodyReadableChars excludes the top/bottom 10% header/footer band to avoid counting header/footer text added in processing.
+    const charStats = scorePageChars(pageChars, pageH * 0.1, pageH * 0.9);
 
-  // bodyReadableChars excludes the top/bottom 10% header/footer band to avoid counting header/footer text added in processing.
-  let longestBrokenRun = 0;
-  let brokenRun = 0;
-  let printableVisNonBroken = 0;
-  let bodyReadableChars = 0;
-  const bodyTop = pageHeight * 0.1;
-  const bodyBottom = pageHeight * 0.9;
-  let mathFontGlyphs = 0;
-  let mathCharGlyphs = 0;
-  for (let chI = 0; chI < chars.length; chI++) {
-    const ch = chars[chI];
-    if (brokenToUnicodeFont(ch._font)) {
-      brokenRun++;
-      if (brokenRun > longestBrokenRun) longestBrokenRun = brokenRun;
-      continue;
-    }
-    brokenRun = 0;
-    if (ch.invisible) continue;
-    const cp = ch.text.codePointAt(0);
-    if (cp === undefined) continue;
-    if (isMathFontChar(ch)) mathFontGlyphs++;
-    if (MATH_CHAR_RE.test(ch.text)) mathCharGlyphs++;
-    if (!((cp >= 33 && cp <= 127) || (cp >= 161 && !(cp >= 0xE000 && cp <= 0xF8FF)))) continue;
-    printableVisNonBroken++;
-    if (ch.y >= bodyTop && ch.y <= bodyBottom) bodyReadableChars++;
-  }
-
-  // A false positive relaxes line grouping on a prose page, which merges headings, URLs, and table cells into neighboring lines.
-  const pageHasMath = mathFontGlyphs >= 8
-    || (mathCharGlyphs >= 6 && mathCharGlyphs >= printableVisNonBroken * 0.0008);
+    // A false positive relaxes line grouping on a prose page, which merges headings, URLs, and table cells into neighboring lines.
+    const pageHasMath = charStats.mathFontGlyphs >= 8
+      || (charStats.mathCharGlyphs >= 6 && charStats.mathCharGlyphs >= charStats.printableVisNonBroken * 0.0008);
+    return {
+      charStats,
+      longestBrokenRun: charStats.longestBrokenRun,
+      printableVisNonBroken: charStats.printableVisNonBroken,
+      bodyReadableChars: charStats.bodyReadableChars,
+      pageHasMath,
+    };
+  };
+  const {
+    charStats, longestBrokenRun, printableVisNonBroken, bodyReadableChars, pageHasMath,
+  } = measureCharStats(chars, pageHeight);
 
   // Criterion 1b: line-shaped image placements. These are text rendered as raster images interleaved with content
   // (e.g. full paragraph lines as images, each ~14pt tall and hundreds of points wide).
@@ -1874,6 +1912,7 @@ export function parseSinglePage(page, objCache, n, dpi, type3GlyphMappings, dest
       };
       fillPathsByKey.set(key, entry);
       fillPaths.push(entry);
+      if (fillPaths.length > PATH_PLACEMENT_CAP) break;
     }
   }
   let fillPathsIneligible = graphicsHeavy;
@@ -2254,7 +2293,6 @@ export function applyDocParagraphLayout(docInputs, results, opts = {}) {
       };
     }).filter((b) => b !== null);
   }
-  // analyzeLayout assigns paragraphs and roles across all pages at once, overwriting the per-page assignParagraphs result.
   const kept = results.filter((r) => r && r.pageObj && r.pageObj.lines.length > 0);
   const docPages = kept.map((r) => r.pageObj);
   // A run with no text hands on the carry it was given, since the pages after it follow the last page that held text.
@@ -2303,7 +2341,7 @@ function assignResultIds(results, notePatches, tables) {
 
 /**
  * Run paragraph, line-number, and table-continuation passes on consecutive parsed pages in place.
- * @param {?LayoutDocInputs} docInputs - Null skips the paragraph pass.
+ * @param {?LayoutDocInputs} docInputs - Null runs the per-page paragraph pass in place of the document pass.
  * @param {Array<{pageObj: OcrPage, wordSignals?: Map<OcrWord, PdfWordSignal>, dataTablePage?: LayoutDataTablePage,
  *   provisionalTables?: Array<import('./detectPdfTables.js').DetectedTable>}>} results
  * @param {Object} opts
@@ -2317,13 +2355,27 @@ export function layoutPdfChunk(docInputs, results, opts) {
   const carry = opts.carry || null;
   /** @type {ReturnType<typeof applyDocParagraphLayout>} */
   let layout = { carry: carry ? carry.layout : null, notePatches: [] };
+  let docPassDone = false;
   try {
     if (docInputs) {
       layout = applyDocParagraphLayout(docInputs, results.map(({ pageObj, wordSignals }) => ({ pageObj, wordSignals })), {
         pdfType: opts.pdfType, carry: carry ? carry.layout : null, docPageCount: opts.docPageCount,
       });
+      docPassDone = true;
     }
   } catch { /* */ }
+  if (!docPassDone) {
+    for (const { pageObj } of results) {
+      if (pageObj.lines.length === 0 || pageObj.pars.length > 0) continue;
+      const allLines = pageObj.lines;
+      // Skip form-field lines spliced in by liftPageAnnotations (word_<page>_f...) so this per-page fallback groups only content-stream lines.
+      const groupedLines = allLines.filter((line) => !(line.words.length > 0 && /^word_\d+_f\d+_/.test(line.words[0].id)));
+      if (groupedLines.length === 0) continue;
+      pageObj.lines = groupedLines;
+      assignParagraphs(pageObj, pageObj.angle);
+      pageObj.lines = allLines;
+    }
+  }
   const lineNums = assignPageLineNums(results.map((r) => r.pageObj), carry ? carry.lineNums : null);
   const tables = promoteContinuationTables(results, carry ? carry.tables : null);
   assignResultIds(results, layout.notePatches, tables);
@@ -2444,19 +2496,51 @@ export function detectPdfType(pdfBytes) {
  *   invisible: boolean,
  *   orientation: number,
  *   dirX: number, dirY: number,
- *   textColor?: number[],
+ *   textColor?: ?number[],
  *   alpha?: number,
  *   renderMode?: number,
  *   strokeWidthPx?: number,
- *   strokeColor?: number[],
+ *   strokeColor?: ?number[],
  *   artifact?: boolean,
- *   structTag?: string,
+ *   structTag?: ?string,
  *   mcid?: (number|null),
  *   _perpDist?: number,
  *   sharedStream?: boolean,
- *   _src?: { op: number, elem: number, byte: number, nBytes: number, advPx: number, space: boolean, tx: number, ty: number, adv: number }
+ *   _src?: ?{ op: number, elem: number, byte: number, nBytes: number, advPx: number, space: boolean, tx: number, ty: number, adv: number }
  * }} PositionedChar
  */
+
+// Force Tagged fields for direction, skew and stretch on V8's shared glyph shape, so their usual whole values stay inline and only a fractional one allocates a `HeapNumber`.
+// The keys are those of the creation literal in showLiteralString, in its order.
+// The dummy glyph is rooted on `globalThis`, since a minifier drops an unused module constant.
+Reflect.set(globalThis, Symbol.for('scribe.js tagged glyph'), {
+  superior: false,
+  text: '',
+  x: 0,
+  y: 0,
+  width: 0,
+  fontSize: 0,
+  fontInfo: null,
+  skew: null,
+  stretch: null,
+  _font: null,
+  _charCode: 0,
+  invisible: false,
+  orientation: 0,
+  dirX: null,
+  dirY: null,
+  _src: null,
+  textColor: null,
+  alpha: undefined,
+  renderMode: undefined,
+  strokeWidthPx: undefined,
+  strokeColor: null,
+  artifact: false,
+  structTag: null,
+  mcid: undefined,
+  sharedStream: false,
+  _perpDist: undefined,
+});
 
 /**
  * A font of a page's resources as parsePageFonts builds it.
@@ -3253,12 +3337,21 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
         orientation,
         dirX,
         dirY,
-      });
-      if (opIdx >= 0) {
-        chars[chars.length - 1]._src = {
+        // Every field a glyph gets later is listed here, so all glyphs share one shape.
+        _src: opIdx >= 0 ? {
           op: opIdx, elem: elemIdx, byte: codeByte, nBytes: numBytes, advPx: advance * hScale * scale, space: isWordSpace, tx: tm[4], ty: tm[5], adv: advance,
-        };
-      }
+        } : null,
+        textColor: null,
+        alpha: undefined,
+        renderMode: undefined,
+        strokeWidthPx: undefined,
+        strokeColor: null,
+        artifact: false,
+        structTag: null,
+        mcid: undefined,
+        sharedStream: false,
+        _perpDist: undefined,
+      });
     }
 
     tm[4] += advance * tm[0];
@@ -3469,1412 +3562,1414 @@ export function groupCharsIntoPage(
     return result;
   })();
 
-  // Orientations 1, 2 and 3 are quarter turns: text reads downward, leftward and upward on screen.
-  // Remapping them into a virtual horizontal system lets the line grouping and word splitting below assume horizontal text.
-  for (let chI = 0; chI < chars.length; chI++) {
-    const ch = chars[chI];
-    if (ch.orientation === 1) {
-      const vx = ch.y;
-      const vy = pageWidth - ch.x;
-      ch.x = vx;
-      ch.y = vy;
-    } else if (ch.orientation === 2) {
-      ch.x = pageWidth - ch.x;
-      ch.y = pageHeight - ch.y;
-    } else if (ch.orientation === 3) {
-      const vx = pageHeight - ch.y;
-      const vy = ch.x;
-      ch.x = vx;
-      ch.y = vy;
-    }
-  }
+  // Each stage below is a closure, which the engine compiles apart from this function, so a deoptimization in one stage does not discard the optimized code of the others.
+  // A stage copies what its inner loops read into locals first, since a captured variable is read through the closure's context.
+  const groupLines = () => {
+    const remapCharCoords = () => {
+      const dedupedChars = chars;
+      const pageW = pageWidth;
+      const pageH = pageHeight;
 
-  // Grouping on distance perpendicular to the average text direction keeps slightly rotated text from splitting one baseline across many lines.
-  let avgDirX = 0;
-  let avgDirY = 0;
-  let orient0Count = 0;
-  for (let chI = 0; chI < chars.length; chI++) {
-    const ch = chars[chI];
-    if (ch.orientation === 0) {
-      avgDirX += ch.dirX;
-      avgDirY += ch.dirY;
-      orient0Count++;
-    }
-  }
-  if (orient0Count > 0) {
-    const mag = Math.hypot(avgDirX, avgDirY);
-    if (mag > 0) { avgDirX /= mag; avgDirY /= mag; }
-  }
-  if (orient0Count === 0 || (avgDirX === 0 && avgDirY === 0)) {
-    avgDirX = 1; avgDirY = 0;
-  }
-
-  for (let chI = 0; chI < chars.length; chI++) {
-    const ch = chars[chI];
-    if (ch.orientation === 0) {
-      ch._perpDist = -ch.x * avgDirY + ch.y * avgDirX;
-    }
-  }
-
-  const lines = [];
-  let currentLine = [chars[0]];
-  // The anchor holds the baseline and size of the line's first full-size char, so a superscript sitting between two baselines cannot bridge them into one line.
-  let anchorY = chars[0]._perpDist ?? chars[0].y;
-  let anchorFontSize = chars[0].fontSize;
-  // Body band of the current line, for the no-overlap cut below: the baseline and size of the line's full-size text, promoted past any leading reduced-size marker.
-  // Kept separate from anchorY/anchorFontSize so the superscript and math rules that read the anchor are unaffected.
-  let lineBodyY = chars[0].text === ' ' ? null : (chars[0]._perpDist ?? chars[0].y);
-  let lineBodySize = chars[0].text === ' ' ? 0 : chars[0].fontSize;
-
-  for (let i = 1; i < chars.length; i++) {
-    const ch = chars[i];
-
-    // Without this cut, the orphan-merge pass below re-attaches the next char through the bridging space.
-    // The font-size gate is required because same-size y-jumps are routine in multi-column tables.
-    if (ch.text === ' ') {
-      let lastNonSpace = null;
-      for (let j = currentLine.length - 1; j >= 0; j--) {
-        if (currentLine[j].text !== ' ') { lastNonSpace = currentLine[j]; break; }
-      }
-      if (lastNonSpace) {
-        const spMaxFs = Math.max(ch.fontSize, lastNonSpace.fontSize);
-        const spFsChange = Math.abs(ch.fontSize - lastNonSpace.fontSize) > spMaxFs * 0.1;
-        const spYGap = Math.abs((ch._perpDist ?? ch.y) - (lastNonSpace._perpDist ?? lastNonSpace.y));
-        if (spFsChange) {
-          const spMinFs = Math.min(ch.fontSize, lastNonSpace.fontSize);
-          if (spYGap > spMaxFs * 0.7 || spYGap > spMinFs * 1.5) {
-            lines.push(currentLine);
-            currentLine = [ch];
-            anchorY = ch._perpDist ?? ch.y;
-            anchorFontSize = ch.fontSize;
-            lineBodyY = null;
-            lineBodySize = 0;
-            continue;
-          }
+      // Remapping rotated glyphs into a virtual horizontal system lets the line grouping and word splitting below assume horizontal text.
+      for (let chI = 0; chI < dedupedChars.length; chI++) {
+        const ch = dedupedChars[chI];
+        if (ch.orientation === 1) {
+          const vx = ch.y;
+          const vy = pageW - ch.x;
+          ch.x = vx;
+          ch.y = vy;
+        } else if (ch.orientation === 2) {
+          ch.x = pageW - ch.x;
+          ch.y = pageH - ch.y;
+        } else if (ch.orientation === 3) {
+          const vx = pageH - ch.y;
+          const vy = ch.x;
+          ch.x = vx;
+          ch.y = vy;
         }
       }
-      currentLine.push(ch);
-      continue;
-    }
 
-    // For comparison, use the last non-space char (spaces have unreliable font metrics).
-    let compPrev = chars[i - 1];
-    if (compPrev.text === ' ') {
-      for (let j = currentLine.length - 1; j >= 0; j--) {
-        if (currentLine[j].text !== ' ') {
-          compPrev = currentLine[j];
-          break;
+      // Grouping on distance perpendicular to the average text direction keeps slightly rotated text from splitting one baseline across many lines.
+      let avgDirX = 0;
+      let avgDirY = 0;
+      let orient0Count = 0;
+      for (let chI = 0; chI < dedupedChars.length; chI++) {
+        const ch = dedupedChars[chI];
+        if (ch.orientation === 0) {
+          avgDirX += ch.dirX;
+          avgDirY += ch.dirY;
+          orient0Count++;
         }
       }
-    }
-
-    const chY = ch._perpDist ?? ch.y;
-    const prevY = compPrev._perpDist ?? compPrev.y;
-    const yGap = Math.abs(chY - prevY);
-    const xGap = ch.x - (compPrev.x + compPrev.width);
-    // Type3 fonts with a non-standard FontMatrix (e.g. identity) can carry a Tf-derived fontSize far smaller than the glyphs' device-space size.
-    const chSize = Math.max(ch.fontSize, ch.width);
-    const prevSize = Math.max(compPrev.fontSize, compPrev.width);
-    const maxFont = Math.max(chSize, prevSize);
-    const minFont = Math.min(chSize, prevSize);
-    // The ratio compares Tf directly rather than the floored sizes, so natural advance variation ("i" vs "M") cannot read as a size change.
-    const fontRatio = ch.fontSize / compPrev.fontSize;
-    // Symbol glyphs set inline, such as Webdings arrows between words, can report a different orientation and font size while still belonging to the same visual line.
-    const symbolBoundary = isSymbolFontChar(ch)
-      || isSymbolFontChar(compPrev);
-    const inlineSymbolBoundary = symbolBoundary
-      && yGap < maxFont * 0.5
-      && xGap > -maxFont * 0.2
-      && xGap < maxFont;
-
-    // Inline mathematics sets a few glyphs off the main baseline within one visual line, so the y-jump cuts below would tear them onto their own line without these exemptions.
-    // The exemptions must stay narrow, since a general baseline-shift exemption merges headings, captions, and table cells into adjacent lines.
-    const reducedScript = ch.fontSize < anchorFontSize * 0.85
-      && chY - ch.fontSize * 0.8 < anchorY + anchorFontSize * 0.2
-      && chY + ch.fontSize * 0.2 > anchorY - anchorFontSize * 0.8;
-    const radicalRadicand = (isRadicalText(compPrev.text) || isRadicalText(ch.text))
-      && fontRatio > 0.8 && fontRatio < 1.25
-      && xGap > -maxFont * 0.2 && xGap < maxFont * 0.5
-      && yGap < maxFont * 1.1;
-    // builtUpMath: built-up expressions (a fraction under a radical, nested scripts) stack glyphs at several vertical offsets within one line, beyond what reducedScript tolerates.
-    // This broader exemption is safe only because pageHasMath gates it: on pages with no mathematics it is dead code and grouping is unchanged.
-    // The envelope is measured from anchorY rather than the previous char, which may itself be a displaced numerator or radicand.
-    const mathContext = pageHasMath && (isMathFontChar(ch)
-      || isMathFontChar(compPrev)
-      || isRadicalText(compPrev.text) || isRadicalText(ch.text)
-      || ch.fontSize < anchorFontSize * 0.85 || compPrev.fontSize < anchorFontSize * 0.85
-      || (fontRatio > 0.8 && fontRatio < 1.25 && Math.abs(chY - anchorY) < anchorFontSize * 0.35));
-    // 1.3 em covers built-up stacking yet stays below one line-pitch, so the first glyph of a true next line falls outside and still cuts.
-    const withinEnvelope = Math.abs(chY - anchorY) < anchorFontSize * 1.3;
-    // Horizontal continuity: a stacked script steps backward under the body glyph it modifies by up to ~1.5 body em, while a true line return travels many body em back to the margin and still cuts.
-    // The backward bound is in body em rather than maxFont: against a tiny script glyph a maxFont bound would sit inside the backward-x cut threshold and could never suppress that cut.
-    const horizontalContinuity = xGap > -anchorFontSize * 1.5 && xGap < maxFont * 4;
-    const builtUpMath = pageHasMath && mathContext && withinEnvelope && horizontalContinuity;
-
-    const inlineMath = reducedScript || radicalRadicand || builtUpMath;
-
-    // Leading reduced-size marker: a line opening with a smaller raised glyph, e.g. a footnote reference starting its own definition ("¹ The Debtors ..."), that resumes at full size on the same row.
-    // Without this the resume reads as a size-up plus baseline jump off the still-small anchor, and the marker is torn onto its own line.
-    const leadingMarker = anchorFontSize < ch.fontSize * 0.85
-      && xGap > -maxFont * 0.3 && xGap < maxFont * 0.8
-      && yGap < maxFont * 0.8;
-
-    let isCut = false;
-
-    if (ch.orientation !== compPrev.orientation && !inlineSymbolBoundary) isCut = true;
-
-    // No-overlap invariant: a reduced-size glyph whose baseline lies clearly outside the line's body band is on a different visual line and must cut, whatever the superscript rules below say.
-    // A true sub/superscript keeps a small offset that intersects the band.
-    // The classic catch is the next footnote's own number sitting in the inter-line gap below a short note like "Id.".
-    // Full-size glyphs are exempt since a slightly-low one still overlaps the band, and a full-size next line is already cut by the y-jump rule below.
-    // leadingMarker and builtUpMath are exempt because a resuming body line and stacked math legitimately place reduced glyphs outside the band.
-    else if (lineBodySize > 0 && !leadingMarker && !builtUpMath
-      && ch.fontSize < lineBodySize * 0.85
-      && (chY - lineBodyY > lineBodySize * 0.4 || chY - lineBodyY < -lineBodySize * 0.9)) isCut = true;
-
-    else if ((yGap > maxFont * 0.7 || yGap > minFont * 1.5) && !inlineMath && !leadingMarker) isCut = true;
-
-    else if (xGap < -maxFont * 2 && !builtUpMath) isCut = true;
-
-    else if (xGap > maxFont * 4) isCut = true;
-
-    // The x-proximity guard avoids false cuts from glyph-metric noise on adjacent chars.
-    // The y-threshold loosens past one full font size of x-gap, where sustained mid-line baseline drift is implausible.
-    else if (!inlineMath && !leadingMarker && fontRatio > 0.8 && fontRatio < 1.25
-      && (xGap < -maxFont * 0.1 || xGap > maxFont * 0.5 || yGap > minFont * 0.5)
-      && yGap > (xGap > maxFont ? minFont * 0.2 : minFont * 0.3)) isCut = true;
-
-    // builtUpMath is exempt because a built-up expression is itself a size change beside full-size body text, and this cut would tear it apart.
-    else if (!inlineSymbolBoundary && !builtUpMath
-      && yGap > minFont * 0.1 && (fontRatio > 1.75 || fontRatio < 1 / 1.75)
-      && (xGap < -maxFont * 0.1 || xGap > maxFont * 0.5)) isCut = true;
-
-    // A size change that persists for several chars is a line transition, not a one-off superscript.
-    else if (!inlineSymbolBoundary && !builtUpMath && yGap > minFont * 0.1 && (fontRatio < 0.8 || fontRatio > 1.25)) {
-      let persistCount = 0;
-      const targetSize = Math.min(ch.fontSize, compPrev.fontSize);
-      for (let j = i + 1; j < chars.length && persistCount < 3; j++) {
-        if (chars[j].text === ' ') continue;
-        if (Math.abs(chars[j].fontSize - targetSize) < targetSize * 0.15) persistCount++;
-        else break;
+      if (orient0Count > 0) {
+        const mag = Math.hypot(avgDirX, avgDirY);
+        if (mag > 0) { avgDirX /= mag; avgDirY /= mag; }
       }
-      if (persistCount >= 3) isCut = true;
-    }
-
-    // Baseline drift: a same-size char whose baseline shifted from the anchor, bridged by an intervening superscript (e.g. a footnote marker between a table row and a wrapped cell's first line).
-    // Kept independent of the chain above so the persistent-size-change branch cannot swallow it.
-    // The size match is bidirectional: a line starting with a leading superscript followed by full-size text is promoting the anchor, not drifting from it.
-    // builtUpMath is exempt: a same-size radical or operator entering raised from prose is an inline-math excursion, not a drifted line.
-    if (!isCut && !builtUpMath
-      && ch.fontSize >= anchorFontSize * 0.8 && ch.fontSize <= anchorFontSize * 1.25
-      && Math.abs(chY - anchorY) > anchorFontSize * 0.3
-      && xGap > maxFont * 0.5) isCut = true;
-
-    if (isCut) {
-      lines.push(currentLine);
-      currentLine = [ch];
-      anchorY = chY;
-      anchorFontSize = ch.fontSize;
-      lineBodyY = chY;
-      lineBodySize = ch.fontSize;
-    } else {
-      currentLine.push(ch);
-      // On a math page a full-size glyph raised well above the anchor, e.g. a full-size citation marker ("spectrum⁶"), is positionally a superscript and must not promote the baseline.
-      // Promoting it would make the following baseline text read as drifted from the raised anchor and torn onto its own line.
-      if (ch.fontSize >= anchorFontSize * 0.8
-        && !(pageHasMath && chY < anchorY - anchorFontSize * 0.25)) {
-        anchorY = chY;
+      if (orient0Count === 0 || (avgDirX === 0 && avgDirY === 0)) {
+        avgDirX = 1; avgDirY = 0;
       }
-      if (ch.text !== ' ' && (lineBodySize === 0 || ch.fontSize >= lineBodySize * 0.95)) {
-        lineBodySize = Math.max(lineBodySize, ch.fontSize);
-        lineBodyY = chY;
-      }
-    }
-  }
-  if (currentLine.length > 0) lines.push(currentLine);
 
-  // PDF generators sometimes emit characters far from their neighbors in stream order, creating spurious single-char lines.
-  // The orphan is inserted at its x-position in the target line so word splitting groups it with its spatial neighbor.
-  // Both merge cases require x-adjacency, so a line whose extent misses the orphan by more than the loosest per-char slack cannot contain a match and is skipped whole.
-  // A table page of single-digit cells makes thousands of lines orphans, and without the skip every one re-walks every char on the page.
-  const lineExtents = lines.map((lineChars) => {
-    let minX = Infinity;
-    let maxRight = -Infinity;
-    let maxFontSize = 0;
-    for (let chI = 0; chI < lineChars.length; chI++) {
-      const ch = lineChars[chI];
-      if (ch.x < minX) minX = ch.x;
-      const r = ch.x + ch.width;
-      if (r > maxRight) maxRight = r;
-      if (ch.fontSize > maxFontSize) maxFontSize = ch.fontSize;
-    }
-    return { minX, maxRight, maxFontSize };
-  });
-  for (let li = lines.length - 1; li >= 0; li--) {
-    if (lines[li].length !== 1) continue;
-    const orphan = lines[li][0];
-    const orphanRight = orphan.x + orphan.width;
-    const orphanTop = orphan.y - (orphan.fontInfo.ascent / 1000) * orphan.fontSize;
-    let merged = false;
-    for (let lj = 0; lj < lines.length && !merged; lj++) {
-      if (lj === li) continue;
-      const target = lines[lj];
-      const ext = lineExtents[lj];
-      const slack = Math.max(orphan.fontSize, ext.maxFontSize) * 0.1;
-      if (orphanRight < ext.minX - slack || orphan.x > ext.maxRight + slack) continue;
-      for (const ch of target) {
-        if (orphan.fontInfo.familyName !== ch.fontInfo.familyName) continue;
-        const chRight = ch.x + ch.width;
-        const maxFont = Math.max(orphan.fontSize, ch.fontSize);
-        const minFont = Math.min(orphan.fontSize, ch.fontSize);
-
-        const sameSize = Math.abs(orphan.fontSize - ch.fontSize) < maxFont * 0.1;
-        const xAdj = (orphanRight >= ch.x - maxFont * 0.1 && orphan.x <= chRight + maxFont * 0.1);
-
-        if (sameSize && xAdj && Math.abs(orphan.y - ch.y) < maxFont * 0.5) {
-          // Case (a): same-size punctuation.
-          let insertIdx = target.length;
-          for (let k = 0; k < target.length; k++) {
-            if (target[k].x > orphan.x) { insertIdx = k; break; }
-          }
-          target.splice(insertIdx, 0, orphan);
-          if (orphan.x < ext.minX) ext.minX = orphan.x;
-          if (orphanRight > ext.maxRight) ext.maxRight = orphanRight;
-          if (orphan.fontSize > ext.maxFontSize) ext.maxFontSize = orphan.fontSize;
-          lines.splice(li, 1);
-          lineExtents.splice(li, 1);
-          merged = true;
-          break;
-        }
-
-        if (!sameSize && orphan.fontSize > ch.fontSize * 2
-            && /[A-Z]/.test(orphan.text) && xAdj) {
-          // Case (b): drop cap — check top alignment.
-          const chTop = ch.y - (ch.fontInfo.ascent / 1000) * ch.fontSize;
-          if (Math.abs(orphanTop - chTop) < minFont * 0.25) {
-            let insertIdx = target.length;
-            for (let k = 0; k < target.length; k++) {
-              if (target[k].x > orphan.x) { insertIdx = k; break; }
-            }
-            target.splice(insertIdx, 0, orphan);
-            if (orphan.x < ext.minX) ext.minX = orphan.x;
-            if (orphanRight > ext.maxRight) ext.maxRight = orphanRight;
-            if (orphan.fontSize > ext.maxFontSize) ext.maxFontSize = orphan.fontSize;
-            lines.splice(li, 1);
-            lineExtents.splice(li, 1);
-            merged = true;
-            break;
-          }
+      for (let chI = 0; chI < dedupedChars.length; chI++) {
+        const ch = dedupedChars[chI];
+        if (ch.orientation === 0) {
+          ch._perpDist = -ch.x * avgDirY + ch.y * avgDirX;
         }
       }
-    }
-  }
-
-  // Merge line fragments split by an inline superscript's y-shift.
-  // The superscript-size check is what gates the merge, because a shared baseline and small gap alone would also merge unrelated column-aligned lines.
-  const lineAnchorOf = (lineChars) => {
-    let maxSize = 0;
-    let anchorFamily = null;
-    for (let chI = 0; chI < lineChars.length; chI++) {
-      const ch = lineChars[chI];
-      if (ch.text !== ' ' && ch.fontSize > maxSize) { maxSize = ch.fontSize; anchorFamily = ch.fontInfo.familyName; }
-    }
-    if (maxSize === 0) return null;
-    let nBase = 0;
-    let leftX = Infinity;
-    let rightX = -Infinity;
-    for (let chI = 0; chI < lineChars.length; chI++) {
-      const ch = lineChars[chI];
-      if (ch.text === ' ') continue;
-      if (ch.fontSize >= maxSize * 0.8) {
-        if (nBase === anchorBaselineScratch.length) { const grown = new Float64Array(nBase * 2); grown.set(anchorBaselineScratch); anchorBaselineScratch = grown; }
-        anchorBaselineScratch[nBase++] = ch._perpDist ?? ch.y;
-      }
-      if (ch.x < leftX) leftX = ch.x;
-      const r = ch.x + ch.width;
-      if (r > rightX) rightX = r;
-    }
-    if (nBase === 0) return null;
-    const ys = anchorBaselineScratch.subarray(0, nBase).sort();
-    return {
-      anchorFontSize: maxSize,
-      anchorFamily,
-      baselineY: ys[Math.floor(nBase / 2)],
-      leftX,
-      rightX,
     };
-  };
-  const anchors = lines.map(lineAnchorOf);
-  for (let li = lines.length - 2; li >= 0; li--) {
-    const a = anchors[li];
-    const b = anchors[li + 1];
-    if (!a || !b) continue;
-    const anchorSize = Math.max(a.anchorFontSize, b.anchorFontSize);
-    const gap = b.leftX - a.rightX;
-    if (gap < -anchorSize * 0.1 || gap > anchorSize) continue;
-    // A sup-sized continuation reports its baselineY at the shifted superscript baseline, not the body baseline.
-    // The looser tolerance is confined to that geometry so a small sub-heading beside a heading with a real column gap is not merged into it.
-    const smallerIsA = a.anchorFontSize < b.anchorFontSize * 0.85;
-    const smallerIsB = b.anchorFontSize < a.anchorFontSize * 0.85;
-    const supContinuation = Math.abs(gap) < anchorSize * 0.1
-      && ((smallerIsA && a.baselineY < b.baselineY)
-        || (smallerIsB && b.baselineY < a.baselineY));
-    const baselineTol = supContinuation ? anchorSize * 0.5 : anchorSize * 0.25;
-    if (Math.abs(a.baselineY - b.baselineY) > baselineTol) continue;
-    let lastA = null;
-    for (let k = lines[li].length - 1; k >= 0; k--) {
-      if (lines[li][k].text !== ' ') { lastA = lines[li][k]; break; }
-    }
-    let firstB = null;
-    for (let k = 0; k < lines[li + 1].length; k++) {
-      if (lines[li + 1][k].text !== ' ') { firstB = lines[li + 1][k]; break; }
-    }
-    const supBoundary = (lastA && lastA.fontSize < anchorSize * 0.85)
-      || (firstB && firstB.fontSize < anchorSize * 0.85);
-    if (!supBoundary) continue;
-    lines[li] = [...lines[li], ...lines[li + 1]];
-    lines.splice(li + 1, 1);
-    anchors[li] = lineAnchorOf(lines[li]);
-    anchors.splice(li + 1, 1);
-  }
+    remapCharCoords();
 
-  // The reattach pass below tests every candidate fragment against every other line, so it reads the anchors computed above.
-  // A page of numeric table cells makes thousands of lines candidates, and recomputing anchors per pair dominates the page's extraction cost.
+    const clusterLines = () => {
+      const dedupedChars = chars;
+      const hasMath = pageHasMath;
 
-  // Reattach out-of-order inline reference markers to the line they belong to.
-  // Some generators (web print-to-PDF among them) emit a page's superscript markers, footnote numerals and reference symbols, as a trailing block at the end of the content stream.
-  // Each lands as its own reduced-size line in a band a full-size line already occupies, which the neighbor-only superscript merges above never reach, so it strands as a standalone paragraph.
-  // Only marker-shaped content is moved, so a genuinely separate reduced-size line is never absorbed.
-  const refMarker = /^[0-9,]+$|^[®*†‡§]+$/;
-  // The "FN"+number convention sets its in-text reference at full body size but raised, so the size-gated superscript merges above never claim it and it strands the same way.
-  const fnMarker = /^FN\d{1,3}$/;
-  for (let li = lines.length - 1; li >= 0; li--) {
-    const frag = lines[li].filter((c) => c.text !== ' ');
-    if (frag.length === 0 || frag.length > 6) continue;
-    const fragText = frag.map((c) => c.text).join('');
-    const isFnMarker = fnMarker.test(fragText);
-    if (!refMarker.test(fragText) && !isFnMarker) continue;
-    let fragSize = 0;
-    let fragFamily = null;
-    let fragLeft = Infinity;
-    let fragBaseline = 0;
-    for (const c of frag) {
-      if (c.fontSize > fragSize) { fragSize = c.fontSize; fragFamily = c.fontInfo.familyName; }
-      if (c.x < fragLeft) fragLeft = c.x;
-      fragBaseline = c._perpDist ?? c.y;
-    }
-    // Find the full-size line whose band this raised marker sits in and whose x-extent contains it.
-    let best = -1;
-    let bestDist = Infinity;
-    for (let lj = 0; lj < lines.length; lj++) {
-      if (lj === li) continue;
-      const host = anchors[lj];
-      if (!host) continue;
-      // The marker must be superscript-scaled for its host: reduced, but not below ~0.4x, since a body-size line number beside an oversized garbage line is not that line's superscript.
-      // It must also share the host's dominant text font.
-      // The FN convention is the exception: full body size, gated to near host size.
-      if (isFnMarker) {
-        if (fragSize < host.anchorFontSize * 0.7 || fragSize > host.anchorFontSize * 1.15) continue;
-      } else if (fragSize >= host.anchorFontSize * 0.85 || fragSize < host.anchorFontSize * 0.4) continue;
-      if (host.anchorFamily !== fragFamily) continue;
-      // Raised baseline: marker sits above the host baseline (y grows downward) by up to ~0.8 em.
-      const drop = host.baselineY - fragBaseline;
-      if (drop < -host.anchorFontSize * 0.1 || drop > host.anchorFontSize * 0.8) continue;
-      // x: marker starts within the host's extent, or as a trailing marker just past its right edge.
-      if (fragLeft < host.leftX - host.anchorFontSize * 0.5) continue;
-      if (fragLeft > host.rightX + host.anchorFontSize) continue;
-      if (Math.abs(drop) < bestDist) { bestDist = Math.abs(drop); best = lj; }
-    }
-    if (best < 0) continue;
-    const target = lines[best];
-    let insertIdx = target.length;
-    for (let k = 0; k < target.length; k++) {
-      if (target[k].x > fragLeft) { insertIdx = k; break; }
-    }
-    target.splice(insertIdx, 0, ...lines[li]);
-    anchors[best] = lineAnchorOf(target);
-    lines.splice(li, 1);
-    anchors.splice(li, 1);
-  }
+      const lines = [];
+      let currentLine = [dedupedChars[0]];
+      // The anchor holds the baseline and size of the line's first full-size char, so a superscript sitting between two baselines cannot bridge them into one line.
+      let anchorY = dedupedChars[0]._perpDist ?? dedupedChars[0].y;
+      let anchorFontSize = dedupedChars[0].fontSize;
+      // Body band of the current line, for the no-overlap cut below: the baseline and size of the line's full-size text, promoted past any leading reduced-size marker.
+      // Kept separate from anchorY/anchorFontSize so the superscript and math rules that read the anchor are unaffected.
+      let lineBodyY = dedupedChars[0].text === ' ' ? null : (dedupedChars[0]._perpDist ?? dedupedChars[0].y);
+      let lineBodySize = dedupedChars[0].text === ' ' ? 0 : dedupedChars[0].fontSize;
 
-  // Some producers emit no space glyphs and justify so tightly that word gaps fall under the 0.15 em fallback, so whole sentences would extract as one token.
-  // For each such font on this page, find the empty band separating its intra-word gap cluster from its word-gap cluster and split at that per-font threshold instead.
-  // The guards are what keep kerned faces (small gaps forming a continuum, not two clusters) and letter-spaced faces (all gaps wide) at the 0.15 rule.
-  /** @type {Map<number|string, number>} */
-  const wordGapThresholds = new Map();
-  /** @type {Map<string, number>} */
-  const gapFamilyIds = new Map();
-  const keyOf = (/** @type {PositionedChar} */ c) => {
-    const fam = (c.fontInfo && c.fontInfo.familyName) || '?';
-    const sz = Math.round(c.fontSize);
-    if (Number.isNaN(sz)) return `${fam}|NaN`;
-    let id = gapFamilyIds.get(fam);
-    if (id === undefined) { id = gapFamilyIds.size; gapFamilyIds.set(fam, id); }
-    return id * 4294967296 + sz;
-  };
-  {
-    const fontStats = new Map();
-    for (const lineChars of lines) {
-      let prevNS = null;
-      for (let cI = 0; cI < lineChars.length; cI++) {
-        const c = lineChars[cI];
-        const k = keyOf(c);
-        let st = fontStats.get(k);
-        if (!st) { st = { chars: 0, spaces: 0, ratios: [] }; fontStats.set(k, st); }
-        st.chars++;
-        if (c.text === ' ') { st.spaces++; continue; }
-        if (prevNS && c.fontSize > 0
-          && prevNS.fontInfo.familyName === c.fontInfo.familyName) {
-          st.ratios.push((c.x - (prevNS.x + prevNS.width)) / c.fontSize);
-        }
-        prevNS = c;
-      }
-    }
-    for (const [k, st] of fontStats) {
-      // A font with real spaces already has its word boundaries, and its small gaps are kerning that must not be cut.
-      if (st.chars < 100 || st.spaces > 0 || st.ratios.length < 200) continue;
-      // The scan probes ~90 candidate bands, so the guards read a sorted copy with prefix sums rather than re-filtering the ratios each probe.
-      const a = st.ratios.slice().sort((p, q) => p - q);
-      const nR = a.length;
-      const prefix = new Float64Array(nR + 1);
-      for (let i = 0; i < nR; i++) prefix[i + 1] = prefix[i] + a[i];
-      const idxOf = (v) => {
-        let lo = 0;
-        let hi = nR;
-        while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] < v) lo = mid + 1; else hi = mid; }
-        return lo;
-      };
-      let theta;
-      for (const w of [0.04, 0.03, 0.02]) {
-        for (let x = 0.02; x <= 0.16 && theta === undefined; x += 0.005) {
-          const iX = idxOf(x);
-          if ((idxOf(x + w) - iX) / nR >= 0.005) continue;
-          const iLo = idxOf(x + w);
-          const iHi = idxOf(0.45 + 1e-9);
-          const share = (iHi - iLo) / nR;
-          if (share < 0.03 || share > 0.40) continue;
-          if (iX / nR < 0.5) continue;
-          const aMean = (prefix[iHi] - prefix[iLo]) / (iHi - iLo);
-          if (aMean - x < 0.08) continue;
-          // A thin tail of kern or ligature gaps reaching into the window means the band cuts through real words, so the intra-word cluster must end well below it.
-          if (iX > 0 && a[Math.min(iX - 1, Math.floor(0.995 * iX))] > x - 0.015) continue;
-          theta = x + w / 2;
-        }
-        if (theta !== undefined) break;
-      }
-      if (theta !== undefined && theta < 0.15) wordGapThresholds.set(k, theta);
-    }
-    // Word gaps occur at word frequency and produce word-shaped pieces.
-    // Simulate each accepted threshold over its own font's runs; letter stubs mean it is cutting words, so the font reverts to 0.15.
-    if (wordGapThresholds.size > 0) {
-      const pieceStats = new Map();
-      for (const lineChars of lines) {
-        let prevNS = null;
-        let runKey = null;
-        let piece = 0;
-        const closePiece = (k) => {
-          if (piece === 0 || k === null) return;
-          let st = pieceStats.get(k);
-          if (!st) { st = { n: 0, len: 0, single: 0 }; pieceStats.set(k, st); }
-          st.n++;
-          st.len += piece;
-          if (piece === 1) st.single++;
-          piece = 0;
-        };
-        for (let cI = 0; cI < lineChars.length; cI++) {
-          const c = lineChars[cI];
-          if (c.text === ' ') { closePiece(runKey); prevNS = null; runKey = null; continue; }
-          const k = keyOf(c);
-          const th = wordGapThresholds.get(k);
-          if (th === undefined || (prevNS && prevNS.fontInfo.familyName !== c.fontInfo.familyName)) {
-            closePiece(runKey); prevNS = c; runKey = null; continue;
+      for (let i = 1; i < dedupedChars.length; i++) {
+        const ch = dedupedChars[i];
+
+        // Without this cut, the orphan-merge pass below re-attaches the next char through the bridging space.
+        // The font-size gate is required because same-size y-jumps are routine in multi-column tables.
+        if (ch.text === ' ') {
+          let lastNonSpace = null;
+          for (let j = currentLine.length - 1; j >= 0; j--) {
+            if (currentLine[j].text !== ' ') { lastNonSpace = currentLine[j]; break; }
           }
-          if (prevNS && c.fontSize > 0) {
-            const r = (c.x - (prevNS.x + prevNS.width)) / c.fontSize;
-            if (r > th) closePiece(k);
-          }
-          runKey = k;
-          if (/[A-Za-zÀ-ɏ]/.test(c.text)) piece++;
-          prevNS = c;
-        }
-        closePiece(runKey);
-      }
-      for (const [k, st] of pieceStats) {
-        if (st.n > 0 && (st.len / st.n < 3.2 || st.single / st.n > 0.2)) wordGapThresholds.delete(k);
-      }
-    }
-  }
-  // Combining and spacing-modifier marks are positioned with gaps that are accent placement, not word spacing, so a boundary touching one never splits under the per-font thresholds.
-  const WORDGAP_MARK_RE = /[\u0060\u00A8\u00B4\u02BB\u02BC\u02C6-\u02DF\u0300-\u036F]/;
-
-  for (const lineChars of lines) {
-    const wordsInitial = [];
-    let currentWord = [];
-    const adaptiveSplitAfter = new Set();
-    for (let i = 0; i < lineChars.length; i++) {
-      const ch = lineChars[i];
-      if (ch.text === ' ') {
-        // A space glyph can be TJ kerning rather than a real word gap.
-        if (currentWord.length > 0) {
-          let nextNonSpace = null;
-          for (let j = i + 1; j < lineChars.length; j++) {
-            if (lineChars[j].text !== ' ') {
-              nextNonSpace = lineChars[j];
-              break;
-            }
-          }
-          if (nextNonSpace) {
-            const prevCh = currentWord[currentWord.length - 1];
-            const visualGap = nextNonSpace.x - (prevCh.x + prevCh.width);
-            // The positive tolerance must stay far below the space-glyph advance, since justified text often shrinks real inter-word gaps to a fraction of it.
-            const adjacencyTol = prevCh.fontSize * 0.15;
-            const positiveTol = Math.max(prevCh.fontSize * 0.01, ch.width * 0.1);
-            const isKerningArtifact = visualGap >= -adjacencyTol && visualGap < positiveTol;
-            // A space after a comma is never dropped, since negative Tc routinely compresses that real space to visual adjacency.
-            if (isKerningArtifact && prevCh.text !== ',') {
-              continue;
-            }
-          }
-          wordsInitial.push(currentWord);
-          currentWord = [];
-        }
-        continue;
-      }
-      if (currentWord.length > 0) {
-        const prevCh = currentWord[currentWord.length - 1];
-        const gap = ch.x - (prevCh.x + prevCh.width);
-        const fontSizeMin = Math.min(ch.fontSize, prevCh.fontSize);
-        // Sentence-terminal plus em-dash is a definitional break ("COMMITTEES.—The…"), not a closed compound ("respond—this").
-        if (ch.text === '—' && /[.!?]/.test(prevCh.text)) {
-          wordsInitial.push(currentWord);
-          wordsInitial.push([ch]);
-          currentWord = [];
-          continue;
-        }
-        // Same-family bullets share size/gap with the following glyph, so the family-change rule can't catch them.
-        if (currentWord.length === 1
-          && isBulletChar(prevCh.text)
-          && /[A-Za-z0-9]/.test(ch.text)) {
-          wordsInitial.push(currentWord);
-          currentWord = [];
-          currentWord.push(ch);
-          continue;
-        }
-        if ((ch.fontInfo.bold !== prevCh.fontInfo.bold
-          || ch.fontInfo.italic !== prevCh.fontInfo.italic)
-          && !(',.;:!?)]}”’'.includes(ch.text) && gap <= fontSizeMin * 0.15)
-          && !(('—–'.includes(ch.text) || '—–'.includes(prevCh.text)) && gap <= fontSizeMin * 0.15)) {
-          wordsInitial.push(currentWord);
-          currentWord = [];
-        // Split at font family change.
-        // Skip when chars are visually adjacent (gap near zero), since typeset documents often use a different font for punctuation (e.g., a MinionPro comma between MyriadPro digits).
-        // Symbol fonts and symbol-block codepoints split regardless of gap: an icon or marker glued to text is still not part of the word.
-        } else if (ch.fontInfo.familyName !== prevCh.fontInfo.familyName
-          && (gap > fontSizeMin * 0.15
-            || isSymbolFontChar(ch)
-            || isSymbolFontChar(prevCh)
-            || isSymbolChar(ch.text)
-            || isSymbolChar(prevCh.text))) {
-          wordsInitial.push(currentWord);
-          currentWord = [];
-        // Split after right double quote followed by a letter.
-        } else if (prevCh.text === '\u201D' && /[A-Za-z]/.test(ch.text)) {
-          wordsInitial.push(currentWord);
-          currentWord = [];
-        // Split at forward x-gap (word spacing).
-        } else if (gap > ch.fontSize * 0.15) {
-          wordsInitial.push(currentWord);
-          currentWord = [];
-        // Split at baseline (y-position) change — separates superscripts from adjacent text.
-        } else if (fontSizeMin > 0 && Math.abs(ch.y - prevCh.y) > fontSizeMin * 0.25) {
-          wordsInitial.push(currentWord);
-          currentWord = [];
-        // Split at large backward x-jump: the chars are at different visual positions adjacent only in stream order (e.g., sidebar text followed by body text).
-        // ch.x < prevCh.x is required because an oversized advance width (e.g., a wide curly apostrophe U+2019) can put the next char's x inside the previous glyph's bbox with no real jump.
-        } else if (gap < -ch.fontSize * 0.5 && ch.x < prevCh.x) {
-          wordsInitial.push(currentWord);
-          currentWord = [];
-        // Split where x goes backward and font size increases — new small caps title-case word.
-        } else if (gap < -fontSizeMin * 0.1 && fontSizeMin > 0 && ch.fontSize > prevCh.fontSize * 1.1) {
-          wordsInitial.push(currentWord);
-          currentWord = [];
-        // Oversized ornamental glyph adjacent to body text: shares baseline and font family with its neighbors,
-        // and its wide bbox swallows the gap, so font-size mismatch is the only break signal.
-        } else if (fontSizeMin > 0 && Math.max(ch.fontSize, prevCh.fontSize) >= fontSizeMin * 2) {
-          wordsInitial.push(currentWord);
-          currentWord = [];
-        // Split before dot leaders: a non-period char followed by a run of 5+ periods.
-        } else if (ch.text === '.' && prevCh.text !== '.') {
-          let dotCount = 0;
-          for (let j = i; j < lineChars.length && lineChars[j].text === '.'; j++) dotCount++;
-          if (dotCount >= 5) {
-            wordsInitial.push(currentWord);
-            currentWord = [];
-          }
-        // Per-font word-gap threshold for zero-space fonts (derived above).
-        // Last in the ladder so it decides only boundaries no existing rule claims, which keeps every current split intact and makes the added splits cleanly removable by the backstop below.
-        // A split landing before a dash would cut inside a compound token, so those boundaries never split here.
-        } else if (wordGapThresholds.size > 0
-          && ch.fontInfo.familyName === prevCh.fontInfo.familyName
-          && !/[-\u2010\u2011\u2013\u2014]/.test(ch.text)
-          && !WORDGAP_MARK_RE.test(ch.text) && !WORDGAP_MARK_RE.test(prevCh.text)) {
-          const th = wordGapThresholds.get(keyOf(ch));
-          if (th !== undefined && gap > ch.fontSize * th) {
-            adaptiveSplitAfter.add(prevCh);
-            wordsInitial.push(currentWord);
-            currentWord = [];
-          }
-        }
-      }
-      currentWord.push(ch);
-    }
-    if (currentWord.length > 0) wordsInitial.push(currentWord);
-    // Word gaps cannot slice Latin text into single letters.
-    // A line whose adaptive splits leave it mostly one-letter tokens is letter-spaced or stretch-justified, so undo exactly those splits.
-    if (adaptiveSplitAfter.size > 0) {
-      let single = 0;
-      for (let wI = 0; wI < wordsInitial.length; wI++) {
-        const w = wordsInitial[wI];
-        if (w.length === 1 && /[A-Za-z]/.test(w[0].text)) single++;
-      }
-      if (single / wordsInitial.length > 0.4) {
-        for (let wi = wordsInitial.length - 2; wi >= 0; wi--) {
-          const w = wordsInitial[wi];
-          if (adaptiveSplitAfter.has(w[w.length - 1])) {
-            w.push(...wordsInitial[wi + 1]);
-            wordsInitial.splice(wi + 1, 1);
-          }
-        }
-      }
-    }
-
-    // Sort words by x-position of their first character so line reads left-to-right.
-    wordsInitial.sort((a, b) => a[0].x - b[0].x);
-
-    // Merge adjacent words that were split at a small caps boundary.
-    // A single uppercase char followed by an all-uppercase word at smaller font size,
-    // with the same font family and no baseline shift, is likely a single small-caps word.
-    const wordsMerged = [];
-    for (let wi = 0; wi < wordsInitial.length; wi++) {
-      const curr = wordsInitial[wi];
-      const next = wordsInitial[wi + 1];
-      if (curr.length === 1 && /[A-Z]/.test(curr[0].text) && next && next.length > 0
-        && /[A-Z]/.test(next[0].text)
-        && curr[0].fontInfo.familyName === next[0].fontInfo.familyName
-        && next[0].fontSize < curr[0].fontSize * 0.95
-        && Math.abs(next[0].y - curr[0].y) / Math.min(next[0].fontSize, curr[0].fontSize) < 0.15) {
-        // Only merge if the gap between the letter and the next word is small enough
-        // to be a small caps word (not a separate label like "A Reach," or "B Fork").
-        // Real small caps have the letter visually adjacent to the rest of the word.
-        const lastChar = curr[curr.length - 1];
-        const nextChar = next[0];
-        const gap = nextChar.x - (lastChar.x + lastChar.width);
-        if (gap <= nextChar.fontSize * 0.3) {
-          wordsMerged.push([...curr, ...next]);
-          wi++; // skip next
-        } else {
-          wordsMerged.push(curr);
-        }
-      } else {
-        wordsMerged.push(curr);
-      }
-    }
-
-    // CJK word splitting: each CJK character becomes its own word.
-    const wordsAfterCJK = [];
-    for (let wmI = 0; wmI < wordsMerged.length; wmI++) {
-      const wordChars = wordsMerged[wmI];
-      const wordText = wordChars.map((c) => c.text).join('');
-      if (calcLang(wordText) === 'chi_sim') {
-        const cjkLike = (/** @type {string} */ t) => {
-          const code = t.codePointAt(0) || 0;
-          return calcLang(t) === 'chi_sim'
-            || (code >= 0x3000 && code <= 0x30FF) // CJK symbols and punctuation, hiragana, katakana
-            || (code >= 0x31F0 && code <= 0x31FF) // katakana phonetic extensions
-            || (code >= 0x1100 && code <= 0x11FF) || (code >= 0x3130 && code <= 0x318F) || (code >= 0xAC00 && code <= 0xD7AF) // hangul
-            || (code >= 0xFF00 && code <= 0xFFEF); // halfwidth and fullwidth forms
-        };
-        let run = [];
-        for (let chI = 0; chI < wordChars.length; chI++) {
-          const ch = wordChars[chI];
-          if (cjkLike(ch.text)) {
-            if (run.length > 0) {
-              wordsAfterCJK.push(run);
-              run = [];
-            }
-            wordsAfterCJK.push([ch]);
-          } else {
-            run.push(ch);
-          }
-        }
-        if (run.length > 0) wordsAfterCJK.push(run);
-      } else {
-        wordsAfterCJK.push(wordChars);
-      }
-    }
-
-    if (wordsAfterCJK.length === 0) continue;
-
-    // Split words at superscript boundaries (baseline shift + font size change).
-    // Each entry in `words` is { chars, sup, smallCapsAlt, smallCapsAltTitleCase, smallCapsLargeFontSize }.
-    const words = [];
-    /** Baseline Y of the first non-superscript word, for bbox correction. */
-    let normalBaselineY = null;
-    /** Whether small caps (via font size reduction without baseline shift) is currently active. */
-    let smallCapsAltActive = false;
-
-    for (let wi = 0; wi < wordsAfterCJK.length; wi++) {
-      const wordChars = wordsAfterCJK[wi];
-      // Scan for baseline/size discontinuities within this word to detect superscript transitions.
-      const splitPoints = [];
-      for (let ci = 1; ci < wordChars.length; ci++) {
-        const prev = wordChars[ci - 1];
-        const curr = wordChars[ci];
-        const fontSizeMin = Math.min(prev.fontSize, curr.fontSize);
-        if (fontSizeMin === 0) continue;
-        const baselineDelta = (curr.y - prev.y) / fontSizeMin;
-        const sizeDelta = (curr.fontSize - prev.fontSize) / fontSizeMin;
-
-        // Superscript start: baseline goes up (positive in page coords means down, but y is inverted),
-        // size decreases. Superscript end: baseline goes back down, size increases.
-        if (Number.isFinite(baselineDelta) && Number.isFinite(sizeDelta)
-          && ((baselineDelta < -0.25 && sizeDelta < -0.05) || (baselineDelta > 0.25 && sizeDelta > 0.05))) {
-          splitPoints.push({ index: ci, sizeDelta });
-        } else if (!!prev.superior !== !!curr.superior) {
-          // A superior-glyph boundary carries no size or baseline delta, so segment supness resolves by the flag itself rather than the delta rules.
-          splitPoints.push({ index: ci, sizeDelta: 0, bySuperior: true });
-        } else if (ci === 1 && /[A-Z]/.test(prev.text) && curr.fontSize < prev.fontSize
-          && prev.fontSize > 0 && Math.abs(baselineDelta) < 0.1) {
-          // Fake small caps detection: font size decrease after first uppercase letter, no baseline shift.
-          // Mark and continue (don't split word).
-        }
-      }
-
-      // Split multiple footnote refs.  E.g. "(1)(3)" or "[1][2][3]".
-      let forceSupForSplits = false;
-      if (splitPoints.length === 0 && wordChars.length > 4) {
-        const wText = wordChars.map((/** @type {any} */ c) => c.text).join('');
-        let openClose = null;
-        if (/^(\(\d+\))+$/.test(wText)) openClose = ['(', ')'];
-        else if (/^(\[\d+\])+$/.test(wText)) openClose = ['[', ']'];
-        if (openClose) {
-          const [open, close] = openClose;
-          for (let ci = 1; ci < wordChars.length; ci++) {
-            if (wordChars[ci - 1].text === close && wordChars[ci].text === open) {
-              splitPoints.push({ index: ci, sizeDelta: 0 });
-            }
-          }
-          const wFontSize = wordChars[0].fontSize;
-          const prevNeighbor = wi > 0 ? wordsAfterCJK[wi - 1] : null;
-          const nextNeighbor = wi + 1 < wordsAfterCJK.length ? wordsAfterCJK[wi + 1] : null;
-          const prevFontSize = prevNeighbor && prevNeighbor.length > 0 ? prevNeighbor[0].fontSize : 0;
-          const nextFontSize = nextNeighbor && nextNeighbor.length > 0 ? nextNeighbor[0].fontSize : 0;
-          if ((prevFontSize > 0 && wFontSize < prevFontSize * 0.95)
-            || (nextFontSize > 0 && wFontSize < nextFontSize * 0.95)) {
-            forceSupForSplits = true;
-          }
-        }
-      }
-
-      if (splitPoints.length === 0) {
-        // A word set entirely in superior glyphs (a standalone note marker) is superscript with no boundary to detect.
-        words.push({
-          chars: wordChars, sup: wordChars.every((c) => c.superior), dropcap: false, smallCapsAlt: smallCapsAltActive, smallCapsAltTitleCase: false, smallCapsLargeFontSize: 0,
-        });
-      } else {
-        // Split at each superscript boundary.
-        let start = 0;
-        let prevWasSup = false;
-        for (const sp of splitPoints) {
-          if (sp.index > start) {
-            let supForSegment;
-            if (forceSupForSplits) {
-              supForSegment = true;
-            } else if (sp.bySuperior) {
-              supForSegment = !!wordChars[start].superior;
-            } else if (sp.sizeDelta > 0) {
-              supForSegment = prevWasSup;
-            } else {
-              supForSegment = sp.sizeDelta < 0;
-            }
-            words.push({
-              chars: wordChars.slice(start, sp.index), sup: supForSegment, dropcap: false, smallCapsAlt: false, smallCapsAltTitleCase: false, smallCapsLargeFontSize: 0,
-            });
-            if (!supForSegment && normalBaselineY === null) {
-              normalBaselineY = wordChars[start].y;
-            }
-            prevWasSup = supForSegment;
-          }
-          start = sp.index;
-          prevWasSup = sp.bySuperior ? !!wordChars[sp.index].superior : (forceSupForSplits ? true : sp.sizeDelta < 0);
-        }
-        // Remaining chars after last split point.
-        if (start < wordChars.length) {
-          words.push({
-            chars: wordChars.slice(start), sup: prevWasSup, dropcap: false, smallCapsAlt: false, smallCapsAltTitleCase: false, smallCapsLargeFontSize: 0,
-          });
-          if (!prevWasSup && normalBaselineY === null) {
-            normalBaselineY = wordChars[start].y;
-          }
-        }
-      }
-
-      // Track baseline of non-superscript words.
-      if (normalBaselineY === null && words.length > 0 && !words[words.length - 1].sup) {
-        normalBaselineY = words[words.length - 1].chars[0].y;
-      }
-    }
-
-    // A drop cap descends across several lines, so its baseline sits below the following word's.
-    for (let i = 0; i < words.length; i++) {
-      if (words[i].sup || words[i].chars.length !== 1) continue;
-      const nextIdx = i + 1;
-      if (nextIdx >= words.length || words[nextIdx].chars.length === 0) continue;
-      const dcFontSize = words[i].chars[0].fontSize;
-      const nextFontSize = words[nextIdx].chars[0].fontSize;
-      if (dcFontSize > nextFontSize * 2 && words[i].chars[0].y > words[nextIdx].chars[0].y) {
-        words[i].dropcap = true;
-      }
-    }
-
-    let supChanged = true;
-    while (supChanged) {
-      supChanged = false;
-      for (let i = 0; i < words.length; i++) {
-        if (words[i].sup || words[i].dropcap || words[i].chars.length === 0) continue;
-        if (words[i].chars.length > 4) {
-          const wText = words[i].chars.map((c) => c.text).join('');
-          if (!/^[([]\d+[)\]]$/.test(wText)) continue;
-        }
-        const wChars = words[i].chars;
-        const wFontSize = wChars.reduce((sum, c) => sum + c.fontSize, 0) / wChars.length;
-        const wBaseline = wChars.reduce((sum, c) => sum + c.y, 0) / wChars.length;
-
-        // Check if the next word continues at the same small size (size transition, not superscript).
-        let followIdx = i + 1;
-        while (followIdx < words.length && (words[followIdx].sup || words[followIdx].dropcap)) followIdx++;
-        let sizeTransition = false;
-        if (followIdx < words.length && words[followIdx].chars.length > 0) {
-          const followFontSize = words[followIdx].chars.reduce((sum, c) => sum + c.fontSize, 0) / words[followIdx].chars.length;
-          sizeTransition = Math.abs(wFontSize - followFontSize) < Math.max(wFontSize, followFontSize) * 0.1;
-        }
-
-        // Compare with the previous non-sup, non-dropcap word.
-        // Skip when the next word continues at the same small size (size transition, not superscript).
-        let prevIdx = i - 1;
-        while (prevIdx >= 0 && (words[prevIdx].sup || words[prevIdx].dropcap)) prevIdx--;
-        if (!sizeTransition && prevIdx >= 0 && words[prevIdx].chars.length > 0) {
-          const prevChars = words[prevIdx].chars;
-          const prevFontSize = prevChars.reduce((sum, c) => sum + c.fontSize, 0) / prevChars.length;
-          const prevBaseline = prevChars.reduce((sum, c) => sum + c.y, 0) / prevChars.length;
-          const fontSizeMin = Math.min(wFontSize, prevFontSize);
-          if (fontSizeMin > 0) {
-            const sizeDelta = (wFontSize - prevFontSize) / fontSizeMin;
-            const baselineDelta = (wBaseline - prevBaseline) / fontSizeMin;
-            if (sizeDelta < -0.05 && baselineDelta < -0.25) {
-              words[i].sup = true;
-              supChanged = true;
-              if (normalBaselineY === null) normalBaselineY = prevBaseline;
-              continue;
-            }
-            // A much smaller word still needs a raised baseline to count as a superscript.
-            // Without that guard, a glyph merely smaller than its neighbor but sitting on the baseline (or below it, like a subscript) would be wrongly flagged.
-            if (sizeDelta < -0.3 && baselineDelta < -0.05) {
-              words[i].sup = true;
-              supChanged = true;
-              if (normalBaselineY === null) normalBaselineY = prevBaseline;
-              continue;
-            }
-          }
-        }
-
-        // Compare with the next non-sup, non-dropcap word.
-        let nextNonSupIdx = i + 1;
-        while (nextNonSupIdx < words.length && (words[nextNonSupIdx].sup || words[nextNonSupIdx].dropcap)) nextNonSupIdx++;
-        if (nextNonSupIdx < words.length && words[nextNonSupIdx].chars.length > 0) {
-          const nextChars = words[nextNonSupIdx].chars;
-          const nextFontSize = nextChars.reduce((sum, c) => sum + c.fontSize, 0) / nextChars.length;
-          const nextBaseline = nextChars.reduce((sum, c) => sum + c.y, 0) / nextChars.length;
-          const fontSizeMin = Math.min(wFontSize, nextFontSize);
-          if (fontSizeMin > 0) {
-            const sizeDelta = (wFontSize - nextFontSize) / fontSizeMin;
-            const baselineDelta = (wBaseline - nextBaseline) / fontSizeMin;
-            if (sizeDelta < -0.05 && baselineDelta < -0.25) {
-              words[i].sup = true;
-              supChanged = true;
-              if (normalBaselineY === null) normalBaselineY = nextBaseline;
-              continue;
-            }
-            // See the prev-word branch above: a large size drop alone is not a superscript unless the baseline is also raised.
-            if (sizeDelta < -0.3 && baselineDelta < -0.05) {
-              words[i].sup = true;
-              supChanged = true;
-              if (normalBaselineY === null) normalBaselineY = nextBaseline;
-              continue;
-            }
-          }
-        }
-      }
-    }
-
-    // Recalculate normalBaselineY after word-level superscript detection.
-    // This prevents baseline from being set based on a line-leading superscript.
-    normalBaselineY = null;
-    for (let wI = 0; wI < words.length; wI++) {
-      const w = words[wI];
-      if (!w.sup && !w.dropcap && w.chars.length > 0) {
-        normalBaselineY = w.chars[0].y;
-        break;
-      }
-    }
-
-    // A full-size "FN"+number reference (the Westlaw footnote-marker convention) never drops in size, so the size-delta tests above miss it.
-    // The unambiguous "FN"+digits content plus a baseline raised above the line's normal baseline (y grows downward) marks it as a superscript reference.
-    if (normalBaselineY !== null) {
-      for (let wI = 0; wI < words.length; wI++) {
-        const w = words[wI];
-        if (w.sup || w.dropcap || w.chars.length === 0) continue;
-        if (!/^FN\d{1,3}$/.test(w.chars.map((c) => c.text).join(''))) continue;
-        if (w.chars[0].y < normalBaselineY - w.chars[0].fontSize * 0.2) w.sup = true;
-      }
-    }
-
-    // Detect fake small caps across word boundaries.
-    // Look for words with mixed font sizes where all alpha chars are uppercase.
-    // Chars at the smaller font size are "fake small caps" of their lowercase equivalents.
-    let smallCapsBaseFontSize = 0;
-    for (let i = 0; i < words.length; i++) {
-      if (words[i].sup) continue;
-      const wc = words[i].chars;
-      if (wc.length < 2) continue;
-      let maxFontSize = 0;
-      let minFontSize = Infinity;
-      for (let cI = 0; cI < wc.length; cI++) {
-        const c = wc[cI];
-        if (c.fontSize > maxFontSize) maxFontSize = c.fontSize;
-        if (c.fontSize < minFontSize) minFontSize = c.fontSize;
-      }
-      const hasMixedSizes = maxFontSize > 0 && minFontSize < maxFontSize * 0.95;
-      if (hasMixedSizes) {
-        const allText = wc.map((c) => c.text).join('');
-        if (!/[a-z]/.test(allText) && /[A-Z]/.test(allText)) {
-          const largeChar = wc.find((c) => c.fontSize >= maxFontSize * 0.95);
-          const smallChar = wc.find((c) => c.fontSize <= minFontSize * 1.05);
-          const baselineDelta = largeChar && smallChar ? Math.abs(smallChar.y - largeChar.y) / minFontSize : 0;
-          if (baselineDelta < 0.15) {
-            words[i].smallCapsAlt = true;
-            words[i].smallCapsLargeFontSize = maxFontSize;
-            const firstAlpha = wc.find((c) => /[A-Z]/.test(c.text));
-            if (firstAlpha && firstAlpha.fontSize >= maxFontSize * 0.95) {
-              words[i].smallCapsAltTitleCase = true;
-            }
-            smallCapsAltActive = true;
-            smallCapsBaseFontSize = maxFontSize;
-          }
-        }
-      } else if (smallCapsAltActive) {
-        const firstCharFontSize = wc[0].fontSize;
-        const secondCharFontSize = wc[1].fontSize;
-        const fontSizeMin = Math.min(firstCharFontSize, secondCharFontSize);
-        const sizeDelta = fontSizeMin > 0 ? (secondCharFontSize - firstCharFontSize) / fontSizeMin : 0;
-        if (Number.isFinite(sizeDelta) && sizeDelta > 0.05) {
-          smallCapsAltActive = false;
-        } else {
-          words[i].smallCapsAlt = true;
-          words[i].smallCapsLargeFontSize = smallCapsBaseFontSize;
-        }
-      }
-    }
-
-    // Compute line bbox from all non-superscript chars (or all chars if none are non-sup)
-    const allLineChars = [];
-    const nonSupChars = [];
-    for (let wI = 0; wI < words.length; wI++) {
-      const w = words[wI];
-      for (let cI = 0; cI < w.chars.length; cI++) {
-        const c = w.chars[cI];
-        allLineChars.push(c);
-        if (!w.sup) nonSupChars.push(c);
-      }
-    }
-    const bboxChars = nonSupChars.length > 0 ? nonSupChars : allLineChars;
-
-    let lineLeft = Infinity;
-    let lineRight = -Infinity;
-    let lineTop = Infinity;
-    let lineBottom = -Infinity;
-    for (let cI = 0; cI < bboxChars.length; cI++) {
-      const c = bboxChars[cI];
-      const l = Math.round(c.x);
-      const r = Math.round(c.x + c.width);
-      const t = Math.round(c.y - (c.fontInfo.ascent / 1000) * c.fontSize);
-      const b = Math.round(c.y - (c.fontInfo.descent / 1000) * c.fontSize);
-      if (l < lineLeft) lineLeft = l;
-      if (r > lineRight) lineRight = r;
-      if (t < lineTop) lineTop = t;
-      if (b > lineBottom) lineBottom = b;
-    }
-
-    // Baseline: use the first non-superscript word's baseline, or fall back to first char.
-    const baselineY = normalBaselineY ?? allLineChars[0].y;
-    const baselineOffset = Math.round(baselineY - lineBottom);
-    const ascHeight = (nonSupChars.length > 0 ? nonSupChars[0] : allLineChars[0]).fontSize * 0.6;
-
-    // Compute baseline slope from the text direction vector (more robust than char position delta).
-    // This matches mupdf stext which uses the dir attribute: slope = dir[1] for orientation 0.
-    let baselineSlope = 0;
-    const lineOrientation = allLineChars[0].orientation;
-    let sumDirX = 0;
-    let sumDirY = 0;
-    for (let cI = 0; cI < bboxChars.length; cI++) {
-      sumDirX += bboxChars[cI].dirX;
-      sumDirY += bboxChars[cI].dirY;
-    }
-    const lineDirMag = Math.hypot(sumDirX, sumDirY);
-    if (lineDirMag > 0) {
-      const ndx = sumDirX / lineDirMag;
-      const ndy = sumDirY / lineDirMag;
-      if (lineOrientation === 1) {
-        baselineSlope = round6(-ndx);
-      } else if (lineOrientation === 2) {
-        baselineSlope = round6(-ndy);
-      } else if (lineOrientation === 3) {
-        baselineSlope = round6(ndx);
-      } else if (Math.abs(ndx) > 0.01) {
-        // Orientation 0: slope = ndy (equivalent to mupdf dir[1] for unit direction vector).
-        // For small angles, ndy ≈ sin(θ) ≈ tan(θ), matching the asin() conversion to degrees.
-        baselineSlope = round6(ndy);
-      }
-    }
-
-    const lineBbox = {
-      left: lineLeft, top: lineTop, right: lineRight, bottom: lineBottom,
-    };
-    const lineObj = new ocr.OcrLine(pageObj, lineBbox, [baselineSlope, baselineOffset], ascHeight, null);
-
-    // Set orientation from the line's characters (all chars in a line have the same orientation
-    // due to the grouping constraint, so use the first char's orientation).
-    lineObj.orientation = lineOrientation;
-
-    // Build words
-    for (let wi = 0; wi < words.length; wi++) {
-      const wordChars = words[wi].chars;
-      const isSup = words[wi].sup;
-      const wordText = wordChars.map((c) => c.text).join('');
-      if (wordText.trim() === '') continue;
-
-      const wordLang = calcLang(wordText);
-      langSet.add(wordLang);
-
-      // Compute word bbox
-      const wordLeft = Math.round(wordChars[0].x);
-      const wordRight = Math.round(wordChars[wordChars.length - 1].x + wordChars[wordChars.length - 1].width);
-      const wordTop = wordChars.reduce((m, c) => Math.min(m, Math.round(c.y - (c.fontInfo.ascent / 1000) * c.fontSize)), Infinity);
-      const wordBottom = wordChars.reduce((m, c) => Math.max(m, Math.round(c.y - (c.fontInfo.descent / 1000) * c.fontSize)), -Infinity);
-
-      const wordBbox = {
-        left: wordLeft, top: wordTop, right: wordRight, bottom: wordBottom,
-      };
-
-      const wordID = `word_${n + 1}_${pageObj.lines.length + 1}_${wi + 1}`;
-      if (glyphOpMap) glyphOpMap.words.set(wordID, wordChars);
-
-      // Where a lone symbol glyph is actually drawn, for the fill detector's checkbox arm.
-      // The bbox above is the descriptor's em box, which for symbol fonts describes the Latin face they were cut from, so a checkbox glyph's square can sit a quarter of its height below it.
-      // Latin codepoints are skipped because no box glyph is one, and measuring every "a" and "1" would mean parsing outlines for every text font in the document.
-      if (wordChars.length === 1 && !wordChars[0].orientation && wordText.codePointAt(0) > 0xFF) {
-        const glyphChar = wordChars[0];
-        const ink = glyphChar._font ? glyphInkBox(glyphChar._font, glyphChar._charCode) : null;
-        if (ink) {
-          fillGlyphBoxes.push({
-            id: wordID,
-            bbox: {
-              left: Math.round(glyphChar.x + ink.left * glyphChar.fontSize),
-              top: Math.round(glyphChar.y - ink.yMax * glyphChar.fontSize),
-              right: Math.round(glyphChar.x + ink.right * glyphChar.fontSize),
-              bottom: Math.round(glyphChar.y - ink.yMin * glyphChar.fontSize),
-            },
-          });
-        }
-      }
-      const wordObj = new ocr.OcrWord(lineObj, wordID, wordText, wordBbox);
-      wordObj.conf = 100;
-      wordObj.visualCoords = false;
-      wordObj.lang = wordLang;
-      // On OcrWord these signals would serialize into every .scribe export and outlive their only consumer, the layout pass.
-      const artifact = wordChars.some((c) => c.artifact);
-      const sChar = wordChars.find((c) => c.structTag) || null;
-      const brokenFont = wordChars.some((c) => brokenToUnicodeFont(c._font));
-      if (artifact || sChar || brokenFont) {
-        wordSignals.set(wordObj, {
-          artifact, mcid: sChar?.mcid ?? null, structElemId: null, structElemTag: null, brokenFont,
-        });
-      }
-
-      // Style from first alphanumeric character (matching mupdf behavior for leading punctuation)
-      const firstAlphaNum = wordChars.find((c) => /[A-Za-z\d]/.test(c.text)) || wordChars[0];
-
-      // Presence of a native-text entry is what marks a word editable, so only visibly drawn words get one.
-      // Sup words keep their true raised y here even though their char bboxes below are normalized onto the body line.
-      if (!wordChars.some((c) => c.invisible || c.alpha === 0)) {
-        /** @type {NativeTextWord} */
-        const ntEntry = { baselineY: round3(wordChars[0].y) };
-        if (Number.isFinite(firstAlphaNum._font?.fontObjNum)) ntEntry.fontObjNum = firstAlphaNum._font.fontObjNum;
-        // The edit path re-typesets along a horizontal pen with the font's own codes, which a Type 3 font or vertical writing does not give it.
-        if (wordChars.some((c) => (c._font && (c._font.type3 || c._font.verticalMode)) || c.sharedStream)) ntEntry.uneditable = true;
-        // Faux-bold words are redrawn with the same stroke, or the edit visibly thins them.
-        if ((firstAlphaNum.renderMode === 1 || firstAlphaNum.renderMode === 2) && firstAlphaNum.strokeWidthPx > 0) {
-          ntEntry.renderMode = firstAlphaNum.renderMode;
-          ntEntry.strokeWidthPx = round3(firstAlphaNum.strokeWidthPx);
-          const strokeRgb = firstAlphaNum.strokeColor ? colorToRgb(firstAlphaNum.strokeColor) : null;
-          if (strokeRgb) ntEntry.strokeColor = rgbToHex(strokeRgb);
-        }
-        nativeText[wordID] = ntEntry;
-      }
-
-      wordObj.style.font = firstAlphaNum.fontInfo.familyName;
-      wordObj.style.bold = firstAlphaNum.fontInfo.bold;
-      wordObj.style.italic = firstAlphaNum.fontInfo.italic;
-
-      if (firstAlphaNum.textColor) {
-        const rgb = colorToRgb(firstAlphaNum.textColor);
-        if (rgb) wordObj.style.color = rgbToHex(rgb);
-      }
-      if (firstAlphaNum.invisible) {
-        wordObj.style.opacity = 0;
-      } else if (typeof firstAlphaNum.alpha === 'number') {
-        wordObj.style.opacity = firstAlphaNum.alpha;
-      }
-
-      // For superscript and drop cap words, use the raw font size.
-      // round3 collapses ~1e-16 drift from the (300/72) scale-factor multiplication chain;
-      // layout uses char-level fontSize unchanged, only the user/test-facing style.size is rounded.
-      if (isSup) {
-        wordObj.style.size = round3(wordChars[0].fontSize);
-        wordObj.style.sup = true;
-      } else if (words[wi].dropcap) {
-        wordObj.style.size = round3(wordChars[0].fontSize);
-        wordObj.style.dropcap = true;
-      } else {
-        wordObj.style.size = round3(firstAlphaNum.fontSize);
-      }
-
-      // Small caps detection
-      if (firstAlphaNum.fontInfo.smallCaps) {
-        // Method A: Font name indicates small caps.
-        wordObj.style.smallCaps = true;
-      } else if (words[wi].smallCapsAlt) {
-        // Method B: Fake small caps (font size decrease, no baseline shift, all uppercase).
-        if (!/[a-z]/.test(wordObj.text) && /[A-Z].?[A-Z]/.test(wordObj.text)) {
-          wordObj.style.smallCaps = true;
-          if (words[wi].smallCapsLargeFontSize > 0) {
-            wordObj.style.size = round3(words[wi].smallCapsLargeFontSize);
-          }
-        }
-      }
-
-      // Underline detection: a thin horizontal rectangle that overlaps this word, sits just below the baseline, and does not clash with the text color.
-      if (underlineRects.length > 0) {
-        const baselineYWord = wordChars[0].y;
-        const charColor = wordChars[0].textColor;
-        // A rect extending well past the line's text on either side is a table-row divider or section line passing under the word, not an underline.
-        // The tolerance absorbs the slight overshoot real underlines get from stroke caps and trailing spaces.
-        const lineOverhangLimit = wordChars[0].fontSize * 0.5;
-        for (let rectI = 0; rectI < underlineRects.length; rectI++) {
-          const rect = underlineRects[rectI];
-          if (rect.right > wordLeft && rect.left < wordRight
-            && rect.y >= baselineYWord - wordChars[0].fontSize * 0.1
-            && rect.y <= baselineYWord + wordChars[0].fontSize * 0.35
-            && rect.left >= lineLeft - lineOverhangLimit
-            && rect.right <= lineRight + lineOverhangLimit) {
-            // Color match: a saturated line whose hue differs from the text is a decorative line, not a text underline.
-            // Normalize across color spaces first, since the same black may be stored as DeviceGray for the text and DeviceRGB for the path.
-            // A grayscale line is exempt: producers draw hyperlink underlines in neutral gray under black link text, and the overhang guard above already pins the rect within the line.
-            if (rect.color && charColor) {
-              const rectRgb = colorToRgb(rect.color);
-              const charRgb = colorToRgb(charColor);
-              const rectGray = rectRgb && Math.max(rectRgb[0], rectRgb[1], rectRgb[2]) - Math.min(rectRgb[0], rectRgb[1], rectRgb[2]) < 0.1;
-              const bothDark = rectRgb && charRgb
-                && rectRgb.every((v) => v < 0.3) && charRgb.every((v) => v < 0.3);
-              if (rectRgb && charRgb && !bothDark && !rectGray
-                && rectRgb.some((v, ci) => Math.abs(v - charRgb[ci]) > 0.1)) {
+          if (lastNonSpace) {
+            const spMaxFs = Math.max(ch.fontSize, lastNonSpace.fontSize);
+            const spFsChange = Math.abs(ch.fontSize - lastNonSpace.fontSize) > spMaxFs * 0.1;
+            const spYGap = Math.abs((ch._perpDist ?? ch.y) - (lastNonSpace._perpDist ?? lastNonSpace.y));
+            if (spFsChange) {
+              const spMinFs = Math.min(ch.fontSize, lastNonSpace.fontSize);
+              if (spYGap > spMaxFs * 0.7 || spYGap > spMinFs * 1.5) {
+                lines.push(currentLine);
+                currentLine = [ch];
+                anchorY = ch._perpDist ?? ch.y;
+                anchorFontSize = ch.fontSize;
+                lineBodyY = null;
+                lineBodySize = 0;
                 continue;
               }
             }
-            wordObj.style.underline = true;
-            // Mark the rect as consumed so parseSinglePage does not carry it into pageObj.graphicLines as a paragraph separator.
-            rect.isUnderline = true;
-            break;
           }
+          currentLine.push(ch);
+          continue;
         }
-      }
 
-      fontSet.add(cleanFamilyName(wordObj.style.font));
-
-      // Create char objects
-      wordObj.chars = wordChars.map((c) => {
-        let charTop = Math.round(c.y - (c.fontInfo.ascent / 1000) * c.fontSize);
-        let charBottom = Math.round(c.y - (c.fontInfo.descent / 1000) * c.fontSize);
-        // Adjust superscript char bbox.
-        if (isSup && normalBaselineY !== null) {
-          const supBaselineOffset = c.y - normalBaselineY;
-          charTop -= Math.round(supBaselineOffset);
-          charBottom -= Math.round(supBaselineOffset);
-        }
-        return new ocr.OcrChar(c.text, {
-          left: Math.round(c.x), top: charTop, right: Math.round(c.x + c.width), bottom: charBottom,
-        });
-      });
-
-      // Char bboxes are rounded, so edited text redrawn from them has visibly wrong letter spacing.
-      const ntEntry = nativeText[wordID];
-      if (ntEntry) {
-        ntEntry.penX = wordChars.map((c) => round3(c.x));
-        // The Edit Text controls read the shear to tell a sheared word from one whose font is italic; nothing in js/ does.
-        if (wordChars.some((c) => c.skew)) ntEntry.skew = wordChars.map((c) => c.skew || 0);
-        if (wordChars.some((c) => c.stretch)) ntEntry.stretch = wordChars.map((c) => c.stretch || 0);
-        // A character recorded later replaces a placeholder's U+E000 + code text in place, so the code is kept to find the glyph again.
-        const placeholderCode = (c) => (c._font?.type3 && Number.isInteger(c._charCode) && c.text === String.fromCodePoint(0xE000 + c._charCode) ? c._charCode : -1);
-        if (wordChars.some((c) => placeholderCode(c) >= 0)) ntEntry.codes = wordChars.map(placeholderCode);
-      }
-
-      // Apply small caps lowercase restoration.
-      if (wordObj.style.smallCaps && words[wi].smallCapsAlt) {
-        const lgFont = words[wi].smallCapsLargeFontSize;
-        const wc = words[wi].chars;
-        if (lgFont > 0) {
-          for (let ci = 0; ci < wordObj.chars.length; ci++) {
-            if (wc[ci].fontSize < lgFont * 0.95) {
-              wordObj.chars[ci].text = wordObj.chars[ci].text.toLowerCase();
+        // For comparison, use the last non-space char (spaces have unreliable font metrics).
+        let compPrev = dedupedChars[i - 1];
+        if (compPrev.text === ' ') {
+          for (let j = currentLine.length - 1; j >= 0; j--) {
+            if (currentLine[j].text !== ' ') {
+              compPrev = currentLine[j];
+              break;
             }
           }
-        } else if (words[wi].smallCapsAltTitleCase) {
-          wordObj.chars.slice(1).forEach((x) => { x.text = x.text.toLowerCase(); });
-        } else {
-          wordObj.chars.forEach((x) => { x.text = x.text.toLowerCase(); });
         }
-        wordObj.text = wordObj.chars.map((x) => x.text).join('');
-      }
 
-      // Stylistic ligatures are font-rendering decoration; downstream code
-      // (search, OCR diff, paragraph text) expects the component letters.
-      wordObj.text = ocr.replaceLigatures(wordObj.text);
+        const chY = ch._perpDist ?? ch.y;
+        const prevY = compPrev._perpDist ?? compPrev.y;
+        const yGap = Math.abs(chY - prevY);
+        const xGap = ch.x - (compPrev.x + compPrev.width);
+        // Type3 fonts with a non-standard FontMatrix (e.g. identity) can carry a Tf-derived fontSize far smaller than the glyphs' device-space size.
+        const chSize = Math.max(ch.fontSize, ch.width);
+        const prevSize = Math.max(compPrev.fontSize, compPrev.width);
+        const maxFont = Math.max(chSize, prevSize);
+        const minFont = Math.min(chSize, prevSize);
+        // The ratio compares Tf directly rather than the floored sizes, so natural advance variation ("i" vs "M") cannot read as a size change.
+        const fontRatio = ch.fontSize / compPrev.fontSize;
+        // Symbol glyphs set inline, such as Webdings arrows between words, can report a different orientation and font size while still belonging to the same visual line.
+        const symbolBoundary = isSymbolFontChar(ch)
+          || isSymbolFontChar(compPrev);
+        const inlineSymbolBoundary = symbolBoundary
+          && yGap < maxFont * 0.5
+          && xGap > -maxFont * 0.2
+          && xGap < maxFont;
 
-      // Run indices count ligature-expanded text, matching the replaceLigatures rewrite of the word text above.
-      // A word whose first char's style differs from the word style is skipped, since a run cannot express a styled prefix.
-      if (wordChars[0].fontInfo.bold === wordObj.style.bold
-        && wordChars[0].fontInfo.italic === wordObj.style.italic
-        && wordChars[0].fontInfo.smallCaps === wordObj.style.smallCaps) {
-        let textOffset = ocr.replaceLigatures(wordChars[0].text).length;
-        for (let ci = 1; ci < wordChars.length; ci++) {
-          const prevFi = wordChars[ci - 1].fontInfo;
-          const fi = wordChars[ci].fontInfo;
-          if (fi.bold !== prevFi.bold || fi.italic !== prevFi.italic || fi.smallCaps !== prevFi.smallCaps) {
-            const delta = {};
-            if (fi.bold !== wordObj.style.bold) delta.bold = fi.bold;
-            if (fi.italic !== wordObj.style.italic) delta.italic = fi.italic;
-            if (fi.smallCaps !== wordObj.style.smallCaps) delta.smallCaps = fi.smallCaps;
-            wordObj.styleRuns = wordObj.styleRuns || [];
-            wordObj.styleRuns.push({ i: textOffset, style: delta });
+        // Inline mathematics sets a few glyphs off the main baseline within one visual line, so the y-jump cuts below would tear them onto their own line without these exemptions.
+        // The exemptions must stay narrow, since a general baseline-shift exemption merges headings, captions, and table cells into adjacent lines.
+        const reducedScript = ch.fontSize < anchorFontSize * 0.85
+          && chY - ch.fontSize * 0.8 < anchorY + anchorFontSize * 0.2
+          && chY + ch.fontSize * 0.2 > anchorY - anchorFontSize * 0.8;
+        const radicalRadicand = (isRadicalText(compPrev.text) || isRadicalText(ch.text))
+          && fontRatio > 0.8 && fontRatio < 1.25
+          && xGap > -maxFont * 0.2 && xGap < maxFont * 0.5
+          && yGap < maxFont * 1.1;
+        // builtUpMath: built-up expressions (a fraction under a radical, nested scripts) stack glyphs at several vertical offsets within one line, beyond what reducedScript tolerates.
+        // Gated on hasMath because this wider envelope would merge adjacent lines on prose pages.
+        // The envelope is measured from anchorY rather than the previous char, which may itself be a displaced numerator or radicand.
+        const mathContext = hasMath && (isMathFontChar(ch)
+          || isMathFontChar(compPrev)
+          || isRadicalText(compPrev.text) || isRadicalText(ch.text)
+          || ch.fontSize < anchorFontSize * 0.85 || compPrev.fontSize < anchorFontSize * 0.85
+          || (fontRatio > 0.8 && fontRatio < 1.25 && Math.abs(chY - anchorY) < anchorFontSize * 0.35));
+        // 1.3 em covers built-up stacking yet stays below one line-pitch, so the first glyph of a true next line falls outside and still cuts.
+        const withinEnvelope = Math.abs(chY - anchorY) < anchorFontSize * 1.3;
+        // Horizontal continuity: a stacked script steps backward under the body glyph it modifies by up to ~1.5 body em.
+        // A true line return travels many body em back to the margin and still cuts.
+        // The backward bound is in body em rather than maxFont, since against a tiny script glyph a maxFont bound would sit inside the backward-x cut threshold and never suppress it.
+        const horizontalContinuity = xGap > -anchorFontSize * 1.5 && xGap < maxFont * 4;
+        const builtUpMath = hasMath && mathContext && withinEnvelope && horizontalContinuity;
+
+        const inlineMath = reducedScript || radicalRadicand || builtUpMath;
+
+        // Leading reduced-size marker: a line opening with a smaller raised glyph that resumes at full size on the same row, e.g. a footnote number starting its own definition.
+        // Without this the resume reads as a size-up plus baseline jump off the still-small anchor, and the marker is torn onto its own line.
+        const leadingMarker = anchorFontSize < ch.fontSize * 0.85
+          && xGap > -maxFont * 0.3 && xGap < maxFont * 0.8
+          && yGap < maxFont * 0.8;
+
+        let isCut = false;
+
+        if (ch.orientation !== compPrev.orientation && !inlineSymbolBoundary) isCut = true;
+
+        // No-overlap invariant: a reduced-size glyph whose baseline lies clearly outside the line's body band is on a different visual line and must cut, whatever the superscript rules below say.
+        // A true sub/superscript keeps a small offset that intersects the band.
+        // Full-size glyphs are exempt since a slightly-low one still overlaps the band, and a full-size next line is already cut by the y-jump rule below.
+        // leadingMarker and builtUpMath are exempt because a resuming body line and stacked math legitimately place reduced glyphs outside the band.
+        else if (lineBodySize > 0 && !leadingMarker && !builtUpMath
+          && ch.fontSize < lineBodySize * 0.85
+          && (chY - lineBodyY > lineBodySize * 0.4 || chY - lineBodyY < -lineBodySize * 0.9)) isCut = true;
+
+        else if ((yGap > maxFont * 0.7 || yGap > minFont * 1.5) && !inlineMath && !leadingMarker) isCut = true;
+
+        else if (xGap < -maxFont * 2 && !builtUpMath) isCut = true;
+
+        else if (xGap > maxFont * 4) isCut = true;
+
+        // The x-proximity guard avoids false cuts from glyph-metric noise on adjacent chars.
+        // The y-threshold loosens past one full font size of x-gap, where sustained mid-line baseline drift is implausible.
+        else if (!inlineMath && !leadingMarker && fontRatio > 0.8 && fontRatio < 1.25
+          && (xGap < -maxFont * 0.1 || xGap > maxFont * 0.5 || yGap > minFont * 0.5)
+          && yGap > (xGap > maxFont ? minFont * 0.2 : minFont * 0.3)) isCut = true;
+
+        // builtUpMath is exempt because a built-up expression is itself a size change beside full-size body text, and this cut would tear it apart.
+        else if (!inlineSymbolBoundary && !builtUpMath
+          && yGap > minFont * 0.1 && (fontRatio > 1.75 || fontRatio < 1 / 1.75)
+          && (xGap < -maxFont * 0.1 || xGap > maxFont * 0.5)) isCut = true;
+
+        // A size change that persists for several chars is a line transition, not a one-off superscript.
+        else if (!inlineSymbolBoundary && !builtUpMath && yGap > minFont * 0.1 && (fontRatio < 0.8 || fontRatio > 1.25)) {
+          let persistCount = 0;
+          const targetSize = Math.min(ch.fontSize, compPrev.fontSize);
+          for (let j = i + 1; j < dedupedChars.length && persistCount < 3; j++) {
+            if (dedupedChars[j].text === ' ') continue;
+            if (Math.abs(dedupedChars[j].fontSize - targetSize) < targetSize * 0.15) persistCount++;
+            else break;
           }
-          textOffset += ocr.replaceLigatures(wordChars[ci].text).length;
+          if (persistCount >= 3) isCut = true;
+        }
+
+        // Baseline drift: a same-size char whose baseline shifted from the anchor, bridged by an intervening superscript.
+        // Kept independent of the chain above so the persistent-size-change branch cannot swallow it.
+        // The size match is bidirectional because a line starting with a leading superscript followed by full-size text is promoting the anchor, not drifting from it.
+        // builtUpMath is exempt because a same-size radical or operator entering raised from prose is an inline-math excursion, not a drifted line.
+        if (!isCut && !builtUpMath
+          && ch.fontSize >= anchorFontSize * 0.8 && ch.fontSize <= anchorFontSize * 1.25
+          && Math.abs(chY - anchorY) > anchorFontSize * 0.3
+          && xGap > maxFont * 0.5) isCut = true;
+
+        if (isCut) {
+          lines.push(currentLine);
+          currentLine = [ch];
+          anchorY = chY;
+          anchorFontSize = ch.fontSize;
+          lineBodyY = chY;
+          lineBodySize = ch.fontSize;
+        } else {
+          currentLine.push(ch);
+          // On a math page a full-size glyph raised well above the anchor, e.g. a full-size citation marker ("spectrum⁶"), is positionally a superscript and must not promote the baseline.
+          // Promoting it would make the following baseline text read as drifted from the raised anchor and torn onto its own line.
+          if (ch.fontSize >= anchorFontSize * 0.8
+            && !(hasMath && chY < anchorY - anchorFontSize * 0.25)) {
+            anchorY = chY;
+          }
+          if (ch.text !== ' ' && (lineBodySize === 0 || ch.fontSize >= lineBodySize * 0.95)) {
+            lineBodySize = Math.max(lineBodySize, ch.fontSize);
+            lineBodyY = chY;
+          }
+        }
+      }
+      if (currentLine.length > 0) lines.push(currentLine);
+      return lines;
+    };
+    const clusteredLines = clusterLines();
+
+    const mergeStrayLines = (/** @type {Array<Array<PositionedChar>>} */ lines) => {
+      // PDF generators sometimes emit characters far from their neighbors in stream order, creating spurious single-char lines.
+      // The orphan is inserted at its x-position in the target line so word splitting groups it with its spatial neighbor.
+      // Both merge cases require x-adjacency, so a line whose extent misses the orphan by more than the loosest per-char slack cannot contain a match and is skipped whole.
+      // A table page of single-digit cells makes thousands of lines orphans, and without the skip every one re-walks every char on the page.
+      const lineExtents = lines.map((lineChars) => {
+        let minX = Infinity;
+        let maxRight = -Infinity;
+        let maxFontSize = 0;
+        for (let chI = 0; chI < lineChars.length; chI++) {
+          const ch = lineChars[chI];
+          if (ch.x < minX) minX = ch.x;
+          const r = ch.x + ch.width;
+          if (r > maxRight) maxRight = r;
+          if (ch.fontSize > maxFontSize) maxFontSize = ch.fontSize;
+        }
+        return { minX, maxRight, maxFontSize };
+      });
+      for (let li = lines.length - 1; li >= 0; li--) {
+        if (lines[li].length !== 1) continue;
+        const orphan = lines[li][0];
+        const orphanRight = orphan.x + orphan.width;
+        const orphanTop = orphan.y - (orphan.fontInfo.ascent / 1000) * orphan.fontSize;
+        let merged = false;
+        for (let lj = 0; lj < lines.length && !merged; lj++) {
+          if (lj === li) continue;
+          const target = lines[lj];
+          const ext = lineExtents[lj];
+          const slack = Math.max(orphan.fontSize, ext.maxFontSize) * 0.1;
+          if (orphanRight < ext.minX - slack || orphan.x > ext.maxRight + slack) continue;
+          for (const ch of target) {
+            if (orphan.fontInfo.familyName !== ch.fontInfo.familyName) continue;
+            const chRight = ch.x + ch.width;
+            const maxFont = Math.max(orphan.fontSize, ch.fontSize);
+            const minFont = Math.min(orphan.fontSize, ch.fontSize);
+
+            const sameSize = Math.abs(orphan.fontSize - ch.fontSize) < maxFont * 0.1;
+            const xAdj = (orphanRight >= ch.x - maxFont * 0.1 && orphan.x <= chRight + maxFont * 0.1);
+
+            if (sameSize && xAdj && Math.abs(orphan.y - ch.y) < maxFont * 0.5) {
+              let insertIdx = target.length;
+              for (let k = 0; k < target.length; k++) {
+                if (target[k].x > orphan.x) { insertIdx = k; break; }
+              }
+              target.splice(insertIdx, 0, orphan);
+              if (orphan.x < ext.minX) ext.minX = orphan.x;
+              if (orphanRight > ext.maxRight) ext.maxRight = orphanRight;
+              if (orphan.fontSize > ext.maxFontSize) ext.maxFontSize = orphan.fontSize;
+              lines.splice(li, 1);
+              lineExtents.splice(li, 1);
+              merged = true;
+              break;
+            }
+
+            if (!sameSize && orphan.fontSize > ch.fontSize * 2
+                && /[A-Z]/.test(orphan.text) && xAdj) {
+              const chTop = ch.y - (ch.fontInfo.ascent / 1000) * ch.fontSize;
+              if (Math.abs(orphanTop - chTop) < minFont * 0.25) {
+                let insertIdx = target.length;
+                for (let k = 0; k < target.length; k++) {
+                  if (target[k].x > orphan.x) { insertIdx = k; break; }
+                }
+                target.splice(insertIdx, 0, orphan);
+                if (orphan.x < ext.minX) ext.minX = orphan.x;
+                if (orphanRight > ext.maxRight) ext.maxRight = orphanRight;
+                if (orphan.fontSize > ext.maxFontSize) ext.maxFontSize = orphan.fontSize;
+                lines.splice(li, 1);
+                lineExtents.splice(li, 1);
+                merged = true;
+                break;
+              }
+            }
+          }
         }
       }
 
-      lineObj.words.push(wordObj);
-    }
+      // Merge line fragments split by an inline superscript's y-shift.
+      // The superscript-size check is what gates the merge, because a shared baseline and small gap alone would also merge unrelated column-aligned lines.
+      const lineAnchorOf = (lineChars) => {
+        let maxSize = 0;
+        let anchorFamily = null;
+        for (let chI = 0; chI < lineChars.length; chI++) {
+          const ch = lineChars[chI];
+          if (ch.text !== ' ' && ch.fontSize > maxSize) { maxSize = ch.fontSize; anchorFamily = ch.fontInfo.familyName; }
+        }
+        if (maxSize === 0) return null;
+        let nBase = 0;
+        let leftX = Infinity;
+        let rightX = -Infinity;
+        for (let chI = 0; chI < lineChars.length; chI++) {
+          const ch = lineChars[chI];
+          if (ch.text === ' ') continue;
+          if (ch.fontSize >= maxSize * 0.8) {
+            if (nBase === anchorBaselineScratch.length) { const grown = new Float64Array(nBase * 2); grown.set(anchorBaselineScratch); anchorBaselineScratch = grown; }
+            anchorBaselineScratch[nBase++] = ch._perpDist ?? ch.y;
+          }
+          if (ch.x < leftX) leftX = ch.x;
+          const r = ch.x + ch.width;
+          if (r > rightX) rightX = r;
+        }
+        if (nBase === 0) return null;
+        const ys = anchorBaselineScratch.subarray(0, nBase).sort();
+        return {
+          anchorFontSize: maxSize,
+          anchorFamily,
+          baselineY: ys[Math.floor(nBase / 2)],
+          leftX,
+          rightX,
+        };
+      };
+      const anchors = lines.map(lineAnchorOf);
+      for (let li = lines.length - 2; li >= 0; li--) {
+        const a = anchors[li];
+        const b = anchors[li + 1];
+        if (!a || !b) continue;
+        const anchorSize = Math.max(a.anchorFontSize, b.anchorFontSize);
+        const gap = b.leftX - a.rightX;
+        if (gap < -anchorSize * 0.1 || gap > anchorSize) continue;
+        // A sup-sized continuation reports its baselineY at the shifted superscript baseline, not the body baseline.
+        // The looser tolerance is confined to that geometry so a small sub-heading beside a heading with a real column gap is not merged into it.
+        const smallerIsA = a.anchorFontSize < b.anchorFontSize * 0.85;
+        const smallerIsB = b.anchorFontSize < a.anchorFontSize * 0.85;
+        const supContinuation = Math.abs(gap) < anchorSize * 0.1
+          && ((smallerIsA && a.baselineY < b.baselineY)
+            || (smallerIsB && b.baselineY < a.baselineY));
+        const baselineTol = supContinuation ? anchorSize * 0.5 : anchorSize * 0.25;
+        if (Math.abs(a.baselineY - b.baselineY) > baselineTol) continue;
+        let lastA = null;
+        for (let k = lines[li].length - 1; k >= 0; k--) {
+          if (lines[li][k].text !== ' ') { lastA = lines[li][k]; break; }
+        }
+        let firstB = null;
+        for (let k = 0; k < lines[li + 1].length; k++) {
+          if (lines[li + 1][k].text !== ' ') { firstB = lines[li + 1][k]; break; }
+        }
+        const supBoundary = (lastA && lastA.fontSize < anchorSize * 0.85)
+          || (firstB && firstB.fontSize < anchorSize * 0.85);
+        if (!supBoundary) continue;
+        lines[li] = [...lines[li], ...lines[li + 1]];
+        lines.splice(li + 1, 1);
+        anchors[li] = lineAnchorOf(lines[li]);
+        anchors.splice(li + 1, 1);
+      }
 
-    if (lineObj.words.length === 0) continue;
+      // The reattach pass below reads the anchors computed above, since recomputing them for every fragment and line pair dominates a page of thousands of numeric cells.
 
-    ocr.updateLineBbox(lineObj);
-    pageObj.lines.push(lineObj);
-  }
+      // Some generators (web print-to-PDF among them) emit a page's superscript markers, footnote numerals and reference symbols, as a trailing block at the end of the content stream.
+      // Each lands as its own reduced-size line in a band a full-size line already occupies, which the neighbor-only superscript merges above never reach.
+      // Only marker-shaped content is moved, so a genuinely separate reduced-size line is never absorbed.
+      const refMarker = /^[0-9,]+$|^[®*†‡§]+$/;
+      // The "FN"+number convention sets its in-text reference at full body size but raised, so the size-gated superscript merges above never claim it and it strands the same way.
+      const fnMarker = /^FN\d{1,3}$/;
+      for (let li = lines.length - 1; li >= 0; li--) {
+        const frag = lines[li].filter((c) => c.text !== ' ');
+        if (frag.length === 0 || frag.length > 6) continue;
+        const fragText = frag.map((c) => c.text).join('');
+        const isFnMarker = fnMarker.test(fragText);
+        if (!refMarker.test(fragText) && !isFnMarker) continue;
+        let fragSize = 0;
+        let fragFamily = null;
+        let fragLeft = Infinity;
+        let fragBaseline = 0;
+        for (const c of frag) {
+          if (c.fontSize > fragSize) { fragSize = c.fontSize; fragFamily = c.fontInfo.familyName; }
+          if (c.x < fragLeft) fragLeft = c.x;
+          fragBaseline = c._perpDist ?? c.y;
+        }
+        let best = -1;
+        let bestDist = Infinity;
+        for (let lj = 0; lj < lines.length; lj++) {
+          if (lj === li) continue;
+          const host = anchors[lj];
+          if (!host) continue;
+          // The marker must be superscript-scaled for its host: reduced, but not below ~0.4x, since a body-size line number beside an oversized garbage line is not that line's superscript.
+          if (isFnMarker) {
+            if (fragSize < host.anchorFontSize * 0.7 || fragSize > host.anchorFontSize * 1.15) continue;
+          } else if (fragSize >= host.anchorFontSize * 0.85 || fragSize < host.anchorFontSize * 0.4) continue;
+          if (host.anchorFamily !== fragFamily) continue;
+          const drop = host.baselineY - fragBaseline;
+          if (drop < -host.anchorFontSize * 0.1 || drop > host.anchorFontSize * 0.8) continue;
+          if (fragLeft < host.leftX - host.anchorFontSize * 0.5) continue;
+          if (fragLeft > host.rightX + host.anchorFontSize) continue;
+          if (Math.abs(drop) < bestDist) { bestDist = Math.abs(drop); best = lj; }
+        }
+        if (best < 0) continue;
+        const target = lines[best];
+        let insertIdx = target.length;
+        for (let k = 0; k < target.length; k++) {
+          if (target[k].x > fragLeft) { insertIdx = k; break; }
+        }
+        target.splice(insertIdx, 0, ...lines[li]);
+        anchors[best] = lineAnchorOf(target);
+        lines.splice(li, 1);
+        anchors.splice(li, 1);
+      }
+    };
+    mergeStrayLines(clusteredLines);
 
-  // Compute page angle from line baseline slopes (median of middle 50%).
-  // Only use orientation-0 lines; rotated text should not affect the page angle.
-  const angleRisePage = pageObj.lines
-    .filter((l) => l.orientation === 0)
-    .map((l) => l.baseline[0])
-    .filter((s) => Math.abs(s) < 0.3);
-  const angleRiseMedian = mean50(angleRisePage) || 0;
-  pageObj.angle = Math.asin(angleRiseMedian) * (180 / Math.PI);
-
-  // Detect tables from text structure and vector paths, and convert to LayoutDataTable format.
-  // Provisional open-top grids are carried raw for the cross-page promotion pass instead of converting here.
-  const detectedTables = detectTableRegions(pageObj, paths, scale, visualHeightPts, boxOriginX, boxOriginY,
-    underlineRects.filter((r) => r.isUnderline));
-  const provisionalTables = detectedTables.filter((dt) => dt.provisionalTopOpen);
-  const dataTablePage = new LayoutDataTablePage(n);
-  for (const dt of detectedTables) {
-    if (dt.provisionalTopOpen) continue;
-    dataTablePage.tables.push(convertDetectedTable(dt, dataTablePage, pageObj));
-  }
-
-  // Split rows that the stream draws across side-by-side pages, since line grouping keeps such a row as one line when the gutter is under four em.
-  for (const dt of dataTablePage.tables) {
-    if (dt.boxes.length < 2) continue;
-    const cols = dt.boxes.map((c) => c.coords);
-    const regionLeft = Math.min(...cols.map((c) => c.left));
-    const regionRight = Math.max(...cols.map((c) => c.right));
-    const regionTop = Math.min(...cols.map((c) => c.top));
-    const regionBottom = Math.max(...cols.map((c) => c.bottom));
-    if (regionBottom - regionTop < 0.5 * pageHeight) continue;
-    /** @type {Set<OcrLine>} */
-    const rows = new Set();
-    for (const l of pageObj.lines) {
-      const cy = (l.bbox.top + l.bbox.bottom) / 2;
-      if (cy >= regionTop && cy <= regionBottom && l.bbox.right > regionLeft && l.bbox.left < regionRight) rows.add(l);
-    }
-    if (rows.size < 8) continue;
-    let numeric = 0;
-    let total = 0;
-    const colRows = cols.map(() => 0);
-    const colWords = cols.map(() => 0);
-    for (const l of rows) {
-      const seen = cols.map(() => false);
-      for (const w of l.words) {
-        const cx = (w.bbox.left + w.bbox.right) / 2;
-        if (cx < regionLeft || cx > regionRight) continue;
-        total++;
-        const wt = w.text.trim();
-        if (/\d/.test(wt) && /^[\d.,%()$/-]+$/.test(wt)) numeric++;
-        const ci = cols.findIndex((c) => cx >= c.left && cx <= c.right);
-        if (ci >= 0) {
-          colWords[ci]++;
-          seen[ci] = true;
+    const measureWordGaps = (/** @type {Array<Array<PositionedChar>>} */ lines) => {
+      // Some producers emit no space glyphs and justify so tightly that word gaps fall under the 0.15 em fallback, so whole sentences would extract as one token.
+      // For each such font on this page, find the empty band separating its intra-word gap cluster from its word-gap cluster and split at that per-font threshold instead.
+      // The guards keep kerned faces, whose small gaps form a continuum rather than two clusters, and letter-spaced faces, whose gaps are all wide, at the 0.15 rule.
+      /** @type {Map<number|string, number>} */
+      const wordGapThresholds = new Map();
+      /** @type {Map<string, number>} */
+      const gapFamilyIds = new Map();
+      const keyOf = (/** @type {PositionedChar} */ c) => {
+        const fam = (c.fontInfo && c.fontInfo.familyName) || '?';
+        const sz = Math.round(c.fontSize);
+        if (Number.isNaN(sz)) return `${fam}|NaN`;
+        let id = gapFamilyIds.get(fam);
+        if (id === undefined) { id = gapFamilyIds.size; gapFamilyIds.set(fam, id); }
+        return id * 4294967296 + sz;
+      };
+      {
+        const fontStats = new Map();
+        let runStats;
+        let runFamily;
+        let runSize = NaN;
+        for (let lI = 0; lI < lines.length; lI++) {
+          const lineChars = lines[lI];
+          let prevNS = null;
+          for (let cI = 0; cI < lineChars.length; cI++) {
+            const c = lineChars[cI];
+            if (c.fontSize !== runSize || c.fontInfo.familyName !== runFamily) {
+              const k = keyOf(c);
+              runStats = fontStats.get(k);
+              if (!runStats) { runStats = { chars: 0, spaces: 0, ratios: [] }; fontStats.set(k, runStats); }
+              runSize = c.fontSize;
+              runFamily = c.fontInfo.familyName;
+            }
+            if (c.text === ' ') { runStats.spaces++; continue; }
+            if (runStats.spaces === 0) {
+              runStats.chars++;
+              if (prevNS && c.fontSize > 0
+            && prevNS.fontInfo.familyName === c.fontInfo.familyName) {
+                runStats.ratios.push((c.x - (prevNS.x + prevNS.width)) / c.fontSize);
+              }
+            }
+            prevNS = c;
+          }
+        }
+        for (const [k, st] of fontStats) {
+          // A font with real spaces already has its word boundaries, and its small gaps are kerning that must not be cut.
+          if (st.chars < 100 || st.spaces > 0 || st.ratios.length < 200) continue;
+          const a = st.ratios.slice().sort((p, q) => p - q);
+          const nR = a.length;
+          const prefix = new Float64Array(nR + 1);
+          for (let i = 0; i < nR; i++) prefix[i + 1] = prefix[i] + a[i];
+          const idxOf = (v) => {
+            let lo = 0;
+            let hi = nR;
+            while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] < v) lo = mid + 1; else hi = mid; }
+            return lo;
+          };
+          let theta;
+          for (const w of [0.04, 0.03, 0.02]) {
+            for (let x = 0.02; x <= 0.16 && theta === undefined; x += 0.005) {
+              const iX = idxOf(x);
+              if ((idxOf(x + w) - iX) / nR >= 0.005) continue;
+              const iLo = idxOf(x + w);
+              const iHi = idxOf(0.45 + 1e-9);
+              const share = (iHi - iLo) / nR;
+              if (share < 0.03 || share > 0.40) continue;
+              if (iX / nR < 0.5) continue;
+              const aMean = (prefix[iHi] - prefix[iLo]) / (iHi - iLo);
+              if (aMean - x < 0.08) continue;
+              // A thin tail of kern or ligature gaps reaching into the window means the band cuts through real words, so the intra-word cluster must end well below it.
+              if (iX > 0 && a[Math.min(iX - 1, Math.floor(0.995 * iX))] > x - 0.015) continue;
+              theta = x + w / 2;
+            }
+            if (theta !== undefined) break;
+          }
+          if (theta !== undefined && theta < 0.15) wordGapThresholds.set(k, theta);
+        }
+        // Each accepted threshold is simulated over its own font's runs, and a font whose pieces are letter stubs reverts to 0.15.
+        if (wordGapThresholds.size > 0) {
+          const pieceStats = new Map();
+          for (const lineChars of lines) {
+            let prevNS = null;
+            let runKey = null;
+            let piece = 0;
+            const closePiece = (k) => {
+              if (piece === 0 || k === null) return;
+              let st = pieceStats.get(k);
+              if (!st) { st = { n: 0, len: 0, single: 0 }; pieceStats.set(k, st); }
+              st.n++;
+              st.len += piece;
+              if (piece === 1) st.single++;
+              piece = 0;
+            };
+            for (let cI = 0; cI < lineChars.length; cI++) {
+              const c = lineChars[cI];
+              if (c.text === ' ') { closePiece(runKey); prevNS = null; runKey = null; continue; }
+              const k = keyOf(c);
+              const th = wordGapThresholds.get(k);
+              if (th === undefined || (prevNS && prevNS.fontInfo.familyName !== c.fontInfo.familyName)) {
+                closePiece(runKey); prevNS = c; runKey = null; continue;
+              }
+              if (prevNS && c.fontSize > 0) {
+                const r = (c.x - (prevNS.x + prevNS.width)) / c.fontSize;
+                if (r > th) closePiece(k);
+              }
+              runKey = k;
+              if (/[A-Za-zÀ-ɏ]/.test(c.text)) piece++;
+              prevNS = c;
+            }
+            closePiece(runKey);
+          }
+          for (const [k, st] of pieceStats) {
+            if (st.n > 0 && (st.len / st.n < 3.2 || st.single / st.n > 0.2)) wordGapThresholds.delete(k);
+          }
         }
       }
-      seen.forEach((v, ci) => { if (v) colRows[ci]++; });
+      return { wordGapThresholds, keyOf };
+    };
+    const { wordGapThresholds, keyOf } = measureWordGaps(clusteredLines);
+    return { lines: clusteredLines, wordGapThresholds, keyOf };
+  };
+  const { lines, wordGapThresholds, keyOf } = groupLines();
+  // Combining and spacing-modifier marks are positioned with gaps that are accent placement, not word spacing, so a boundary touching one never splits under the per-font thresholds.
+  const WORDGAP_MARK_RE = /[\u0060\u00A8\u00B4\u02BB\u02BC\u02C6-\u02DF\u0300-\u036F]/;
+
+  const buildPageLine = (/** @type {Array<PositionedChar>} */ groupedChars) => {
+    const splitLineWords = (/** @type {Array<PositionedChar>} */ lineChars) => {
+      const gapThresholds = wordGapThresholds;
+      const gapKeyOf = keyOf;
+      const markRe = WORDGAP_MARK_RE;
+
+      const wordsInitial = [];
+      let currentWord = [];
+      const adaptiveSplitAfter = new Set();
+      for (let i = 0; i < lineChars.length; i++) {
+        const ch = lineChars[i];
+        if (ch.text === ' ') {
+          // A space glyph can be TJ kerning rather than a real word gap.
+          if (currentWord.length > 0) {
+            let nextNonSpace = null;
+            for (let j = i + 1; j < lineChars.length; j++) {
+              if (lineChars[j].text !== ' ') {
+                nextNonSpace = lineChars[j];
+                break;
+              }
+            }
+            if (nextNonSpace) {
+              const prevCh = currentWord[currentWord.length - 1];
+              const visualGap = nextNonSpace.x - (prevCh.x + prevCh.width);
+              // The positive tolerance must stay far below the space-glyph advance, since justified text often shrinks real inter-word gaps to a fraction of it.
+              const adjacencyTol = prevCh.fontSize * 0.15;
+              const positiveTol = Math.max(prevCh.fontSize * 0.01, ch.width * 0.1);
+              const isKerningArtifact = visualGap >= -adjacencyTol && visualGap < positiveTol;
+              // A space after a comma is never dropped, since negative Tc routinely compresses that real space to visual adjacency.
+              if (isKerningArtifact && prevCh.text !== ',') {
+                continue;
+              }
+            }
+            wordsInitial.push(currentWord);
+            currentWord = [];
+          }
+          continue;
+        }
+        if (currentWord.length > 0) {
+          const prevCh = currentWord[currentWord.length - 1];
+          const gap = ch.x - (prevCh.x + prevCh.width);
+          const fontSizeMin = Math.min(ch.fontSize, prevCh.fontSize);
+          // Sentence-terminal plus em-dash is a definitional break ("COMMITTEES.—The…"), not a closed compound ("respond—this").
+          if (ch.text === '—' && /[.!?]/.test(prevCh.text)) {
+            wordsInitial.push(currentWord);
+            wordsInitial.push([ch]);
+            currentWord = [];
+            continue;
+          }
+          // Same-family bullets share size/gap with the following glyph, so the family-change rule can't catch them.
+          if (currentWord.length === 1
+            && isBulletChar(prevCh.text)
+            && /[A-Za-z0-9]/.test(ch.text)) {
+            wordsInitial.push(currentWord);
+            currentWord = [];
+            currentWord.push(ch);
+            continue;
+          }
+          if ((ch.fontInfo.bold !== prevCh.fontInfo.bold
+            || ch.fontInfo.italic !== prevCh.fontInfo.italic)
+            && !(',.;:!?)]}”’'.includes(ch.text) && gap <= fontSizeMin * 0.15)
+            && !(('—–'.includes(ch.text) || '—–'.includes(prevCh.text)) && gap <= fontSizeMin * 0.15)) {
+            wordsInitial.push(currentWord);
+            currentWord = [];
+          // A family change splits only across a visible gap, since typeset documents often set punctuation in a different font from the digits beside it.
+          // Symbol fonts and symbol-block codepoints split regardless of gap: an icon or marker glued to text is still not part of the word.
+          } else if (ch.fontInfo.familyName !== prevCh.fontInfo.familyName
+            && (gap > fontSizeMin * 0.15
+              || isSymbolFontChar(ch)
+              || isSymbolFontChar(prevCh)
+              || isSymbolChar(ch.text)
+              || isSymbolChar(prevCh.text))) {
+            wordsInitial.push(currentWord);
+            currentWord = [];
+          } else if (prevCh.text === '\u201D' && /[A-Za-z]/.test(ch.text)) {
+            wordsInitial.push(currentWord);
+            currentWord = [];
+          } else if (gap > ch.fontSize * 0.15) {
+            wordsInitial.push(currentWord);
+            currentWord = [];
+          } else if (fontSizeMin > 0 && Math.abs(ch.y - prevCh.y) > fontSizeMin * 0.25) {
+            wordsInitial.push(currentWord);
+            currentWord = [];
+          // ch.x < prevCh.x is required because an oversized advance width (e.g., a wide curly apostrophe U+2019) can put the next char's x inside the previous glyph's bbox with no real jump.
+          } else if (gap < -ch.fontSize * 0.5 && ch.x < prevCh.x) {
+            wordsInitial.push(currentWord);
+            currentWord = [];
+          // A backward x with a size increase starts a new small-caps title-case word.
+          } else if (gap < -fontSizeMin * 0.1 && fontSizeMin > 0 && ch.fontSize > prevCh.fontSize * 1.1) {
+            wordsInitial.push(currentWord);
+            currentWord = [];
+          // An oversized ornamental glyph beside body text shares its neighbors' baseline and font family, and its wide bbox swallows the gap, so the size mismatch is the only break signal.
+          } else if (fontSizeMin > 0 && Math.max(ch.fontSize, prevCh.fontSize) >= fontSizeMin * 2) {
+            wordsInitial.push(currentWord);
+            currentWord = [];
+          } else if (ch.text === '.' && prevCh.text !== '.') {
+            let dotCount = 0;
+            for (let j = i; j < lineChars.length && lineChars[j].text === '.'; j++) dotCount++;
+            if (dotCount >= 5) {
+              wordsInitial.push(currentWord);
+              currentWord = [];
+            }
+          // Last in the ladder, so it decides only boundaries no other rule claims and the backstop below can undo exactly its splits.
+          // A split landing before a dash would cut inside a compound token, so those boundaries never split here.
+          } else if (gapThresholds.size > 0
+            && ch.fontInfo.familyName === prevCh.fontInfo.familyName
+            && !/[-\u2010\u2011\u2013\u2014]/.test(ch.text)
+            && !markRe.test(ch.text) && !markRe.test(prevCh.text)) {
+            const th = gapThresholds.get(gapKeyOf(ch));
+            if (th !== undefined && gap > ch.fontSize * th) {
+              adaptiveSplitAfter.add(prevCh);
+              wordsInitial.push(currentWord);
+              currentWord = [];
+            }
+          }
+        }
+        currentWord.push(ch);
+      }
+      if (currentWord.length > 0) wordsInitial.push(currentWord);
+      // A line whose adaptive splits leave it mostly one-letter tokens is letter-spaced or stretch-justified, so undo exactly those splits.
+      if (adaptiveSplitAfter.size > 0) {
+        let single = 0;
+        for (let wI = 0; wI < wordsInitial.length; wI++) {
+          const w = wordsInitial[wI];
+          if (w.length === 1 && /[A-Za-z]/.test(w[0].text)) single++;
+        }
+        if (single / wordsInitial.length > 0.4) {
+          for (let wi = wordsInitial.length - 2; wi >= 0; wi--) {
+            const w = wordsInitial[wi];
+            if (adaptiveSplitAfter.has(w[w.length - 1])) {
+              w.push(...wordsInitial[wi + 1]);
+              wordsInitial.splice(wi + 1, 1);
+            }
+          }
+        }
+      }
+
+      wordsInitial.sort((a, b) => a[0].x - b[0].x);
+
+      for (let wi = 0; wi < wordsInitial.length; wi++) {
+        const curr = wordsInitial[wi];
+        const next = wordsInitial[wi + 1];
+        if (curr.length === 1 && /[A-Z]/.test(curr[0].text) && next && next.length > 0
+          && /[A-Z]/.test(next[0].text)
+          && curr[0].fontInfo.familyName === next[0].fontInfo.familyName
+          && next[0].fontSize < curr[0].fontSize * 0.95
+          && Math.abs(next[0].y - curr[0].y) / Math.min(next[0].fontSize, curr[0].fontSize) < 0.15) {
+          // Merging split fake small caps by size and baseline alone would also join a separate label like "A Reach", so require visual adjacency.
+          const lastChar = curr[curr.length - 1];
+          const nextChar = next[0];
+          const gap = nextChar.x - (lastChar.x + lastChar.width);
+          if (gap <= nextChar.fontSize * 0.3) wordsInitial.splice(wi, 2, [...curr, ...next]);
+        }
+      }
+
+      let wordsAfterCJK = wordsInitial;
+      const textsAfterCJK = [];
+      for (let wmI = 0; wmI < wordsInitial.length; wmI++) {
+        const wordChars = wordsInitial[wmI];
+        const wordText = wordChars.map((c) => c.text).join('');
+        if (calcLang(wordText) === 'chi_sim') {
+          if (wordsAfterCJK === wordsInitial) wordsAfterCJK = wordsInitial.slice(0, wmI);
+          const cjkLike = (/** @type {string} */ t) => {
+            const code = t.codePointAt(0) || 0;
+            return calcLang(t) === 'chi_sim'
+              || (code >= 0x3000 && code <= 0x30FF) // CJK symbols and punctuation, hiragana, katakana
+              || (code >= 0x31F0 && code <= 0x31FF) // katakana phonetic extensions
+              || (code >= 0x1100 && code <= 0x11FF) || (code >= 0x3130 && code <= 0x318F) || (code >= 0xAC00 && code <= 0xD7AF) // hangul
+              || (code >= 0xFF00 && code <= 0xFFEF); // halfwidth and fullwidth forms
+          };
+          let run = [];
+          for (let chI = 0; chI < wordChars.length; chI++) {
+            const ch = wordChars[chI];
+            if (cjkLike(ch.text)) {
+              if (run.length > 0) {
+                wordsAfterCJK.push(run);
+                run = [];
+              }
+              wordsAfterCJK.push([ch]);
+            } else {
+              run.push(ch);
+            }
+          }
+          if (run.length > 0) wordsAfterCJK.push(run);
+        } else if (wordsAfterCJK === wordsInitial) {
+          textsAfterCJK[wmI] = wordText;
+        } else {
+          textsAfterCJK[wordsAfterCJK.length] = wordText;
+          wordsAfterCJK.push(wordChars);
+        }
+      }
+      return { wordsAfterCJK, textsAfterCJK };
+    };
+    const { wordsAfterCJK, textsAfterCJK } = splitLineWords(groupedChars);
+
+    if (wordsAfterCJK.length === 0) return;
+
+    const adjustWords = () => {
+      const words = [];
+      /** Baseline Y of the first non-superscript word, for bbox correction. */
+      let normalBaselineY = null;
+      /** Whether small caps (via font size reduction without baseline shift) is currently active. */
+      let smallCapsAltActive = false;
+
+      for (let wi = 0; wi < wordsAfterCJK.length; wi++) {
+        const wordChars = wordsAfterCJK[wi];
+        const wordText = textsAfterCJK[wi] ?? wordChars.map((c) => c.text).join('');
+        const splitPoints = [];
+        for (let ci = 1; ci < wordChars.length; ci++) {
+          const prev = wordChars[ci - 1];
+          const curr = wordChars[ci];
+          const fontSizeMin = Math.min(prev.fontSize, curr.fontSize);
+          if (fontSizeMin === 0) continue;
+          const baselineDelta = (curr.y - prev.y) / fontSizeMin;
+          const sizeDelta = (curr.fontSize - prev.fontSize) / fontSizeMin;
+
+          if (Number.isFinite(baselineDelta) && Number.isFinite(sizeDelta)
+            && ((baselineDelta < -0.25 && sizeDelta < -0.05) || (baselineDelta > 0.25 && sizeDelta > 0.05))) {
+            splitPoints.push({ index: ci, sizeDelta });
+          } else if (!!prev.superior !== !!curr.superior) {
+            // A superior-glyph boundary carries no size or baseline delta, so segment supness resolves by the flag itself rather than the delta rules.
+            splitPoints.push({ index: ci, sizeDelta: 0, bySuperior: true });
+          } else if (ci === 1 && /[A-Z]/.test(prev.text) && curr.fontSize < prev.fontSize
+            && prev.fontSize > 0 && Math.abs(baselineDelta) < 0.1) {
+            // Fake small caps are handled by the word pass below rather than split here.
+          }
+        }
+
+        // Split a run of footnote refs such as "(1)(3)" or "[1][2][3]".
+        let forceSupForSplits = false;
+        if (splitPoints.length === 0 && wordChars.length > 4) {
+          let openClose = null;
+          const wordFirst = wordText[0];
+          if (wordFirst === '(' && /^(\(\d+\))+$/.test(wordText)) openClose = ['(', ')'];
+          else if (wordFirst === '[' && /^(\[\d+\])+$/.test(wordText)) openClose = ['[', ']'];
+          if (openClose) {
+            const [open, close] = openClose;
+            for (let ci = 1; ci < wordChars.length; ci++) {
+              if (wordChars[ci - 1].text === close && wordChars[ci].text === open) {
+                splitPoints.push({ index: ci, sizeDelta: 0 });
+              }
+            }
+            const wFontSize = wordChars[0].fontSize;
+            const prevNeighbor = wi > 0 ? wordsAfterCJK[wi - 1] : null;
+            const nextNeighbor = wi + 1 < wordsAfterCJK.length ? wordsAfterCJK[wi + 1] : null;
+            const prevFontSize = prevNeighbor && prevNeighbor.length > 0 ? prevNeighbor[0].fontSize : 0;
+            const nextFontSize = nextNeighbor && nextNeighbor.length > 0 ? nextNeighbor[0].fontSize : 0;
+            if ((prevFontSize > 0 && wFontSize < prevFontSize * 0.95)
+              || (nextFontSize > 0 && wFontSize < nextFontSize * 0.95)) {
+              forceSupForSplits = true;
+            }
+          }
+        }
+
+        if (splitPoints.length === 0) {
+          // A word set entirely in superior glyphs (a standalone note marker) is superscript with no boundary to detect.
+          words.push({
+            chars: wordChars, text: wordText, sup: wordChars.every((c) => c.superior), dropcap: false, smallCapsAlt: smallCapsAltActive, smallCapsAltTitleCase: false, smallCapsLargeFontSize: 0,
+          });
+        } else {
+          let start = 0;
+          let prevWasSup = false;
+          for (const sp of splitPoints) {
+            if (sp.index > start) {
+              let supForSegment;
+              if (forceSupForSplits) {
+                supForSegment = true;
+              } else if (sp.bySuperior) {
+                supForSegment = !!wordChars[start].superior;
+              } else if (sp.sizeDelta > 0) {
+                supForSegment = prevWasSup;
+              } else {
+                supForSegment = sp.sizeDelta < 0;
+              }
+              const segChars = wordChars.slice(start, sp.index);
+              words.push({
+                chars: segChars, text: segChars.map((c) => c.text).join(''), sup: supForSegment, dropcap: false, smallCapsAlt: false, smallCapsAltTitleCase: false, smallCapsLargeFontSize: 0,
+              });
+              if (!supForSegment && normalBaselineY === null) {
+                normalBaselineY = wordChars[start].y;
+              }
+              prevWasSup = supForSegment;
+            }
+            start = sp.index;
+            prevWasSup = sp.bySuperior ? !!wordChars[sp.index].superior : (forceSupForSplits ? true : sp.sizeDelta < 0);
+          }
+          if (start < wordChars.length) {
+            const segChars = wordChars.slice(start);
+            words.push({
+              chars: segChars, text: segChars.map((c) => c.text).join(''), sup: prevWasSup, dropcap: false, smallCapsAlt: false, smallCapsAltTitleCase: false, smallCapsLargeFontSize: 0,
+            });
+            if (!prevWasSup && normalBaselineY === null) {
+              normalBaselineY = wordChars[start].y;
+            }
+          }
+        }
+
+        if (normalBaselineY === null && words.length > 0 && !words[words.length - 1].sup) {
+          normalBaselineY = words[words.length - 1].chars[0].y;
+        }
+      }
+
+      // A drop cap descends across several lines, so its baseline sits below the following word's.
+      for (let i = 0; i < words.length; i++) {
+        if (words[i].sup || words[i].chars.length !== 1) continue;
+        const nextIdx = i + 1;
+        if (nextIdx >= words.length || words[nextIdx].chars.length === 0) continue;
+        const dcFontSize = words[i].chars[0].fontSize;
+        const nextFontSize = words[nextIdx].chars[0].fontSize;
+        if (dcFontSize > nextFontSize * 2 && words[i].chars[0].y > words[nextIdx].chars[0].y) {
+          words[i].dropcap = true;
+        }
+      }
+
+      let supChanged = true;
+      while (supChanged) {
+        supChanged = false;
+        for (let i = 0; i < words.length; i++) {
+          if (words[i].sup || words[i].dropcap || words[i].chars.length === 0) continue;
+          if (words[i].chars.length > 4) {
+            const wText = words[i].text;
+            const wFirst = wText[0];
+            if ((wFirst !== '(' && wFirst !== '[') || !/^[([]\d+[)\]]$/.test(wText)) continue;
+          }
+          const wChars = words[i].chars;
+          const wFontSize = wChars.reduce((sum, c) => sum + c.fontSize, 0) / wChars.length;
+          const wBaseline = wChars.reduce((sum, c) => sum + c.y, 0) / wChars.length;
+
+          // A following word at the same small size makes this a size transition rather than a superscript.
+          let followIdx = i + 1;
+          while (followIdx < words.length && (words[followIdx].sup || words[followIdx].dropcap)) followIdx++;
+          let sizeTransition = false;
+          if (followIdx < words.length && words[followIdx].chars.length > 0) {
+            const followFontSize = words[followIdx].chars.reduce((sum, c) => sum + c.fontSize, 0) / words[followIdx].chars.length;
+            sizeTransition = Math.abs(wFontSize - followFontSize) < Math.max(wFontSize, followFontSize) * 0.1;
+          }
+
+          let prevIdx = i - 1;
+          while (prevIdx >= 0 && (words[prevIdx].sup || words[prevIdx].dropcap)) prevIdx--;
+          if (!sizeTransition && prevIdx >= 0 && words[prevIdx].chars.length > 0) {
+            const prevChars = words[prevIdx].chars;
+            const prevFontSize = prevChars.reduce((sum, c) => sum + c.fontSize, 0) / prevChars.length;
+            const prevBaseline = prevChars.reduce((sum, c) => sum + c.y, 0) / prevChars.length;
+            const fontSizeMin = Math.min(wFontSize, prevFontSize);
+            if (fontSizeMin > 0) {
+              const sizeDelta = (wFontSize - prevFontSize) / fontSizeMin;
+              const baselineDelta = (wBaseline - prevBaseline) / fontSizeMin;
+              if (sizeDelta < -0.05 && baselineDelta < -0.25) {
+                words[i].sup = true;
+                supChanged = true;
+                if (normalBaselineY === null) normalBaselineY = prevBaseline;
+                continue;
+              }
+              // Even a large size drop requires a raised baseline so on-baseline small text and subscripts are not marked as superscripts.
+              if (sizeDelta < -0.3 && baselineDelta < -0.05) {
+                words[i].sup = true;
+                supChanged = true;
+                if (normalBaselineY === null) normalBaselineY = prevBaseline;
+                continue;
+              }
+            }
+          }
+
+          let nextNonSupIdx = i + 1;
+          while (nextNonSupIdx < words.length && (words[nextNonSupIdx].sup || words[nextNonSupIdx].dropcap)) nextNonSupIdx++;
+          if (nextNonSupIdx < words.length && words[nextNonSupIdx].chars.length > 0) {
+            const nextChars = words[nextNonSupIdx].chars;
+            const nextFontSize = nextChars.reduce((sum, c) => sum + c.fontSize, 0) / nextChars.length;
+            const nextBaseline = nextChars.reduce((sum, c) => sum + c.y, 0) / nextChars.length;
+            const fontSizeMin = Math.min(wFontSize, nextFontSize);
+            if (fontSizeMin > 0) {
+              const sizeDelta = (wFontSize - nextFontSize) / fontSizeMin;
+              const baselineDelta = (wBaseline - nextBaseline) / fontSizeMin;
+              if (sizeDelta < -0.05 && baselineDelta < -0.25) {
+                words[i].sup = true;
+                supChanged = true;
+                if (normalBaselineY === null) normalBaselineY = nextBaseline;
+                continue;
+              }
+              if (sizeDelta < -0.3 && baselineDelta < -0.05) {
+                words[i].sup = true;
+                supChanged = true;
+                if (normalBaselineY === null) normalBaselineY = nextBaseline;
+                continue;
+              }
+            }
+          }
+        }
+      }
+
+      // normalBaselineY is recomputed after the word-level detection, so a line-leading superscript cannot have set it.
+      normalBaselineY = null;
+      for (let wI = 0; wI < words.length; wI++) {
+        const w = words[wI];
+        if (!w.sup && !w.dropcap && w.chars.length > 0) {
+          normalBaselineY = w.chars[0].y;
+          break;
+        }
+      }
+
+      // A full-size "FN"+number reference (the Westlaw footnote-marker convention) never drops in size, so the size-delta tests above miss it.
+      if (normalBaselineY !== null) {
+        for (let wI = 0; wI < words.length; wI++) {
+          const w = words[wI];
+          if (w.sup || w.dropcap || w.chars.length === 0) continue;
+          const wText = w.text;
+          if (wText[0] !== 'F' || !/^FN\d{1,3}$/.test(wText)) continue;
+          if (w.chars[0].y < normalBaselineY - w.chars[0].fontSize * 0.2) w.sup = true;
+        }
+      }
+
+      let smallCapsBaseFontSize = 0;
+      for (let i = 0; i < words.length; i++) {
+        if (words[i].sup) continue;
+        const wc = words[i].chars;
+        if (wc.length < 2) continue;
+        let maxFontSize = 0;
+        let minFontSize = Infinity;
+        for (let cI = 0; cI < wc.length; cI++) {
+          const c = wc[cI];
+          if (c.fontSize > maxFontSize) maxFontSize = c.fontSize;
+          if (c.fontSize < minFontSize) minFontSize = c.fontSize;
+        }
+        const hasMixedSizes = maxFontSize > 0 && minFontSize < maxFontSize * 0.95;
+        if (hasMixedSizes) {
+          const allText = words[i].text;
+          if (!/[a-z]/.test(allText) && /[A-Z]/.test(allText)) {
+            const largeChar = wc.find((c) => c.fontSize >= maxFontSize * 0.95);
+            const smallChar = wc.find((c) => c.fontSize <= minFontSize * 1.05);
+            const baselineDelta = largeChar && smallChar ? Math.abs(smallChar.y - largeChar.y) / minFontSize : 0;
+            if (baselineDelta < 0.15) {
+              words[i].smallCapsAlt = true;
+              words[i].smallCapsLargeFontSize = maxFontSize;
+              const firstAlpha = wc.find((c) => /[A-Z]/.test(c.text));
+              if (firstAlpha && firstAlpha.fontSize >= maxFontSize * 0.95) {
+                words[i].smallCapsAltTitleCase = true;
+              }
+              smallCapsAltActive = true;
+              smallCapsBaseFontSize = maxFontSize;
+            }
+          }
+        } else if (smallCapsAltActive) {
+          const firstCharFontSize = wc[0].fontSize;
+          const secondCharFontSize = wc[1].fontSize;
+          const fontSizeMin = Math.min(firstCharFontSize, secondCharFontSize);
+          const sizeDelta = fontSizeMin > 0 ? (secondCharFontSize - firstCharFontSize) / fontSizeMin : 0;
+          if (Number.isFinite(sizeDelta) && sizeDelta > 0.05) {
+            smallCapsAltActive = false;
+          } else {
+            words[i].smallCapsAlt = true;
+            words[i].smallCapsLargeFontSize = smallCapsBaseFontSize;
+          }
+        }
+      }
+      return { words, normalBaselineY };
+    };
+    const { words, normalBaselineY } = adjustWords();
+
+    const buildLineObjects = () => {
+      const rects = underlineRects;
+
+      let boxFrom = words.findIndex((w) => !w.sup);
+      const supOnly = boxFrom < 0;
+      if (supOnly) boxFrom = 0;
+      let lineLeft = Infinity;
+      let lineRight = -Infinity;
+      let lineTop = Infinity;
+      let lineBottom = -Infinity;
+      // The baseline slope comes from the text direction vector, which is steadier than a char position delta.
+      let sumDirX = 0;
+      let sumDirY = 0;
+      for (let wI = boxFrom; wI < words.length; wI++) {
+        const w = words[wI];
+        if (w.sup && !supOnly) continue;
+        for (let cI = 0; cI < w.chars.length; cI++) {
+          const c = w.chars[cI];
+          const l = Math.round(c.x);
+          const r = Math.round(c.x + c.width);
+          const t = Math.round(c.y - (c.fontInfo.ascent / 1000) * c.fontSize);
+          const b = Math.round(c.y - (c.fontInfo.descent / 1000) * c.fontSize);
+          if (l < lineLeft) lineLeft = l;
+          if (r > lineRight) lineRight = r;
+          if (t < lineTop) lineTop = t;
+          if (b > lineBottom) lineBottom = b;
+          sumDirX += c.dirX;
+          sumDirY += c.dirY;
+        }
+      }
+
+      const baselineY = normalBaselineY ?? words[0].chars[0].y;
+      const baselineOffset = Math.round(baselineY - lineBottom);
+      const ascHeight = words[boxFrom].chars[0].fontSize * 0.6;
+
+      let baselineSlope = 0;
+      const lineOrientation = words[0].chars[0].orientation;
+      const lineDirMag = Math.hypot(sumDirX, sumDirY);
+      if (lineDirMag > 0) {
+        const ndx = sumDirX / lineDirMag;
+        const ndy = sumDirY / lineDirMag;
+        if (lineOrientation === 1) {
+          baselineSlope = round6(-ndx);
+        } else if (lineOrientation === 2) {
+          baselineSlope = round6(-ndy);
+        } else if (lineOrientation === 3) {
+          baselineSlope = round6(ndx);
+        } else if (Math.abs(ndx) > 0.01) {
+          // The slope is ndy, a sine, which the page angle in finishPage converts back with asin.
+          baselineSlope = round6(ndy);
+        }
+      }
+
+      const lineBbox = {
+        left: lineLeft, top: lineTop, right: lineRight, bottom: lineBottom,
+      };
+      const lineObj = new ocr.OcrLine(pageObj, lineBbox, [baselineSlope, baselineOffset], ascHeight, null);
+
+      lineObj.orientation = lineOrientation;
+
+      for (let wi = 0; wi < words.length; wi++) {
+        const wordChars = words[wi].chars;
+        const isSup = words[wi].sup;
+        const wordText = words[wi].text;
+        if (wordText.trim() === '') continue;
+
+        let wordTop = Infinity;
+        let wordBottom = -Infinity;
+        let artifact = false;
+        let sChar = /** @type {?PositionedChar} */ (null);
+        let brokenFont = false;
+        /** @type {?PositionedChar} */
+        let alphaNumChar = null;
+        let hidden = false;
+        let uneditable = false;
+        let skewed = false;
+        let stretched = false;
+        let hasPlaceholder = false;
+        // A character recorded later replaces a placeholder's U+E000 + code text in place, so the code is kept to find the glyph again.
+        const placeholderCode = (c) => (c._font?.type3 && Number.isInteger(c._charCode) && c.text === String.fromCodePoint(0xE000 + c._charCode) ? c._charCode : -1);
+        const charObjs = wordChars.map((c) => {
+          let charTop = Math.round(c.y - (c.fontInfo.ascent / 1000) * c.fontSize);
+          let charBottom = Math.round(c.y - (c.fontInfo.descent / 1000) * c.fontSize);
+          wordTop = Math.min(wordTop, charTop);
+          wordBottom = Math.max(wordBottom, charBottom);
+          if (c.artifact) artifact = true;
+          if (!sChar && c.structTag) sChar = c;
+          if (!brokenFont && brokenToUnicodeFont(c._font)) brokenFont = true;
+          // The word's style comes from its first alphanumeric char, so leading punctuation in another font does not set it.
+          if (!alphaNumChar && /[A-Za-z\d]/.test(c.text)) alphaNumChar = c;
+          if (c.invisible || c.alpha === 0) hidden = true;
+          // The edit path re-typesets along a horizontal pen with the font's own codes, which a Type 3 font or vertical writing does not give it.
+          if ((c._font && (c._font.type3 || c._font.verticalMode)) || c.sharedStream) uneditable = true;
+          if (c.skew) skewed = true;
+          if (c.stretch) stretched = true;
+          if (placeholderCode(c) >= 0) hasPlaceholder = true;
+          if (isSup && normalBaselineY !== null) {
+            const supBaselineOffset = c.y - normalBaselineY;
+            charTop -= Math.round(supBaselineOffset);
+            charBottom -= Math.round(supBaselineOffset);
+          }
+          return new ocr.OcrChar(c.text, {
+            left: Math.round(c.x), top: charTop, right: Math.round(c.x + c.width), bottom: charBottom,
+          });
+        });
+
+        const wordLang = calcLang(wordText);
+        langSet.add(wordLang);
+
+        const wordLeft = Math.round(wordChars[0].x);
+        const wordRight = Math.round(wordChars[wordChars.length - 1].x + wordChars[wordChars.length - 1].width);
+
+        const wordBbox = {
+          left: wordLeft, top: wordTop, right: wordRight, bottom: wordBottom,
+        };
+
+        const wordID = `word_${n + 1}_${pageObj.lines.length + 1}_${wi + 1}`;
+        if (glyphOpMap) glyphOpMap.words.set(wordID, wordChars);
+
+        // Where a lone symbol glyph is actually drawn, for the fill detector's checkbox arm.
+        // The bbox above is the descriptor's em box, which for symbol fonts describes the Latin face they were cut from, so a checkbox glyph's square can sit a quarter of its height below it.
+        // Latin codepoints are skipped because no box glyph is one, and measuring every "a" and "1" would mean parsing outlines for every text font in the document.
+        if (wordChars.length === 1 && !wordChars[0].orientation && wordText.codePointAt(0) > 0xFF) {
+          const glyphChar = wordChars[0];
+          const ink = glyphChar._font ? glyphInkBox(glyphChar._font, glyphChar._charCode) : null;
+          if (ink) {
+            fillGlyphBoxes.push({
+              id: wordID,
+              bbox: {
+                left: Math.round(glyphChar.x + ink.left * glyphChar.fontSize),
+                top: Math.round(glyphChar.y - ink.yMax * glyphChar.fontSize),
+                right: Math.round(glyphChar.x + ink.right * glyphChar.fontSize),
+                bottom: Math.round(glyphChar.y - ink.yMin * glyphChar.fontSize),
+              },
+            });
+          }
+        }
+        const wordObj = new ocr.OcrWord(lineObj, wordID, wordText, wordBbox);
+        wordObj.conf = 100;
+        wordObj.visualCoords = false;
+        wordObj.lang = wordLang;
+        // On OcrWord these signals would serialize into every .scribe export and outlive their only consumer, the layout pass.
+        if (artifact || sChar || brokenFont) {
+          wordSignals.set(wordObj, {
+            artifact, mcid: sChar?.mcid ?? null, structElemId: null, structElemTag: null, brokenFont,
+          });
+        }
+
+        const firstAlphaNum = alphaNumChar || wordChars[0];
+
+        // Presence of a native-text entry is what marks a word editable, so only visibly drawn words get one.
+        // Sup words keep their true raised y here even though their char bboxes below are normalized onto the body line.
+        if (!hidden) {
+          /** @type {NativeTextWord} */
+          const ntEntry = { baselineY: round3(wordChars[0].y) };
+          if (Number.isFinite(firstAlphaNum._font?.fontObjNum)) ntEntry.fontObjNum = firstAlphaNum._font.fontObjNum;
+          if (uneditable) ntEntry.uneditable = true;
+          // Faux-bold words are redrawn with the same stroke, or the edit visibly thins them.
+          if ((firstAlphaNum.renderMode === 1 || firstAlphaNum.renderMode === 2) && firstAlphaNum.strokeWidthPx > 0) {
+            ntEntry.renderMode = firstAlphaNum.renderMode;
+            ntEntry.strokeWidthPx = round3(firstAlphaNum.strokeWidthPx);
+            const strokeRgb = firstAlphaNum.strokeColor ? colorToRgb(firstAlphaNum.strokeColor) : null;
+            if (strokeRgb) ntEntry.strokeColor = rgbToHex(strokeRgb);
+          }
+          nativeText[wordID] = ntEntry;
+        }
+
+        wordObj.style.font = firstAlphaNum.fontInfo.familyName;
+        wordObj.style.bold = firstAlphaNum.fontInfo.bold;
+        wordObj.style.italic = firstAlphaNum.fontInfo.italic;
+
+        if (firstAlphaNum.textColor) {
+          const rgb = colorToRgb(firstAlphaNum.textColor);
+          if (rgb) wordObj.style.color = rgbToHex(rgb);
+        }
+        if (firstAlphaNum.invisible) {
+          wordObj.style.opacity = 0;
+        } else if (typeof firstAlphaNum.alpha === 'number') {
+          wordObj.style.opacity = firstAlphaNum.alpha;
+        }
+
+        // round3 removes the float drift the 300/72 scale chain leaves in the size.
+        if (isSup) {
+          wordObj.style.size = round3(wordChars[0].fontSize);
+          wordObj.style.sup = true;
+        } else if (words[wi].dropcap) {
+          wordObj.style.size = round3(wordChars[0].fontSize);
+          wordObj.style.dropcap = true;
+        } else {
+          wordObj.style.size = round3(firstAlphaNum.fontSize);
+        }
+
+        if (firstAlphaNum.fontInfo.smallCaps) {
+          wordObj.style.smallCaps = true;
+        } else if (words[wi].smallCapsAlt) {
+          if (!/[a-z]/.test(wordObj.text) && /[A-Z].?[A-Z]/.test(wordObj.text)) {
+            wordObj.style.smallCaps = true;
+            if (words[wi].smallCapsLargeFontSize > 0) {
+              wordObj.style.size = round3(words[wi].smallCapsLargeFontSize);
+            }
+          }
+        }
+
+        if (rects.length > 0) {
+          const baselineYWord = wordChars[0].y;
+          const charColor = wordChars[0].textColor;
+          // A rect extending well past the line's text on either side is a table-row divider or section line passing under the word, not an underline.
+          // The tolerance absorbs the slight overshoot real underlines get from stroke caps and trailing spaces.
+          const lineOverhangLimit = wordChars[0].fontSize * 0.5;
+          for (let rectI = 0; rectI < rects.length; rectI++) {
+            const rect = rects[rectI];
+            if (rect.right > wordLeft && rect.left < wordRight
+              && rect.y >= baselineYWord - wordChars[0].fontSize * 0.1
+              && rect.y <= baselineYWord + wordChars[0].fontSize * 0.35
+              && rect.left >= lineLeft - lineOverhangLimit
+              && rect.right <= lineRight + lineOverhangLimit) {
+              // A saturated line whose hue differs from the text is a decorative line, not a text underline.
+              // Normalize across color spaces first, since the same black may be stored as DeviceGray for the text and DeviceRGB for the path.
+              // A grayscale line is exempt because producers draw hyperlink underlines in neutral gray under black link text, and the overhang guard above already pins the rect within the line.
+              if (rect.color && charColor) {
+                const rectRgb = colorToRgb(rect.color);
+                const charRgb = colorToRgb(charColor);
+                const rectGray = rectRgb && Math.max(rectRgb[0], rectRgb[1], rectRgb[2]) - Math.min(rectRgb[0], rectRgb[1], rectRgb[2]) < 0.1;
+                const bothDark = rectRgb && charRgb
+                  && rectRgb.every((v) => v < 0.3) && charRgb.every((v) => v < 0.3);
+                if (rectRgb && charRgb && !bothDark && !rectGray
+                  && rectRgb.some((v, ci) => Math.abs(v - charRgb[ci]) > 0.1)) {
+                  continue;
+                }
+              }
+              wordObj.style.underline = true;
+              // Mark the rect as consumed so parseSinglePage does not carry it into pageObj.graphicLines as a paragraph separator.
+              rect.isUnderline = true;
+              break;
+            }
+          }
+        }
+
+        fontSet.add(cleanFamilyName(wordObj.style.font));
+
+        wordObj.chars = charObjs;
+
+        // Char bboxes are rounded, so edited text redrawn from them has visibly wrong letter spacing.
+        const ntEntry = nativeText[wordID];
+        if (ntEntry) {
+          ntEntry.penX = wordChars.map((c) => round3(c.x));
+          // The Edit Text controls read the shear to tell a sheared word from one whose font is italic; nothing in js/ does.
+          if (skewed) ntEntry.skew = wordChars.map((c) => c.skew || 0);
+          if (stretched) ntEntry.stretch = wordChars.map((c) => c.stretch || 0);
+          if (hasPlaceholder) ntEntry.codes = wordChars.map(placeholderCode);
+        }
+
+        // Fake small caps are set in uppercase, so the small letters are restored to lowercase.
+        if (wordObj.style.smallCaps && words[wi].smallCapsAlt) {
+          const lgFont = words[wi].smallCapsLargeFontSize;
+          const wc = words[wi].chars;
+          if (lgFont > 0) {
+            for (let ci = 0; ci < wordObj.chars.length; ci++) {
+              if (wc[ci].fontSize < lgFont * 0.95) {
+                wordObj.chars[ci].text = wordObj.chars[ci].text.toLowerCase();
+              }
+            }
+          } else if (words[wi].smallCapsAltTitleCase) {
+            wordObj.chars.slice(1).forEach((x) => { x.text = x.text.toLowerCase(); });
+          } else {
+            wordObj.chars.forEach((x) => { x.text = x.text.toLowerCase(); });
+          }
+          wordObj.text = wordObj.chars.map((x) => x.text).join('');
+        }
+
+        wordObj.text = ocr.replaceLigatures(wordObj.text);
+
+        // Run indices count ligature-expanded text, matching the replaceLigatures rewrite of the word text above.
+        // A word whose first char's style differs from the word style is skipped, since a run cannot express a styled prefix.
+        if (wordChars[0].fontInfo.bold === wordObj.style.bold
+          && wordChars[0].fontInfo.italic === wordObj.style.italic
+          && wordChars[0].fontInfo.smallCaps === wordObj.style.smallCaps) {
+          let textOffset = ocr.replaceLigatures(wordChars[0].text).length;
+          for (let ci = 1; ci < wordChars.length; ci++) {
+            const prevFi = wordChars[ci - 1].fontInfo;
+            const fi = wordChars[ci].fontInfo;
+            if (fi.bold !== prevFi.bold || fi.italic !== prevFi.italic || fi.smallCaps !== prevFi.smallCaps) {
+              const delta = {};
+              if (fi.bold !== wordObj.style.bold) delta.bold = fi.bold;
+              if (fi.italic !== wordObj.style.italic) delta.italic = fi.italic;
+              if (fi.smallCaps !== wordObj.style.smallCaps) delta.smallCaps = fi.smallCaps;
+              wordObj.styleRuns = wordObj.styleRuns || [];
+              wordObj.styleRuns.push({ i: textOffset, style: delta });
+            }
+            textOffset += ocr.replaceLigatures(wordChars[ci].text).length;
+          }
+        }
+
+        lineObj.words.push(wordObj);
+      }
+
+      if (lineObj.words.length === 0) return;
+
+      ocr.updateLineBbox(lineObj);
+      pageObj.lines.push(lineObj);
+    };
+    buildLineObjects();
+  };
+  for (const lineChars of lines) buildPageLine(lineChars);
+
+  const finishPage = () => {
+    const angleRisePage = pageObj.lines
+      .filter((l) => l.orientation === 0)
+      .map((l) => l.baseline[0])
+      .filter((s) => Math.abs(s) < 0.3);
+    const angleRiseMedian = mean50(angleRisePage) || 0;
+    pageObj.angle = Math.asin(angleRiseMedian) * (180 / Math.PI);
+
+    // Provisional open-top grids are carried raw for the cross-page promotion pass instead of converting here.
+    const detectedTables = detectTableRegions(pageObj, paths, scale, visualHeightPts, boxOriginX, boxOriginY,
+      underlineRects.filter((r) => r.isUnderline));
+    const provisionalTables = detectedTables.filter((dt) => dt.provisionalTopOpen);
+    const dataTablePage = new LayoutDataTablePage(n);
+    for (const dt of detectedTables) {
+      if (dt.provisionalTopOpen) continue;
+      dataTablePage.tables.push(convertDetectedTable(dt, dataTablePage, pageObj));
     }
-    if (total === 0 || numeric / total >= 0.5) continue;
-    if (cols.some((c, ci) => colRows[ci] > 0 && colWords[ci] / colRows[ci] < 3)) continue;
-    for (let ci = 1; ci < cols.length; ci++) {
-      const x = (cols[ci - 1].right + cols[ci].left) / 2;
-      for (let li = 0; li < pageObj.lines.length; li++) {
-        const l = pageObj.lines[li];
-        if (!rows.has(l) || l.orientation !== 0 || l.words.length < 2 || !(l.bbox.left < x && l.bbox.right > x)) continue;
-        const size = l.words[0].style.size || (l.bbox.bottom - l.bbox.top);
-        // Cutting by word centers lets a row that an edit grew past the gutter's middle still part from the row beside it.
-        const at = l.words.findIndex((w) => (w.bbox.left + w.bbox.right) / 2 > x);
-        if (at < 1 || l.words[at].bbox.left - l.words[at - 1].bbox.right < 0.5 * size) continue;
-        const tail = l.words.splice(at);
-        const baselineY = l.bbox.bottom + l.baseline[1];
-        const tailBbox = calcBboxUnion(tail.map((w) => w.bbox));
-        const lineNew = new ocr.OcrLine(pageObj, tailBbox, [l.baseline[0], baselineY - tailBbox.bottom], l.ascHeight, l.xHeight);
-        lineNew.words = tail;
-        for (const w of tail) w.line = lineNew;
-        lineNew.orientation = l.orientation;
-        l.bbox = calcBboxUnion(l.words.map((w) => w.bbox));
-        l.baseline = [l.baseline[0], baselineY - l.bbox.bottom];
-        rows.add(lineNew);
-        pageObj.lines.splice(li + 1, 0, lineNew);
+
+    // Split rows that the stream draws across side-by-side pages, since line grouping keeps such a row as one line when the gutter is under four em.
+    for (const dt of dataTablePage.tables) {
+      if (dt.boxes.length < 2) continue;
+      const cols = dt.boxes.map((c) => c.coords);
+      const regionLeft = Math.min(...cols.map((c) => c.left));
+      const regionRight = Math.max(...cols.map((c) => c.right));
+      const regionTop = Math.min(...cols.map((c) => c.top));
+      const regionBottom = Math.max(...cols.map((c) => c.bottom));
+      if (regionBottom - regionTop < 0.5 * pageHeight) continue;
+      /** @type {Set<OcrLine>} */
+      const rows = new Set();
+      for (const l of pageObj.lines) {
+        const cy = (l.bbox.top + l.bbox.bottom) / 2;
+        if (cy >= regionTop && cy <= regionBottom && l.bbox.right > regionLeft && l.bbox.left < regionRight) rows.add(l);
+      }
+      if (rows.size < 8) continue;
+      let numeric = 0;
+      let total = 0;
+      const colRows = cols.map(() => 0);
+      const colWords = cols.map(() => 0);
+      for (const l of rows) {
+        const seen = cols.map(() => false);
+        for (const w of l.words) {
+          const cx = (w.bbox.left + w.bbox.right) / 2;
+          if (cx < regionLeft || cx > regionRight) continue;
+          total++;
+          const wt = w.text.trim();
+          if (/\d/.test(wt) && /^[\d.,%()$/-]+$/.test(wt)) numeric++;
+          const ci = cols.findIndex((c) => cx >= c.left && cx <= c.right);
+          if (ci >= 0) {
+            colWords[ci]++;
+            seen[ci] = true;
+          }
+        }
+        seen.forEach((v, ci) => { if (v) colRows[ci]++; });
+      }
+      if (total === 0 || numeric / total >= 0.5) continue;
+      if (cols.some((c, ci) => colRows[ci] > 0 && colWords[ci] / colRows[ci] < 3)) continue;
+      for (let ci = 1; ci < cols.length; ci++) {
+        const x = (cols[ci - 1].right + cols[ci].left) / 2;
+        for (let li = 0; li < pageObj.lines.length; li++) {
+          const l = pageObj.lines[li];
+          if (!rows.has(l) || l.orientation !== 0 || l.words.length < 2 || !(l.bbox.left < x && l.bbox.right > x)) continue;
+          const size = l.words[0].style.size || (l.bbox.bottom - l.bbox.top);
+          // Cutting by word centers lets a row that an edit grew past the gutter's middle still part from the row beside it.
+          const at = l.words.findIndex((w) => (w.bbox.left + w.bbox.right) / 2 > x);
+          if (at < 1 || l.words[at].bbox.left - l.words[at - 1].bbox.right < 0.5 * size) continue;
+          const tail = l.words.splice(at);
+          const baselineY = l.bbox.bottom + l.baseline[1];
+          const tailBbox = calcBboxUnion(tail.map((w) => w.bbox));
+          const lineNew = new ocr.OcrLine(pageObj, tailBbox, [l.baseline[0], baselineY - tailBbox.bottom], l.ascHeight, l.xHeight);
+          lineNew.words = tail;
+          for (const w of tail) w.line = lineNew;
+          lineNew.orientation = l.orientation;
+          l.bbox = calcBboxUnion(l.words.map((w) => w.bbox));
+          l.baseline = [l.baseline[0], baselineY - l.bbox.bottom];
+          rows.add(lineNew);
+          pageObj.lines.splice(li + 1, 0, lineNew);
+        }
       }
     }
-  }
-
-  if (pageObj.lines.length > 0) {
-    assignParagraphs(pageObj, pageObj.angle);
-  }
+    return { dataTablePage, provisionalTables };
+  };
+  const { dataTablePage, provisionalTables } = finishPage();
 
   return {
     pageObj, langSet, fontSet, wordSignals, nativeText, dataTablePage, provisionalTables, fillGlyphBoxes,
