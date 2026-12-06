@@ -37,13 +37,27 @@ const LAZY_BFRANGE_MIN = 4096;
 
 const TOUNICODE_CMAP_CACHE_MAX = 64;
 
+const cmapLatin1Decoder = new TextDecoder('latin1');
+
+/**
+ * A run of codes kept unexpanded.
+ * @typedef {{ start: number, end: number, valueAt: (code: number) => (string|undefined), definedCount: number, keysBefore: number,
+ *   values: Array<string|null|undefined>, prefix: (string|undefined), firstCp: (number|undefined) }} LazyRange
+ */
+
+/**
+ * Counts a ToUnicodeMap's single-code-point entries by shift.
+ * @type {(map: ToUnicodeMap, size: number) => ({ shiftCounts: Map<number, number>, singleCount: number, unshiftedCodes: Array<number> }|null)}
+ */
+let countToUnicodeShifts;
+
 /**
  * A font's code-to-text map.
  * `delete` does not remove codes defined by `addRange`.
  * @extends {Map<number, string>}
  */
 export class ToUnicodeMap extends Map {
-  /** @type {Array<{ start: number, end: number, valueAt: (code: number) => (string|undefined), definedCount: number, keysBefore: number, values: Array<string|null|undefined> }>} */
+  /** @type {Array<LazyRange>} */
   #ranges = [];
 
   /**
@@ -52,14 +66,16 @@ export class ToUnicodeMap extends Map {
    * @param {number} end
    * @param {(code: number) => (string|undefined)} valueAt
    * @param {number} definedCount
+   * @param {string} [prefix] Pre-C1-decode prefix when `valueAt` maps valid codes to `prefix` plus code point `firstCp + (code - start)`.
+   * @param {number} [firstCp]
    * @returns {boolean} Whether the range was added.
    */
-  addRange(start, end, valueAt, definedCount) {
+  addRange(start, end, valueAt, definedCount, prefix, firstCp) {
     // Reads prefer explicit entries and earlier ranges over this one, but eager expansion would let this range overwrite them, so an overlapping range must be expanded instead.
     for (const k of super.keys()) if (k >= start && k <= end) return false;
     for (const r of this.#ranges) if (start <= r.end && end >= r.start) return false;
     this.#ranges.push({
-      start, end, valueAt, definedCount, keysBefore: super.size, values: new Array(end - start + 1),
+      start, end, valueAt, definedCount, keysBefore: super.size, values: new Array(end - start + 1), prefix, firstCp,
     });
     return true;
   }
@@ -106,14 +122,23 @@ export class ToUnicodeMap extends Map {
     if (this.#ranges.length === 0) return super.size;
     let n = super.size;
     for (const r of this.#ranges) n += r.definedCount;
-    for (const k of super.keys()) if (typeof this.#rangeValue(k) === 'string') n--;
+    super.forEach((v, k) => { if (typeof this.#rangeValue(k) === 'string') n--; });
     return n;
   }
 
   /** Entries in first-insertion order. */
-  * entries() {
-    if (this.#ranges.length === 0) { yield* super.entries(); return; }
-    const explicit = [...super.entries()];
+  entries() {
+    return this.#ranges.length === 0 ? super.entries() : this.#rangedEntries();
+  }
+
+  /**
+   * Yields entries when the map has lazy ranges.
+   * @returns {Generator<[number, string]>}
+   */
+  * #rangedEntries() {
+    /** @type {Array<[number, string]>} */
+    const explicit = [];
+    super.forEach((v, k) => { explicit.push([k, v]); });
     let ei = 0;
     const overridden = explicit.length > 0;
     for (const r of this.#ranges) {
@@ -128,12 +153,21 @@ export class ToUnicodeMap extends Map {
     for (; ei < explicit.length; ei++) if (typeof this.#rangeValue(explicit[ei][0]) !== 'string') yield explicit[ei];
   }
 
-  * keys() {
-    if (this.#ranges.length === 0) { yield* super.keys(); return; }
-    for (const [k] of this.entries()) yield k;
+  keys() {
+    return this.#ranges.length === 0 ? super.keys() : ToUnicodeMap.#project(this.#rangedEntries(), 0);
   }
 
-  * values() { for (const [, v] of this.entries()) yield v; }
+  values() {
+    return this.#ranges.length === 0 ? super.values() : ToUnicodeMap.#project(this.#rangedEntries(), 1);
+  }
+
+  /**
+   * @param {Generator<[number, string]>} entries
+   * @param {0|1} i
+   */
+  static* #project(entries, i) {
+    for (const e of entries) yield e[i];
+  }
 
   [Symbol.iterator]() { return this.entries(); }
 
@@ -141,18 +175,100 @@ export class ToUnicodeMap extends Map {
    * @param {(value: string, key: number, map: Map<number, string>) => void} cb
    * @param {any} [thisArg]
    */
-  forEach(cb, thisArg) { for (const [k, v] of this.entries()) cb.call(thisArg, v, k, this); }
+  forEach(cb, thisArg) {
+    if (this.#ranges.length === 0) {
+      super.forEach(cb, thisArg);
+      return;
+    }
+    for (const e of this.#rangedEntries()) cb.call(thisArg, e[1], e[0], this);
+  }
+
+  /**
+   * Count single-code-point entries by shift.
+   * @param {number} size
+   * @returns {{ shiftCounts: Map<number, number>, singleCount: number, unshiftedCodes: Array<number> }|null}
+   */
+  #countShifts(size) {
+    /** @type {Map<number, number>} */
+    const shiftCounts = new Map();
+    /** @type {Array<number>} */
+    const unshiftedCodes = [];
+    let singleCount = 0;
+    /**
+     * @param {number} code
+     * @param {string|null|undefined} str
+     * @returns {boolean}
+     */
+    const add = (code, str) => {
+      if (typeof str !== 'string') return false;
+      if (str.length !== 1) {
+        if (str.length !== 2) return false;
+        const hi = str.charCodeAt(0);
+        const lo = str.charCodeAt(1);
+        if (hi < 0xD800 || hi > 0xDBFF || lo < 0xDC00 || lo > 0xDFFF) return false;
+      }
+      const cp = /** @type {number} */ (str.codePointAt(0));
+      singleCount++;
+      const off = cp - code;
+      shiftCounts.set(off, (shiftCounts.get(off) || 0) + 1);
+      if (cp !== code) return false;
+      unshiftedCodes.push(code);
+      // A rewrite needs one non-zero shift on 80% of the single entries, which unshifted entries past a fifth of the map rule out.
+      return unshiftedCodes.length * 5 > size;
+    };
+    /**
+     * @param {LazyRange} r
+     * @returns {boolean}
+     */
+    const addRun = (r) => {
+      if (r.prefix === '' && r.firstCp === r.start) {
+        // The parser's C1 decoding may rewrite the text of a code in U+0080-U+009F, so only the run's other codes count as unshifted.
+        const c1Count = Math.max(0, Math.min(r.end, 0x9F) - Math.max(r.start, 0x80) + 1);
+        if ((unshiftedCodes.length + r.definedCount - c1Count) * 5 > size) {
+          let ownCode = false;
+          for (const k of super.keys()) if (k >= r.start && k <= r.end) { ownCode = true; break; }
+          if (!ownCode) return true;
+        }
+      }
+      const overridden = super.size > 0;
+      for (let code = r.start; code <= r.end; code++) {
+        const v = ToUnicodeMap.#valueOf(r, code);
+        if (v === null) continue;
+        const own = overridden ? super.get(code) : undefined;
+        if (add(code, own !== undefined ? own : v)) return true;
+      }
+      return false;
+    };
+    const ranges = this.#ranges;
+    if (ranges.length === 0) {
+      for (const [code, str] of super.entries()) if (add(code, str)) return null;
+    } else {
+      let next = 0;
+      let index = 0;
+      for (const [code, str] of super.entries()) {
+        for (; next < ranges.length && ranges[next].keysBefore <= index; next++) if (addRun(ranges[next])) return null;
+        index++;
+        if (typeof this.#rangeValue(code) !== 'string' && add(code, str)) return null;
+      }
+      for (; next < ranges.length; next++) if (addRun(ranges[next])) return null;
+    }
+    return { shiftCounts, singleCount, unshiftedCodes };
+  }
 
   /** A copy with its own explicit entries that shares this map's ranges and their value caches. */
   clone() {
     const copy = new ToUnicodeMap();
     copy.#ranges = this.#ranges.slice();
-    for (const [k, v] of super.entries()) copy.set(k, v);
+    super.forEach((v, k) => { copy.set(k, v); });
     return copy;
   }
 
   clear() {
     super.clear(); this.#ranges = [];
+  }
+
+  static {
+    countToUnicodeShifts = (map, size) => map.#countShifts(size);
   }
 }
 
@@ -182,7 +298,8 @@ const GLYPH_LATTICE_LCM = 1024000;
 /**
  * Stable hex hash of a parsed Type3 glyph outline.
  * One outline hashes alike wherever it appears, across fonts, pages, and documents.
- * @param {Array<{ type: string, x?: number, y?: number, x1?: number, y1?: number, x2?: number, y2?: number }>} commands
+ * @param {Array<{ type: 'C', x1: number, y1: number, x2: number, y2: number, x: number, y: number }
+ *   | { type: 'M'|'L', x: number, y: number } | { type: 'Z', x?: undefined }>} commands
  * @param {number[]} fontMatrix
  */
 export function hashGlyphCommands(commands, fontMatrix) {
@@ -193,14 +310,24 @@ export function hashGlyphCommands(commands, fontMatrix) {
   for (let i = 0; i < commands.length; i++) {
     const c = commands[i];
     types.push(c.type.charCodeAt(0));
-    const pairs = c.type === 'C' ? [[c.x1, c.y1], [c.x2, c.y2], [c.x, c.y]] : c.x === undefined ? [] : [[c.x, c.y]];
-    for (const [x, y] of pairs) {
+    if (c.type === 'C') {
+      const {
+        x1, y1, x2, y2, x, y,
+      } = c;
+      coords.push(
+        ma * x1 + mc * y1 + me, mb * x1 + md * y1 + mf,
+        ma * x2 + mc * y2 + me, mb * x2 + md * y2 + mf,
+        ma * x + mc * y + me, mb * x + md * y + mf,
+      );
+    } else if (c.x !== undefined) {
+      const { x, y } = c;
       coords.push(ma * x + mc * y + me, mb * x + md * y + mf);
     }
   }
   let lattice = GLYPH_LATTICES[0];
   let bestResidual = Infinity;
-  for (const u of GLYPH_LATTICES) {
+  for (let k = 0; k < GLYPH_LATTICES.length; k++) {
+    const u = GLYPH_LATTICES[k];
     let residual = 0;
     for (let i = 0; i < coords.length; i++) {
       const v = coords[i] * u;
@@ -257,6 +384,84 @@ function buildGidToUnicodeFromTrueType(fontFile) {
     const data = new DataView(fontFile.buffer, fontFile.byteOffset, fontFile.byteLength);
     const cmapEntry = opentype.readSfntTableDirectory(data).cmap;
     if (!cmapEntry) return null;
+
+    // Match `parseCmapTable`'s subtable selection.
+    const start = cmapEntry.offset;
+    if (data.getUint16(start) !== 0) return null;
+    const numTables = data.getUint16(start + 2);
+    let offset = -1;
+    let bestPriority = -1;
+    let hasFormat14 = false;
+    for (let i = numTables - 1; i >= 0; i -= 1) {
+      const platformId = data.getUint16(start + 4 + (i * 8));
+      const encodingId = data.getUint16(start + 4 + (i * 8) + 2);
+      if ((platformId === 3 && (encodingId === 0 || encodingId === 1 || encodingId === 10))
+        || (platformId === 0 && (encodingId <= 4 || encodingId === 6))
+        || (platformId === 1 && encodingId === 0)) {
+        const priority = platformId === 3 ? 2 : platformId === 0 ? 1 : 0;
+        if (priority < bestPriority) continue;
+        if (priority === bestPriority && offset > 0) continue;
+        offset = data.getUint32(start + 4 + (i * 8) + 4);
+        bestPriority = priority;
+        if (hasFormat14 && bestPriority >= 1) break;
+      } else if (platformId === 0 && encodingId === 5) {
+        hasFormat14 = data.getUint16(start + data.getUint32(start + 4 + (i * 8) + 4)) === 14;
+        if (hasFormat14 && offset > 0 && bestPriority >= 1) break;
+      }
+    }
+    if (offset === -1) return null;
+    const base = start + offset;
+    const format = data.getUint16(base);
+    const direct = new Map();
+    // Non-overlapping ascending segments visit codes in `Object.entries` order without overwrites, matching the `parseCmapTable` fallback.
+    let ascending = format === 4 || format === 12 || format === 13;
+    if (format === 4) {
+      const segCount = data.getUint16(base + 6) >> 1;
+      const rangeBase = base + 16 + segCount * 6;
+      let prevEnd = -1;
+      for (let i = 0; i < segCount - 1; i += 1) {
+        const endCount = data.getUint16(base + 14 + i * 2);
+        const startCount = data.getUint16(base + 16 + segCount * 2 + i * 2);
+        const idDelta = data.getInt16(base + 16 + segCount * 4 + i * 2);
+        const idRangeOffset = data.getUint16(rangeBase + i * 2);
+        if (startCount <= endCount) {
+          if (startCount <= prevEnd) { ascending = false; break; }
+          prevEnd = endCount;
+        }
+        for (let c = startCount; c <= endCount; c += 1) {
+          let glyphIndex;
+          if (idRangeOffset !== 0) {
+            glyphIndex = data.getUint16(rangeBase + i * 2 + idRangeOffset + (c - startCount) * 2);
+            if (glyphIndex !== 0) glyphIndex = (glyphIndex + idDelta) & 0xFFFF;
+          } else {
+            glyphIndex = (c + idDelta) & 0xFFFF;
+          }
+          if (glyphIndex > 0 && !direct.has(glyphIndex)) direct.set(glyphIndex, c);
+        }
+      }
+    } else if (ascending) {
+      const groupCount = data.getUint32(base + 12);
+      let prevEnd = -1;
+      for (let i = 0; i < groupCount; i += 1) {
+        const startCharCode = data.getUint32(base + 16 + i * 12);
+        const endCharCode = data.getUint32(base + 16 + i * 12 + 4);
+        const startGlyphId = data.getUint32(base + 16 + i * 12 + 8);
+        if (startCharCode <= endCharCode) {
+          if (startCharCode <= prevEnd) { ascending = false; break; }
+          prevEnd = endCharCode;
+        }
+        if (format === 13) {
+          if (startCharCode <= endCharCode && startGlyphId > 0 && !direct.has(startGlyphId)) direct.set(startGlyphId, startCharCode);
+        } else {
+          for (let c = startCharCode; c <= endCharCode; c += 1) {
+            const gid = startGlyphId + (c - startCharCode);
+            if (gid > 0 && !direct.has(gid)) direct.set(gid, c);
+          }
+        }
+      }
+    }
+    if (ascending) return direct;
+
     const cmap = opentype.parseCmapTable(data, cmapEntry.offset);
     if (!cmap || !cmap.glyphIndexMap) return null;
     const gidToUnicode = new Map();
@@ -574,6 +779,20 @@ const NON_MARKING_CHARPROC_OPS = new Set([
 ]);
 
 /**
+ * The parsed form of one Type 3 glyph procedure.
+ * @typedef {GlyphInfo & {
+ *   commands: PathCommand[], pathHash: string|null, paintMode?: string, evenOdd?: boolean, lineWidth?: number,
+ *   dashArray?: number[], dashPhase?: number, isD0?: boolean, isD1?: boolean, provablyEmpty: boolean,
+ * }} Type3ProcRecord
+ */
+
+/**
+ * The record of each Type 3 glyph procedure a document has read, by font matrix text and then by procedure text.
+ * @type {WeakMap<ObjectCache, Map<string, Map<string, Type3ProcRecord>>>}
+ */
+const type3RecordsByDoc = new WeakMap();
+
+/**
  * Parse a Type3 font object and extract glyph bounding boxes.
  * @param {string} objText
  * @param {ObjectCache} objCache
@@ -631,6 +850,8 @@ export function parseType3Font(objText, objCache) {
   /** @type {{ [glyphName: string]: number }} */
   const charProcObjNums = {};
   const charProcRegex = /\/(\S+?)\s+(\d+)\s+\d+\s+R/g;
+  const latin1Decoder = new TextDecoder('latin1');
+  let recordsByText = null;
   let match;
   while ((match = charProcRegex.exec(charProcsDict)) !== null) {
     const glyphName = match[1];
@@ -643,27 +864,54 @@ export function parseType3Font(objText, objCache) {
       continue;
     }
 
-    const streamText = new TextDecoder('latin1').decode(streamBytes);
-    const parsed = parseGlyphStream(streamText);
-    const pathData = parseGlyphStreamPaths(streamText);
-    // Bitmaps, Do, nested text, and shadings paint with zero path commands, so emptiness requires every operator to be non-marking.
-    let provablyEmpty = true;
-    for (const op of streamText.replace(/%[^\r\n]*/g, '').match(/[a-zA-Z*]+/g) || []) {
-      if (!NON_MARKING_CHARPROC_OPS.has(op)) { provablyEmpty = false; break; }
+    if (recordsByText === null) {
+      let byMatrix = type3RecordsByDoc.get(objCache);
+      if (byMatrix === undefined) {
+        byMatrix = new Map();
+        type3RecordsByDoc.set(objCache, byMatrix);
+      }
+      // The outline hash depends on the font matrix, so records are kept apart by the text the matrix was read from.
+      const matrixKey = fmStr || '';
+      recordsByText = byMatrix.get(matrixKey);
+      if (recordsByText === undefined) {
+        recordsByText = new Map();
+        byMatrix.set(matrixKey, recordsByText);
+      }
+    }
+
+    const streamText = latin1Decoder.decode(streamBytes);
+    /** @type {Type3ProcRecord|undefined} */
+    let record = recordsByText.get(streamText);
+    if (record === undefined) {
+      const parsed = parseGlyphStream(streamText);
+      const pathData = parseGlyphStreamPaths(streamText);
+      // Bitmaps, Do, nested text, and shadings paint with zero path commands, so emptiness requires every operator to be non-marking.
+      let provablyEmpty = true;
+      const opRegex = /%[^\r\n]*|[a-zA-Z*]+/g;
+      for (let opMatch = opRegex.exec(streamText); opMatch !== null; opMatch = opRegex.exec(streamText)) {
+        if (opMatch[0].charCodeAt(0) !== 37 && !NON_MARKING_CHARPROC_OPS.has(opMatch[0])) { provablyEmpty = false; break; }
+      }
+      record = {
+        ...parsed,
+        commands: pathData.commands,
+        pathHash: pathData.commands && pathData.commands.length
+          ? hashGlyphCommands(pathData.commands, fontMatrix) : null,
+        paintMode: pathData.paintMode,
+        evenOdd: pathData.evenOdd,
+        lineWidth: pathData.lineWidth,
+        dashArray: pathData.dashArray,
+        dashPhase: pathData.dashPhase,
+        isD0: pathData.isD0,
+        isD1: pathData.isD1,
+        provablyEmpty,
+      };
+      recordsByText.set(streamText, record);
     }
     glyphs[glyphName] = {
-      ...parsed,
-      commands: pathData.commands,
-      pathHash: pathData.commands && pathData.commands.length
-        ? hashGlyphCommands(pathData.commands, fontMatrix) : null,
-      paintMode: pathData.paintMode,
-      evenOdd: pathData.evenOdd,
-      lineWidth: pathData.lineWidth,
-      dashArray: pathData.dashArray,
-      dashPhase: pathData.dashPhase,
-      isD0: pathData.isD0,
-      isD1: pathData.isD1,
-      provablyEmpty,
+      ...record,
+      bbox: record.bbox && { ...record.bbox },
+      commands: record.commands.map((cmd) => ({ ...cmd })),
+      dashArray: record.dashArray && record.dashArray.slice(),
     };
   }
 
@@ -709,7 +957,9 @@ export function parseType3Font(objText, objCache) {
 function parseGlyphStream(streamText) {
   let advanceWidth = 0;
   let placeholderD1 = false;
-  const d1Match = /([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+d1/.exec(streamText);
+  // These patterns retry at every number before failing, so each runs only when its operator is in the text.
+  const d1Match = streamText.includes('d1')
+    ? /([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+([\d.-]+)\s+d1/.exec(streamText) : null;
   if (d1Match) {
     advanceWidth = Number(d1Match[1]);
     const llx = Number(d1Match[3]);
@@ -719,13 +969,14 @@ function parseGlyphStream(streamText) {
     placeholderD1 = Math.abs(llx + 10) < 1e-6 && Math.abs(lly + 10) < 1e-6
       && Math.abs(urx - 10) < 1e-6 && Math.abs(ury - 10) < 1e-6;
   } else {
-    const d0Match = /([\d.-]+)\s+([\d.-]+)\s+d0(?![\dA-Za-z])/.exec(streamText);
+    const d0Match = streamText.includes('d0') ? /([\d.-]+)\s+([\d.-]+)\s+d0(?![\dA-Za-z])/.exec(streamText) : null;
     if (d0Match) advanceWidth = Number(d0Match[1]);
   }
 
   let tx = 0;
   let ty = 0;
-  const cmMatch = /q\s+[\d.-]+\s+[\d.-]+\s+[\d.-]+\s+[\d.-]+\s+([\d.-]+)\s+([\d.-]+)\s+cm/.exec(streamText);
+  const cmMatch = streamText.includes('cm')
+    ? /q\s+[\d.-]+\s+[\d.-]+\s+[\d.-]+\s+[\d.-]+\s+([\d.-]+)\s+([\d.-]+)\s+cm/.exec(streamText) : null;
   if (cmMatch) {
     tx = Number(cmMatch[1]);
     ty = Number(cmMatch[2]);
@@ -741,9 +992,8 @@ function parseGlyphStream(streamText) {
 
   const numStack = [];
   for (const tok of tokens) {
-    const num = Number(tok);
-    if (!Number.isNaN(num) && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(tok)) {
-      numStack.push(num);
+    if (tok.charCodeAt(0) < 65) {
+      numStack.push(Number(tok));
     } else {
       switch (tok) {
         case 'm':
@@ -836,6 +1086,32 @@ function parseGlyphStream(streamText) {
   };
 }
 
+const WINGDINGS_CODES = Object.keys(wingdingsToUnicode).map(Number);
+const WINGDINGS_CHARS = Object.values(wingdingsToUnicode).map((cp) => String.fromCodePoint(cp));
+const SYMBOL_CODES = Object.keys(symbolToUnicode).map(Number);
+const SYMBOL_CHARS = Object.values(symbolToUnicode).map((cp) => String.fromCodePoint(cp));
+const DINGBATS_CODES = Object.keys(dingbatsEncoding).map(Number);
+const DINGBATS_NAMES = Object.values(dingbatsEncoding);
+const DINGBATS_CHARS = DINGBATS_NAMES.map((name) => (dingbatsGlyphMap[name] === undefined ? undefined : String.fromCodePoint(dingbatsGlyphMap[name])));
+
+const CID_REGISTRY_REF_RE = /\/Registry\s+(\d+)\s+\d+\s+R/;
+const CID_REGISTRY_RE = /\/Registry\s*\(([^)]*)\)/;
+const CID_ORDERING_REF_RE = /\/Ordering\s+(\d+)\s+\d+\s+R/;
+const CID_ORDERING_RE = /\/Ordering\s*\(([^)]*)\)/;
+
+/**
+ * Cached standard-font width maps keyed by base name.
+ * @type {Map<string, Map<number, number>>}
+ */
+const referenceWidthsByBaseName = new Map();
+const REFERENCE_WIDTHS_CACHE_MAX = 64;
+
+/**
+ * Entries a base encoding gives `encodingUnicode` and `charCodeToGlyphName`, by source table, in insertion order.
+ * @type {Map<Array<string>, { unicodeCodes: number[], unicodes: string[], glyphNameCodes: number[], glyphNames: string[] }>}
+ */
+const baseEncodingTables = new Map();
+
 /**
  * Parse fonts from a page's Resources dictionary.
  * @param {string} pageObjText
@@ -882,7 +1158,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
         } else if (entry?.[3]) {
           const tag = decodePdfName(entry[1]);
           const fontObjText = extractDict(fontDictText, i - 2);
-          if (!fontEntryPairs.some(([t]) => t === tag)) fontEntryPairs.push([tag, fontObjText, null]);
+          if (!fontEntryPairs.some((pair) => pair[0] === tag)) fontEntryPairs.push([tag, fontObjText, null]);
           i += fontObjText.length - 2;
         }
       } else {
@@ -891,10 +1167,10 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     }
   }
   // Include inner fonts from each Type3 font's own /Resources /Font so nested BT/ET text in CharProcs can resolve and render them.
-  const type3FontObjTexts = fontEntryPairs
-    .filter(([, obj]) => /\/Subtype\s*\/Type3/.test(obj))
-    .map(([, obj]) => obj);
-  for (const t3Obj of type3FontObjTexts) {
+  const outerEntryCount = fontEntryPairs.length;
+  for (let t3Index = 0; t3Index < outerEntryCount; t3Index++) {
+    const t3Obj = fontEntryPairs[t3Index][1];
+    if (!/\/Subtype\s*\/Type3/.test(t3Obj)) continue;
     let t3ResText = t3Obj;
     const t3ResRef = /\/Resources\s+(\d+)\s+\d+\s+R/.exec(t3Obj);
     if (t3ResRef) {
@@ -905,13 +1181,16 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     if (!t3FontDict) continue;
     for (const m of t3FontDict.matchAll(/\/([^\s/]+)\s+(\d+)\s+\d+\s+R/g)) {
       const innerTag = decodePdfName(m[1]);
-      if (fontEntryPairs.some(([t]) => t === innerTag)) continue;
+      if (fontEntryPairs.some((pair) => pair[0] === innerTag)) continue;
       const innerObjNum = Number(m[2]);
       const innerObjText = objCache.getObjectText(innerObjNum);
       if (innerObjText) fontEntryPairs.push([innerTag, innerObjText, innerObjNum]);
     }
   }
-  for (const [fontTag, fontObj, fontObjNum] of fontEntryPairs) {
+  for (let entryIndex = 0; entryIndex < fontEntryPairs.length; entryIndex++) {
+    const fontTag = fontEntryPairs[entryIndex][0];
+    const fontObj = fontEntryPairs[entryIndex][1];
+    const fontObjNum = fontEntryPairs[entryIndex][2];
     if (fontObjNum !== null) {
       const cachedFont = objCache.fontCache.get(fontObjNum);
       if (cachedFont !== undefined) {
@@ -968,7 +1247,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     if (touRefMatch) {
       const cmapBytes = objCache.getStreamBytes(Number(touRefMatch[1]));
       if (cmapBytes) {
-        const cmapText = new TextDecoder('latin1').decode(cmapBytes);
+        const cmapText = cmapLatin1Decoder.decode(cmapBytes);
         toUnicode = parsedToUnicodeCMap(cmapText, objCache).clone();
       }
     } else if (touNameMatch) {
@@ -979,10 +1258,11 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     /** @type {Array<{bytes: number, low: number, high: number}>|null} */
     let codespaceRanges = null;
     const encCMapRefMatch = /\/Encoding\s+(\d+)\s+\d+\s+R/.exec(fontObj);
-    if (encCMapRefMatch && /\/DescendantFonts/.test(fontObj)) {
+    const hasDescendantFonts = /\/DescendantFonts/.test(fontObj);
+    if (encCMapRefMatch && hasDescendantFonts) {
       const cmapBytes = objCache.getStreamBytes(Number(encCMapRefMatch[1]));
       if (cmapBytes) {
-        const cmapText = new TextDecoder('latin1').decode(cmapBytes);
+        const cmapText = cmapLatin1Decoder.decode(cmapBytes);
         if (/begincidrange|begincidchar|beginbfchar|beginbfrange/.test(cmapText)) {
           charCodeToCID = new Map();
           parseCIDEncodingCMap(cmapText, charCodeToCID);
@@ -995,14 +1275,15 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
 
     let fontObjEnc = fontObj;
     {
-      const encRefM = /\/Encoding\s+(\d+)\s+\d+\s+R\b/.exec(fontObj);
+      const encRefM = encCMapRefMatch && (/\w/.test(fontObj.charAt(encCMapRefMatch.index + encCMapRefMatch[0].length))
+        ? /\/Encoding\s+(\d+)\s+\d+\s+R\b/.exec(fontObj) : encCMapRefMatch);
       if (encRefM) {
         const encBody = (objCache.getObjectText(Number(encRefM[1])) || '').trim();
         if (encBody.startsWith('/')) fontObjEnc = `${fontObj} /Encoding ${encBody}`;
       }
     }
 
-    if (toUnicode.size === 0 && /\/DescendantFonts/.test(fontObj)) {
+    if (toUnicode.size === 0 && hasDescendantFonts) {
       const rksjMatch = /\/Encoding\s*\/([\w-]*RKSJ[\w-]*)/.exec(fontObjEnc);
       if (rksjMatch) {
         predefinedCJKCMap = true;
@@ -1031,7 +1312,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       }
     }
 
-    if (toUnicode.size === 0 && /\/DescendantFonts/.test(fontObj)) {
+    if (toUnicode.size === 0 && hasDescendantFonts) {
       const gbkMatch = /\/Encoding\s*\/([\w-]*(?:GBK|GB-EUC|GBpc-EUC)[\w-]*)/.exec(fontObjEnc);
       if (gbkMatch) {
         predefinedCJKCMap = true;
@@ -1056,7 +1337,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       }
     }
 
-    if (toUnicode.size === 0 && /\/DescendantFonts/.test(String(fontObj))) {
+    if (toUnicode.size === 0 && hasDescendantFonts) {
       const b5Match = /\/Encoding\s*\/(B5[\w-]*|ETen[\w-]*|ETenms[\w-]*|HKscs[\w-]*)/.exec(fontObjEnc);
       if (b5Match) {
         predefinedCJKCMap = true;
@@ -1086,7 +1367,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       }
     }
 
-    if (toUnicode.size === 0 && /\/DescendantFonts/.test(String(fontObj))) {
+    if (toUnicode.size === 0 && hasDescendantFonts) {
       const kscMatch = /\/Encoding\s*\/(KSC[\w-]*|UniKS[\w-]*)/.exec(fontObjEnc);
       if (kscMatch && !/UCS2|UTF16/.test(kscMatch[1])) {
         predefinedCJKCMap = true;
@@ -1114,31 +1395,33 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
 
     let encodingText = fontObj;
     {
-      const encRefMatch = /\/Encoding\s+(\d+)\s+\d+\s+R/.exec(fontObj);
-      if (encRefMatch) {
-        const encObj = objCache.getObjectText(Number(encRefMatch[1]));
+      if (encCMapRefMatch) {
+        const encObj = objCache.getObjectText(Number(encCMapRefMatch[1]));
         if (encObj) encodingText = encObj;
       }
     }
     let descriptorText = fontObj;
+    const descRefMatch = /\/FontDescriptor\s+(\d+)\s+\d+\s+R/.exec(fontObj);
     {
-      const descRefMatch = /\/FontDescriptor\s+(\d+)\s+\d+\s+R/.exec(fontObj);
       if (descRefMatch) {
         const dt = objCache.getObjectText(Number(descRefMatch[1]));
         if (dt) descriptorText = dt;
       }
     }
-    const baseChars = (/\/Encoding\s*\/MacRomanEncoding/.test(fontObj) || /\/BaseEncoding\s*\/MacRomanEncoding/.test(encodingText)) ? macRomanChars
+    const namesMacRoman = /\/Encoding\s*\/MacRomanEncoding/.test(fontObj);
+    const baseChars = (namesMacRoman || /\/BaseEncoding\s*\/MacRomanEncoding/.test(encodingText)) ? macRomanChars
       : (/\/Encoding\s*\/WinAnsiEncoding/.test(fontObj) || /\/BaseEncoding\s*\/WinAnsiEncoding/.test(encodingText) ? win1252Chars : null);
-    const descFlags = resolveIntValue(String(descriptorText), 'Flags', objCache, Number.NaN);
+    const descFlags = resolveIntValue(descriptorText, 'Flags', objCache, Number.NaN);
     const isSymbolicByFlag = Number.isNaN(descFlags) ? false : (descFlags & 4) !== 0;
     // Per PDF spec 9.6.6.4, a named /Encoding is authoritative when the Symbolic flag is clear.
     // Quartz re-encodes Symbol and Wingdings subsets to MacRoman and clears Symbolic, so the built-in symbol tables below must not override it.
     const namedEncodingAuthoritative = !!baseChars && !isSymbolicByFlag;
 
+    const isZapfDingbats = /ZapfDingbats/i.test(baseName);
     // Producers often embed a broken ToUnicode CMap that runs Wingdings charCodes through Latin-1 or MacRoman instead of mapping them to the symbol characters.
-    if (!namedEncodingAuthoritative && /^(?:.*\+)?Wingdings(?:-\w+)?$/i.test(baseName)) {
-      for (const [cid, ch] of toUnicode) {
+    const repairWingdings = !namedEncodingAuthoritative && /^(?:.*\+)?Wingdings(?:-\w+)?$/i.test(baseName);
+    if (repairWingdings) {
+      toUnicode.forEach((ch, cid) => {
         const cp = ch.codePointAt(0);
         // Subset fonts re-index charCodes to 1..N while mapping them to valid >0xFF symbols, so only remap `cid` when `ch` looks decoded as text.
         const wrongEncodingArtifact = ch === String.fromCharCode(cid)
@@ -1150,26 +1433,23 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
         } else if (wrongEncodingArtifact && wingdingsToUnicode[cid] !== undefined) {
           toUnicode.set(cid, String.fromCodePoint(wingdingsToUnicode[cid]));
         }
-      }
-      for (const [ccStr, unicode] of Object.entries(wingdingsToUnicode)) {
-        const cc = Number(ccStr);
-        if (!toUnicode.has(cc)) toUnicode.set(cc, String.fromCodePoint(unicode));
+      });
+      for (let i = 0; i < WINGDINGS_CODES.length; i++) {
+        if (!toUnicode.has(WINGDINGS_CODES[i])) toUnicode.set(WINGDINGS_CODES[i], WINGDINGS_CHARS[i]);
       }
     }
 
     if (!namedEncodingAuthoritative && /^Symbol(?:[-,]\w+|[A-Za-z\d]*)$/i.test(baseName)) {
       const broken = toUnicode.size > 0 && toUnicode.get(65) === 'A';
       if (broken || toUnicode.size === 0) {
-        for (const [ccStr, unicode] of Object.entries(symbolToUnicode)) {
-          toUnicode.set(Number(ccStr), String.fromCodePoint(unicode));
-        }
+        for (let i = 0; i < SYMBOL_CODES.length; i++) toUnicode.set(SYMBOL_CODES[i], SYMBOL_CHARS[i]);
       } else {
-        for (const [cid, ch] of toUnicode) {
+        toUnicode.forEach((ch, cid) => {
           const cp = ch.codePointAt(0);
           if (cp !== undefined && cp >= 0xF000 && cp <= 0xF0FF && symbolToUnicode[cp & 0xFF] !== undefined) {
             toUnicode.set(cid, String.fromCodePoint(symbolToUnicode[cp & 0xFF]));
           }
-        }
+        });
       }
     }
 
@@ -1180,80 +1460,114 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     // Kept separate from toUnicode because the two legitimately disagree, e.g. TeX charCode 0x27 draws 'quoteright' while ToUnicode reports U+0027.
     // convertType1ToOTFNew needs the encoding's glyph, not the extracted char.
     const charCodeToGlyphName = new Map();
-    let hasFontFile = false;
-    let hasFontFile2 = false;
-    let hasFontFile3 = false;
+    const ff1Desc = /\/FontFile\s+(\d+)\s+\d+\s+R/.exec(descriptorText);
+    const ff2Desc = /\/FontFile2\s+(\d+)\s+\d+\s+R/.exec(descriptorText);
+    const ff3Desc = /\/FontFile3\s+(\d+)\s+\d+\s+R/.exec(descriptorText);
+    const hasFontFile = ff1Desc !== null;
+    const hasFontFile2 = ff2Desc !== null;
+    const hasFontFile3 = ff3Desc !== null;
+    const isType0Font = /\/Subtype\s*\/Type0/.test(fontObj);
     {
       if (baseChars) {
-        for (let code = 32; code <= 255; code++) {
-          const ch = baseChars[code - 32];
-          if (ch) {
-            encodingUnicode.set(code, ch);
-            const glyphName = unicodeToAGL(ch.codePointAt(0));
-            if (glyphName) charCodeToGlyphName.set(code, glyphName);
+        let table = baseEncodingTables.get(baseChars);
+        if (!table) {
+          table = {
+            unicodeCodes: [], unicodes: [], glyphNameCodes: [], glyphNames: [],
+          };
+          for (let code = 32; code <= 255; code++) {
+            const ch = baseChars[code - 32];
+            if (ch) {
+              table.unicodeCodes.push(code);
+              table.unicodes.push(ch);
+              const glyphName = unicodeToAGL(ch.codePointAt(0));
+              if (glyphName) {
+                table.glyphNameCodes.push(code);
+                table.glyphNames.push(glyphName);
+              }
+            }
           }
+          baseEncodingTables.set(baseChars, table);
         }
+        for (let i = 0; i < table.unicodeCodes.length; i++) encodingUnicode.set(table.unicodeCodes[i], table.unicodes[i]);
+        for (let i = 0; i < table.glyphNameCodes.length; i++) charCodeToGlyphName.set(table.glyphNameCodes[i], table.glyphNames[i]);
         if (toUnicode.size === 0) {
-          for (const [code, ch] of encodingUnicode) toUnicode.set(code, ch);
+          for (let i = 0; i < table.unicodeCodes.length; i++) toUnicode.set(table.unicodeCodes[i], table.unicodes[i]);
         }
       }
 
       // Embedded CFF (/FontFile3) is excluded because buildFontFromCFF resolves those charCodes through its own PUA cmap, which StandardEncoding entries would conflict with.
-      hasFontFile = /\/FontFile\s+\d+\s+\d+\s+R/.test(String(descriptorText));
-      hasFontFile2 = /\/FontFile2\s+\d+\s+\d+\s+R/.test(String(descriptorText));
-      hasFontFile3 = /\/FontFile3\s+\d+\s+\d+\s+R/.test(String(descriptorText));
-      const isType0 = /\/Subtype\s*\/Type0/.test(String(fontObj));
-      const isType1Subtype = /\/Subtype\s*\/Type1\b/.test(String(fontObj));
+      const isType1Subtype = /\/Subtype\s*\/Type1\b/.test(fontObj);
       const isStd14Type1 = /^(Helvetica|Courier|Times-)/i.test(baseName);
       // Embedded fonts bypass the Symbolic check because many normal serif fonts ship with the flag set.
       const eligibleForStdEnc = hasFontFile || isStd14Type1 || !isSymbolicByFlag;
-      if (!baseChars && !isType0 && isType1Subtype && !hasFontFile2 && !hasFontFile3 && eligibleForStdEnc && !/ZapfDingbats|Symbol|Wingdings/i.test(baseName)) {
+      if (!baseChars && !isType0Font && isType1Subtype && !hasFontFile2 && !hasFontFile3 && eligibleForStdEnc && !/ZapfDingbats|Symbol|Wingdings/i.test(baseName)) {
         // When /BaseEncoding is missing, the spec's implicit base is the font's own built-in encoding, not StandardEncoding.
         /** @type {Map<number, string>|null} */
         let baseEnc = null;
         if (hasFontFile) {
-          const ffMatch = /\/FontFile\s+(\d+)\s+\d+\s+R/.exec(String(descriptorText));
-          if (ffMatch) {
-            const fontFile = objCache.getStreamBytes(Number(ffMatch[1]));
-            if (fontFile) baseEnc = parseType1PFAEncoding(fontFile);
-          }
-        }
-        if (!baseEnc) {
-          baseEnc = new Map();
-          for (let code = 32; code < cffStandardEncoding.length; code++) {
-            if (cffStandardEncoding[code]) baseEnc.set(code, cffStandardEncoding[code]);
-          }
+          const fontFile = objCache.getStreamBytes(Number(ff1Desc[1]));
+          if (fontFile) baseEnc = parseType1PFAEncoding(fontFile);
         }
         if (baseEnc) {
-          for (const [code, glyphName] of baseEnc) {
+          baseEnc.forEach((glyphName, code) => {
             charCodeToGlyphName.set(code, glyphName);
             const ch = aglLookup(glyphName);
             if (ch) encodingUnicode.set(code, ch);
-          }
+          });
           if (toUnicode.size === 0) {
-            for (const [code, ch] of encodingUnicode) toUnicode.set(code, ch);
+            encodingUnicode.forEach((ch, code) => { toUnicode.set(code, ch); });
+          }
+        } else {
+          let table = baseEncodingTables.get(cffStandardEncoding);
+          if (!table) {
+            table = {
+              unicodeCodes: [], unicodes: [], glyphNameCodes: [], glyphNames: [],
+            };
+            for (let code = 32; code < cffStandardEncoding.length; code++) {
+              const glyphName = cffStandardEncoding[code];
+              if (glyphName) {
+                table.glyphNameCodes.push(code);
+                table.glyphNames.push(glyphName);
+                const ch = aglLookup(glyphName);
+                if (ch) {
+                  table.unicodeCodes.push(code);
+                  table.unicodes.push(ch);
+                }
+              }
+            }
+            baseEncodingTables.set(cffStandardEncoding, table);
+          }
+          for (let i = 0; i < table.glyphNameCodes.length; i++) charCodeToGlyphName.set(table.glyphNameCodes[i], table.glyphNames[i]);
+          for (let i = 0; i < table.unicodeCodes.length; i++) encodingUnicode.set(table.unicodeCodes[i], table.unicodes[i]);
+          if (toUnicode.size === 0) {
+            for (let i = 0; i < table.unicodeCodes.length; i++) toUnicode.set(table.unicodeCodes[i], table.unicodes[i]);
           }
         }
       }
 
-      if (!baseChars && /ZapfDingbats/i.test(baseName)) {
-        for (const [code, glyphName] of Object.entries(dingbatsEncoding)) {
-          charCodeToGlyphName.set(Number(code), glyphName);
-          const cp = dingbatsGlyphMap[glyphName];
-          if (cp !== undefined) {
-            const ch = String.fromCodePoint(cp);
-            encodingUnicode.set(Number(code), ch);
-          }
+      if (!baseChars && isZapfDingbats) {
+        for (let i = 0; i < DINGBATS_CODES.length; i++) {
+          charCodeToGlyphName.set(DINGBATS_CODES[i], DINGBATS_NAMES[i]);
+          if (DINGBATS_CHARS[i] !== undefined) encodingUnicode.set(DINGBATS_CODES[i], DINGBATS_CHARS[i]);
         }
         if (toUnicode.size === 0) {
-          for (const [code, ch] of encodingUnicode) toUnicode.set(code, ch);
+          encodingUnicode.forEach((ch, code) => { toUnicode.set(code, ch); });
         }
       }
 
       const diffContent = resolveArrayValue(encodingText, 'Differences', objCache);
       if (diffContent) {
         differences = {};
-        const tokens = [...diffContent.matchAll(/(\d+)|(\/[^\s/<>[\]]+)/g)];
+        /**
+         * The /Differences tokens, with codes as numbers and glyph names decoded.
+         * @type {Array<number|string>}
+         */
+        const tokens = [];
+        const tokenRegex = /(\d+)|\/([^\s/<>[\]]+)/g;
+        for (let tok = tokenRegex.exec(diffContent); tok !== null; tok = tokenRegex.exec(diffContent)) {
+          if (tok[1] !== undefined) tokens.push(Number(tok[1]));
+          else tokens.push(tok[2].indexOf('#') === -1 ? tok[2] : tok[2].replace(/#([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))));
+        }
         // A numeric glyph name like /67 can be the rendered char's byte value or just a glyph index unrelated to Unicode.
         // A glyph index tracks charCode closely, so large |name - charCode| offsets across the array mark the byte-value convention.
         let prescanCharCode = 0;
@@ -1272,17 +1586,19 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
         // A letter-bearing 4-hex name like /006e proves the font names glyphs by Unicode codepoint, so digit-only siblings like /0054 are hex positions too, not decimal byte values.
         // TeX-shaped names like /a224 are valid 4-hex strings and must not count as proof.
         let hex4LetterCount = 0;
-        for (const tok of tokens) {
-          if (tok[1]) {
-            prescanCharCode = Number(tok[1]);
-          } else if (tok[2]) {
-            const gn = tok[2].slice(1).replace(/#([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
-            if (/^\d+$/.test(gn)) {
+        for (let t = 0; t < tokens.length; t++) {
+          const tok = tokens[t];
+          if (typeof tok === 'number') {
+            prescanCharCode = tok;
+          } else {
+            const gn = tok;
+            const c0 = gn.charCodeAt(0);
+            if (c0 >= 0x30 && c0 <= 0x39 && /^\d+$/.test(gn)) {
               numericCount++;
               if (Math.abs(Number(gn) - prescanCharCode) > 3) largeOffsetCount++;
             }
-            if (/^[0-9a-fA-F]{4}$/.test(gn) && /[a-fA-F]/.test(gn) && !/^a\d{3}$/.test(gn)) hex4LetterCount++;
-            const gHexMatch = /^G([0-9a-fA-F]{2})$/.exec(gn);
+            if (gn.length === 4 && /^[0-9a-fA-F]{4}$/.test(gn) && /[a-fA-F]/.test(gn) && !/^a\d{3}$/.test(gn)) hex4LetterCount++;
+            const gHexMatch = c0 === 0x47 ? /^G([0-9a-fA-F]{2})$/.exec(gn) : null;
             if (gHexMatch) {
               gHexCount++;
               const hexCode = parseInt(gHexMatch[1], 16);
@@ -1293,9 +1609,9 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
               if (/[a-fA-F]/.test(gHexMatch[1])) gHexNonDecimalCount++;
             }
             // A 3-digit G-name (G100-G255) cannot be a 2-hex-digit identity name, so its presence rules out the hex-identity reading.
-            const gDec3Match = /^G(\d{3,})$/.exec(gn);
+            const gDec3Match = c0 === 0x47 ? /^G(\d{3,})$/.exec(gn) : null;
             if (gDec3Match && Number(gDec3Match[1]) <= 0xFF) gDec3Count++;
-            const cDecMatch = /^C(\d{1,5})$/.exec(gn);
+            const cDecMatch = c0 === 0x43 ? /^C(\d{1,5})$/.exec(gn) : null;
             if (cDecMatch) {
               cDecCount++;
               if (Number(cDecMatch[1]) === prescanCharCode) cDecSlotNameCount++;
@@ -1311,11 +1627,13 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
           && (gHexNonDecimalCount > 0 || gHexExtendedCount > 0)
           && gDec3Count === 0;
         let charCode = 0;
-        for (const tok of tokens) {
-          if (tok[1]) {
-            charCode = Number(tok[1]);
-          } else if (tok[2]) {
-            const glyphName = tok[2].slice(1).replace(/#([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+        for (let t = 0; t < tokens.length; t++) {
+          const tok = tokens[t];
+          if (typeof tok === 'number') {
+            charCode = tok;
+          } else {
+            const glyphName = tok;
+            const c0 = glyphName.charCodeAt(0);
             differences[charCode] = glyphName;
             charCodeToGlyphName.set(charCode, glyphName);
             let unicodeStr = aglLookup(glyphName);
@@ -1325,19 +1643,19 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
               if (zdCp !== undefined) unicodeStr = String.fromCodePoint(zdCp);
             }
             if (!unicodeStr) {
-              const texMatch = /^a(\d+)$/.exec(glyphName);
+              const texMatch = c0 === 0x61 ? /^a(\d+)$/.exec(glyphName) : null;
               if (texMatch) {
                 const cp = Number(texMatch[1]);
                 if (cp > 0 && cp <= 0xFFFF) unicodeStr = String.fromCodePoint(cp);
               }
             }
             // Clear the decimal codepoint `aglLookup` assigned to `/C<n>` when `/C<n>` is just a slot index.
-            if (cNamesAreSlotIndices && /^C[0-9a-fA-F]{1,5}$/.test(glyphName)) {
+            if (cNamesAreSlotIndices && c0 === 0x43 && /^C[0-9a-fA-F]{1,5}$/.test(glyphName)) {
               unicodeStr = null;
             } else {
               // A Cnnnn glyph name is ambiguous between two producer conventions: decimal (/C0097 is 'a') and hex identity (/C75 at charCode 117 is that charCode).
               // aglLookup already read it as decimal, so replace that when the hex reading equals the charCode.
-              const cMatch = /^C([0-9a-fA-F]{1,5})$/.exec(glyphName);
+              const cMatch = c0 === 0x43 ? /^C([0-9a-fA-F]{1,5})$/.exec(glyphName) : null;
               if (cMatch) {
                 const hexCode = parseInt(cMatch[1], 16);
                 if (hexCode === charCode && hexCode >= 0x20 && hexCode <= 0x7E) {
@@ -1346,7 +1664,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
               }
             }
             if (!unicodeStr) {
-              const gHexMatch = /^G([0-9a-fA-F]{2})$/.exec(glyphName);
+              const gHexMatch = c0 === 0x47 ? /^G([0-9a-fA-F]{2})$/.exec(glyphName) : null;
               if (gHexMatch) {
                 const hexCode = parseInt(gHexMatch[1], 16);
                 const hexAsWin1252 = hexCode >= 0x20 && hexCode <= 0xFF
@@ -1358,7 +1676,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
               }
             }
             if (!unicodeStr) {
-              const gMatch = /^G(\d+)$/.exec(glyphName);
+              const gMatch = c0 === 0x47 ? /^G(\d+)$/.exec(glyphName) : null;
               if (gMatch) {
                 const cp = Number(gMatch[1]);
                 if (cp >= 0x20 && cp <= 0xFF) {
@@ -1379,7 +1697,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
               }
             }
             if (!unicodeStr) {
-              const kMatch = /^K([0-9A-Fa-f]{2})$/.exec(glyphName);
+              const kMatch = c0 === 0x4B ? /^K([0-9A-Fa-f]{2})$/.exec(glyphName) : null;
               if (kMatch) {
                 const cp = parseInt(kMatch[1], 16);
                 if (cp >= 0x20 && cp <= 0x7E) unicodeStr = String.fromCodePoint(cp);
@@ -1393,8 +1711,8 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
                 && existingUnicode !== undefined
                 && existingUnicode !== unicodeStr;
 
-              const shouldOverrideWithGHex = /^G[0-9a-fA-F]{2}$/.test(glyphName)
-                && useGHexAsIdentity
+              const shouldOverrideWithGHex = useGHexAsIdentity
+                && /^G[0-9a-fA-F]{2}$/.test(glyphName)
                 && existingUnicode !== undefined
                 && existingUnicode !== unicodeStr;
 
@@ -1433,49 +1751,47 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       fi: 'fi', fl: 'fl', ff: 'ff', ffi: 'ffi', ffl: 'ffl',
     };
     if (charCodeToGlyphName.size > 0) {
-      for (const [charCode, glyphName] of charCodeToGlyphName) {
+      charCodeToGlyphName.forEach((glyphName, charCode) => {
         const decomp = LIGATURE_DECOMP[glyphName];
-        if (!decomp) continue;
+        if (!decomp) return;
         const tu = toUnicode.get(charCode);
-        if (tu === decomp) continue;
+        if (tu === decomp) return;
         const tuFirstCp = tu ? tu.codePointAt(0) : undefined;
-        const isFirstLetterOnly = tu !== undefined && [...tu].length === 1
-          && tuFirstCp === decomp.codePointAt(0);
-        const isLigatureCp = tu !== undefined && [...tu].length === 1
-          && tuFirstCp >= 0xFB00 && tuFirstCp <= 0xFB04;
+        const tuOneCodePoint = tu !== undefined && (tu.length === 1 || (tu.length === 2 && tuFirstCp > 0xFFFF));
+        const isFirstLetterOnly = tuOneCodePoint && tuFirstCp === decomp.codePointAt(0);
+        const isLigatureCp = tuOneCodePoint && tuFirstCp >= 0xFB00 && tuFirstCp <= 0xFB04;
         const isMissing = tu === undefined;
         if (isFirstLetterOnly || isLigatureCp || isMissing) {
           toUnicode.set(charCode, decomp);
         }
-      }
+      });
     }
 
     if (toUnicode.size > 0 && encodingUnicode.size > 0) {
-      for (const [cc, tu] of toUnicode) {
-        if (tu.length !== 1) continue;
+      toUnicode.forEach((tu, cc) => {
+        if (tu.length !== 1) return;
         const tuCp = tu.codePointAt(0);
-        if (tuCp >= 0x20 || tuCp === 0x09 || tuCp === 0x0A || tuCp === 0x0D) continue;
+        if (tuCp >= 0x20 || tuCp === 0x09 || tuCp === 0x0A || tuCp === 0x0D) return;
         const eu = encodingUnicode.get(cc);
-        if (!eu || eu.length !== 1) continue;
+        if (!eu || eu.length !== 1) return;
         const euCp = eu.codePointAt(0);
-        if (euCp < 0x20) continue;
+        if (euCp < 0x20) return;
         toUnicode.set(cc, eu);
-      }
+      });
     }
 
     // Symbolic Wingdings fonts often still declare /WinAnsiEncoding or /MacRomanEncoding, filling encodingUnicode with Latin characters instead of Wingdings symbols.
-    if (!namedEncodingAuthoritative && /^(?:.*\+)?Wingdings(?:-\w+)?$/i.test(baseName)) {
-      for (const [cid, ch] of encodingUnicode) {
+    if (repairWingdings) {
+      encodingUnicode.forEach((ch, cid) => {
         const cp = ch.codePointAt(0);
         if (cp !== undefined && cp <= 0xFF && wingdingsToUnicode[cp] !== undefined) {
           encodingUnicode.set(cid, String.fromCodePoint(wingdingsToUnicode[cp]));
         } else if (wingdingsToUnicode[cid] !== undefined) {
           encodingUnicode.set(cid, String.fromCodePoint(wingdingsToUnicode[cid]));
         }
-      }
-      for (const [ccStr, unicode] of Object.entries(wingdingsToUnicode)) {
-        const cc = Number(ccStr);
-        if (!encodingUnicode.has(cc)) encodingUnicode.set(cc, String.fromCodePoint(unicode));
+      });
+      for (let i = 0; i < WINGDINGS_CODES.length; i++) {
+        if (!encodingUnicode.has(WINGDINGS_CODES[i])) encodingUnicode.set(WINGDINGS_CODES[i], WINGDINGS_CHARS[i]);
       }
     }
 
@@ -1491,29 +1807,29 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     const firstChar = resolveIntValue(fontObj, 'FirstChar', objCache);
     const widthsArrayText = resolveArrayValue(fontObj, 'Widths', objCache);
     if (widthsArrayText) {
-      const widthValues = widthsArrayText.trim().split(/\s+/).map(Number);
+      const widthValues = readNumberList(widthsArrayText, 0, widthsArrayText.length);
       // /FirstChar is required by the spec, but some generators omit it while still supplying /Widths and /LastChar.
       let baseCode = firstChar;
       if (!/\/FirstChar\s/.test(fontObj)) {
         const lastChar = resolveIntValue(fontObj, 'LastChar', objCache);
         baseCode = Number.isFinite(lastChar) ? Math.max(0, lastChar - widthValues.length + 1) : 0;
       }
+      let widthSum = 0;
       for (let j = 0; j < widthValues.length; j++) {
         widths.set(baseCode + j, widthValues[j]);
+        widthSum += widthValues[j];
       }
       if (widthValues.length > 0) {
-        defaultWidth = widthValues.reduce((a, b) => a + b, 0) / widthValues.length;
+        defaultWidth = widthSum / widthValues.length;
       }
     }
 
     // Type0 fonts populate `widths` by CID from `/W` and `/DW` below, so filling WinAnsi codes 32-255 here would corrupt those CID widths.
-    const isType0Font = /\/Subtype\s*\/Type0/.test(fontObj);
     if (widths.size === 0 && !isType0Font) {
       const avgWidth = applyStandardFontWidths(baseName, widths);
       if (avgWidth !== null) defaultWidth = avgWidth;
 
-      const isMacRoman = /\/Encoding\s*\/MacRomanEncoding/.test(fontObj);
-      if (isMacRoman && widths.size > 0) {
+      if (namesMacRoman && widths.size > 0) {
         const unicodeToWidth = new Map();
         for (let code = 32; code <= 255; code++) {
           const w = widths.get(code);
@@ -1541,9 +1857,10 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
             if (ch) unicodeToWidth.set(ch, w);
           }
         }
-        for (const [codeStr, glyphName] of Object.entries(differences)) {
-          const code = Number(codeStr);
-          const unicodeStr = aglLookup(glyphName);
+        const diffCodes = Object.keys(differences);
+        for (let i = 0; i < diffCodes.length; i++) {
+          const code = Number(diffCodes[i]);
+          const unicodeStr = aglLookup(differences[diffCodes[i]]);
           if (unicodeStr) {
             const w = unicodeToWidth.get(unicodeStr.charAt(0));
             if (w !== undefined) widths.set(code, w);
@@ -1553,24 +1870,27 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
 
       // WinAnsi omits the fi/fl ligatures, so the Win1252-keyed width tables above have no entry for codes mapped to them.
       if (avgWidth !== null) {
-        for (const [code, glyphName] of charCodeToGlyphName) {
+        charCodeToGlyphName.forEach((glyphName, code) => {
           const w = getStandardLigatureWidth(baseName, glyphName);
           if (w !== undefined) widths.set(code, w);
-        }
+        });
       }
     }
 
     // Dingbats /Differences typically remap charCodes below 32, which applyStandardFontWidths (keyed from code 32 up) leaves without widths.
-    if (/ZapfDingbats/i.test(baseName) && differences) {
-      for (const codeStr of Object.keys(differences)) {
-        const code = Number(codeStr);
+    if (isZapfDingbats && differences) {
+      const diffCodes = Object.keys(differences);
+      for (let i = 0; i < diffCodes.length; i++) {
+        const code = Number(diffCodes[i]);
         if (!widths.has(code)) {
-          const w = getDingbatsGlyphWidth(differences[codeStr]);
+          const w = getDingbatsGlyphWidth(differences[diffCodes[i]]);
           if (w !== undefined) widths.set(code, w);
         }
       }
       if (widths.size > 0 && defaultWidth === 1000) {
-        defaultWidth = [...widths.values()].reduce((a, b) => a + b, 0) / widths.size;
+        let widthSum = 0;
+        widths.forEach((w) => { widthSum += w; });
+        defaultWidth = widthSum / widths.size;
       }
     }
 
@@ -1636,14 +1956,16 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       }
       if (wArrayContent !== null) {
         const refPattern = /(\d+)\s+\d+\s+R/g;
-        const replacements = [];
+        let spliced = '';
+        let copiedTo = 0;
         for (let refMatch = refPattern.exec(wArrayContent); refMatch !== null; refMatch = refPattern.exec(wArrayContent)) {
           const refText = objCache.getObjectText(Number(refMatch[1]));
-          if (refText) replacements.push({ start: refMatch.index, end: refMatch.index + refMatch[0].length, text: refText.trim() });
+          if (refText) {
+            spliced += wArrayContent.substring(copiedTo, refMatch.index) + refText.trim();
+            copiedTo = refMatch.index + refMatch[0].length;
+          }
         }
-        for (let r = replacements.length - 1; r >= 0; r--) {
-          wArrayContent = wArrayContent.substring(0, replacements[r].start) + replacements[r].text + wArrayContent.substring(replacements[r].end);
-        }
+        if (copiedTo > 0) wArrayContent = spliced + wArrayContent.substring(copiedTo);
         parseCIDWidths(`/W [${wArrayContent}]`, widths);
       }
 
@@ -1674,14 +1996,15 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
           const weight = resolveIntValue(fdText, 'FontWeight', objCache);
           if ((weight >= 700) || (fontFlags & 262144)) bold = true;
         }
+        let angle = 0;
         if (!italic) {
-          const angle = resolveNumValue(fdText, 'ItalicAngle', objCache);
+          angle = resolveNumValue(fdText, 'ItalicAngle', objCache);
           // Some producers write bogus angles like 180 on upright fonts.
           if ((Math.abs(angle) > 0 && Math.abs(angle) < 45) || (fontFlags & 64)) italic = true;
         }
         if (fontFlags & 2) serifFlag = true;
         if (fontFlags & 4) symbolicFlag = true;
-        const descAngle = resolveNumValue(fdText, 'ItalicAngle', objCache);
+        const descAngle = angle !== 0 ? angle : resolveNumValue(fdText, 'ItalicAngle', objCache);
         if (descAngle && Math.abs(descAngle) < 45) italicAngleDeg = descAngle;
         const descCapH = resolveNumValue(fdText, 'CapHeight', objCache);
         if (descCapH > 0 && descCapH <= DESCRIPTOR_METRIC_MAX) capHeightPdf = descCapH;
@@ -1752,21 +2075,23 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       if (summary.ok) {
         if (summary.isCID) {
           // CID 0 (.notdef) is implicit and omitted from the charset, so add it back.
-          validCIDs = new Set([0, ...(summary.cidToGID?.keys() ?? [])]);
+          const cidSet = new Set([0]);
+          summary.cidToGID?.forEach((gid, cid) => { cidSet.add(cid); });
+          validCIDs = cidSet;
         } else if (!summary.predefinedCharset) {
-          for (const [gid, unicode] of cffCharsetNamesToUnicode(summary.charsetNames)) {
+          cffCharsetNamesToUnicode(summary.charsetNames).forEach((unicode, gid) => {
             if (!toUnicode.has(gid)) toUnicode.set(gid, unicode);
-          }
+          });
         }
       }
     }
 
     if (toUnicodeIsIdentity && toUnicode.size === 0 && charCodeToCID) {
-      for (const [charCode, cid] of charCodeToCID) {
+      charCodeToCID.forEach((cid, charCode) => {
         if (charCode > 0 && charCode <= 0x10FFFF) {
           toUnicode.set(cid, String.fromCodePoint(charCode));
         }
-      }
+      });
     }
 
     if (cidFontText && /\/Encoding\s*\/Identity-H/.test(fontObjEnc)) {
@@ -1776,14 +2101,14 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
         const sysObj = objCache.getObjectText(Number(cidSysRef[1]));
         if (sysObj) cidSysText = sysObj;
       }
-      const readCidString = (/** @type {string} */ key) => {
-        const refM = new RegExp(`/${key}\\s+(\\d+)\\s+\\d+\\s+R`).exec(cidSysText);
+      const readCidString = (/** @type {RegExp} */ refRe, /** @type {RegExp} */ valueRe) => {
+        const refM = refRe.exec(cidSysText);
         const src = refM ? (objCache.getObjectText(Number(refM[1])) || '') : cidSysText;
-        const m = refM ? /\(([^)]*)\)/.exec(src) : new RegExp(`/${key}\\s*\\(([^)]*)\\)`).exec(src);
+        const m = refM ? /\(([^)]*)\)/.exec(src) : valueRe.exec(src);
         return m ? m[1] : '';
       };
-      let registry = readCidString('Registry');
-      let ordering = readCidString('Ordering');
+      let registry = readCidString(CID_REGISTRY_REF_RE, CID_REGISTRY_RE);
+      let ordering = readCidString(CID_ORDERING_REF_RE, CID_ORDERING_RE);
 
       if (objCache.encryptionKey && registry !== 'Adobe') {
         const sysObjNum = cidSysRef ? Number(cidSysRef[1]) : cidFontObjNum;
@@ -1804,7 +2129,9 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
           }
           if (!gidMap) {
             const strippedBase = baseName.replace(/^[A-Z]{6}\+/, '');
-            for (const [sibTag, sibObj] of fontEntryPairs) {
+            for (let sibIndex = 0; sibIndex < fontEntryPairs.length; sibIndex++) {
+              const sibTag = fontEntryPairs[sibIndex][0];
+              const sibObj = fontEntryPairs[sibIndex][1];
               if (sibTag === fontTag) continue;
               let sibBaseMatch = /\/BaseFont\s*\/([^\s/<>[\]]+)/.exec(sibObj);
               if (!sibBaseMatch) {
@@ -1834,44 +2161,45 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
           const cp = existing.codePointAt(0);
           return cp < 0x20 && cp !== 0x09 && cp !== 0x0A && cp !== 0x0D;
         };
+        // A set's forEach passes each member as its second argument too, so one callback walks the CID set or the width map's keys.
         if (gidMap && gidMap.size > 0) {
-          const cidSet = validCIDs || new Set(widths.keys());
-          for (const cid of cidSet) {
-            if (!isOverridable(cid)) continue;
+          (validCIDs || widths).forEach((_, cid) => {
+            if (!isOverridable(cid)) return;
             const unicode = gidMap.get(cid);
             if (unicode && unicode > 0) toUnicode.set(cid, String.fromCodePoint(unicode));
-          }
+          });
         } else if (validCIDs) {
-          for (const cid of validCIDs) {
-            if (!isOverridable(cid)) continue;
+          validCIDs.forEach((cid) => {
+            if (!isOverridable(cid)) return;
             if (cid > 0 && cid <= 0xFFFF) toUnicode.set(cid, String.fromCodePoint(cid));
-          }
+          });
         } else if (isCIDType2 && !(type0Info && type0Info.fontFile)) {
           // Most TrueType fonts keep low GIDs in Macintosh standard glyph order, giving a best-effort fallback when no program is embedded.
-          for (const cid of widths.keys()) {
-            if (!isOverridable(cid)) continue;
+          widths.forEach((_, cid) => {
+            if (!isOverridable(cid)) return;
             const glyphName = standardNames[cid];
-            if (!glyphName || glyphName[0] === '.') continue;
+            if (!glyphName || glyphName[0] === '.') return;
             const u = aglLookup(glyphName);
             if (u) toUnicode.set(cid, u);
-          }
+          });
         }
 
         if (isCIDType2 && type0Info?.fontFile) {
+          /** @type {number[]} */
           const candidates = [];
-          for (const [cid, existing] of toUnicode) {
-            if (existing.length !== 1) continue;
+          toUnicode.forEach((existing, cid) => {
+            if (existing.length !== 1) return;
             const cp = existing.codePointAt(0);
-            if (cp >= 0x20 || cp === 0x09 || cp === 0x0A || cp === 0x0D) continue;
+            if (cp >= 0x20 || cp === 0x09 || cp === 0x0A || cp === 0x0D) return;
             const w = widths.get(cid);
-            if (!w || w <= 0) continue;
+            if (!w || w <= 0) return;
             candidates.push(cid);
-          }
+          });
           if (candidates.length > 0) {
             const emptyGlyphs = buildEmptyGlyphSetFromTrueType(type0Info.fontFile);
             if (emptyGlyphs) {
-              for (const cid of candidates) {
-                if (emptyGlyphs.has(cid)) toUnicode.set(cid, ' ');
+              for (let ci = 0; ci < candidates.length; ci++) {
+                if (emptyGlyphs.has(candidates[ci])) toUnicode.set(candidates[ci], ' ');
               }
             }
           }
@@ -1880,7 +2208,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
         const cidMap = getCIDToUnicodeMap(ordering);
         if (cidMap) {
           const isEmbedded = type0Info && type0Info.fontFile;
-          const cidSet = validCIDs || (isEmbedded ? new Set(widths.keys()) : null);
+          const cidSource = validCIDs || (isEmbedded ? widths : null);
           /** @param {number} cid */
           const isOverridable = (cid) => {
             const existing = toUnicode.get(cid);
@@ -1893,15 +2221,15 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
           // Unconditional NFKC would also collapse Fullwidth Forms (U+FF00-U+FFEF) to halfwidth ASCII.
           /** @param {number} cp */
           const isCJKVariant = (cp) => (cp >= 0x2F00 && cp <= 0x2FD5) || (cp >= 0xF900 && cp <= 0xFAD9);
-          if (cidSet) {
-            for (const cid of cidSet) {
-              if (!isOverridable(cid)) continue;
+          if (cidSource) {
+            cidSource.forEach((_, cid) => {
+              if (!isOverridable(cid)) return;
               if (cid > 0 && cid < cidMap.length && cidMap[cid] !== 0) {
                 const cp = cidMap[cid];
                 const ch = String.fromCodePoint(cp);
                 toUnicode.set(cid, isCJKVariant(cp) ? ch.normalize('NFKC') : ch);
               }
-            }
+            });
           } else {
             for (let cid = 1; cid < cidMap.length; cid++) {
               if (!isOverridable(cid)) continue;
@@ -1921,10 +2249,9 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     let detectedMacRomanCmap = false;
     const isType3 = /\/Subtype\s*\/Type3/.test(fontObj);
     if (!cidFontObjNum && !cidFontText) {
-      const fdRefMatchDirect = /\/FontDescriptor\s+(\d+)\s+\d+\s+R/.exec(fontObj);
       let fdText = null;
-      if (fdRefMatchDirect) {
-        fdText = objCache.getObjectText(Number(fdRefMatchDirect[1]));
+      if (descRefMatch) {
+        fdText = objCache.getObjectText(Number(descRefMatch[1]));
       } else {
         const fdInlineStart = fontObj.indexOf('/FontDescriptor');
         if (fdInlineStart !== -1) {
@@ -1946,13 +2273,14 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
           const weight = resolveIntValue(fdText, 'FontWeight', objCache);
           if ((weight >= 700) || (fontFlags & 262144)) bold = true;
         }
+        let angle = 0;
         if (!italic) {
-          const angle = resolveNumValue(fdText, 'ItalicAngle', objCache);
+          angle = resolveNumValue(fdText, 'ItalicAngle', objCache);
           if ((Math.abs(angle) > 0 && Math.abs(angle) < 45) || (fontFlags & 64)) italic = true;
         }
         if (fontFlags & 2) serifFlag = true;
         if (fontFlags & 4) symbolicFlag = true;
-        const descAngle = resolveNumValue(fdText, 'ItalicAngle', objCache);
+        const descAngle = angle !== 0 ? angle : resolveNumValue(fdText, 'ItalicAngle', objCache);
         if (descAngle && Math.abs(descAngle) < 45) italicAngleDeg = descAngle;
         const descCapH = resolveNumValue(fdText, 'CapHeight', objCache);
         if (descCapH > 0 && descCapH <= DESCRIPTOR_METRIC_MAX) capHeightPdf = descCapH;
@@ -1968,29 +2296,28 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
         }
 
         if (!isType3) {
-          const ff1Match = /\/FontFile\s+(\d+)\s+\d+\s+R/.exec(fdText);
-          const ff2Match = /\/FontFile2\s+(\d+)\s+\d+\s+R/.exec(fdText);
-          const ff3Match = /\/FontFile3\s+(\d+)\s+\d+\s+R/.exec(fdText);
+          const sameDescriptor = fdText === descriptorText;
+          const ff1Match = sameDescriptor ? ff1Desc : /\/FontFile\s+(\d+)\s+\d+\s+R/.exec(fdText);
+          const ff2Match = sameDescriptor ? ff2Desc : /\/FontFile2\s+(\d+)\s+\d+\s+R/.exec(fdText);
+          const ff3Match = sameDescriptor ? ff3Desc : /\/FontFile3\s+(\d+)\s+\d+\s+R/.exec(fdText);
           const ffMatch = ff2Match || ff3Match || ff1Match;
           if (ffMatch) {
             const fontFile = objCache.getStreamBytes(Number(ffMatch[1]));
             if (fontFile) type1Info = { fontFile };
 
             // Some subsetters emit zero or missing /Widths for drawn CFF glyphs, which parseDrawOps skips unless backfilled from the charstrings.
-            const widthsSparse = [...widths.values()].some((w) => !w)
-              || (differences && Object.keys(differences).some((k) => widths.get(Number(k)) === undefined));
-            if (fontFile && fontFile[0] === 1 && fontFile[1] === 0 && widthsSparse) {
-              try {
-                const dv = new DataView(fontFile.buffer, fontFile.byteOffset, fontFile.byteLength);
-                const shell = {
-                  tables: {}, encoding: null, isCIDFont: false, unitsPerEm: 1000,
-                };
-                opentype.parseCFFTable(dv, 0, shell);
-                const charset = shell.tables.cff?.charset;
-                if (!shell.isCIDFont && charset) {
-                  const fmScale = shell.tables.cff.topDict.fontMatrix?.[0];
-                  const upm = fmScale > 0 && fmScale < 1 ? Math.round(1 / fmScale) : 1000;
-                  const builtinEnc = (shell.cffEncoding || shell.encoding)?.encoding;
+            if (fontFile && fontFile[0] === 1 && fontFile[1] === 0
+              && ([...widths.values()].some((w) => !w)
+                || (differences && Object.keys(differences).some((k) => widths.get(Number(k)) === undefined)))) {
+              cffSummary = parseCFFSummary(fontFile);
+              const charset = cffSummary.charsetNames;
+              if (cffSummary.ok && !cffSummary.isCID && charset) {
+                try {
+                  const shell = {
+                    tables: {}, encoding: null, isCIDFont: false, unitsPerEm: 1000,
+                  };
+                  let upm = 0;
+                  const builtinEnc = cffSummary.cffEncoding?.encoding;
                   const codes = new Set(widths.keys());
                   if (differences) for (const k of Object.keys(differences)) codes.add(Number(k));
                   if (builtinEnc) for (const k of Object.keys(builtinEnc)) codes.add(Number(k));
@@ -2004,7 +2331,15 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
                     } else if (builtinEnc && builtinEnc[code] !== undefined) {
                       gid = builtinEnc[code] + 1;
                     }
-                    if (!gid || gid <= 0 || gid >= shell.nGlyphs) continue;
+                    if (!gid || gid <= 0 || gid >= cffSummary.nGlyphs) continue;
+                    // Predefined CFF encodings store glyph names and `""` in `builtinEnc`, so `builtinEnc[code] + 1` yields strings like `"space1"` or `"1"`.
+                    // `GlyphSet.get` coerces `"1"` to glyph 1 and returns `undefined` on other strings, which would throw at `glyph.path` and exit the `try` block.
+                    if (Number.isNaN(Number(gid))) break;
+                    if (upm === 0) {
+                      opentype.parseCFFTable(new DataView(fontFile.buffer, fontFile.byteOffset, fontFile.byteLength), 0, shell);
+                      const fmScale = shell.tables.cff.topDict.fontMatrix?.[0];
+                      upm = fmScale > 0 && fmScale < 1 ? Math.round(1 / fmScale) : 1000;
+                    }
                     const glyph = shell.glyphs.get(gid);
                     // Reading the lazy `path` getter parses the charstring, which populates advanceWidth.
                     const { commands } = glyph.path;
@@ -2013,8 +2348,8 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
                     if (adv <= 0) adv = Math.round((glyph.getBoundingBox().x2 || 0) / upm * 1000);
                     if (adv > 0) widths.set(code, adv);
                   }
-                }
-              } catch { /* on any parse or glyph error, leave widths as-is */ }
+                } catch { /* on any parse or glyph error, leave widths as-is */ }
+              }
             }
           }
 
@@ -2089,7 +2424,9 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
           [14, '\uFB03'],
           [15, '\uFB04'],
         ];
-        for (const [code, ch] of texOT1Ligatures) {
+        for (let i = 0; i < texOT1Ligatures.length; i++) {
+          const code = texOT1Ligatures[i][0];
+          const ch = texOT1Ligatures[i][1];
           if (!toUnicode.has(code)) {
             toUnicode.set(code, ch);
             encodingUnicode.set(code, ch);
@@ -2100,7 +2437,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       // Some generators emit sparse /Differences arrays or omit /ToUnicode entries, relying on the embedded CFF's built-in encoding for the remaining charCodes.
       if (type1Info?.fontFile) {
         try {
-          const summary = parseCFFSummary(type1Info.fontFile);
+          const summary = cffSummary || parseCFFSummary(type1Info.fontFile);
           cffSummary = summary;
           if (summary.ok && !summary.isCID && !summary.predefinedCharset) {
             const cffEnc = summary.cffEncoding?.encoding;
@@ -2123,10 +2460,12 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
                 || /sym|ding|wing/i.test(familyName);
               // GID is the encoding position plus one because GID 0 is .notdef and has no encoding entry.
               // Symbol and decoration fonts often reuse Latin glyph names for bullets, so their ASCII codepoints are skipped rather than extracted as letters.
-              for (const [codeStr, encVal] of Object.entries(cffEnc)) {
-                const code = Number(codeStr);
+              const encCodes = Object.keys(cffEnc);
+              for (let i = 0; i < encCodes.length; i++) {
+                const code = Number(encCodes[i]);
                 if (!Number.isInteger(code) || code < 0 || code > 255) continue;
                 if (toUnicode.has(code) || encodingUnicode.has(code)) continue;
+                const encVal = cffEnc[encCodes[i]];
                 if (typeof encVal !== 'number') continue;
                 const gid = encVal + 1;
                 const uni = glyphToUnicode.get(gid);
@@ -2147,10 +2486,11 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       if (isType3) {
         type3Info = parseType3Font(fontObj, objCache);
         if (type3Info) {
-          for (const [charCodeStr, glyphName] of Object.entries(type3Info.encoding)) {
-            const glyph = type3Info.glyphs[glyphName];
+          const t3Codes = Object.keys(type3Info.encoding);
+          for (let i = 0; i < t3Codes.length; i++) {
+            const glyph = type3Info.glyphs[type3Info.encoding[t3Codes[i]]];
             if (glyph && glyph.advanceWidth > 0) {
-              const charCode = Number(charCodeStr);
+              const charCode = Number(t3Codes[i]);
               widths.set(charCode, glyph.advanceWidth * type3Info.fontMatrix[0] * 1000);
               if (glyph.placeholderD1 && glyph.bbox && glyph.bbox.x1 > 0) {
                 if (!glyphVisualWidths) glyphVisualWidths = new Map();
@@ -2189,7 +2529,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       }
     }
 
-    if (/\/DescendantFonts/.test(fontObj)) {
+    if (hasDescendantFonts) {
       const utf16Match = /\/Encoding\s*\/([\w-]*(?:UTF16|UCS2)[\w-]*)/.exec(fontObjEnc);
       if (utf16Match) {
         codespaceRanges = codespaceRanges || [{ bytes: 2, low: 0, high: 0xFFFF }];
@@ -2219,7 +2559,9 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
         const tu = toUnicode.get(code);
         const eu = encodingUnicode.get(code);
         if (!tu || !eu || tu.length !== 1 || eu.length !== 1) continue;
-        if (!/[A-Za-z]/.test(tu) || !/[A-Za-z]/.test(eu)) continue;
+        const tc = tu.charCodeAt(0);
+        const ec = eu.charCodeAt(0);
+        if (!((tc >= 65 && tc <= 90) || (tc >= 97 && tc <= 122)) || !((ec >= 65 && ec <= 90) || (ec >= 97 && ec <= 122))) continue;
         if (tu !== eu && tu.toLowerCase() === eu.toLowerCase()) {
           caseConflictCount++;
           const d = tu === tu.toLowerCase() ? -1 : 1;
@@ -2237,13 +2579,13 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       const LIGATURE_PRECOMPOSED_TO_DECOMP = {
         ﬀ: 'ff', ﬁ: 'fi', ﬂ: 'fl', ﬃ: 'ffi', ﬄ: 'ffl',
       };
-      for (const [code, eu] of encodingUnicode) {
+      encodingUnicode.forEach((eu, code) => {
         const tu = toUnicode.get(code);
-        if (tu === undefined || tu === eu) continue;
-        if (LIGATURE_PRECOMPOSED_TO_DECOMP[eu] === tu) continue;
+        if (tu === undefined || tu === eu) return;
+        if (LIGATURE_PRECOMPOSED_TO_DECOMP[eu] === tu) return;
         if (!encodingToUnicodeConflicts) encodingToUnicodeConflicts = new Map();
         encodingToUnicodeConflicts.set(code, { encoding: eu, toUnicode: tu });
-      }
+      });
     }
 
     // Corrupt /Widths entries (e.g. 32-bit packed values like 0x00020002) blow up glyph bboxes and overflow uint16 hmtx tables during OTF rebuild.
@@ -2251,17 +2593,17 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     if (!type3Info) {
       const SANE_MAX_WIDTH = 4000;
       let saneSum = 0; let saneCount = 0;
-      for (const w of widths.values()) {
+      widths.forEach((w) => {
         if (Number.isFinite(w) && w >= 0 && w <= SANE_MAX_WIDTH) { saneSum += w; saneCount++; }
-      }
+      });
       const saneFallback = saneCount > 0 ? Math.round(saneSum / saneCount) : 1000;
       let widthsClamped = false;
-      for (const [cc, w] of widths) {
+      widths.forEach((w, cc) => {
         if (!(Number.isFinite(w) && w >= 0 && w <= SANE_MAX_WIDTH)) {
           widths.set(cc, saneFallback);
           widthsClamped = true;
         }
-      }
+      });
       if (widthsClamped && (!Number.isFinite(defaultWidth) || defaultWidth < 0 || defaultWidth > SANE_MAX_WIDTH)) {
         defaultWidth = saneFallback;
       }
@@ -2270,31 +2612,35 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     let widthsUnreliable = false;
     const embedded = !!(type1Info?.fontFile || type0Info?.fontFile || type3Info);
     if (!embedded && !symbolicFlag) {
-      /** @type {Map<number, number>} */
-      const refWidths = new Map();
-      applyStandardFontWidths(baseName, refWidths);
+      let refWidths = referenceWidthsByBaseName.get(baseName);
+      if (!refWidths) {
+        refWidths = new Map();
+        applyStandardFontWidths(baseName, refWidths);
+        if (referenceWidthsByBaseName.size >= REFERENCE_WIDTHS_CACHE_MAX) referenceWidthsByBaseName.delete(referenceWidthsByBaseName.keys().next().value);
+        referenceWidthsByBaseName.set(baseName, refWidths);
+      }
       let sampled = 0;
       let firstWidth = 0;
       let anyFar = false;
       let allEqual = true;
-      for (const [code, w] of widths) {
-        if (!(w > 0)) continue;
+      widths.forEach((w, code) => {
+        if (!(w > 0)) return;
         let cp = code;
         if (cidFontText) {
           const u = toUnicode.get(code);
-          if (!u || u.length !== 1) continue;
+          if (!u || u.length !== 1) return;
           cp = u.codePointAt(0);
         } else if (differences && differences[code] !== undefined) {
-          continue;
+          return;
         }
-        if (cp < 33 || cp > 126) continue;
+        if (cp < 33 || cp > 126) return;
         const ref = refWidths.get(cp);
-        if (!(ref > 0)) continue;
+        if (!(ref > 0)) return;
         if (sampled === 0) firstWidth = w;
         else if (w !== firstWidth) allEqual = false;
         sampled++;
         if (w > ref * 2 || w < ref / 2) anyFar = true;
-      }
+      });
       // An all-equal sample is a monospace claim, not a scramble, and those fonts need the squeeze into their constant cell to render acceptably.
       widthsUnreliable = sampled >= 8 && anyFar && !allEqual;
     }
@@ -2408,37 +2754,24 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     // `fonts` includes `ObjectCache.fontCache` hits, and rescanning a shared 65,536-entry CMap on every page or XObject would dominate parsing.
     if (identityShiftChecked.has(font)) continue;
     identityShiftChecked.add(font);
-    if (font.toUnicode.size < 10) continue;
+    const size = font.toUnicode.size;
+    if (size < 10) continue;
     if (font.type1 || font.type3) continue;
-    /** @type {Array<[number, number]>} */
-    const singles = [];
-    for (const [cc, str] of font.toUnicode) {
-      if (typeof str !== 'string' || str.length === 0) continue;
-      if ([...str].length !== 1) continue;
-      const cp = str.codePointAt(0);
-      if (cp === undefined) continue;
-      singles.push([cc, cp]);
-    }
-    if (singles.length < 10) continue;
-    const globalOffsetCounts = new Map();
-    for (const [cc, cp] of singles) {
-      const off = cp - cc;
-      globalOffsetCounts.set(off, (globalOffsetCounts.get(off) || 0) + 1);
-    }
+    const shifts = countToUnicodeShifts(font.toUnicode, size);
+    if (shifts === null || shifts.singleCount < 10) continue;
     let globalDominantOffset = 0;
     let globalDominantCount = 0;
-    for (const [o, c] of globalOffsetCounts) {
+    for (const [o, c] of shifts.shiftCounts) {
       if (c > globalDominantCount) {
         globalDominantCount = c;
         globalDominantOffset = o;
       }
     }
     if (globalDominantOffset === 0) continue;
-    if (globalDominantCount / singles.length < 0.8) continue;
+    if (globalDominantCount / shifts.singleCount < 0.8) continue;
     /** @type {Array<[number, string]>} */
     const fixes = [];
-    for (const [cc, cp] of singles) {
-      if (cp !== cc) continue;
+    for (const cc of shifts.unshiftedCodes) {
       const corrected = cc + globalDominantOffset;
       if (corrected < 0x20 || corrected > 0x10FFFF) continue;
       fixes.push([cc, String.fromCodePoint(corrected)]);
@@ -2542,8 +2875,14 @@ export function parseToUnicodeCMap(cmapText, map) {
   // A value code unit in U+0080-U+009F is a Windows-1252 byte written as a codepoint, so it decodes through that table.
   // The five bytes CP1252 leaves undefined stay as written, since the table holds placeholders there.
   const decodeC1 = (s) => {
-    let out = '';
-    for (let i = 0; i < s.length; i++) {
+    let i = 0;
+    for (; i < s.length; i++) {
+      const cu = s.charCodeAt(i);
+      if (cu >= 0x80 && cu <= 0x9F && cu !== 0x81 && cu !== 0x8D && cu !== 0x8F && cu !== 0x90 && cu !== 0x9D) break;
+    }
+    if (i === s.length) return s;
+    let out = s.substring(0, i);
+    for (; i < s.length; i++) {
       const cu = s.charCodeAt(i);
       if (cu >= 0x80 && cu <= 0x9F && cu !== 0x81 && cu !== 0x8D && cu !== 0x8F && cu !== 0x90 && cu !== 0x9D) {
         out += win1252Chars[cu - 0x20];
@@ -2566,11 +2905,10 @@ export function parseToUnicodeCMap(cmapText, map) {
   }
 
   const bfcharRegex = /beginbfchar\s*([\s\S]*?)endbfchar/g;
-  const bfcharMatches = [...cmapText.matchAll(bfcharRegex)];
-  for (const m of bfcharMatches) {
-    const entries = [...m[1].matchAll(/<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g)];
-    for (const entry of entries) {
-      const cid = parseInt(entry[1].replace(/\s+/g, ''), 16);
+  const bfcharEntryRegex = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g;
+  for (let m = bfcharRegex.exec(cmapText); m !== null; m = bfcharRegex.exec(cmapText)) {
+    for (let entry = bfcharEntryRegex.exec(m[1]); entry !== null; entry = bfcharEntryRegex.exec(m[1])) {
+      const cid = parseHexToken(entry[1]);
       const unicode = hexToUnicode(entry[2]);
       if (isOnlyReplacementChars(unicode)) continue;
       map.set(cid, decodeC1(unicode));
@@ -2595,7 +2933,7 @@ export function parseToUnicodeCMap(cmapText, map) {
       const lastValid = Math.min(firstCp + rangeLen - 1, 0x10FFFF);
       let definedCount = Math.max(0, lastValid - firstCp + 1);
       if (firstCp <= 0xFFFD && lastValid >= 0xFFFD) definedCount--;
-      if (map.addRange(cidStart, cidEnd, valueAt, definedCount)) return;
+      if (map.addRange(cidStart, cidEnd, valueAt, definedCount, prefix, firstCp)) return;
     }
     let lastCp = firstCp;
     for (let cid = cidStart; cid <= cidEnd; cid++) {
@@ -2615,20 +2953,21 @@ export function parseToUnicodeCMap(cmapText, map) {
   };
 
   const bfrangeRegex = /beginbfrange\s*([\s\S]*?)endbfrange/g;
-  const bfrangeMatches = [...cmapText.matchAll(bfrangeRegex)];
-  for (const bfm of bfrangeMatches) {
-    const entryRegex = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:\[([\s\S]*?)\]|<([0-9A-Fa-f\s]+)>)/g;
-    const entries = [...bfm[1].matchAll(entryRegex)];
-    for (const entry of entries) {
-      const cidStart = parseInt(entry[1].replace(/\s+/g, ''), 16);
-      const cidEnd = parseInt(entry[2].replace(/\s+/g, ''), 16);
+  const entryRegex = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:\[([\s\S]*?)\]|<([0-9A-Fa-f\s]+)>)/g;
+  const arrayTokenRegex = /<([0-9A-Fa-f\s]*)>/g;
+  for (let bfm = bfrangeRegex.exec(cmapText); bfm !== null; bfm = bfrangeRegex.exec(cmapText)) {
+    for (let entry = entryRegex.exec(bfm[1]); entry !== null; entry = entryRegex.exec(bfm[1])) {
+      const cidStart = parseHexToken(entry[1]);
+      const cidEnd = parseHexToken(entry[2]);
       if (entry[4] !== undefined) {
-        // Split by code point (`[...dstStr]`) so UTF-16BE surrogate pairs (e.g. <D835DC34> = U+1D434) are not torn across prefix and firstCp.
+        // The last code point is split off whole, so a UTF-16BE surrogate pair (e.g. <D835DC34> = U+1D434) is not torn across prefix and firstCp.
         const dstStr = hexToUnicode(entry[4]);
         if (dstStr.length > 0 && !isOnlyReplacementChars(dstStr)) {
-          const dstCps = [...dstStr];
-          const prefix = dstCps.slice(0, -1).join('');
-          const firstCp = dstCps[dstCps.length - 1].codePointAt(0) ?? 0;
+          const lastCu = dstStr.charCodeAt(dstStr.length - 1);
+          const prevCu = dstStr.length > 1 ? dstStr.charCodeAt(dstStr.length - 2) : 0;
+          const lastAt = lastCu >= 0xDC00 && lastCu <= 0xDFFF && prevCu >= 0xD800 && prevCu <= 0xDBFF ? dstStr.length - 2 : dstStr.length - 1;
+          const prefix = dstStr.substring(0, lastAt);
+          const firstCp = dstStr.codePointAt(lastAt) ?? 0;
           if (run && run.prefix === prefix && cidStart === run.end + 1 && firstCp === run.firstCp + (run.end - run.start + 1)) {
             run.end = cidEnd;
             continue;
@@ -2642,10 +2981,10 @@ export function parseToUnicodeCMap(cmapText, map) {
         }
       } else if (entry[3] !== undefined) {
         flushRun();
-        // An empty string still holds its code's position in the array, so the token list keeps it.
-        const arrayTokens = [...entry[3].matchAll(/<([0-9A-Fa-f\s]*)>/g)];
-        for (let idx = 0; idx < arrayTokens.length && cidStart + idx <= cidEnd; idx++) {
-          const unicode = hexToUnicode(arrayTokens[idx][1]);
+        // An empty string still holds its code's position in the array, so the token walk counts it.
+        arrayTokenRegex.lastIndex = 0;
+        for (let idx = 0, tok = arrayTokenRegex.exec(entry[3]); tok !== null && cidStart + idx <= cidEnd; idx++, tok = arrayTokenRegex.exec(entry[3])) {
+          const unicode = hexToUnicode(tok[1]);
           if (unicode.length === 0 || isOnlyReplacementChars(unicode)) continue;
           map.set(cidStart + idx, decodeC1(unicode));
         }
@@ -2662,17 +3001,19 @@ export function parseToUnicodeCMap(cmapText, map) {
  */
 function parseCIDEncodingCMap(cmapText, map) {
   const cidcharRegex = /begincidchar\s*([\s\S]*?)endcidchar/g;
-  for (const m of cmapText.matchAll(cidcharRegex)) {
-    for (const entry of m[1].matchAll(/<([0-9A-Fa-f\s]+)>\s+(\d+)/g)) {
-      map.set(parseInt(entry[1].replace(/\s+/g, ''), 16), parseInt(entry[2], 10));
+  const cidcharEntryRegex = /<([0-9A-Fa-f\s]+)>\s+(\d+)/g;
+  for (let m = cidcharRegex.exec(cmapText); m !== null; m = cidcharRegex.exec(cmapText)) {
+    for (let entry = cidcharEntryRegex.exec(m[1]); entry !== null; entry = cidcharEntryRegex.exec(m[1])) {
+      map.set(parseHexToken(entry[1]), parseInt(entry[2], 10));
     }
   }
 
   const cidrangeRegex = /begincidrange\s*([\s\S]*?)endcidrange/g;
-  for (const m of cmapText.matchAll(cidrangeRegex)) {
-    for (const entry of m[1].matchAll(/<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s+(\d+)/g)) {
-      const start = parseInt(entry[1].replace(/\s+/g, ''), 16);
-      const end = parseInt(entry[2].replace(/\s+/g, ''), 16);
+  const cidrangeEntryRegex = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s+(\d+)/g;
+  for (let m = cidrangeRegex.exec(cmapText); m !== null; m = cidrangeRegex.exec(cmapText)) {
+    for (let entry = cidrangeEntryRegex.exec(m[1]); entry !== null; entry = cidrangeEntryRegex.exec(m[1])) {
+      const start = parseHexToken(entry[1]);
+      const end = parseHexToken(entry[2]);
       let cidStart = parseInt(entry[3], 10);
       for (let code = start; code <= end; code++) {
         map.set(code, cidStart++);
@@ -2682,18 +3023,20 @@ function parseCIDEncodingCMap(cmapText, map) {
 
   // Some PDFs use bfchar/bfrange syntax in encoding CMaps where both values are hex.
   const bfcharRegex = /beginbfchar\s*([\s\S]*?)endbfchar/g;
-  for (const m of cmapText.matchAll(bfcharRegex)) {
-    for (const entry of m[1].matchAll(/<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g)) {
-      map.set(parseInt(entry[1].replace(/\s+/g, ''), 16), parseInt(entry[2].replace(/\s+/g, ''), 16));
+  const bfcharEntryRegex = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g;
+  for (let m = bfcharRegex.exec(cmapText); m !== null; m = bfcharRegex.exec(cmapText)) {
+    for (let entry = bfcharEntryRegex.exec(m[1]); entry !== null; entry = bfcharEntryRegex.exec(m[1])) {
+      map.set(parseHexToken(entry[1]), parseHexToken(entry[2]));
     }
   }
 
   const bfrangeRegex = /beginbfrange\s*([\s\S]*?)endbfrange/g;
-  for (const m of cmapText.matchAll(bfrangeRegex)) {
-    for (const entry of m[1].matchAll(/<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g)) {
-      const start = parseInt(entry[1].replace(/\s+/g, ''), 16);
-      const end = parseInt(entry[2].replace(/\s+/g, ''), 16);
-      let cidStart = parseInt(entry[3].replace(/\s+/g, ''), 16);
+  const bfrangeEntryRegex = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g;
+  for (let m = bfrangeRegex.exec(cmapText); m !== null; m = bfrangeRegex.exec(cmapText)) {
+    for (let entry = bfrangeEntryRegex.exec(m[1]); entry !== null; entry = bfrangeEntryRegex.exec(m[1])) {
+      const start = parseHexToken(entry[1]);
+      const end = parseHexToken(entry[2]);
+      let cidStart = parseHexToken(entry[3]);
       for (let code = start; code <= end; code++) {
         map.set(code, cidStart++);
       }
@@ -2709,11 +3052,12 @@ function parseCIDEncodingCMap(cmapText, map) {
 function parseCIDCodespaceRanges(cmapText) {
   const ranges = [];
   const csRegex = /begincodespacerange\s*([\s\S]*?)endcodespacerange/g;
-  for (const m of cmapText.matchAll(csRegex)) {
-    for (const entry of m[1].matchAll(/<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g)) {
+  const csEntryRegex = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g;
+  for (let m = csRegex.exec(cmapText); m !== null; m = csRegex.exec(cmapText)) {
+    for (let entry = csEntryRegex.exec(m[1]); entry !== null; entry = csEntryRegex.exec(m[1])) {
       const low = entry[1].replace(/\s+/g, '');
       const numBytes = Math.ceil(low.length / 2);
-      ranges.push({ bytes: numBytes, low: parseInt(low, 16), high: parseInt(entry[2].replace(/\s+/g, ''), 16) });
+      ranges.push({ bytes: numBytes, low: parseInt(low, 16), high: parseHexToken(entry[2]) });
     }
   }
   ranges.sort((a, b) => a.bytes - b.bytes);
@@ -2724,17 +3068,102 @@ function parseCIDCodespaceRanges(cmapText) {
 }
 
 /**
+ * Parse a hex token into an integer, ignoring whitespace.
+ * @param {string} token
+ */
+function parseHexToken(token) {
+  if (token.length > 0 && token.length <= 13) {
+    let v = 0;
+    let i = 0;
+    for (; i < token.length; i++) {
+      const c = token.charCodeAt(i);
+      if (c >= 0x30 && c <= 0x39) v = v * 16 + (c - 0x30);
+      else if (c >= 0x61 && c <= 0x66) v = v * 16 + (c - 0x57);
+      else if (c >= 0x41 && c <= 0x46) v = v * 16 + (c - 0x37);
+      else break;
+    }
+    if (i === token.length) return v;
+  }
+  return parseInt(token.replace(/\s+/g, ''), 16);
+}
+
+/**
  * Convert a hex string to a Unicode string.
  * @param {string} hex
  */
 function hexToUnicode(hex) {
-  hex = hex.replace(/\s+/g, '');
   let str = '';
+  let cu = 0;
+  let k = 0;
+  for (; k < hex.length; k++) {
+    const c = hex.charCodeAt(k);
+    if (c >= 0x30 && c <= 0x39) cu = cu * 16 + (c - 0x30);
+    else if (c >= 0x61 && c <= 0x66) cu = cu * 16 + (c - 0x57);
+    else if (c >= 0x41 && c <= 0x46) cu = cu * 16 + (c - 0x37);
+    else break;
+    if ((k & 3) === 3) {
+      str += String.fromCharCode(cu);
+      cu = 0;
+    }
+  }
+  if (k === hex.length) return (k & 3) === 0 ? str : str + String.fromCharCode(cu);
+  hex = hex.replace(/\s+/g, '');
+  str = '';
   for (let i = 0; i < hex.length; i += 4) {
     const cp = parseInt(hex.substring(i, i + 4), 16);
     if (cp <= 0x10FFFF) str += String.fromCodePoint(cp);
   }
   return str;
+}
+
+/**
+ * Parse a non-whitespace numeric slice of `text`.
+ * @param {string} text
+ * @param {number} start
+ * @param {number} end
+ */
+function numberToken(text, start, end) {
+  const neg = text.charCodeAt(start) === 0x2D;
+  let i = neg ? start + 1 : start;
+  if (i < end && end - i <= 15) {
+    let v = 0;
+    for (; i < end; i++) {
+      const d = text.charCodeAt(i) - 0x30;
+      if (d < 0 || d > 9) break;
+      v = v * 10 + d;
+    }
+    if (i === end) return neg ? -v : v;
+  }
+  return Number(text.substring(start, end));
+}
+
+/**
+ * Parse a whitespace-separated list of numbers from a slice of `text`.
+ * @param {string} text
+ * @param {number} start
+ * @param {number} end
+ * @returns {number[]}
+ */
+function readNumberList(text, start, end) {
+  const values = [];
+  let i = start;
+  while (i < end) {
+    const c = text.charCodeAt(i);
+    if (c === 0x20 || (c >= 0x09 && c <= 0x0D)) {
+      i++;
+    } else {
+      const tokenStart = i;
+      for (; i < end; i++) {
+        const ct = text.charCodeAt(i);
+        if (ct >= 0x80) return text.substring(start, end).trim().split(/\s+/).map(Number);
+        if (ct === 0x20 || (ct >= 0x09 && ct <= 0x0D)) break;
+      }
+      values.push(numberToken(text, tokenStart, i));
+    }
+  }
+  // Match the `split(/\s+/)` fallback above on empty or whitespace-only slices, where `Number('')` yields 0.
+  if (values.length === 0) values.push(0);
+  return values;
 }
 
 /**
@@ -2751,8 +3180,9 @@ function parseCIDWidths(cidFontText, widths) {
   let depth = 0;
   let bracketEnd = -1;
   for (let j = bracketStart; j < cidFontText.length; j++) {
-    if (cidFontText[j] === '[') depth++;
-    else if (cidFontText[j] === ']') {
+    const c = cidFontText.charCodeAt(j);
+    if (c === 0x5B) depth++;
+    else if (c === 0x5D) {
       depth--;
       if (depth === 0) { bracketEnd = j; break; }
     }
@@ -2763,20 +3193,20 @@ function parseCIDWidths(cidFontText, widths) {
   const tokens = [];
   let i = 0;
   while (i < wContent.length) {
-    if (wContent[i] === '[') {
+    const c = wContent.charCodeAt(i);
+    if (c === 0x5B) {
       const end = wContent.indexOf(']', i);
       if (end === -1) break;
-      const inner = wContent.substring(i + 1, end).trim().split(/\s+/).map(Number);
-      tokens.push(inner);
+      tokens.push(readNumberList(wContent, i + 1, end));
       i = end + 1;
-    } else if (/[\d-]/.test(wContent[i])) {
-      const numMatch = /^[\d.+-]+/.exec(wContent.substring(i));
-      if (numMatch) {
-        tokens.push(Number(numMatch[0]));
-        i += numMatch[0].length;
-      } else {
-        i++;
+    } else if ((c >= 0x30 && c <= 0x39) || c === 0x2D) {
+      let j = i + 1;
+      for (; j < wContent.length; j++) {
+        const cj = wContent.charCodeAt(j);
+        if (!((cj >= 0x30 && cj <= 0x39) || cj === 0x2E || cj === 0x2B || cj === 0x2D)) break;
       }
+      tokens.push(numberToken(wContent, i, j));
+      i = j;
     } else {
       i++;
     }
@@ -2925,20 +3355,22 @@ function extractType0FontFile(fontObjText, objCache) {
  */
 export function parseGlyphStreamPaths(streamText) {
   let advanceWidth = 0;
-  const d1Match = /([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+d1/.exec(streamText);
-  const d0Match = /([\d.+-]+)\s+([\d.+-]+)\s+d0/.exec(streamText);
+  // These patterns retry at every number before failing, so each runs only when its operator is in the text.
+  const d1Match = streamText.includes('d1')
+    ? /([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+d1/.exec(streamText) : null;
+  const d0Match = streamText.includes('d0') ? /([\d.+-]+)\s+([\d.+-]+)\s+d0/.exec(streamText) : null;
   const isD1 = !!d1Match;
   const isD0 = !!d0Match && !d1Match;
   if (d1Match) advanceWidth = Number(d1Match[1]);
   else if (d0Match) advanceWidth = Number(d0Match[1]);
 
   let glyphLineWidth = 1;
-  const wMatch = /([\d.+-]+)\s+w(?:\s|$)/m.exec(streamText);
+  const wMatch = streamText.includes('w') ? /([\d.+-]+)\s+w(?:\s|$)/m.exec(streamText) : null;
   if (wMatch) glyphLineWidth = Number(wMatch[1]);
 
   let dashArray = [];
   let dashPhase = 0;
-  const dashOpMatch = /\[\s*([\d.\s]*)\s*\]\s*([\d.+-]+)\s+d(?:\s|$)/m.exec(streamText);
+  const dashOpMatch = streamText.includes('[') ? /\[\s*([\d.\s]*)\s*\]\s*([\d.+-]+)\s+d(?:\s|$)/m.exec(streamText) : null;
   if (dashOpMatch) {
     dashArray = dashOpMatch[1].trim() ? dashOpMatch[1].trim().split(/\s+/).map(Number) : [];
     dashPhase = Number(dashOpMatch[2]);
@@ -2951,10 +3383,36 @@ export function parseGlyphStreamPaths(streamText) {
   let cmD = 1;
   let cmTx = 0;
   let cmTy = 0;
-  const biCmCut = /BI[\s/]/.exec(streamText);
+  // BI can be followed directly by a name delimiter, so `BI/W` with no space is valid.
+  const biCmCut = streamText.includes('BI') ? /BI[\s/]/.exec(streamText) : null;
   const cmRegion = biCmCut ? streamText.substring(0, biCmCut.index) : streamText;
-  const cmRegex = /([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+cm(?:\s|$)/g;
-  for (const m of cmRegion.matchAll(cmRegex)) {
+  // Unanchored number-run patterns retry at every position in the stream, so locate `cm` first and match sticky from six runs back.
+  const cmRegex = /([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+cm(?:\s|$)/y;
+  let cmFloor = 0;
+  let cmAt = cmRegion.indexOf('cm');
+  while (cmAt !== -1) {
+    let start = cmAt;
+    let runs = 0;
+    let inRun = false;
+    while (start > cmFloor) {
+      const ch = cmRegion.charCodeAt(start - 1);
+      if ((ch >= 48 && ch <= 57) || ch === 46 || ch === 43 || ch === 45) {
+        inRun = true;
+      } else if (inRun) {
+        inRun = false;
+        if (++runs === 6) break;
+      }
+      start--;
+    }
+    if (inRun) runs++;
+    cmRegex.lastIndex = start;
+    const m = runs === 6 ? cmRegex.exec(cmRegion) : null;
+    if (m === null) {
+      cmAt = cmRegion.indexOf('cm', cmAt + 2);
+      continue;
+    }
+    cmFloor = cmRegex.lastIndex;
+    cmAt = cmRegion.indexOf('cm', cmFloor);
     const a = Number(m[1]);
     const b = Number(m[2]);
     const c = Number(m[3]);
@@ -2982,22 +3440,12 @@ export function parseGlyphStreamPaths(streamText) {
   let lcD = 1;
   let lcTx = 0;
   let lcTy = 0;
-  /** @type {number[][]} */
+  /** @type {number[]} */
   const ctmStack = [];
-  /**
-   * Apply the live CTM to a point.
-   * @param {number} x
-   * @param {number} y
-   */
-  function transform(x, y) {
-    return { x: lcA * x + lcC * y + lcTx, y: lcB * x + lcD * y + lcTy };
-  }
 
-  // BI can be followed directly by a name delimiter, so `BI/W` with no space is valid.
   let inlineImage = null;
-  const biMatch = /BI[\s/]/.exec(streamText);
-  if (biMatch) {
-    const biIdx2 = biMatch.index;
+  if (biCmCut) {
+    const biIdx2 = biCmCut.index;
     const idMatch = /[\s\]>)]ID[\s]/.exec(streamText.substring(biIdx2));
     if (idMatch) {
       const idPos = biIdx2 + idMatch.index;
@@ -3026,7 +3474,7 @@ export function parseGlyphStreamPaths(streamText) {
   }
 
   let doXObject = null;
-  const doMatch = /\/(\S+)\s+Do/.exec(streamText);
+  const doMatch = streamText.includes('Do') ? /\/(\S+)\s+Do/.exec(streamText) : null;
   if (doMatch) {
     doXObject = {
       name: doMatch[1],
@@ -3036,7 +3484,7 @@ export function parseGlyphStreamPaths(streamText) {
 
   let nestedText = null;
   const ntRegex = /BT\s*\/(\S+)\s+([\d.+-]+)\s+Tf\s*(?:([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+([\d.+-]+)\s+Tm\s*)?\(((?:[^()\\]|\\.)*)\)\s*Tj\s*ET/;
-  const ntMatch = ntRegex.exec(streamText);
+  const ntMatch = streamText.includes('BT') ? ntRegex.exec(streamText) : null;
   if (ntMatch) {
     const rawText = ntMatch[9]
       .replace(/\\\(/g, '(')
@@ -3064,7 +3512,7 @@ export function parseGlyphStreamPaths(streamText) {
     : (d0Match ? d0Match.index + d0Match[0].length : 0);
   const drawingPart = streamText.substring(drawingStart);
 
-  const uncommented = drawingPart.replace(/%[^\r\n]*/g, '');
+  const uncommented = drawingPart.includes('%') ? drawingPart.replace(/%[^\r\n]*/g, '') : drawingPart;
   const tokens = uncommented.match(/[+-]?(?:\d+\.?\d*|\.\d+)|[a-zA-Z*]+/g);
   if (!tokens) {
     return {
@@ -3086,20 +3534,23 @@ export function parseGlyphStreamPaths(streamText) {
       if (tok === 'ET') inTextBlock = false;
       continue;
     }
-    const num = Number(tok);
-    if (!Number.isNaN(num) && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(tok)) {
-      numStack.push(num);
+    const c0 = tok.charCodeAt(0);
+    if (c0 < 65 && c0 !== 42) {
+      numStack.push(Number(tok));
     } else {
       switch (tok) {
         case 'm': {
           if (numStack.length >= 2) {
             const n = numStack.length;
-            const p = transform(numStack[n - 2], numStack[n - 1]);
-            commands.push({ type: 'M', x: p.x, y: p.y });
-            curX = p.x;
-            curY = p.y;
-            startX = p.x;
-            startY = p.y;
+            const x = numStack[n - 2];
+            const y = numStack[n - 1];
+            const px = lcA * x + lcC * y + lcTx;
+            const py = lcB * x + lcD * y + lcTy;
+            commands.push({ type: 'M', x: px, y: py });
+            curX = px;
+            curY = py;
+            startX = px;
+            startY = py;
           }
           numStack.length = 0;
           break;
@@ -3107,10 +3558,13 @@ export function parseGlyphStreamPaths(streamText) {
         case 'l': {
           if (numStack.length >= 2) {
             const n = numStack.length;
-            const p = transform(numStack[n - 2], numStack[n - 1]);
-            commands.push({ type: 'L', x: p.x, y: p.y });
-            curX = p.x;
-            curY = p.y;
+            const x = numStack[n - 2];
+            const y = numStack[n - 1];
+            const px = lcA * x + lcC * y + lcTx;
+            const py = lcB * x + lcD * y + lcTy;
+            commands.push({ type: 'L', x: px, y: py });
+            curX = px;
+            curY = py;
           }
           numStack.length = 0;
           break;
@@ -3118,13 +3572,24 @@ export function parseGlyphStreamPaths(streamText) {
         case 'c': {
           if (numStack.length >= 6) {
             const n = numStack.length;
-            const p1 = transform(numStack[n - 6], numStack[n - 5]);
-            const p2 = transform(numStack[n - 4], numStack[n - 3]);
-            const p3 = transform(numStack[n - 2], numStack[n - 1]);
+            const x1 = numStack[n - 6];
+            const y1 = numStack[n - 5];
+            const x2 = numStack[n - 4];
+            const y2 = numStack[n - 3];
+            const x3 = numStack[n - 2];
+            const y3 = numStack[n - 1];
+            const px3 = lcA * x3 + lcC * y3 + lcTx;
+            const py3 = lcB * x3 + lcD * y3 + lcTy;
             commands.push({
-              type: 'C', x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y, x: p3.x, y: p3.y,
+              type: 'C',
+              x1: lcA * x1 + lcC * y1 + lcTx,
+              y1: lcB * x1 + lcD * y1 + lcTy,
+              x2: lcA * x2 + lcC * y2 + lcTx,
+              y2: lcB * x2 + lcD * y2 + lcTy,
+              x: px3,
+              y: py3,
             });
-            curX = p3.x; curY = p3.y;
+            curX = px3; curY = py3;
           }
           numStack.length = 0;
           break;
@@ -3132,12 +3597,16 @@ export function parseGlyphStreamPaths(streamText) {
         case 'v': {
           if (numStack.length >= 4) {
             const n = numStack.length;
-            const p2 = transform(numStack[n - 4], numStack[n - 3]);
-            const p3 = transform(numStack[n - 2], numStack[n - 1]);
+            const x2 = numStack[n - 4];
+            const y2 = numStack[n - 3];
+            const x3 = numStack[n - 2];
+            const y3 = numStack[n - 1];
+            const px3 = lcA * x3 + lcC * y3 + lcTx;
+            const py3 = lcB * x3 + lcD * y3 + lcTy;
             commands.push({
-              type: 'C', x1: curX, y1: curY, x2: p2.x, y2: p2.y, x: p3.x, y: p3.y,
+              type: 'C', x1: curX, y1: curY, x2: lcA * x2 + lcC * y2 + lcTx, y2: lcB * x2 + lcD * y2 + lcTy, x: px3, y: py3,
             });
-            curX = p3.x; curY = p3.y;
+            curX = px3; curY = py3;
           }
           numStack.length = 0;
           break;
@@ -3145,12 +3614,16 @@ export function parseGlyphStreamPaths(streamText) {
         case 'y': {
           if (numStack.length >= 4) {
             const n = numStack.length;
-            const p1 = transform(numStack[n - 4], numStack[n - 3]);
-            const p3 = transform(numStack[n - 2], numStack[n - 1]);
+            const x1 = numStack[n - 4];
+            const y1 = numStack[n - 3];
+            const x3 = numStack[n - 2];
+            const y3 = numStack[n - 1];
+            const px3 = lcA * x3 + lcC * y3 + lcTx;
+            const py3 = lcB * x3 + lcD * y3 + lcTy;
             commands.push({
-              type: 'C', x1: p1.x, y1: p1.y, x2: p3.x, y2: p3.y, x: p3.x, y: p3.y,
+              type: 'C', x1: lcA * x1 + lcC * y1 + lcTx, y1: lcB * x1 + lcD * y1 + lcTy, x2: px3, y2: py3, x: px3, y: py3,
             });
-            curX = p3.x; curY = p3.y;
+            curX = px3; curY = py3;
           }
           numStack.length = 0;
           break;
@@ -3162,20 +3635,20 @@ export function parseGlyphStreamPaths(streamText) {
             const y = numStack[n - 3];
             const w = numStack[n - 2];
             const h = numStack[n - 1];
-            const p1 = transform(x, y);
-            const p2 = transform(x + w, y);
-            const p3 = transform(x + w, y + h);
-            const p4 = transform(x, y + h);
-            commands.push({ type: 'M', x: p1.x, y: p1.y });
-            commands.push({ type: 'L', x: p2.x, y: p2.y });
-            commands.push({ type: 'L', x: p3.x, y: p3.y });
-            commands.push({ type: 'L', x: p4.x, y: p4.y });
+            const xw = x + w;
+            const yh = y + h;
+            const px1 = lcA * x + lcC * y + lcTx;
+            const py1 = lcB * x + lcD * y + lcTy;
+            commands.push({ type: 'M', x: px1, y: py1 });
+            commands.push({ type: 'L', x: lcA * xw + lcC * y + lcTx, y: lcB * xw + lcD * y + lcTy });
+            commands.push({ type: 'L', x: lcA * xw + lcC * yh + lcTx, y: lcB * xw + lcD * yh + lcTy });
+            commands.push({ type: 'L', x: lcA * x + lcC * yh + lcTx, y: lcB * x + lcD * yh + lcTy });
             commands.push({ type: 'Z' });
             // After re the current point is the rectangle origin (PDF spec 8.5.2.1).
-            curX = p1.x;
-            curY = p1.y;
-            startX = p1.x;
-            startY = p1.y;
+            curX = px1;
+            curY = py1;
+            startX = px1;
+            startY = py1;
           }
           numStack.length = 0;
           break;
@@ -3269,15 +3742,20 @@ export function parseGlyphStreamPaths(streamText) {
           numStack.length = 0;
           break;
         case 'q':
-          ctmStack.push([lcA, lcB, lcC, lcD, lcTx, lcTy]);
+          ctmStack.push(lcA, lcB, lcC, lcD, lcTx, lcTy);
           numStack.length = 0;
           break;
-        case 'Q': {
-          const s = ctmStack.pop();
-          if (s) [lcA, lcB, lcC, lcD, lcTx, lcTy] = s;
+        case 'Q':
+          if (ctmStack.length !== 0) {
+            lcTy = ctmStack.pop();
+            lcTx = ctmStack.pop();
+            lcD = ctmStack.pop();
+            lcC = ctmStack.pop();
+            lcB = ctmStack.pop();
+            lcA = ctmStack.pop();
+          }
           numStack.length = 0;
           break;
-        }
         case 'cm':
           if (numStack.length >= 6) {
             const n = numStack.length;
