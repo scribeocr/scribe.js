@@ -15,6 +15,7 @@ const SPECIALTY_FAMILY_RE = /^(symbol|wingdings|webdings|zapfdingbats|dingbats|q
 const FAMILY_UNTRUSTED_RE = /^(f|tt?|c)\d+(_\d+)?$|\d{3,}|\.(tmp|ttf|otf|pfb|pfa)$|^(unknown|font|munged|mergepro|glyphless)$|^cidfont|^t3font|^fo\d+s\d+$/;
 // Only letters and digits vote for a line's break-rule typeface, because punctuation and symbol runs (form underscores, dot leaders) say nothing about the face the text is set in.
 const ALNUM_CHAR_RE = /[\p{L}\p{N}]/gu;
+const NON_INTEGER_FIELDS = ['left', 'right', 'width', 'top', 'bottom', 'height', 'center', 'size', 'bold', 'italic', 'firstWordWidth', 'topFrac', 'bottomFrac', 'sizeRatio', 'gapAbove'];
 
 // Weight and foundry suffixes register one typeface under several names (a bold face under its own name), so cross-family tests compare collapsed cores.
 const FAMILY_STYLE_TOKENS = new Set([
@@ -85,161 +86,196 @@ export function analyzeLayout(pages, opts = {}) {
   const wAlnKeys = []; const wAlnWts = [];
   const wColKeys = []; const wColWts = [];
   const wParKeys = []; const wParWts = []; const wParRoles = [];
-  for (let p = 0; p < pages.length; p++) {
-    const page = pages[p];
-    const angle = page.angle || 0;
-    const sinA = Math.sin(angle * (Math.PI / 180));
-    const cosA = Math.cos(angle * (Math.PI / 180));
-    const pageH = page.dims?.height || 0;
-    const tBoxes = page.tableBoxes && page.tableBoxes.length ? page.tableBoxes : null;
-    for (let i = 0; i < page.lines.length; i++) {
-      const line = page.lines[i];
-      if (!line || !line.words || line.words.length === 0) continue;
-      const b = line.bbox;
-      // Rotation-corrected horizontal extents (matches reflowPars convention).
-      const left = b.left * cosA - sinA * b.bottom;
-      const right = b.right * cosA - sinA * b.bottom;
+  // analyzeLayout exceeds the bytecode limits of V8's top-tier and JavaScriptCore's optimizing compilers, so its ten hottest loops are wrapped in place as separate functions.
+  const featureLoop = () => {
+    for (let p = 0; p < pages.length; p++) {
+      const page = pages[p];
+      const angle = page.angle || 0;
+      const sinA = Math.sin(angle * (Math.PI / 180));
+      const cosA = Math.cos(angle * (Math.PI / 180));
+      const pageH = page.dims?.height || 0;
+      const tBoxes = page.tableBoxes && page.tableBoxes.length ? page.tableBoxes : null;
+      for (let i = 0; i < page.lines.length; i++) {
+        const line = page.lines[i];
+        if (!line || !line.words || line.words.length === 0) continue;
+        const b = line.bbox;
+        // Rotation-corrected horizontal extents (matches reflowPars convention).
+        const left = b.left * cosA - sinA * b.bottom;
+        const right = b.right * cosA - sinA * b.bottom;
 
-      // Char-weighted dominant size / bold / italic over the line.
-      let nChar = 0; let nBold = 0; let nItal = 0; let nArt = 0; let nAlnum = 0; let famTaint = false;
-      wSzKeys.length = 0; wSzWts.length = 0;
-      wFamKeys.length = 0; wFamWts.length = 0;
-      wAlnKeys.length = 0; wAlnWts.length = 0;
-      wColKeys.length = 0; wColWts.length = 0;
-      // Char-weighted dominant owning structure element over the line.
-      wParKeys.length = 0; wParWts.length = 0; wParRoles.length = 0;
-      // += cons strings pay a flatten-and-copy at the first charCodeAt or regex over the text, so the line text is built flat with one join.
-      // A length-reset reused buffer joins slower than a fresh array.
-      const wTexts = [];
-      for (let w = 0; w < line.words.length; w++) {
-        const word = line.words[w];
-        const wl = word.text.length || 1;
-        nChar += wl;
-        if (word.style.bold) nBold += wl;
-        if (word.style.italic) nItal += wl;
-        const sig = wordSignals ? wordSignals.get(word) : undefined;
-        if (sig && sig.artifact) nArt += wl;
-        const sz = word.style.size || 0;
-        if (sz) {
-          const k = wSzKeys.indexOf(sz);
-          if (k >= 0) wSzWts[k] += wl; else { wSzKeys.push(sz); wSzWts.push(wl); }
+        // Char-weighted dominant size / bold / italic over the line.
+        let nChar = 0; let nBold = 0; let nItal = 0; let nArt = 0; let nAlnum = 0; let famTaint = false;
+        wSzKeys.length = 0; wSzWts.length = 0;
+        wFamKeys.length = 0; wFamWts.length = 0;
+        wAlnKeys.length = 0; wAlnWts.length = 0;
+        wColKeys.length = 0; wColWts.length = 0;
+        // Char-weighted dominant owning structure element over the line.
+        wParKeys.length = 0; wParWts.length = 0; wParRoles.length = 0;
+        // += cons strings pay a flatten-and-copy at the first charCodeAt or regex over the text, so the line text is built flat with one join.
+        // A length-reset reused buffer joins slower than a fresh array.
+        const wTexts = [];
+        for (let w = 0; w < line.words.length; w++) {
+          const word = line.words[w];
+          const wl = word.text.length || 1;
+          nChar += wl;
+          if (word.style.bold) nBold += wl;
+          if (word.style.italic) nItal += wl;
+          const sig = wordSignals ? wordSignals.get(word) : undefined;
+          if (sig && sig.artifact) nArt += wl;
+          const sz = word.style.size || 0;
+          if (sz) {
+            const k = wSzKeys.indexOf(sz);
+            if (k >= 0) wSzWts[k] += wl; else { wSzKeys.push(sz); wSzWts.push(wl); }
+          }
+          const fam = word.style.font || '';
+          {
+            const k = wFamKeys.indexOf(fam);
+            if (k >= 0) wFamWts[k] += wl; else { wFamKeys.push(fam); wFamWts.push(wl); }
+          }
+          const alnMatch = word.text.match(ALNUM_CHAR_RE);
+          if (alnMatch) {
+            nAlnum += alnMatch.length;
+            const k = wAlnKeys.indexOf(fam);
+            if (k >= 0) wAlnWts[k] += alnMatch.length; else { wAlnKeys.push(fam); wAlnWts.push(alnMatch.length); }
+            // Invisible words come from an OCR layer and broken-ToUnicode fonts are degraded, so neither one's family name is author typography.
+            if (word.style.opacity === 0 || (sig && sig.brokenFont)) famTaint = true;
+          }
+          const col = word.style.color || '#000000';
+          {
+            const k = wColKeys.indexOf(col);
+            if (k >= 0) wColWts[k] += wl; else { wColKeys.push(col); wColWts.push(wl); }
+          }
+          if (sig && sig.structElemId != null) {
+            const k = wParKeys.indexOf(sig.structElemId);
+            if (k >= 0) { wParWts[k] += wl; wParRoles[k] = sig.structElemTag; } else { wParKeys.push(sig.structElemId); wParWts.push(wl); wParRoles.push(sig.structElemTag); }
+          }
+          wTexts.push(word.text);
         }
-        const fam = word.style.font || '';
-        {
-          const k = wFamKeys.indexOf(fam);
-          if (k >= 0) wFamWts[k] += wl; else { wFamKeys.push(fam); wFamWts.push(wl); }
+        const text = wTexts.join(' ');
+        let size = 0; let sizeBest = -1;
+        for (let k = 0; k < wSzKeys.length; k++) if (wSzWts[k] > sizeBest) { sizeBest = wSzWts[k]; size = wSzKeys[k]; }
+        let fontFamily = ''; let famBest = -1;
+        for (let k = 0; k < wFamKeys.length; k++) if (wFamWts[k] > famBest) { famBest = wFamWts[k]; fontFamily = wFamKeys[k]; }
+        let famAln = ''; let famAlnBest = -1;
+        for (let k = 0; k < wAlnKeys.length; k++) if (wAlnWts[k] > famAlnBest) { famAlnBest = wAlnWts[k]; famAln = wAlnKeys[k]; }
+        let color = '#000000'; let colorBest = -1;
+        for (let k = 0; k < wColKeys.length; k++) if (wColWts[k] > colorBest) { colorBest = wColWts[k]; color = wColKeys[k]; }
+        let structId = null; let structBest = -1; let structRoleSel = null;
+        for (let k = 0; k < wParKeys.length; k++) if (wParWts[k] > structBest) { structBest = wParWts[k]; structId = wParKeys[k]; structRoleSel = wParRoles[k]; }
+        const structResolved = structId != null && nChar > 0 && structBest / nChar >= 0.6;
+
+        let nLetters = 0; let nUpper = 0;
+        let nDigits = 0;
+        for (let ci = 0; ci < text.length; ci++) {
+          const cc = text.charCodeAt(ci);
+          if (cc >= 65 && cc <= 90) { nLetters++; nUpper++; } else if (cc >= 97 && cc <= 122) nLetters++;
+          else if (cc >= 48 && cc <= 57) nDigits++;
         }
-        const alnMatch = word.text.match(ALNUM_CHAR_RE);
-        if (alnMatch) {
-          nAlnum += alnMatch.length;
-          const k = wAlnKeys.indexOf(fam);
-          if (k >= 0) wAlnWts[k] += alnMatch.length; else { wAlnKeys.push(fam); wAlnWts.push(alnMatch.length); }
-          // Invisible words come from an OCR layer and broken-ToUnicode fonts are degraded, so neither one's family name is author typography.
-          if (word.style.opacity === 0 || (sig && sig.brokenFont)) famTaint = true;
+        const allCaps = nLetters >= 2 && nUpper / nLetters >= 0.8;
+
+        // Skip trailing footnote reference markers before the terminal-punctuation test, or a reference sitting after the sentence's punctuation defeats it.
+        // Both marker forms qualify: a superscript digit/symbol, and the full-size baseline LEXIS "nN" form (a trailing "n4" after the sentence's punctuation).
+        let lastIdx = line.words.length - 1;
+        while (lastIdx > 0
+          && ((line.words[lastIdx].style && line.words[lastIdx].style.sup && /^[\d*†‡]{1,3}$/.test(line.words[lastIdx].text))
+            || /^\s*n\d{1,3}\s*$/.test(line.words[lastIdx].text || ''))) lastIdx--;
+        const endsTerminal = /[.!?:]["')”’]?\s*$/.test(line.words[lastIdx].text || '');
+
+        feats.push({
+          page: p,
+          lineIdx: i,
+          line,
+          left,
+          right,
+          width: right - left,
+          top: b.top,
+          bottom: b.bottom,
+          height: b.bottom - b.top,
+          center: (left + right) / 2,
+          size,
+          bold: nChar ? nBold / nChar : 0,
+          italic: nChar ? nItal / nChar : 0,
+          artifact: nChar ? nArt / nChar >= 0.6 : false,
+          fontFamily,
+          famAln,
+          nAlnum,
+          famTaint,
+          color,
+          text,
+          nChar,
+          allCaps,
+          endsTerminal,
+          endsLetter: /[A-Za-z0-9]\s*$/.test(text),
+          // The class is hyphen-minus, soft hyphen, hyphen, NB hyphen, solidus; the soft hyphen is invisible in source.
+          endsHyphen: /[-­‐‑/]\s*$/.test(text),
+          startsLower: /^[a-z]/.test(line.words[0].text),
+          firstWordWidth: (line.words[0].bbox.right - line.words[0].bbox.left) || 0,
+          firstWordSup: !!(line.words[0].style && line.words[0].style.sup),
+          dropCap: line.words.length >= 3 && line.words[0].text.length <= 2
+            && /^[A-Z]/.test(line.words[0].text)
+            && size > 0 && (line.words[0].style.size || 0) >= size * 1.25,
+          enumerator: lineEnumerator(line),
+          orientation: line.orientation || 0,
+          topFrac: pageH ? b.top / pageH : 0,
+          bottomFrac: pageH ? b.bottom / pageH : 0,
+          // A table's lone-integer cells and leading index column otherwise trip the lone-number and line-number-column rules and are dropped on export.
+          inTable: !!tBoxes && tBoxes.some((bx) => (left + right) / 2 >= bx.left && (left + right) / 2 <= bx.right
+            && (b.top + b.bottom) / 2 >= bx.top && (b.top + b.bottom) / 2 <= bx.bottom),
+          structId: structResolved ? structId : null,
+          structRole: structResolved ? (structRoleSel || null) : null,
+          // role and sigKey filled in Phase 3, sizeRatio in Phase 2
+          role: 'body',
+          sizeRatio: 1,
+          sigKey: '',
+          // filled in Phase 2:
+          colorDistinct: false,
+          // filled in Phase 2 (after per-page body family + the familyHeading flag are known):
+          familyDistinct: false,
+          // filled in Phase 3 setup (list-region detection): a confirmed member of a local list run.
+          listConfirmed: false,
+          // set by the line-number pass: this whole line is a standalone left-margin line number (case A) -> role 'linenum' -> dropped from reflowed text.
+          // Merged line numbers (case B) instead go into the lnWords set below and leave the line a body paragraph until the split.
+          lineNum: false,
+          // set by the page-number pass: the line holds only the page number, bare or wrapped -> role 'pagenum'.
+          pageNumLine: false,
+          // set by the hanging-marker (outdent) pass: this line is a short lead in an outdent column to the left of the body column, with the body text a separate line on the same row.
+          // Such a lead is a transcript "Q"/"A"/"BY MR. X" speaker marker or a hanging-indent item lead.
+          // It always starts a new paragraph (the mirror of a first-line indent).
+          hangMarker: false,
+          // Filled by later passes, and declared here so every record keeps one hidden class.
+          familyCore: '',
+          famRule: '',
+          marginKey: undefined,
+          runningFurniture: false,
+          endnote: false,
+          footnoteBlock: false,
+          gapAbove: Infinity,
+          belowFeat: null,
+          aboveFeat: null,
+          setOffHead: undefined,
+          refListRun: undefined,
+          inInsetRun: false,
+          rowFragment: false,
+          blockRegion: undefined,
+          footnoteOpener: false,
+          lnSplit: false,
+          // Not updated by the line-number split on either the shortened record or its line-number clone.
+          nAsciiLetters: nLetters,
+          nAsciiDigits: nDigits,
+        });
+        // Seed V8's double representation on the first record so a later non-integer value does not transition the hidden class and migrate existing records.
+        if (feats.length === 1) {
+          const f0 = feats[0];
+          for (const k of NON_INTEGER_FIELDS) {
+            const v = f0[k];
+            f0[k] = 0.5;
+            f0[k] = v;
+          }
         }
-        const col = word.style.color || '#000000';
-        {
-          const k = wColKeys.indexOf(col);
-          if (k >= 0) wColWts[k] += wl; else { wColKeys.push(col); wColWts.push(wl); }
-        }
-        if (sig && sig.structElemId != null) {
-          const k = wParKeys.indexOf(sig.structElemId);
-          if (k >= 0) { wParWts[k] += wl; wParRoles[k] = sig.structElemTag; } else { wParKeys.push(sig.structElemId); wParWts.push(wl); wParRoles.push(sig.structElemTag); }
-        }
-        wTexts.push(word.text);
       }
-      const text = wTexts.join(' ');
-      let size = 0; let sizeBest = -1;
-      for (let k = 0; k < wSzKeys.length; k++) if (wSzWts[k] > sizeBest) { sizeBest = wSzWts[k]; size = wSzKeys[k]; }
-      let fontFamily = ''; let famBest = -1;
-      for (let k = 0; k < wFamKeys.length; k++) if (wFamWts[k] > famBest) { famBest = wFamWts[k]; fontFamily = wFamKeys[k]; }
-      let famAln = ''; let famAlnBest = -1;
-      for (let k = 0; k < wAlnKeys.length; k++) if (wAlnWts[k] > famAlnBest) { famAlnBest = wAlnWts[k]; famAln = wAlnKeys[k]; }
-      let color = '#000000'; let colorBest = -1;
-      for (let k = 0; k < wColKeys.length; k++) if (wColWts[k] > colorBest) { colorBest = wColWts[k]; color = wColKeys[k]; }
-      let structId = null; let structBest = -1; let structRoleSel = null;
-      for (let k = 0; k < wParKeys.length; k++) if (wParWts[k] > structBest) { structBest = wParWts[k]; structId = wParKeys[k]; structRoleSel = wParRoles[k]; }
-      const structResolved = structId != null && nChar > 0 && structBest / nChar >= 0.6;
-
-      let nLetters = 0; let nUpper = 0;
-      for (let ci = 0; ci < text.length; ci++) {
-        const cc = text.charCodeAt(ci);
-        if (cc >= 65 && cc <= 90) { nLetters++; nUpper++; } else if (cc >= 97 && cc <= 122) nLetters++;
-      }
-      const allCaps = nLetters >= 2 && nUpper / nLetters >= 0.8;
-
-      // Skip trailing footnote reference markers before the terminal-punctuation test, or a reference sitting after the sentence's punctuation defeats it.
-      // Both marker forms qualify: a superscript digit/symbol, and the full-size baseline LEXIS "nN" form (a trailing "n4" after the sentence's punctuation).
-      let lastIdx = line.words.length - 1;
-      while (lastIdx > 0
-        && ((line.words[lastIdx].style && line.words[lastIdx].style.sup && /^[\d*†‡]{1,3}$/.test(line.words[lastIdx].text))
-          || /^\s*n\d{1,3}\s*$/.test(line.words[lastIdx].text || ''))) lastIdx--;
-      const endsTerminal = /[.!?:]["')”’]?\s*$/.test(line.words[lastIdx].text || '');
-
-      feats.push({
-        page: p,
-        lineIdx: i,
-        line,
-        left,
-        right,
-        width: right - left,
-        top: b.top,
-        bottom: b.bottom,
-        height: b.bottom - b.top,
-        center: (left + right) / 2,
-        size,
-        bold: nChar ? nBold / nChar : 0,
-        italic: nChar ? nItal / nChar : 0,
-        artifact: nChar ? nArt / nChar >= 0.6 : false,
-        fontFamily,
-        famAln,
-        nAlnum,
-        famTaint,
-        color,
-        text,
-        nChar,
-        allCaps,
-        endsTerminal,
-        endsLetter: /[A-Za-z0-9]\s*$/.test(text),
-        // The class is hyphen-minus, soft hyphen, hyphen, NB hyphen, solidus; the soft hyphen is invisible in source.
-        endsHyphen: /[-­‐‑/]\s*$/.test(text),
-        startsLower: /^[a-z]/.test(line.words[0].text),
-        firstWordWidth: (line.words[0].bbox.right - line.words[0].bbox.left) || 0,
-        firstWordSup: !!(line.words[0].style && line.words[0].style.sup),
-        dropCap: line.words.length >= 3 && line.words[0].text.length <= 2
-          && /^[A-Z]/.test(line.words[0].text)
-          && size > 0 && (line.words[0].style.size || 0) >= size * 1.25,
-        enumerator: lineEnumerator(line),
-        orientation: line.orientation || 0,
-        topFrac: pageH ? b.top / pageH : 0,
-        bottomFrac: pageH ? b.bottom / pageH : 0,
-        // A table's lone-integer cells and leading index column otherwise trip the lone-number and line-number-column rules and are dropped on export.
-        inTable: !!tBoxes && tBoxes.some((bx) => (left + right) / 2 >= bx.left && (left + right) / 2 <= bx.right
-          && (b.top + b.bottom) / 2 >= bx.top && (b.top + b.bottom) / 2 <= bx.bottom),
-        structId: structResolved ? structId : null,
-        structRole: structResolved ? (structRoleSel || null) : null,
-        // role and sigKey filled in Phase 3, sizeRatio in Phase 2
-        role: 'body',
-        sizeRatio: 1,
-        sigKey: '',
-        // filled in Phase 2:
-        colorDistinct: false,
-        // filled in Phase 2 (after per-page body family + the familyHeading flag are known):
-        familyDistinct: false,
-        // filled in Phase 3 setup (list-region detection): a confirmed member of a local list run.
-        listConfirmed: false,
-        // set by the line-number pass: this whole line is a standalone left-margin line number (case A) -> role 'linenum' -> dropped from reflowed text.
-        // Merged line numbers (case B) instead go into the lnWords set below and leave the line a body paragraph until the split.
-        lineNum: false,
-        // set by the page-number pass: the line holds only the page number, bare or wrapped -> role 'pagenum'.
-        pageNumLine: false,
-        // set by the hanging-marker (outdent) pass: this line is a short lead in an outdent column to the left of the body column, with the body text a separate line on the same row.
-        // Such a lead is a transcript "Q"/"A"/"BY MR. X" speaker marker or a hanging-indent item lead.
-        // It always starts a new paragraph (the mirror of a first-line indent).
-        hangMarker: false,
-      });
     }
-  }
+  };
+  featureLoop();
 
   // Phase 2: document style model.
   /** @type {Map<number, number>} */
@@ -429,7 +465,7 @@ export function analyzeLayout(pages, opts = {}) {
 
   /** @type {Array<Array<LineFeat>>} */
   const pageFeatArr = Array.from({ length: pages.length }, () => []);
-  for (const f of feats) pageFeatArr[f.page].push(f);
+  for (const [p, arr] of lnByPage) pageFeatArr[p] = arr;
 
   // Per-page body size takes the largest size that covers at least 30% of the page's chars, not merely the most common size.
   // Footnotes can out-mass the body in raw char count, but the body still reaches 30%.
@@ -537,9 +573,11 @@ export function analyzeLayout(pages, opts = {}) {
   const bodyRights = bodyFeats.map((f) => f.right);
 
   // Column left edges: fine peaks of body-line lefts (tol under a typical 1-em indent so the flush margin and the first-line-indent column resolve as separate peaks).
-  const leftPeaks = clusterPeaks(bodyLefts, bodySize * 0.3).filter((pk) => pk.count >= Math.max(3, bodyFeats.length * 0.05));
+  const bodyLeftsSorted = [...bodyLefts].sort((a, b) => a - b);
+  const leftPeaks = clusterSortedPeaks(bodyLeftsSorted, bodySize * 0.3).filter((pk) => pk.count >= Math.max(3, bodyFeats.length * 0.05));
   // Flush body margin = leftmost significant peak (indents are always to its right).
-  const bodyLeft = leftPeaks.length ? leftPeaks[0].center : (quantile(bodyLefts, 0.5) || 0);
+  const bodyLeft = leftPeaks.length ? leftPeaks[0].center
+    : ((bodyLefts.includes(NaN) ? quantile(bodyLefts, 0.5) : bodyLeftsSorted[Math.floor(bodyLefts.length * 0.5)]) || 0);
   // bodyTextLeft is the majority body-line column, which in a hanging-indent doc is the deeper hang column where prose wraps, right of the marker-margin bodyLeft.
   // Choosing the majority count keeps a minority block-quote inset from hijacking this column.
   const bodyTextLeft = leftPeaks.length
@@ -563,16 +601,15 @@ export function analyzeLayout(pages, opts = {}) {
     if (!pitchesByPage.has(a.page)) pitchesByPage.set(a.page, []);
     pitchesByPage.get(a.page).push(dy);
   }
-  const leading = pitches.length ? quantile(pitches, 0.5) : bodySize * 1.2;
+  const pitchesSorted = [...pitches].sort((a, b) => a - b);
+  const leading = pitches.length ? pitchesSorted[Math.floor(pitches.length * 0.5)] : bodySize * 1.2;
 
   // Detect a first-line indent by the continuation below popping back leftward to flush, not by rightward offset off the leftmost column.
   // The offset test reads hanging-indent bodies (prose sits right of the marker column) and both-side-inset block quotes as indents; the pop-back test rejects both.
   /** @type {Map<number, Array<typeof feats[number]>>} */
   const featsByPage = new Map();
-  for (const f of feats) {
-    if (!featsByPage.has(f.page)) featsByPage.set(f.page, []);
-    featsByPage.get(f.page).push(f);
-  }
+  // Copies, since the sort below reorders them in place and the marker repair still reads lnByPage's order.
+  for (const [p, arr] of lnByPage) featsByPage.set(p, arr.slice());
   for (const arr of featsByPage.values()) arr.sort((a, b) => a.top - b.top);
   const bodySet = new Set(bodyFeats);
   // Neighbour search window: at least 2.2 em, widened to the looser of the document's line pitch and this page's own median advance.
@@ -580,50 +617,54 @@ export function analyzeLayout(pages, opts = {}) {
   const relIndents = [];
   /** @type {Map<number, Array<number>>} */
   const pageRelIndents = new Map();
-  for (const arr of featsByPage.values()) {
-    const advs = [];
-    for (let i = 1; i < arr.length; i++) {
-      const a = arr[i].top - arr[i - 1].top;
-      if (a > bodySize * 0.5) advs.push(a);
-    }
-    // The page's loosest recurring advance regime (same construction as pageBodyPitch below).
-    // The median alone lands on dense furniture (a caption block at single-space above a double-spaced body) and leaves the window short of the body pitch.
-    const looseCl = clusterPeaks(advs, leading * 0.5).filter((c) => c.count >= Math.max(4, advs.length * 0.2));
-    const pagePitch = Math.max(quantile(advs, 0.5) || 0, looseCl.length ? looseCl[looseCl.length - 1].center : 0);
-    const nbWindow = Math.max(bodySize * 2.2, leading * 1.5, pagePitch * 1.5);
-    for (let i = 0; i < arr.length; i++) {
-      const f = arr[i];
-      // bodyFeats' sizeRatio is page-relative, so on a page dominated by small type the body lines land at ~1.13 and vanish, hence the extra document-body-size arm (see detectColumns).
-      const bodyLike = bodySet.has(f)
-        || (Math.abs(f.size - bodySize) <= bodySize * 0.1 && !f.allCaps && f.nChar >= 4);
-      if (!bodyLike) continue;
-      let above = null; let below = null; // nearest in-column (horizontally overlapping) neighbours
-      for (let j = i - 1; j >= 0; j--) {
-        const g = arr[j];
-        if (f.top - g.top <= bodySize * 0.2) continue; // same row, other column
-        if (f.top - g.top > nbWindow) break;
-        if (g.left < f.right && f.left < g.right) { above = g; break; }
+  const indentSearch = () => {
+    for (const arr of featsByPage.values()) {
+      const advs = [];
+      for (let i = 1; i < arr.length; i++) {
+        const a = arr[i].top - arr[i - 1].top;
+        if (a > bodySize * 0.5) advs.push(a);
       }
-      for (let j = i + 1; j < arr.length; j++) {
-        const g = arr[j];
-        if (g.top - f.top <= bodySize * 0.2) continue;
-        if (g.top - f.top > nbWindow) break;
-        if (g.left < f.right && f.left < g.right) { below = g; break; }
+      // The page's loosest recurring advance regime (same construction as pageBodyPitch below).
+      // The median alone lands on dense furniture (a caption block at single-space above a double-spaced body) and leaves the window short of the body pitch.
+      const advsSorted = [...advs].sort((a, b) => a - b);
+      const looseCl = clusterSortedPeaks(advsSorted, leading * 0.5).filter((c) => c.count >= Math.max(4, advs.length * 0.2));
+      const pagePitch = Math.max(advsSorted[Math.floor(advs.length * 0.5)] || 0, looseCl.length ? looseCl[looseCl.length - 1].center : 0);
+      const nbWindow = Math.max(bodySize * 2.2, leading * 1.5, pagePitch * 1.5);
+      for (let i = 0; i < arr.length; i++) {
+        const f = arr[i];
+        // bodyFeats' sizeRatio is page-relative, so on a page dominated by small type the body lines land at ~1.13 and vanish, hence the extra document-body-size arm (see detectColumns).
+        const bodyLike = bodySet.has(f)
+          || (Math.abs(f.size - bodySize) <= bodySize * 0.1 && !f.allCaps && f.nChar >= 4);
+        if (!bodyLike) continue;
+        let above = null; let below = null; // nearest in-column (horizontally overlapping) neighbours
+        for (let j = i - 1; j >= 0; j--) {
+          const g = arr[j];
+          if (f.top - g.top <= bodySize * 0.2) continue; // same row, other column
+          if (f.top - g.top > nbWindow) break;
+          if (g.left < f.right && f.left < g.right) { above = g; break; }
+        }
+        for (let j = i + 1; j < arr.length; j++) {
+          const g = arr[j];
+          if (g.top - f.top <= bodySize * 0.2) continue;
+          if (g.top - f.top > nbWindow) break;
+          if (g.left < f.right && f.left < g.right) { below = g; break; }
+        }
+        if (!below) continue;
+        // The pop-back witness must itself be body prose: a paragraph opener's first wrap is a body line by definition.
+        // Without this, a signature line "pops back" to the all-caps judge-title line below it and mints a bogus depth that breaks the page's real indent regime.
+        if (!(bodySet.has(below)
+          || (Math.abs(below.size - bodySize) <= bodySize * 0.1 && !below.allCaps && below.nChar >= 4))) continue;
+        const d = f.left - below.left; // pop-back depth = indent relative to the continuation flush
+        // Cap at 6.5 em, slightly above the widest downstream acceptance (the >=3-hit page regime's 6 em): a typewriter-era 1-inch tab runs ~5.5 em at small type.
+        if (d <= bodySize * 0.4 || d >= bodySize * 6.5) continue;
+        if (above && Math.abs(above.left - f.left) < bodySize * 0.4) continue; // aligned below the line above: a continuation, not a first line
+        relIndents.push(d);
+        if (!pageRelIndents.has(f.page)) pageRelIndents.set(f.page, []);
+        pageRelIndents.get(f.page).push(d);
       }
-      if (!below) continue;
-      // The pop-back witness must itself be body prose: a paragraph opener's first wrap is a body line by definition.
-      // Without this, a signature line "pops back" to the all-caps judge-title line below it and mints a bogus depth that breaks the page's real indent regime.
-      if (!(bodySet.has(below)
-        || (Math.abs(below.size - bodySize) <= bodySize * 0.1 && !below.allCaps && below.nChar >= 4))) continue;
-      const d = f.left - below.left; // pop-back depth = indent relative to the continuation flush
-      // Cap at 6.5 em, slightly above the widest downstream acceptance (the >=3-hit page regime's 6 em): a typewriter-era 1-inch tab runs ~5.5 em at small type.
-      if (d <= bodySize * 0.4 || d >= bodySize * 6.5) continue;
-      if (above && Math.abs(above.left - f.left) < bodySize * 0.4) continue; // aligned below the line above: a continuation, not a first line
-      relIndents.push(d);
-      if (!pageRelIndents.has(f.page)) pageRelIndents.set(f.page, []);
-      pageRelIndents.get(f.page).push(d);
     }
-  }
+  };
+  indentSearch();
   const indentClusters = clusterPeaks(relIndents, bodySize * 0.3).sort((a, b) => b.count - a.count);
   const indentPk = indentClusters[0] || null;
   // The indent column holds one line per paragraph, so a low fraction with an absolute floor is safe: a non-indented doc never produces a tight relative-indent peak at all.
@@ -768,65 +809,63 @@ export function analyzeLayout(pages, opts = {}) {
   const bodyRefLabels = new Map();
   /** @type {Set<string>} */
   const bodyRefLabelsDoc = new Set();
-  if (!suppressNotes) {
-    /** @param {number} p @param {string} label */
-    const addLabel = (p, label) => {
-      let set = bodyRefLabels.get(p);
-      if (!set) { set = new Set(); bodyRefLabels.set(p, set); }
-      set.add(label);
-      bodyRefLabelsDoc.add(label);
-    };
-    for (let p = 0; p < pages.length; p++) {
-      for (const line of pages[p].lines) {
-        const ws = line.words;
-        for (let wi = 1; wi < ws.length; wi++) {
-          const w = ws[wi];
-          const wt = (w.text || '').trim();
-          // The three marker forms end on mutually exclusive character classes (symbol, ASCII digit, superscript digit), so one last-char check routes to at most one regex.
-          const lc = wt.charCodeAt(wt.length - 1);
-          if (lc === 42 || lc === 8224 || lc === 8225 || lc === 8727) {
-            const gm = /[A-Za-z0-9][*†‡∗]{1,3}$/.exec(wt);
-            if (gm) addLabel(p, gm[0].slice(1));
-          } else if (lc >= 48 && lc <= 57) {
-            // "FN"+number reference ("FN2", or glued to its host word as "flawed.FN2") anchors its note block under the number's value.
-            // Matched by content since the marker carries no sup style.
-            const fnm = /FN(\d{1,3})$/.exec(wt);
-            if (fnm) addLabel(p, fnm[1]);
-          } else if (lc === 185 || lc === 178 || lc === 179 || lc === 8304 || (lc >= 8308 && lc <= 8313)) {
-            // A literal Unicode superscript digit is superscript by codepoint, not sup style, so the styled path below skips it.
-            const um = /[⁰¹²³⁴-⁹]{1,4}$/.exec(wt);
-            if (um && !ws.some((x) => CJK_RE.test(x.text || ''))) {
-              addLabel(p, [...um[0]].map((c) => SUP_DIGIT_CHARS[c]).join(''));
+  const referenceLabels = () => {
+    if (!suppressNotes) {
+      /** @param {number} p @param {string} label */
+      const addLabel = (p, label) => {
+        let set = bodyRefLabels.get(p);
+        if (!set) { set = new Set(); bodyRefLabels.set(p, set); }
+        set.add(label);
+        bodyRefLabelsDoc.add(label);
+      };
+      for (let p = 0; p < pages.length; p++) {
+        for (const line of pages[p].lines) {
+          const ws = line.words;
+          for (let wi = 1; wi < ws.length; wi++) {
+            const w = ws[wi];
+            const wt = (w.text || '').trim();
+            // The three marker forms end on mutually exclusive character classes (symbol, ASCII digit, superscript digit), so one last-char check routes to at most one regex.
+            const lc = wt.charCodeAt(wt.length - 1);
+            if (lc === 42 || lc === 8224 || lc === 8225 || lc === 8727) {
+              const gm = /[A-Za-z0-9][*†‡∗]{1,3}$/.exec(wt);
+              if (gm) addLabel(p, gm[0].slice(1));
+            } else if (lc >= 48 && lc <= 57) {
+              // "FN"+number reference ("FN2", or glued to its host word as "flawed.FN2") anchors its note block under the number's value.
+              // Matched by content since the marker carries no sup style.
+              const fnm = /FN(\d{1,3})$/.exec(wt);
+              if (fnm) addLabel(p, fnm[1]);
+            } else if (lc === 185 || lc === 178 || lc === 179 || lc === 8304 || (lc >= 8308 && lc <= 8313)) {
+              // A literal Unicode superscript digit is superscript by codepoint, not sup style, so the styled path below skips it.
+              const um = /[⁰¹²³⁴-⁹]{1,4}$/.exec(wt);
+              if (um && !ws.some((x) => CJK_RE.test(x.text || ''))) {
+                addLabel(p, [...um[0]].map((c) => SUP_DIGIT_CHARS[c]).join(''));
+              }
             }
+            if (!w.style || !w.style.sup) continue;
+            // A preceding raised word means a uniform-size marker cluster, not a reference after running text, so skip it.
+            // The walk-back first steps over Word's hidden "0F" cross-reference bookmark: a fraction of the reference's size, present before every real reference.
+            let pi = wi - 1;
+            while (pi > 0 && ws[pi].style && ws[pi].style.sup
+              && (ws[pi].style.size || 0) < ((w.style && w.style.size) || 0) * 0.5) pi--;
+            if (ws[pi].style && ws[pi].style.sup) continue;
+            const label = wt.replace(/[.)\]/]+$/, '');
+            if (!/^[\d*†‡∗]{1,3}$/.test(label)) continue;
+            if (!/[*†‡∗]/.test(label) && ws.some((x) => CJK_RE.test(x.text || ''))) continue;
+            addLabel(p, label);
           }
-          if (!w.style || !w.style.sup) continue;
-          // A preceding raised word means a uniform-size marker cluster, not a reference after running text, so skip it.
-          // The walk-back first steps over Word's hidden "0F" cross-reference bookmark: a fraction of the reference's size, present before every real reference.
-          let pi = wi - 1;
-          while (pi > 0 && ws[pi].style && ws[pi].style.sup
-            && (ws[pi].style.size || 0) < ((w.style && w.style.size) || 0) * 0.5) pi--;
-          if (ws[pi].style && ws[pi].style.sup) continue;
-          const label = wt.replace(/[.)\]/]+$/, '');
-          if (!/^[\d*†‡∗]{1,3}$/.test(label)) continue;
-          if (!/[*†‡∗]/.test(label) && ws.some((x) => CJK_RE.test(x.text || ''))) continue;
-          addLabel(p, label);
         }
       }
+      if (carryIn) for (const m of carryIn.refMarks) bodyRefLabelsDoc.add(m.label);
     }
-    if (carryIn) for (const m of carryIn.refMarks) bodyRefLabelsDoc.add(m.label);
-  }
+  };
+  referenceLabels();
 
   // Restore raised note markers that extraction hid from the sup flag and the enumerator.
   // Anchor each repair on a same-page reference (bodyRefLabels.get(page)), never the doc-wide set: a footnote shares its page with its reference.
   // A doc-wide anchor would promote any stray number that matches an in-text reference anywhere in the document.
   if (!suppressNotes) {
     /** @type {Map<number, LineFeat[]>} */
-    const repairByPage = new Map();
-    for (const f of feats) {
-      let arr = repairByPage.get(f.page);
-      if (!arr) { arr = []; repairByPage.set(f.page, arr); }
-      arr.push(f);
-    }
+    const repairByPage = lnByPage;
     // Extraction can emit a split marker far from its note text (even after it), and paragraph assembly walks that order, so an unmoved marker pairs with the next note's text.
     /** @type {Array<{marker: LineFeat, text: LineFeat}>} */
     const markerMoves = [];
@@ -927,17 +966,23 @@ export function analyzeLayout(pages, opts = {}) {
 
   const bigPitches = pitches.filter((x) => x > leading * 1.35);
   const spacedActive = bigPitches.length >= 3 && bigPitches.length >= pitches.length * 0.08;
-  const paraGapThresh = spacedActive ? (leading + quantile(bigPitches, 0.5)) / 2 : Infinity;
+  const paraGapThresh = spacedActive
+    ? (leading + (pitches.includes(NaN) ? quantile(bigPitches, 0.5) : pitchesSorted[pitches.length - bigPitches.length + Math.floor(bigPitches.length * 0.5)])) / 2
+    : Infinity;
 
   // Per-page rather than doc-wide.
   // Under a single borrowed doc-wide threshold, a page spaced looser than the doc median has its ordinary wrapped lines misread as inter-paragraph gaps and split line-by-line.
   /** @type {Map<number, number>} */
   const pageParaGap = new Map();
+  /** @type {Map<number, ?Array<number>>} */
+  const sortedPitchesByPage = new Map();
   for (const [p, ps] of pitchesByPage) {
-    if (ps.length >= 8) { pageParaGap.set(p, gapThreshold(ps, leading)); continue; }
+    const psSorted = ps.includes(NaN) ? null : [...ps].sort((a, b) => a - b);
+    sortedPitchesByPage.set(p, psSorted);
+    if (ps.length >= 8) { pageParaGap.set(p, gapThreshold(ps, leading, psSorted)); continue; }
     // Floor the borrowed doc-wide threshold at 1.3x this page's own median pitch so a page in large uniform display type is not split at every wrapped line.
     // Genuine gaps (>=~1.4x pitch) still clear the 1.3x floor.
-    const med = quantile(ps, 0.5) || 0;
+    const med = (psSorted ? psSorted[Math.floor(ps.length * 0.5)] : quantile(ps, 0.5)) || 0;
     pageParaGap.set(p, Math.max(paraGapThresh, med * 1.3));
   }
 
@@ -946,8 +991,9 @@ export function analyzeLayout(pages, opts = {}) {
   /** @type {Map<number, number>} */
   const pageBodyPitch = new Map();
   for (const [p, ps] of pitchesByPage) {
-    const med = quantile(ps, 0.5) || 0;
-    const looseRegimes = clusterPeaks(ps, leading * 0.5).filter((c) => c.count >= Math.max(4, ps.length * 0.2));
+    const psSorted = sortedPitchesByPage.get(p);
+    const med = (psSorted ? psSorted[Math.floor(ps.length * 0.5)] : quantile(ps, 0.5)) || 0;
+    const looseRegimes = (psSorted ? clusterSortedPeaks(psSorted, leading * 0.5) : clusterPeaks(ps, leading * 0.5)).filter((c) => c.count >= Math.max(4, ps.length * 0.2));
     const loosest = looseRegimes.length ? looseRegimes[looseRegimes.length - 1].center : 0;
     pageBodyPitch.set(p, Math.max(med, loosest));
   }
@@ -1204,27 +1250,30 @@ export function analyzeLayout(pages, opts = {}) {
   // A word-index page's small, low entries read as notes, so classifyRole uses this set to keep the whole page out of the footnote role.
   /** @type {Set<number>} */
   const concordancePages = new Set();
-  {
-    /** @type {Map<number, {tot: number, conc: number}>} */
-    const lineStats = new Map();
-    for (const f of feats) {
-      const t = (f.text || '').trim();
-      if (t.length < 2) continue;
-      if (!lineStats.has(f.page)) lineStats.set(f.page, { tot: 0, conc: 0 });
-      const stat = lineStats.get(f.page);
-      stat.tot++;
-      const refs = (t.match(/\b\d{1,3}:\d{1,3}\b/g) || []).length;
-      // Count of maximal letter runs of length >= 2 (what /[A-Za-z]{2,}/g matches), without materializing the match strings.
-      let words = 0; let run = 0;
-      for (let ci = 0; ci <= t.length; ci++) {
-        const cc = ci < t.length ? t.charCodeAt(ci) : 0;
-        if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122)) run++;
-        else { if (run >= 2) words++; run = 0; }
+  const concordance = () => {
+    {
+      /** @type {Map<number, {tot: number, conc: number}>} */
+      const lineStats = new Map();
+      for (const f of feats) {
+        const t = (f.text || '').trim();
+        if (t.length < 2) continue;
+        if (!lineStats.has(f.page)) lineStats.set(f.page, { tot: 0, conc: 0 });
+        const stat = lineStats.get(f.page);
+        stat.tot++;
+        const refs = (t.match(/\b\d{1,3}:\d{1,3}\b/g) || []).length;
+        // Count of maximal letter runs of length >= 2 (what /[A-Za-z]{2,}/g matches), without materializing the match strings.
+        let words = 0; let run = 0;
+        for (let ci = 0; ci <= t.length; ci++) {
+          const cc = ci < t.length ? t.charCodeAt(ci) : 0;
+          if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122)) run++;
+          else { if (run >= 2) words++; run = 0; }
+        }
+        if (/(^|\s)\S+\s\(\d{1,3}\)/.test(t) || (refs >= 2 && refs >= words)) stat.conc++;
       }
-      if (/(^|\s)\S+\s\(\d{1,3}\)/.test(t) || (refs >= 2 && refs >= words)) stat.conc++;
+      for (const [p, s] of lineStats) if (s.tot >= 8 && s.conc / s.tot >= 0.5) concordancePages.add(p);
     }
-    for (const [p, s] of lineStats) if (s.tot >= 8 && s.conc / s.tot >= 0.5) concordancePages.add(p);
-  }
+  };
+  concordance();
   model.concordancePages = concordancePages;
 
   // Running header/footer detection.
@@ -1232,7 +1281,14 @@ export function analyzeLayout(pages, opts = {}) {
   // Each admitting path below therefore demands positive evidence that the recurring line is page furniture.
   /** @type {Map<string, Array<{page: number, nums: number[], allCaps: boolean, bold: boolean, nChar: number, text: string}>>} */
   const marginGroups = new Map();
-  const contentPageCount = new Set(feats.map((f) => f.page)).size;
+  /**
+   * Non-empty per-page line lists in ascending page order, shared across downstream passes.
+   * Passes that reorder or mutate a page's list must copy it first.
+   * @type {Map<number, LineFeat[]>}
+   */
+  const pageFeatMap = new Map();
+  for (let p = 0; p < pages.length; p++) if (pageFeats3[p].length) pageFeatMap.set(p, pageFeats3[p]);
+  const contentPageCount = pageFeatMap.size;
   // Page furniture lives in the margins, so /Artifact-tagged lines sitting mid-page mean the producer over-applies the tag to body content, leaving it useless as a furniture signal.
   // classifyRole ignores /Artifact (below) once this mid-page ratio is high.
   const midPageArtifact = feats.filter((f) => {
@@ -1285,7 +1341,8 @@ export function analyzeLayout(pages, opts = {}) {
     let bestRun = 0; // longest contiguous run of pages sharing one page-tracking offset
     for (const pgs of offsetPages.values()) {
       if (pgs.size > best) best = pgs.size;
-      const sorted = [...pgs].sort((a, b) => a - b);
+      // Set insertion follows feats, which is already in ascending page order.
+      const sorted = [...pgs];
       let run = sorted.length ? 1 : 0;
       for (let k = 1, cur = 1; k < sorted.length; k++) {
         cur = sorted[k] === sorted[k - 1] + 1 ? cur + 1 : 1;
@@ -1298,7 +1355,7 @@ export function analyzeLayout(pages, opts = {}) {
     const sectionFooter = bestRun >= 3 && !insts.some((i) => i.sup);
     // A per-chapter running-head banner misses every other detector: it stays below the 25% recurrence gate, carries no page-tracking number, and its mixed case fails the style path's prose guard.
     // A short phrase repeating verbatim across a contiguous run of >= 3 pages catches it, and ordinary margin content never forms such a run since a page's last body line differs page to page.
-    const sortedKeyPages = [...keyPages].sort((a, b) => a - b);
+    const sortedKeyPages = [...keyPages];
     let keyRun = sortedKeyPages.length ? 1 : 0;
     for (let k = 1, cur = 1; k < sortedKeyPages.length; k++) {
       cur = sortedKeyPages[k] === sortedKeyPages[k - 1] + 1 ? cur + 1 : 1;
@@ -1524,11 +1581,7 @@ export function analyzeLayout(pages, opts = {}) {
       && !f.lineNum && !f.pageNumLine && !f.runningFurniture
       && supRefScheme.sequenceValues.has(f.enumerator.value);
     /** @type {Map<number, LineFeat[]>} */
-    const featsByPage = new Map();
-    for (const f of feats) {
-      if (!featsByPage.has(f.page)) featsByPage.set(f.page, []);
-      featsByPage.get(f.page).push(f);
-    }
+    const featsByPage = pageFeatMap;
     // Each page's note block (markers + absorbed continuations), the sup-ref values its markers carry, and whether the block dominates the page (covers >60% of its content lines).
     /** @type {Map<number, {noteLines: LineFeat[], values: number[], dominated: boolean}>} */
     const pageNotes = new Map();
@@ -1557,7 +1610,7 @@ export function analyzeLayout(pages, opts = {}) {
       values.sort((a, b) => a - b);
       pageNotes.set(p, { noteLines, values, dominated: content > 0 && noteLines.length / content > 0.6 });
     }
-    const domPages = [...pageNotes.keys()].filter((p) => pageNotes.get(p).dominated).sort((a, b) => a - b);
+    const domPages = [...pageNotes.keys()].filter((p) => pageNotes.get(p).dominated);
     /** @type {number[][]} */
     const runs = [];
     for (const p of domPages) {
@@ -1618,12 +1671,7 @@ export function analyzeLayout(pages, opts = {}) {
   let openNoteBlockOut = false;
   if (feats.some(baselineOpens) || (carryIn && carryIn.openNoteBlock)) {
     /** @type {Map<number, LineFeat[]>} */
-    const byPage = new Map();
-    for (const f of feats) {
-      let arr = byPage.get(f.page);
-      if (!arr) { arr = []; byPage.set(f.page, arr); }
-      arr.push(f);
-    }
+    const byPage = pageFeatMap;
     /** @type {Map<number, {noteLines: LineFeat[], openers: LineFeat[], values: number[], dominated: boolean}>} */
     const notePages = new Map();
     for (const [p, pf] of byPage) {
@@ -1651,7 +1699,7 @@ export function analyzeLayout(pages, opts = {}) {
         noteLines, openers, values, dominated: content > 0 && noteLines.length / content > 0.6,
       });
     }
-    const noteDomPages = [...notePages.keys()].filter((p) => notePages.get(p).dominated).sort((a, b) => a - b);
+    const noteDomPages = [...notePages.keys()].filter((p) => notePages.get(p).dominated);
     /** @type {number[][]} */
     const sectionRuns = [];
     for (const p of noteDomPages) {
@@ -1804,7 +1852,7 @@ export function analyzeLayout(pages, opts = {}) {
   model.noteProfile = {
     usesBaselineMarker,
     // Not max, so one mis-admitted line cannot stretch the envelope.
-    openerSize: noteSizes.length ? quantile(noteSizes, 0.9) : 0,
+    openerSize: noteSizes.length ? noteSizes[Math.floor(noteSizes.length * 0.9)] : 0,
     notesBold: noteStyleLines.length >= 2
       && noteStyleLines.filter((f) => f.bold > 0.6).length / noteStyleLines.length >= 0.5,
   };
@@ -1819,28 +1867,31 @@ export function analyzeLayout(pages, opts = {}) {
   for (const [p, arr] of featsByPage) pageColumns.set(p, detectColumns(arr, model));
   model.pageColumns = pageColumns;
 
-  // featsByPage arrays are top-sorted, so scans stop at the window edge.
-  // The iteration cap bounds fragment-dense pages, where hundreds of same-row fragments sit in one window and never trip that break, so an uncapped scan goes quadratic.
-  for (const arr of featsByPage.values()) {
-    for (let i = 0; i < arr.length; i++) {
-      const f = arr[i];
-      f.gapAbove = Infinity;
-      f.belowFeat = null;
-      f.aboveFeat = null;
-      for (let j = i - 1; j >= 0 && i - j <= 80; j--) {
-        const g = arr[j];
-        if (f.top - g.top <= Math.min(f.height, g.height) * 0.5) continue; // same row (other column/fragment)
-        if (f.top - g.top > leading * 3.5) break;
-        if (g.left < f.right && f.left < g.right) { f.gapAbove = f.top - g.bottom; f.aboveFeat = g; break; }
-      }
-      for (let j = i + 1; j < arr.length && j - i <= 80; j++) {
-        const g = arr[j];
-        if (g.top - f.top <= Math.min(f.height, g.height) * 0.5) continue;
-        if (g.top - f.top > leading * 3.5) break;
-        if (g.left < f.right && f.left < g.right) { f.belowFeat = g; break; }
+  const neighborLinks = () => {
+    // featsByPage arrays are top-sorted, so scans stop at the window edge.
+    // The iteration cap bounds fragment-dense pages, where hundreds of same-row fragments sit in one window and never trip that break, so an uncapped scan goes quadratic.
+    for (const arr of featsByPage.values()) {
+      for (let i = 0; i < arr.length; i++) {
+        const f = arr[i];
+        f.gapAbove = Infinity;
+        f.belowFeat = null;
+        f.aboveFeat = null;
+        for (let j = i - 1; j >= 0 && i - j <= 80; j--) {
+          const g = arr[j];
+          if (f.top - g.top <= Math.min(f.height, g.height) * 0.5) continue; // same row (other column/fragment)
+          if (f.top - g.top > leading * 3.5) break;
+          if (g.left < f.right && f.left < g.right) { f.gapAbove = f.top - g.bottom; f.aboveFeat = g; break; }
+        }
+        for (let j = i + 1; j < arr.length && j - i <= 80; j++) {
+          const g = arr[j];
+          if (g.top - f.top <= Math.min(f.height, g.height) * 0.5) continue;
+          if (g.top - f.top > leading * 3.5) break;
+          if (g.left < f.right && f.left < g.right) { f.belowFeat = g; break; }
+        }
       }
     }
-  }
+  };
+  neighborLinks();
 
   // A document can reserve a face for sub-body bold headings: bold, below body in nominal size, and in a family other than the body face on every such line.
   // Prose set that way shows lowercase wrap starts and citation faces end lines terminally, so a qualifying face must stay clean on both fractions.
@@ -1876,49 +1927,82 @@ export function analyzeLayout(pages, opts = {}) {
   // The table detector owns cell detection, so heading rules here do not compensate for the cells it misses.
   /** @type {Map<string, {n: number, short: number, strong: number, weak: number, weakBig: number, enumLed: number, letterDom: number, lowerStart: number, headsBody: number}>} */
   const sigStats = new Map();
-  for (const f of feats) {
-    f.sigKey = ocrText
-      ? `${Math.round(f.size * 2) / 2}|${f.allCaps ? 'c' : ''}||`
-      : `${Math.round(f.size * 2) / 2}|${f.bold > 0.6 ? 'b' : ''}${f.italic > 0.6 ? 'i' : ''}${f.allCaps ? 'c' : ''}|${f.fontFamily.replace(/^[A-Z]{6}\+/, '')}|${f.color}`;
-    if (f.lineNum || f.pageNumLine || f.inTable || f.artifact || f.runningFurniture || f.endnote || f.footnoteBlock) continue;
-    let s = sigStats.get(f.sigKey);
-    if (!s) {
-      s = {
-        n: 0, short: 0, strong: 0, weak: 0, weakBig: 0, enumLed: 0, letterDom: 0, lowerStart: 0, headsBody: 0,
-      };
-      sigStats.set(f.sigKey, s);
+  /** @type {Map<string, string>} */
+  const sigFamilyByFont = new Map();
+  /** @type {?LineFeat} */
+  let sigPrev = null;
+  /** @type {ReturnType<typeof sigStats.get>} */
+  let sigPrevStats;
+  const signatures = () => {
+    for (const f of feats) {
+      /** @type {ReturnType<typeof sigStats.get>} */
+      let repeatStats;
+      if (sigPrev && f.size === sigPrev.size && f.allCaps === sigPrev.allCaps
+        && (ocrText || ((f.bold > 0.6) === (sigPrev.bold > 0.6) && (f.italic > 0.6) === (sigPrev.italic > 0.6)
+          && f.fontFamily === sigPrev.fontFamily && f.color === sigPrev.color))) {
+        f.sigKey = sigPrev.sigKey;
+        repeatStats = sigPrevStats;
+      } else {
+        if (ocrText) {
+          f.sigKey = `${Math.round(f.size * 2) / 2}|${f.allCaps ? 'c' : ''}||`;
+        } else {
+          let fam = sigFamilyByFont.get(f.fontFamily);
+          if (fam === undefined) {
+            fam = f.fontFamily.replace(/^[A-Z]{6}\+/, '');
+            if (typeof f.fontFamily === 'string') sigFamilyByFont.set(f.fontFamily, fam);
+          }
+          f.sigKey = `${Math.round(f.size * 2) / 2}|${f.bold > 0.6 ? 'b' : ''}${f.italic > 0.6 ? 'i' : ''}${f.allCaps ? 'c' : ''}|${fam}|${f.color}`;
+        }
+        sigPrev = typeof f.size === 'number' && typeof f.fontFamily === 'string' && typeof f.color === 'string' ? f : null;
+      }
+      sigPrevStats = undefined;
+      if (f.lineNum || f.pageNumLine || f.inTable || f.artifact || f.runningFurniture || f.endnote || f.footnoteBlock) continue;
+      let s = repeatStats || sigStats.get(f.sigKey);
+      if (!s) {
+        s = {
+          n: 0, short: 0, strong: 0, weak: 0, weakBig: 0, enumLed: 0, letterDom: 0, lowerStart: 0, headsBody: 0,
+        };
+        sigStats.set(f.sigKey, s);
+      }
+      sigPrevStats = s;
+      s.n++;
+      const col = columnFor(f.left, pageColumns.get(f.page) || null, bodySize);
+      if (f.width < (col ? col.width : colWidth) * 0.85) s.short++;
+      const st = pageStyleChars.get(f.page);
+      const boldDistinct = !ocrText && f.bold > 0.6 && f.sizeRatio >= 0.95 && (!st || !st.tot || st.bold / st.tot < 0.3);
+      // Caps take no size floor because an all-caps line reads as heading-sized even below body size.
+      const capsDistinct = f.allCaps && (!st || !st.tot || st.caps / st.tot < 0.3);
+      if (f.sizeRatio >= 1.15 || boldDistinct || capsDistinct) s.strong++;
+      else if ((f.familyDistinct || f.colorDistinct) && f.sizeRatio >= 0.95) {
+        s.weak++;
+        if (f.sizeRatio >= 1.02) s.weakBig++;
+      }
+      // An enumerator-led line is not a prose continuation, so its lowercase marker stays out of the lowerStart count.
+      // An all-marker "b." heading still counts, while a "[2] [3] [4]" bracket run keeps its later digits and stays excluded.
+      const enumLed = !!(f.enumerator && f.enumerator.scheme !== 'sup-ref' && f.enumerator.scheme !== 'bullet');
+      if (enumLed) s.enumLed++;
+      const fTrim = f.text.trim();
+      const ldText = f.enumerator && enumLed && fTrim.startsWith(f.enumerator.raw)
+        ? fTrim.slice(f.enumerator.raw.length) : f.text;
+      let letters = 0; let digits = 0;
+      if (ldText === f.text) {
+        letters = f.nAsciiLetters;
+        digits = f.nAsciiDigits;
+      } else {
+        for (let ci = 0; ci < ldText.length; ci++) {
+          const cc = ldText.charCodeAt(ci);
+          if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122)) letters++;
+          else if (cc >= 48 && cc <= 57) digits++;
+        }
+      }
+      if (enumLed ? letters >= digits : (letters >= 2 && letters >= digits)) s.letterDom++;
+      if (f.startsLower && !enumLed) s.lowerStart++;
+      // A subtitle or sub-heading can separate a heading from its body, so substantial text two rows down also qualifies.
+      const b1 = f.belowFeat;
+      if (b1 && (b1.nChar >= 30 || (b1.belowFeat && b1.belowFeat.nChar >= 30))) s.headsBody++;
     }
-    s.n++;
-    const col = columnFor(f.left, pageColumns.get(f.page) || null, bodySize);
-    if (f.width < (col ? col.width : colWidth) * 0.85) s.short++;
-    const st = pageStyleChars.get(f.page);
-    const boldDistinct = !ocrText && f.bold > 0.6 && f.sizeRatio >= 0.95 && (!st || !st.tot || st.bold / st.tot < 0.3);
-    // Caps take no size floor because an all-caps line reads as heading-sized even below body size.
-    const capsDistinct = f.allCaps && (!st || !st.tot || st.caps / st.tot < 0.3);
-    if (f.sizeRatio >= 1.15 || boldDistinct || capsDistinct) s.strong++;
-    else if ((f.familyDistinct || f.colorDistinct) && f.sizeRatio >= 0.95) {
-      s.weak++;
-      if (f.sizeRatio >= 1.02) s.weakBig++;
-    }
-    // An enumerator-led line is not a prose continuation, so its lowercase marker stays out of the lowerStart count.
-    // An all-marker "b." heading still counts, while a "[2] [3] [4]" bracket run keeps its later digits and stays excluded.
-    const enumLed = !!(f.enumerator && f.enumerator.scheme !== 'sup-ref' && f.enumerator.scheme !== 'bullet');
-    if (enumLed) s.enumLed++;
-    const fTrim = f.text.trim();
-    const ldText = f.enumerator && enumLed && fTrim.startsWith(f.enumerator.raw)
-      ? fTrim.slice(f.enumerator.raw.length) : f.text;
-    let letters = 0; let digits = 0;
-    for (let ci = 0; ci < ldText.length; ci++) {
-      const cc = ldText.charCodeAt(ci);
-      if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122)) letters++;
-      else if (cc >= 48 && cc <= 57) digits++;
-    }
-    if (enumLed ? letters >= digits : (letters >= 2 && letters >= digits)) s.letterDom++;
-    if (f.startsLower && !enumLed) s.lowerStart++;
-    // A subtitle or sub-heading can separate a heading from its body, so substantial text two rows down also qualifies.
-    const b1 = f.belowFeat;
-    if (b1 && (b1.nChar >= 30 || (b1.belowFeat && b1.belowFeat.nChar >= 30))) s.headsBody++;
-  }
+  };
+  signatures();
   /** @type {Set<string>} */
   const headingSigs = new Set();
   for (const [key, s] of sigStats) {
@@ -1951,92 +2035,96 @@ export function analyzeLayout(pages, opts = {}) {
     feats[i].role = classifyRole(feats[i], model, colWidth, prev);
   }
 
-  // A note's continuation lines carry no marker, so identify them by column position and matching style, not by extraction-order adjacency, which sweeps unrelated content into the note role.
-  {
-    /** @type {Map<number, LineFeat[]>} */
-    const absorbByPage = new Map();
-    for (const f of feats) {
-      let arr = absorbByPage.get(f.page);
-      if (!arr) { arr = []; absorbByPage.set(f.page, arr); }
-      arr.push(f);
-    }
-    for (const [, pf] of absorbByPage) {
-      const sorted = [...pf].sort((a, b) => a.top - b.top || a.left - b.left);
-      for (let i = 0; i < sorted.length; i++) {
-        const start = sorted[i];
-        if (start.role !== 'footnote' && start.role !== 'endnote') continue;
-        // A bare marker line is set smaller than its note text, so the note's size regime comes from the first absorbed text line, not the marker.
-        const startBare = /^[\d*†‡∗⁰¹²³⁴-⁹]{1,3}$/.test(start.text.trim().replace(/[.)\]/]+$/, ''));
-        let sizeRef = start.size;
-        let cur = start;
-        // A bare start is only the marker, which hangs left of its note column by up to a 0.5in tab, so its real column is not start.left but is learned from the first absorbed text line.
-        let colRight = start.left;
-        // Below a corroborated separator everything down to the page bottom is note matter, so the region licenses the flush widening that note size alone cannot.
-        const startFnY = model.footnoteLineY && model.footnoteLineY.get(start.page);
-        const regionNote = startFnY != null && start.top > startFnY;
-        // A raised marker can sit a hair lower than its row-mate text, which then sorts before the marker and out of the forward walk's reach, so absorb the row-mate directly.
-        // Forward-sorting row-mates are left to the walk itself, which must pass through them to reach the note's wrapped lines.
-        if (startBare) {
-          let mate = null;
-          for (const g of sorted) {
-            if (g === start || g.role !== 'body' || g.top >= start.top || g.bottom <= start.top || g.left <= start.left) continue;
-            if (g.runningFurniture || g.lineNum || g.pageNumLine || g.inTable) continue;
-            if (!mate || g.left < mate.left) mate = g;
+  const noteAbsorb = () => {
+    // A note's continuation lines carry no marker, so identify them by column position and matching style, not by extraction-order adjacency, which sweeps unrelated content into the note role.
+    {
+      /** @type {Map<number, LineFeat[]>} */
+      const absorbByPage = pageFeatMap;
+      /** @type {Array<?Array<LineFeat>>} */
+      const absorbSorted = [];
+      for (const [, pf] of absorbByPage) {
+        const sorted = [...pf].sort((a, b) => a.top - b.top || a.left - b.left);
+        let finite = true;
+        for (let k = 0; finite && k < sorted.length; k++) finite = Number.isFinite(sorted[k].top) && Number.isFinite(sorted[k].left);
+        absorbSorted.push(finite ? sorted : null);
+        for (let i = 0; i < sorted.length; i++) {
+          const start = sorted[i];
+          if (start.role !== 'footnote' && start.role !== 'endnote') continue;
+          // A bare marker line is set smaller than its note text, so the note's size regime comes from the first absorbed text line, not the marker.
+          const startBare = /^[\d*†‡∗⁰¹²³⁴-⁹]{1,3}$/.test(start.text.trim().replace(/[.)\]/]+$/, ''));
+          let sizeRef = start.size;
+          let cur = start;
+          // A bare start is only the marker, which hangs left of its note column by up to a 0.5in tab, so its real column is not start.left but is learned from the first absorbed text line.
+          let colRight = start.left;
+          // Below a corroborated separator everything down to the page bottom is note matter, so the region licenses the flush widening that note size alone cannot.
+          const startFnY = model.footnoteLineY && model.footnoteLineY.get(start.page);
+          const regionNote = startFnY != null && start.top > startFnY;
+          // A raised marker can sit a hair lower than its row-mate text, which then sorts before the marker and out of the forward walk's reach, so absorb the row-mate directly.
+          // Forward-sorting row-mates are left to the walk itself, which must pass through them to reach the note's wrapped lines.
+          if (startBare) {
+            let mate = null;
+            for (const g of sorted) {
+              if (g === start || g.role !== 'body' || g.top >= start.top || g.bottom <= start.top || g.left <= start.left) continue;
+              if (g.runningFurniture || g.lineNum || g.pageNumLine || g.inTable) continue;
+              if (!mate || g.left < mate.left) mate = g;
+            }
+            if (mate && mate.size >= start.size * 0.9 && (mate.sizeRatio <= 1.08 || mate.size <= bodySize * 1.08)
+                && !(mate.bold >= 0.9 && start.bold < 0.6)) {
+              mate.role = start.role;
+              sizeRef = mate.size;
+              colRight = Math.max(colRight, mate.left);
+              cur = mate;
+            }
           }
-          if (mate && mate.size >= start.size * 0.9 && (mate.sizeRatio <= 1.08 || mate.size <= bodySize * 1.08)
-              && !(mate.bold >= 0.9 && start.bold < 0.6)) {
-            mate.role = start.role;
-            sizeRef = mate.size;
-            colRight = Math.max(colRight, mate.left);
-            cur = mate;
+          // The 80-line budget bounds the walk on cell-dense pages.
+          for (let j = i + 1; j < sorted.length && j - i <= 80; j++) {
+            const g = sorted[j];
+            // The next note takes over as absorber when the outer loop reaches it.
+            if (g.role === 'footnote' || g.role === 'endnote') break;
+            // Once a bare paragraph-indent marker (tabbed in, wraps at the flush margin) has absorbed its text, the left bound widens to the page flush.
+            // That widening needs the note visibly below body size, or a separator-backed region, so a body-sized note cannot absorb the body paragraph that follows it.
+            const leftMin = (startBare && cur !== start && (sizeRef <= bodySize * 0.88 || regionNote)
+              ? Math.min(start.left, (model.pageFlush.get(start.page) ?? model.bodyLeft))
+              : start.left) - bodySize * 0.6;
+            if (g.left < leftMin
+              || g.left - colRight > bodySize * (startBare && cur === start ? 3.5 : 2.5)) continue;
+            if (g.role !== 'body') break; // heading/furniture in the note's own column: the note has ended
+            if (g.runningFurniture || g.lineNum || g.pageNumLine || g.inTable) break;
+            if (g.top - cur.top > leading * 2.2) break;
+            // A plain note never continues into bold display text.
+            if (startBare && cur === start) {
+              if (g.size < start.size * 0.9 || !(g.sizeRatio <= 1.08 || g.size <= bodySize * 1.08)) break;
+              sizeRef = g.size;
+              colRight = Math.max(colRight, g.left);
+            } else if (Math.abs(g.size - sizeRef) > sizeRef * 0.12) break;
+            if (g.bold >= 0.9 && start.bold < 0.6) break;
+            g.role = start.role;
+            cur = g;
           }
         }
-        // The 80-line budget bounds the walk on cell-dense pages.
-        for (let j = i + 1; j < sorted.length && j - i <= 80; j++) {
-          const g = sorted[j];
-          // The next note takes over as absorber when the outer loop reaches it.
-          if (g.role === 'footnote' || g.role === 'endnote') break;
-          // Once a bare paragraph-indent marker (tabbed in, wraps at the flush margin) has absorbed its text, the left bound widens to the page flush.
-          // That widening needs the note visibly below body size, or a separator-backed region, so a body-sized note cannot absorb the body paragraph that follows it.
-          const leftMin = (startBare && cur !== start && (sizeRef <= bodySize * 0.88 || regionNote)
-            ? Math.min(start.left, (model.pageFlush.get(start.page) ?? model.bodyLeft))
-            : start.left) - bodySize * 0.6;
-          if (g.left < leftMin
-            || g.left - colRight > bodySize * (startBare && cur === start ? 3.5 : 2.5)) continue;
-          if (g.role !== 'body') break; // heading/furniture in the note's own column: the note has ended
-          if (g.runningFurniture || g.lineNum || g.pageNumLine || g.inTable) break;
-          if (g.top - cur.top > leading * 2.2) break;
-          // A plain note never continues into bold display text.
-          if (startBare && cur === start) {
-            if (g.size < start.size * 0.9 || !(g.sizeRatio <= 1.08 || g.size <= bodySize * 1.08)) break;
-            sizeRef = g.size;
-            colRight = Math.max(colRight, g.left);
-          } else if (Math.abs(g.size - sizeRef) > sizeRef * 0.12) break;
-          if (g.bold >= 0.9 && start.bold < 0.6) break;
-          g.role = start.role;
-          cur = g;
+      }
+      // A block quote's source-attribution line inside a note sits right of every anchor's column window, so the walks above leave it body.
+      let absorbPage = 0;
+      for (const [, pf] of absorbByPage) {
+        const sorted = absorbSorted[absorbPage++] || [...pf].sort((a, b) => a.top - b.top || a.left - b.left);
+        for (let i = 1; i < sorted.length - 1; i++) {
+          const f = sorted[i];
+          if (f.role !== 'body' || f.runningFurniture || f.lineNum || f.pageNumLine || f.inTable) continue;
+          const up = sorted[i - 1];
+          const dn = sorted[i + 1];
+          if (up.role !== dn.role || (up.role !== 'footnote' && up.role !== 'endnote')) continue;
+          if (f.top - up.top > leading * 2.2 || dn.top - f.top > leading * 2.2) continue;
+          if (Math.abs(f.size - up.size) > up.size * 0.12) continue;
+          if (f.bold >= 0.9 && up.bold < 0.6) continue;
+          // The right-edge cap keeps a second column's interleaved lines out.
+          if (f.left < Math.min(up.left, dn.left) - bodySize * 0.6
+            || f.right > Math.max(up.right, dn.right) + bodySize * 0.6) continue;
+          f.role = up.role;
         }
       }
     }
-    // A block quote's source-attribution line inside a note sits right of every anchor's column window, so the walks above leave it body.
-    for (const [, pf] of absorbByPage) {
-      const sorted = [...pf].sort((a, b) => a.top - b.top || a.left - b.left);
-      for (let i = 1; i < sorted.length - 1; i++) {
-        const f = sorted[i];
-        if (f.role !== 'body' || f.runningFurniture || f.lineNum || f.pageNumLine || f.inTable) continue;
-        const up = sorted[i - 1];
-        const dn = sorted[i + 1];
-        if (up.role !== dn.role || (up.role !== 'footnote' && up.role !== 'endnote')) continue;
-        if (f.top - up.top > leading * 2.2 || dn.top - f.top > leading * 2.2) continue;
-        if (Math.abs(f.size - up.size) > up.size * 0.12) continue;
-        if (f.bold >= 0.9 && up.bold < 0.6) continue;
-        // The right-edge cap keeps a second column's interleaved lines out.
-        if (f.left < Math.min(up.left, dn.left) - bodySize * 0.6
-          || f.right > Math.max(up.right, dn.right) + bodySize * 0.6) continue;
-        f.role = up.role;
-      }
-    }
-  }
+  };
+  noteAbsorb();
 
   // A bold term opening a body paragraph can mis-promote to a heading and split the paragraph, so demote a bold-only heading back to body.
   // familyDistinct is deliberately not among the size/all-caps/colour-distinct guards that spare real headings.
@@ -2119,8 +2207,7 @@ export function analyzeLayout(pages, opts = {}) {
 
   // .docx export drops header/footer paragraphs, so this net demotes back to body a page whose real body was misclassified as furniture and would be silently deleted.
   // A sparse divider/cover page legitimately has furniture dominating its little text, so also require more furniture lines (>= 8) than genuine page furniture ever runs.
-  const linesByPage = new Map();
-  for (const f of feats) { if (!linesByPage.has(f.page)) linesByPage.set(f.page, []); linesByPage.get(f.page).push(f); }
+  const linesByPage = pageFeatMap;
   for (const [, pf] of linesByPage) {
     const total = pf.reduce((s, f) => s + f.nChar, 0);
     const furnChars = pf.reduce((s, f) => s + ((f.role === 'header' || f.role === 'footer') ? f.nChar : 0), 0);
@@ -2224,11 +2311,7 @@ export function analyzeLayout(pages, opts = {}) {
     for (const r of runs) for (const m of r) m.listConfirmed = true;
   }
 
-  const featByPage = new Map();
-  for (const f of feats) {
-    if (!featByPage.has(f.page)) featByPage.set(f.page, []);
-    featByPage.get(f.page).push(f);
-  }
+  const featByPage = new Map(pageFeatMap);
 
   // Flags hanging markers by a recurring outdent column left of the body text: a transcript "Q"/"A"/"BY MR. X" speaker label, or a hanging-indent item label.
   // Keys on that geometry, never on the marker's text, so it catches any such marker rather than only the "Q"/"A" case.
@@ -2315,7 +2398,10 @@ export function analyzeLayout(pages, opts = {}) {
       const flushLines = cur.lines.length - hangLines.length;
       // A hang line's predecessor ran the measure out (that is why the entry wrapped), where a first-line-indented opener or a one-line dialogue paragraph follows an early-ending final.
       // The full-predecessor test is what separates the two shapes, since both put short indented lines at one column.
-      const hangPrevFull = hangLines.filter((ln) => cur.lines[cur.lines.indexOf(ln) - 1].right >= runRight - runWidth * 0.25).length;
+      let hangPrevFull = 0;
+      for (let i = 0; i < cur.lines.length; i++) {
+        if (cur.lines[i].left > cur.flush + refListTol && cur.lines[i - 1].right >= runRight - runWidth * 0.25) hangPrevFull += 1;
+      }
       const earlyHang = hangLines.filter(early).length;
       const earlyFlush = cur.lines.filter((ln) => ln.left <= cur.flush + refListTol && early(ln)).length;
       // A three-line entry's middle wraps legitimately run the measure out, so a ratio over all hang lines would reject any list averaging more than two lines per entry.
@@ -2490,98 +2576,101 @@ export function analyzeLayout(pages, opts = {}) {
     }
   }
 
-  // Layout regions: where a run of >=2 body lines shares one indented left margin at a homogeneous pitch (a block quote, an inset extract), tag the run with its own frame.
-  // geometricBreak then judges interior lines against the run's edges, pitch, and local justification.
-  // Without a frame each interior line reads as indented and short against the body column, and the first-line-indent and ends-early rules shred the quote into per-line paragraphs.
-  // Do not add a document-level gate (skipping paraGapThresh === Infinity docs): the modal double-spaced filing yields Infinity yet its single-spaced inset quotes are the very runs needing frames.
-  // Structural indented stacks are instead rejected by the bothSides/flows qualifiers below.
-  // Multi-column pages segment within each column, so a non-leftmost column's lines do not all read as "indented".
-  for (const [p, pfAll] of featByPage) {
-    // Row fragments (flagged above) are invisible to the walk: a raised marker fragment between two quote lines would break the top-monotonic advance and split one block into two regions.
-    const pf = pfAll.filter((ln) => !ln.rowFragment);
-    const pageFlushP = pageFlush.get(p) ?? bodyLeft;
-    const pcols = pageColumns.get(p) || null;
-    const pageGap = pageParaGap.get(p);
-    // A paragraph-sized gap always ends the run even where pitch-homogeneous: a first-line-indented paragraph after the quote begins at the same indent margin and must not be swallowed.
-    // Where no gap regime exists, a section-jump cap keeps far-apart same-left lines from seeding a bogus 2-line run.
-    const gapB = (pageGap != null && pageGap !== Infinity) ? pageGap : paraGapThresh;
-    const advanceCap = Math.min(gapB, bodySize * 4);
-    let k = 0;
-    while (k < pf.length) {
-      const anchor = pf[k];
-      const col = columnFor(anchor.left, pcols, bodySize);
-      const flushHere = col ? col.left : pageFlushP;
-      const rightHere = col ? col.right : bodyRight;
-      if (anchor.role !== 'body' || anchor.artifact || anchor.left <= flushHere + bodySize * 0.4) { k++; continue; }
-      let j = k + 1;
-      while (j < pf.length && pf[j].role === 'body' && !pf[j].artifact
-        && Math.abs(pf[j].left - anchor.left) < bodySize * 0.5
-        && columnFor(pf[j].left, pcols, bodySize) === col
-        && pf[j].top - pf[j - 1].top > 0
-        && pf[j].top - pf[j - 1].top <= advanceCap) j++;
-      // A real block repeats one advance, so any advance beyond 1.3x the run's minimum is a seam (a lead-in above a quote, extra leading between quoted paragraphs), never an interior wrap.
-      const advances = [];
-      for (let i = k + 1; i < j; i++) advances.push(pf[i].top - pf[i - 1].top);
-      const minAdv = advances.length ? Math.min(...advances) : 0;
-      let segStart = k;
-      for (let segEnd = k + 1; segEnd <= j; segEnd++) {
-        if (segEnd < j && pf[segEnd].top - pf[segEnd - 1].top <= minAdv * 1.3) continue;
-        if (segEnd - segStart >= 2) {
-          const run = pf.slice(segStart, segEnd);
-          const left = Math.min(...run.map((ln) => ln.left));
-          const right = Math.max(...run.map((ln) => ln.right));
-          // The run's shared left indent alone also matches a stack of one-line indented paragraphs that each reach full body width and end terminally.
-          // A real quotation is additionally inset on the right and wraps some non-final line mid-sentence.
-          const bothSides = rightHere - right >= (left - flushHere) * 0.5;
-          const flows = run.slice(0, -1).some((ln) => !ln.endsTerminal);
-          if (bothSides && flows) {
-            const segAdv = run.slice(1).map((ln, i) => ln.top - run[i].top).sort((a, b) => a - b);
-            // Region-local justification, judged against the region's own right edge.
-            // Fewer than 3 measurable interior lines is too thin to call and stays false, leaving the ends-early rule unlicensed inside the region.
-            const interior = run.slice(0, -1);
-            const fullCount = interior.filter((ln) => ln.right >= right - (right - left) * 0.10).length;
-            const region = {
-              left,
-              right,
-              width: right - left,
-              pitch: segAdv[Math.floor(segAdv.length / 2)],
-              justifiedLocal: interior.length >= 3 && fullCount / interior.length >= 0.5,
-            };
-            for (const ln of run) ln.blockRegion = region;
-            // A block's own first line often sits off the shared margin (a deeper first-line indent, a hanging entry's outdented opener), so the same-left walk starts one line late.
-            // The region-entry break would then land mid-sentence inside the block, so absorb lines directly above into the region's membership.
-            // Never absorb into its frame: an outdented opener would drag region.left leftward and re-arm the indent rule against the shifted flush.
-            // Deeper-indented lines always qualify, while outdented ones qualify only at the document's hang body column, where outdented openers are the convention.
-            // A lead-in above a quote never qualifies because its pitch seam (double-space) or terminal colon excludes it.
-            // Up to 3 lines absorb (a real block opener never wraps longer), so an opener the grouper split into multiple raw lines (a superscript marker emitted as its own fragment) still joins.
-            let memberTop = run[0];
-            for (let a = 0; a < 3; a++) {
-              const idx = pf.indexOf(memberTop);
-              const above = idx > 0 ? pf[idx - 1] : null;
-              if (!(above && !above.blockRegion && above.role === 'body' && !above.artifact
-                && !above.endsTerminal
-                && columnFor(above.left, pcols, bodySize) === col
-                && memberTop.top - above.top > 0 && memberTop.top - above.top <= region.pitch * 1.3
-                && (above.left > run[0].left + bodySize * 0.4
-                  || (above.left < run[0].left - bodySize * 0.4
-                    && bodyTextLeft > bodyLeft + bodySize * 0.5
-                    && Math.abs(run[0].left - bodyTextLeft) < bodySize * 0.5)))) break;
-              above.blockRegion = region;
-              memberTop = above;
+  const regionWalk = () => {
+    // Layout regions: where a run of >=2 body lines shares one indented left margin at a homogeneous pitch (a block quote, an inset extract), tag the run with its own frame.
+    // geometricBreak then judges interior lines against the run's edges, pitch, and local justification.
+    // Without a frame each interior line reads as indented and short against the body column, and the first-line-indent and ends-early rules shred the quote into per-line paragraphs.
+    // Do not add a document-level gate (skipping paraGapThresh === Infinity docs): the modal double-spaced filing yields Infinity yet its single-spaced inset quotes are the very runs needing frames.
+    // Structural indented stacks are instead rejected by the bothSides/flows qualifiers below.
+    // Multi-column pages segment within each column, so a non-leftmost column's lines do not all read as "indented".
+    for (const [p, pfAll] of featByPage) {
+      // Row fragments (flagged above) are invisible to the walk: a raised marker fragment between two quote lines would break the top-monotonic advance and split one block into two regions.
+      const pf = pfAll.filter((ln) => !ln.rowFragment);
+      const pageFlushP = pageFlush.get(p) ?? bodyLeft;
+      const pcols = pageColumns.get(p) || null;
+      const pageGap = pageParaGap.get(p);
+      // A paragraph-sized gap always ends the run even where pitch-homogeneous: a first-line-indented paragraph after the quote begins at the same indent margin and must not be swallowed.
+      // Where no gap regime exists, a section-jump cap keeps far-apart same-left lines from seeding a bogus 2-line run.
+      const gapB = (pageGap != null && pageGap !== Infinity) ? pageGap : paraGapThresh;
+      const advanceCap = Math.min(gapB, bodySize * 4);
+      let k = 0;
+      while (k < pf.length) {
+        const anchor = pf[k];
+        const col = columnFor(anchor.left, pcols, bodySize);
+        const flushHere = col ? col.left : pageFlushP;
+        const rightHere = col ? col.right : bodyRight;
+        if (anchor.role !== 'body' || anchor.artifact || anchor.left <= flushHere + bodySize * 0.4) { k++; continue; }
+        let j = k + 1;
+        while (j < pf.length && pf[j].role === 'body' && !pf[j].artifact
+          && Math.abs(pf[j].left - anchor.left) < bodySize * 0.5
+          && columnFor(pf[j].left, pcols, bodySize) === col
+          && pf[j].top - pf[j - 1].top > 0
+          && pf[j].top - pf[j - 1].top <= advanceCap) j++;
+        // A real block repeats one advance, so any advance beyond 1.3x the run's minimum is a seam (a lead-in above a quote, extra leading between quoted paragraphs), never an interior wrap.
+        const advances = [];
+        for (let i = k + 1; i < j; i++) advances.push(pf[i].top - pf[i - 1].top);
+        const minAdv = advances.length ? Math.min(...advances) : 0;
+        let segStart = k;
+        for (let segEnd = k + 1; segEnd <= j; segEnd++) {
+          if (segEnd < j && pf[segEnd].top - pf[segEnd - 1].top <= minAdv * 1.3) continue;
+          if (segEnd - segStart >= 2) {
+            const run = pf.slice(segStart, segEnd);
+            const left = Math.min(...run.map((ln) => ln.left));
+            const right = Math.max(...run.map((ln) => ln.right));
+            // The run's shared left indent alone also matches a stack of one-line indented paragraphs that each reach full body width and end terminally.
+            // A real quotation is additionally inset on the right and wraps some non-final line mid-sentence.
+            const bothSides = rightHere - right >= (left - flushHere) * 0.5;
+            const flows = run.slice(0, -1).some((ln) => !ln.endsTerminal);
+            if (bothSides && flows) {
+              const segAdv = run.slice(1).map((ln, i) => ln.top - run[i].top).sort((a, b) => a - b);
+              // Region-local justification, judged against the region's own right edge.
+              // Fewer than 3 measurable interior lines is too thin to call and stays false, leaving the ends-early rule unlicensed inside the region.
+              const interior = run.slice(0, -1);
+              const fullCount = interior.filter((ln) => ln.right >= right - (right - left) * 0.10).length;
+              const region = {
+                left,
+                right,
+                width: right - left,
+                pitch: segAdv[Math.floor(segAdv.length / 2)],
+                justifiedLocal: interior.length >= 3 && fullCount / interior.length >= 0.5,
+              };
+              for (const ln of run) ln.blockRegion = region;
+              // A block's own first line often sits off the shared margin (a deeper first-line indent, a hanging entry's outdented opener), so the same-left walk starts one line late.
+              // The region-entry break would then land mid-sentence inside the block, so absorb lines directly above into the region's membership.
+              // Never absorb into its frame: an outdented opener would drag region.left leftward and re-arm the indent rule against the shifted flush.
+              // Deeper-indented lines always qualify, while outdented ones qualify only at the document's hang body column, where outdented openers are the convention.
+              // A lead-in above a quote never qualifies because its pitch seam (double-space) or terminal colon excludes it.
+              // Up to 3 lines absorb (a real block opener never wraps longer), so an opener the grouper split into multiple raw lines (a superscript marker emitted as its own fragment) still joins.
+              let memberTop = run[0];
+              for (let a = 0; a < 3; a++) {
+                const idx = pf.indexOf(memberTop);
+                const above = idx > 0 ? pf[idx - 1] : null;
+                if (!(above && !above.blockRegion && above.role === 'body' && !above.artifact
+                  && !above.endsTerminal
+                  && columnFor(above.left, pcols, bodySize) === col
+                  && memberTop.top - above.top > 0 && memberTop.top - above.top <= region.pitch * 1.3
+                  && (above.left > run[0].left + bodySize * 0.4
+                    || (above.left < run[0].left - bodySize * 0.4
+                      && bodyTextLeft > bodyLeft + bodySize * 0.5
+                      && Math.abs(run[0].left - bodyTextLeft) < bodySize * 0.5)))) break;
+                above.blockRegion = region;
+                memberTop = above;
+              }
             }
           }
+          segStart = segEnd;
         }
-        segStart = segEnd;
+        k = j;
       }
-      k = j;
+      // A fragment rides its row's line: give it that line's region so region transitions and the per-line quote rules see consistent membership across the row.
+      let lastReal = null;
+      for (const ln of pfAll) {
+        if (ln.rowFragment) { if (lastReal && lastReal.blockRegion) ln.blockRegion = lastReal.blockRegion; continue; }
+        lastReal = ln;
+      }
     }
-    // A fragment rides its row's line: give it that line's region so region transitions and the per-line quote rules see consistent membership across the row.
-    let lastReal = null;
-    for (const ln of pfAll) {
-      if (ln.rowFragment) { if (lastReal && lastReal.blockRegion) ln.blockRegion = lastReal.blockRegion; continue; }
-      lastReal = ln;
-    }
-  }
+  };
+  regionWalk();
 
   // Exclude a page whose tags fuse distinct index/TOC entries into one element, even when otherwise well-tagged, because trusting that grouping would merge entries that geometry segments correctly.
   /** @type {Map<number, boolean>} */
@@ -2670,96 +2759,99 @@ export function analyzeLayout(pages, opts = {}) {
 
   const hangMarkerPars = new Set();
   const lnSplitPars = new Set();
-  for (let p = 0; p < pages.length; p++) {
-    const page = pages[p];
-    const pf = featByPage.get(p) || [];
-    const structMode = pageStructUsable.get(p) || false;
-    /** @type {Array<OcrPar>} */
-    const parArr = [];
-    /** @type {?LineFeat} */
-    let curParFirst = null;
-    /** @type {?OcrPar} */
-    let curBodyPar = null; // most recent body paragraph, the reattach target across an inline line number
-    /** @type {?LineFeat} */
-    let curBodyFirst = null; // first line of curBodyPar (its curParFirst), for the geometric decision
-    /** @type {?LineFeat} */
-    let prevBody = null; // last line that is not a standalone line number, the neighbour an inline number is seen through
-    for (let k = 0; k < pf.length; k++) {
-      const f = pf[k];
-      let pi = k - 1;
-      while (pi >= 0 && pf[pi].rowFragment) pi--;
-      const immPrev = pi >= 0 ? pf[pi] : null;
-      // Skip an inline line number sitting on f's own row when deciding f's break, or a transcript whose every body row is preceded by its margin number shreds into one paragraph per line.
-      // A row fragment joins the paragraph its row belongs to and is invisible as a neighbour: the next real line's break is judged against the full-width line, not the raised marker.
-      if (f.rowFragment && parArr.length > 0) {
-        const par = (!f.lineNum && curBodyPar) ? curBodyPar : parArr[parArr.length - 1];
+  const grouping = () => {
+    for (let p = 0; p < pages.length; p++) {
+      const page = pages[p];
+      const pf = featByPage.get(p) || [];
+      const structMode = pageStructUsable.get(p) || false;
+      /** @type {Array<OcrPar>} */
+      const parArr = [];
+      /** @type {?LineFeat} */
+      let curParFirst = null;
+      /** @type {?OcrPar} */
+      let curBodyPar = null; // most recent body paragraph, the reattach target across an inline line number
+      /** @type {?LineFeat} */
+      let curBodyFirst = null; // first line of curBodyPar (its curParFirst), for the geometric decision
+      /** @type {?LineFeat} */
+      let prevBody = null; // last line that is not a standalone line number, the neighbour an inline number is seen through
+      for (let k = 0; k < pf.length; k++) {
+        const f = pf[k];
+        let pi = k - 1;
+        while (pi >= 0 && pf[pi].rowFragment) pi--;
+        const immPrev = pi >= 0 ? pf[pi] : null;
+        // Skip an inline line number sitting on f's own row when deciding f's break, or a transcript whose every body row is preceded by its margin number shreds into one paragraph per line.
+        // A row fragment joins the paragraph its row belongs to and is invisible as a neighbour: the next real line's break is judged against the full-width line, not the raised marker.
+        if (f.rowFragment && parArr.length > 0) {
+          const par = (!f.lineNum && curBodyPar) ? curBodyPar : parArr[parArr.length - 1];
+          par.lines.push(f.line);
+          f.line.par = par;
+          continue;
+        }
+        const inlineLN = !f.lineNum && !!immPrev && immPrev.lineNum
+          && Math.abs(f.top - immPrev.top) < Math.min(f.height, immPrev.height) * 0.5;
+        const prev = inlineLN ? prevBody : immPrev;
+        let breakRes = decideBreak(f, prev, model, inlineLN ? curBodyFirst : curParFirst, structMode);
+        // Native-text paragraphs do not change typeface mid-paragraph, so a letter-vote family switch between stacked lines overrides any stylistic merge.
+        // Vertically overlapping lines are one visual row, and struct-tagged lines are the structure tree's to group, so neither pair is split here.
+        // A hyphen-carry or a lowercase line after an unterminated one is mid-sentence, where a face change is emphasis or an inline token, not a boundary.
+        // A script flip (a Latin line inside CJK text) swaps the dominant face for script reasons alone.
+        if (!breakRes.newPar && model.nativeText && prev && prev.page === f.page
+            && f.structId == null && prev.structId == null
+            && f.famRule && prev.famRule && f.famRule !== prev.famRule
+            && !prev.endsHyphen && !(f.startsLower && !prev.endsTerminal)
+            && CJK_RE.test(prev.text) === CJK_RE.test(f.text)
+            && Math.min(prev.bottom, f.bottom) - Math.max(prev.top, f.top) < Math.min(f.height, prev.height) * 0.25) {
+          breakRes = { newPar: true, reason: 'family switch' };
+        }
+        const { newPar, reason } = breakRes;
+        /** @type {OcrPar} */
+        let par;
+        if (!f.lineNum && !newPar && curBodyPar) {
+          // parArr's last may be a standalone line-number paragraph emitted between two body rows, so attach the continuing body line to curBodyPar instead.
+          par = curBodyPar;
+        } else if (newPar || parArr.length === 0) {
+          curParFirst = f;
+          par = new OcrPar(page, {
+            left: 0, top: 0, right: 0, bottom: 0,
+          });
+          par.reason = reason;
+          par.type = f.role === 'heading' ? 'title'
+            : f.role === 'footnote' ? 'footnote'
+              : f.role === 'endnote' ? 'endnote'
+                : f.role === 'pagenum' ? 'pagenum'
+                  : f.role === 'header' ? 'header'
+                    : f.role === 'footer' ? 'footer'
+                      : f.role === 'linenum' ? 'linenum'
+                        : 'body';
+          if (f.enumerator) par.marker = f.enumerator.raw;
+          if (f.hangMarker) hangMarkerPars.add(par);
+          par.debug.sourceType = f.role;
+          parArr.push(par);
+        } else {
+          par = parArr[parArr.length - 1]; // a line number continuing a contiguous run
+        }
         par.lines.push(f.line);
+        if (f.lnSplit) lnSplitPars.add(par);
         f.line.par = par;
-        continue;
+        if (!f.lineNum) { curBodyPar = par; curBodyFirst = curParFirst; prevBody = f; }
       }
-      const inlineLN = !f.lineNum && !!immPrev && immPrev.lineNum
-        && Math.abs(f.top - immPrev.top) < Math.min(f.height, immPrev.height) * 0.5;
-      const prev = inlineLN ? prevBody : immPrev;
-      let breakRes = decideBreak(f, prev, model, inlineLN ? curBodyFirst : curParFirst, structMode);
-      // Native-text paragraphs do not change typeface mid-paragraph, so a letter-vote family switch between stacked lines overrides any stylistic merge.
-      // Vertically overlapping lines are one visual row, and struct-tagged lines are the structure tree's to group, so neither pair is split here.
-      // A hyphen-carry or a lowercase line after an unterminated one is mid-sentence, where a face change is emphasis or an inline token, not a boundary.
-      // A script flip (a Latin line inside CJK text) swaps the dominant face for script reasons alone.
-      if (!breakRes.newPar && model.nativeText && prev && prev.page === f.page
-          && f.structId == null && prev.structId == null
-          && f.famRule && prev.famRule && f.famRule !== prev.famRule
-          && !prev.endsHyphen && !(f.startsLower && !prev.endsTerminal)
-          && CJK_RE.test(prev.text) === CJK_RE.test(f.text)
-          && Math.min(prev.bottom, f.bottom) - Math.max(prev.top, f.top) < Math.min(f.height, prev.height) * 0.25) {
-        breakRes = { newPar: true, reason: 'family switch' };
+      for (const par of parArr) {
+        let uL = Infinity; let uT = Infinity; let uR = -Infinity; let uB = -Infinity;
+        for (const ln of par.lines) {
+          const bb = ln.bbox;
+          if (bb.left < uL) uL = bb.left;
+          if (bb.top < uT) uT = bb.top;
+          if (bb.right > uR) uR = bb.right;
+          if (bb.bottom > uB) uB = bb.bottom;
+        }
+        par.bbox = {
+          left: uL, top: uT, right: uR, bottom: uB,
+        };
       }
-      const { newPar, reason } = breakRes;
-      /** @type {OcrPar} */
-      let par;
-      if (!f.lineNum && !newPar && curBodyPar) {
-        // parArr's last may be a standalone line-number paragraph emitted between two body rows, so attach the continuing body line to curBodyPar instead.
-        par = curBodyPar;
-      } else if (newPar || parArr.length === 0) {
-        curParFirst = f;
-        par = new OcrPar(page, {
-          left: 0, top: 0, right: 0, bottom: 0,
-        });
-        par.reason = reason;
-        par.type = f.role === 'heading' ? 'title'
-          : f.role === 'footnote' ? 'footnote'
-            : f.role === 'endnote' ? 'endnote'
-              : f.role === 'pagenum' ? 'pagenum'
-                : f.role === 'header' ? 'header'
-                  : f.role === 'footer' ? 'footer'
-                    : f.role === 'linenum' ? 'linenum'
-                      : 'body';
-        if (f.enumerator) par.marker = f.enumerator.raw;
-        if (f.hangMarker) hangMarkerPars.add(par);
-        par.debug.sourceType = f.role;
-        parArr.push(par);
-      } else {
-        par = parArr[parArr.length - 1]; // a line number continuing a contiguous run
-      }
-      par.lines.push(f.line);
-      if (f.lnSplit) lnSplitPars.add(par);
-      f.line.par = par;
-      if (!f.lineNum) { curBodyPar = par; curBodyFirst = curParFirst; prevBody = f; }
+      page.pars = parArr;
     }
-    for (const par of parArr) {
-      let uL = Infinity; let uT = Infinity; let uR = -Infinity; let uB = -Infinity;
-      for (const ln of par.lines) {
-        const bb = ln.bbox;
-        if (bb.left < uL) uL = bb.left;
-        if (bb.top < uT) uT = bb.top;
-        if (bb.right > uR) uR = bb.right;
-        if (bb.bottom > uB) uB = bb.bottom;
-      }
-      par.bbox = {
-        left: uL, top: uT, right: uR, bottom: uB,
-      };
-    }
-    page.pars = parArr;
-  }
+  };
+  grouping();
 
   // Block-quote identification (post-grouping).
   // Re-tags body -> blockquote so the .docx export renders it with Word's "Quote" style.
@@ -2948,16 +3040,18 @@ export function analyzeLayout(pages, opts = {}) {
       const countsOn = members.length > 0 && numberingScheme === openNum.scheme && members[0].v > openNum.v;
       const stop = countsOn ? members[0].i : flat.length;
       let i = 0;
+      let keptPage = -1;
       for (; i < stop; i++) {
         const { par, page } = flat[i];
         if (skipped(par.type)) continue;
         if (par.type === 'title') break;
         if (!countsOn) {
           const e = enumOf(par);
-          const pageTop = !flat.slice(0, i).some((x) => x.page === page && !skipped(x.par.type));
+          const pageTop = keptPage !== page;
           if (!openNum.open || (!pageTop && !(e && e.scheme !== openNum.scheme && subItemSchemes.includes(e.scheme)))) break;
         }
         par.parNum = openNum.v;
+        keptPage = page;
       }
       openNumRanOut = i < flat.length;
     }
@@ -2969,6 +3063,7 @@ export function analyzeLayout(pages, opts = {}) {
       const stop = k + 1 < members.length ? members[k + 1].i : flat.length;
       const lastMember = k === members.length - 1;
       flat[m.i].par.parNum = m.v;
+      let keptPage = -1;
       for (let i = m.i + 1; i < stop; i++) {
         const { par, page } = flat[i];
         if (skipped(par.type)) continue;
@@ -2976,13 +3071,14 @@ export function analyzeLayout(pages, opts = {}) {
         // The last member has no next member to stop it, and the closing block (a prayer, a signature, a perjury clause) follows it unnumbered.
         if (lastMember) {
           const e = enumOf(par);
-          const pageTop = page > flat[m.i].page && !flat.slice(m.i + 1, i).some((x) => x.page === page && !skipped(x.par.type));
+          const pageTop = page > flat[m.i].page && keptPage !== page;
           if (!pageTop && !(e && subItem.has(e.scheme))) {
             lastNumberClosed = true;
             break;
           }
         }
         par.parNum = m.v;
+        keptPage = page;
       }
     }
     if (members.length) {
@@ -2998,58 +3094,99 @@ export function analyzeLayout(pages, opts = {}) {
   const waitingMarks = carryIn ? carryIn.refMarks.slice() : [];
   /** @type {Array<{n: number, wordId: string, parId: string}>} */
   const notePatches = [];
-  for (let p = 0; p < pages.length; p++) {
-    const { lines } = pages[p];
-    for (let li = 0; li < lines.length; li++) {
-      const line = lines[li];
-      if (line.par && (line.par.type === 'footnote' || line.par.type === 'endnote')) continue;
-      for (const word of line.words) {
-        const text = labelOf(word.text);
-        const symbol = /[*†‡]{1,3}$/.exec(text);
-        const label = word.style && word.style.sup && markerRe.test(text) ? text : symbol ? symbol[0] : null;
-        if (!label) continue;
-        bodyMarkers.push({
-          order: p * 100000 + li, page: p, word, label,
-        });
+  const markersAndNoteLinks = () => {
+    for (let p = 0; p < pages.length; p++) {
+      const { lines } = pages[p];
+      for (let li = 0; li < lines.length; li++) {
+        const line = lines[li];
+        if (line.par && (line.par.type === 'footnote' || line.par.type === 'endnote')) continue;
+        for (const word of line.words) {
+          const text = labelOf(word.text);
+          const symbol = /[*†‡]{1,3}$/.exec(text);
+          const label = word.style && word.style.sup && markerRe.test(text) ? text : symbol ? symbol[0] : null;
+          if (!label) continue;
+          bodyMarkers.push({
+            order: p * 100000 + li, page: p, word, label,
+          });
+        }
       }
     }
-  }
 
-  for (let p = 0; p < pages.length; p++) {
-    for (const par of pages[p].pars) {
-      if ((par.type !== 'footnote' && par.type !== 'endnote') || par.footnoteRefId) continue;
-      // The note's own label: its enumerator if present, else its leading superscript marker word.
-      let label = par.marker && markerRe.test(labelOf(par.marker)) ? labelOf(par.marker) : null;
-      if (!label) {
-        const w0 = par.lines[0] && par.lines[0].words[0];
-        const t0 = w0 ? labelOf(w0.text) : '';
-        if (w0 && ((w0.style && w0.style.sup && markerRe.test(t0)) || /^[*†‡]{1,3}$/.test(t0))) label = t0;
+    /**
+     * In-text reference markers grouped by label in reading order.
+     * @type {Map<string, {marks: Array<{order: number, page: number, word: OcrWord, label: string}>, maxOrder: Array<number>, skip: Array<number>}>}
+     */
+    const markersByLabel = new Map();
+    // Prefix max across all labels, since p * 100000 + li can overflow 100k lines and a forward scan stops at the first mark >= fnOrder.
+    let maxOrder = -Infinity;
+    for (let k = 0; k < bodyMarkers.length; k++) {
+      const m = bodyMarkers[k];
+      if (m.order > maxOrder) maxOrder = m.order;
+      let group = markersByLabel.get(m.label);
+      if (!group) {
+        group = { marks: [], maxOrder: [], skip: [] };
+        markersByLabel.set(m.label, group);
       }
-      if (!label) continue;
-      const fnLineIdx = pages[p].lines.indexOf(par.lines[0]);
-      const fnOrder = p * 100000 + (fnLineIdx < 0 ? 99999 : fnLineIdx);
-      // Nearest preceding unlinked marker with the same label: bodyMarkers is in reading order, so the last qualifying entry before fnOrder is the nearest, on the footnote's own page if one exists.
-      let best = null;
-      for (const m of bodyMarkers) {
-        if (m.order >= fnOrder) break;
-        if (m.word.footnoteParId || m.label !== label) continue;
-        best = m;
-      }
-      if (best) {
-        par.footnoteRefId = best.word.id;
-        best.word.footnoteParId = par.id;
-        continue;
-      }
-      for (let k = waitingMarks.length - 1; k >= 0; k--) {
-        if (waitingMarks[k].label !== label) continue;
-        par.footnoteRefId = waitingMarks[k].id;
-        notePatches.push({ n: waitingMarks[k].n, wordId: waitingMarks[k].id, parId: par.id });
-        waitingMarks.splice(k, 1);
-        break;
+      group.skip.push(group.marks.length);
+      group.marks.push(m);
+      group.maxOrder.push(maxOrder);
+    }
+
+    for (let p = 0; p < pages.length; p++) {
+      for (const par of pages[p].pars) {
+        if ((par.type !== 'footnote' && par.type !== 'endnote') || par.footnoteRefId) continue;
+        // The note's own label: its enumerator if present, else its leading superscript marker word.
+        let label = par.marker && markerRe.test(labelOf(par.marker)) ? labelOf(par.marker) : null;
+        if (!label) {
+          const w0 = par.lines[0] && par.lines[0].words[0];
+          const t0 = w0 ? labelOf(w0.text) : '';
+          if (w0 && ((w0.style && w0.style.sup && markerRe.test(t0)) || /^[*†‡]{1,3}$/.test(t0))) label = t0;
+        }
+        if (!label) continue;
+        const fnLineIdx = pages[p].lines.indexOf(par.lines[0]);
+        const fnOrder = p * 100000 + (fnLineIdx < 0 ? 99999 : fnLineIdx);
+        // Nearest preceding unlinked marker with the same label: bodyMarkers is in reading order, so the last qualifying entry before fnOrder is the nearest, on the footnote's own page if one exists.
+        let best = null;
+        const group = markersByLabel.get(label);
+        if (group) {
+          let lo = 0;
+          let hi = group.marks.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (group.maxOrder[mid] >= fnOrder) hi = mid;
+            else lo = mid + 1;
+          }
+          let k = lo - 1;
+          while (k >= 0 && (group.skip[k] !== k || group.marks[k].word.footnoteParId)) {
+            if (group.skip[k] === k) group.skip[k] = k - 1;
+            k = group.skip[k];
+          }
+          // Path-compress traversed skip links so later notes do not re-walk the chain.
+          let j = lo - 1;
+          while (j > k) {
+            const next = group.skip[j];
+            group.skip[j] = k;
+            j = next;
+          }
+          if (k >= 0) best = group.marks[k];
+        }
+        if (best) {
+          par.footnoteRefId = best.word.id;
+          best.word.footnoteParId = par.id;
+          continue;
+        }
+        for (let k = waitingMarks.length - 1; k >= 0; k--) {
+          if (waitingMarks[k].label !== label) continue;
+          par.footnoteRefId = waitingMarks[k].id;
+          notePatches.push({ n: waitingMarks[k].n, wordId: waitingMarks[k].id, parId: par.id });
+          waitingMarks.splice(k, 1);
+          break;
+        }
       }
     }
-  }
-  for (const m of bodyMarkers) if (!m.word.footnoteParId) waitingMarks.push({ n: pages[m.page].n, id: m.word.id, label: m.label });
+    for (const m of bodyMarkers) if (!m.word.footnoteParId) waitingMarks.push({ n: pages[m.page].n, id: m.word.id, label: m.label });
+  };
+  markersAndNoteLinks();
 
   // Exporters end a paragraph wherever a line's paragraph differs from the previous line's, so line numbers left between the rows would split each text paragraph at every row.
   for (let p = 0; p < pages.length; p++) {
@@ -3814,12 +3951,8 @@ function classifyRole(f, model, colWidth, prev) {
   // A definition-list item's bold lead term can otherwise promote to a heading and split from its definition.
   if (f.structRole === 'LI') return 'body';
   if (f.inTable) return 'body';
-  let letters = 0; let digits = 0;
-  for (let ci = 0; ci < t.length; ci++) {
-    const cc = t.charCodeAt(ci);
-    if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122)) letters++;
-    else if (cc >= 48 && cc <= 57) digits++;
-  }
+  const letters = f.nAsciiLetters;
+  const digits = f.nAsciiDigits;
   let letterDom = letters >= 2 && letters >= digits;
   // An all-marker heading ("I.", "b.") is under-lettered, so re-judge on the text after the marker, whose letters-vs-digits test still keeps digit junk ("[2] [3] [4]") out.
   const en = f.enumerator;
@@ -3995,12 +4128,15 @@ function dominantCluster(values, tol) {
  * Infinity makes the caller fall back to first-line indent and other signals.
  * @param {Array<number>} pitches
  * @param {number} fallbackLeading
+ * @param {?Array<number>} sorted - pitches sorted ascending, or null when they hold NaN
  */
-function gapThreshold(pitches, fallbackLeading) {
+function gapThreshold(pitches, fallbackLeading, sorted) {
   if (pitches.length < 3) return Infinity;
-  const lead = quantile(pitches, 0.5) || fallbackLeading;
+  const lead = (sorted ? sorted[Math.floor(pitches.length * 0.5)] : quantile(pitches, 0.5)) || fallbackLeading;
   const cut = lead * 1.35;
-  const big = pitches.filter((x) => x > cut);
+  let bigStart = pitches.length;
+  if (sorted) while (bigStart > 0 && sorted[bigStart - 1] > cut) bigStart--;
+  const big = sorted ? sorted.slice(bigStart) : pitches.filter((x) => x > cut).sort((a, b) => a - b);
   if (big.length < 3 || big.length < pitches.length * 0.08) return Infinity;
   let isolated = 0; // a big pitch followed by a non-big pitch is a real gap, not part of a run
   for (let i = 0; i < pitches.length; i++) {
@@ -4008,7 +4144,7 @@ function gapThreshold(pitches, fallbackLeading) {
     if (i + 1 >= pitches.length || pitches[i + 1] <= cut) isolated++;
   }
   if (isolated < big.length * 0.5) return Infinity;
-  return (lead + quantile(big, 0.5)) / 2;
+  return (lead + big[Math.floor(big.length * 0.5)]) / 2;
 }
 
 const LN_LEADER = '·•∙⋅‧․'; // middle dot, bullet, bullet-operator, dot-operator, hyphenation point, one-dot leader
@@ -4045,13 +4181,23 @@ export function leadingLineNumber(line) {
  */
 export function clusterPeaks(values, tol) {
   if (!values.length) return [];
-  const sorted = [...values].sort((a, b) => a - b);
+  return clusterSortedPeaks([...values].sort((a, b) => a - b), tol);
+}
+
+/**
+ * Split ascending values into clusters wherever an adjacent gap exceeds `tol`.
+ * @param {Array<number>} sorted
+ * @param {number} tol
+ * @returns {Array<{center: number, count: number}>}
+ */
+function clusterSortedPeaks(sorted, tol) {
   const peaks = [];
   let start = 0;
   for (let i = 1; i <= sorted.length; i++) {
     if (i === sorted.length || sorted[i] - sorted[i - 1] > tol) {
-      const slice = sorted.slice(start, i);
-      peaks.push({ center: slice.reduce((a, b) => a + b, 0) / slice.length, count: slice.length });
+      let sum = 0;
+      for (let k = start; k < i; k++) sum += sorted[k];
+      peaks.push({ center: sum / (i - start), count: i - start });
       start = i;
     }
   }
@@ -4147,7 +4293,10 @@ function romanToInt(s) {
  */
 function sectionNumber(line) {
   // Two-level numbers stay out of lineEnumerator's schemes because an enumerator lets an indented line below read as its hanging continuation, which fuses a heading with its body.
-  const m = /^(\d{1,2})\.(\d{1,2})[.)]?$/.exec(line.words[0]?.text || '');
+  const w0 = line.words[0]?.text || '';
+  const c0 = w0.charCodeAt(0);
+  if (!(c0 >= 48 && c0 <= 57)) return NaN;
+  const m = /^(\d{1,2})\.(\d{1,2})[.)]?$/.exec(w0);
   return m ? Number(m[1]) * 100 + Number(m[2]) : NaN;
 }
 
