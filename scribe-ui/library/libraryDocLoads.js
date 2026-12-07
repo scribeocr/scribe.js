@@ -124,7 +124,7 @@ export function createDocLoads({ sessions, engine, getStore }) {
    */
   const makeSeed = async (relPath, entry, pageN) => {
     const { hash } = entry;
-    if (!hash || !entry.pageDims) throw new Error('A document seeds only once it is indexed.');
+    if (!hash) throw new Error('A document seeds only once it is indexed.');
     const ref = { relPath, entry, hash };
     /** @type {(err: unknown) => void} */
     let fail = () => {};

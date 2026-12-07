@@ -129,7 +129,7 @@ const RESUME_STORAGE_KEY = 'scribe-library-resume';
  * @property {() => void} [close] Closable surfaces only (a portfolio): close it, as its pinned tab's control does.
  * @property {() => boolean} [connected] Document library only: whether a folder is connected.
  * @property {() => Promise<void>} [openFolder] Document library only: pick a folder and open it as the document library.
- * @property {() => Promise<void>} [rebuildIndex] Document library only: re-index every document in the connected folder from an empty index.
+ * @property {() => Promise<boolean>} [rebuildIndex] Document library only: re-index every document in the connected folder from an empty index.
  * @property {() => ('running'|'paused'|'idle')} [indexingState] Document library only: whether bulk indexing is running, paused, or idle.
  * @property {() => void} [toggleIndexingPause] Document library only: pause or resume bulk indexing.
  * @property {() => void} [openStorage] Document library only: show the Library Storage sheet for the connected folder.
@@ -819,8 +819,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-confirm .foot button.primary:hover { filter: brightness(.94); }
 .scribe-pdf-viewer .scribe-library-confirm .id .fth { width: 38px; height: 50px; flex: none; display: flex; align-items: center; justify-content: center; border: 1px solid var(--scribe-line-strong); background: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-canvas)); color: var(--scribe-ink-2); }
 .scribe-pdf-viewer .scribe-library-confirm .id .fth svg { width: 24px; height: 24px; }
-.scribe-pdf-viewer .scribe-library-confirm .chk { display: flex; align-items: flex-start; gap: 8px; margin: 10px 0 2px; cursor: pointer; }
-.scribe-pdf-viewer .scribe-library-confirm .chk input { margin: 3px 0 0; accent-color: var(--scribe-accent); flex: none; }
 .scribe-pdf-viewer .scribe-library-storage { width: 560px; max-width: calc(100% - 44px); margin: 28px auto 0; border: 1px solid color-mix(in srgb, var(--scribe-ink) 14%, transparent); border-radius: 10px; background: var(--scribe-surface); padding: 20px 24px 18px; box-sizing: border-box; font-size: 13px; line-height: 1.5; -webkit-user-select: text; user-select: text; }
 .scribe-pdf-viewer .scribe-library-storage .back { display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 12.5px; font-weight: 600; color: var(--scribe-accent); background: none; border: none; cursor: pointer; padding: 2px 6px 2px 2px; margin: 0 0 10px -2px; border-radius: 5px; white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-storage .back:hover { background: var(--scribe-hover); }
@@ -849,8 +847,25 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-storage .mv[hidden] { display: none; }
 .scribe-pdf-viewer .scribe-library-storage .inv { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--scribe-line); }
 .scribe-pdf-viewer .scribe-library-storage .inv .lt { font-weight: 600; margin-bottom: 6px; }
-.scribe-pdf-viewer .scribe-library-storage .inv > .d { font-size: 12px; color: var(--scribe-ink-2); }
+.scribe-pdf-viewer .scribe-library-storage .inv .rows > .d { font-size: 12px; color: var(--scribe-ink-2); }
+.scribe-pdf-viewer .scribe-library-storage .inv .disc { display: flex; align-items: center; gap: 6px; width: 100%; padding: 2px 0; font: inherit; font-weight: 600; color: var(--scribe-ink); background: none; border: none; border-radius: 5px; text-align: left; cursor: pointer; }
+.scribe-pdf-viewer .scribe-library-storage .inv .disc:hover { background: var(--scribe-hover); }
+.scribe-pdf-viewer .scribe-library-storage .inv .disc:focus-visible { outline: 2px solid var(--scribe-accent-ring); outline-offset: 1px; }
+.scribe-pdf-viewer .scribe-library-storage .inv .disc .chev { display: inline-flex; width: 12px; height: 12px; flex: none; color: var(--scribe-ink-3); }
+.scribe-pdf-viewer .scribe-library-storage .inv .disc .chev svg { transform: rotate(-90deg); }
+.scribe-pdf-viewer .scribe-library-storage .inv .disc[aria-expanded="true"] .chev svg { transform: none; }
+.scribe-pdf-viewer .scribe-library-storage .inv .disc .n { color: var(--scribe-ink-3); font-weight: 500; }
+.scribe-pdf-viewer .scribe-library-storage .row .sz:not(:empty) { min-width: 62px; }
+.scribe-pdf-viewer .scribe-library-storage .row .m { font-size: 12px; color: var(--scribe-ink-2); }
+.scribe-pdf-viewer .scribe-library-storage .ph { display: inline-block; width: 44px; height: 10px; border-radius: 5px; background: var(--scribe-line-strong); vertical-align: -1px; }
+.scribe-pdf-viewer .scribe-library-storage .ph.count { width: 84px; }
+.scribe-pdf-viewer .scribe-library-storage .ph.wide { width: 128px; }
+.scribe-pdf-viewer .scribe-library-storage .ph.total { width: 96px; }
 .scribe-pdf-viewer .scribe-library-storage .row .acts { display: flex; gap: 6px; }
+.scribe-pdf-viewer .scribe-library-surface:not(.column) .scribe-library-storage .row:has(> .acts > :nth-child(3)) { grid-template-columns: minmax(0, 1fr) auto; }
+.scribe-pdf-viewer .scribe-library-surface:not(.column) .scribe-library-storage .row:has(> .acts > :nth-child(3)) > div:first-child { grid-area: 1 / 1; }
+.scribe-pdf-viewer .scribe-library-surface:not(.column) .scribe-library-storage .row:has(> .acts > :nth-child(3)) > .sz { grid-area: 1 / 2 / 3 / 3; }
+.scribe-pdf-viewer .scribe-library-surface:not(.column) .scribe-library-storage .row:has(> .acts > :nth-child(3)) > .acts { grid-area: 2 / 1; justify-self: start; flex-wrap: wrap; }
 .scribe-pdf-viewer .scribe-library-storage .foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--scribe-line); }
 .scribe-pdf-viewer .scribe-library-storage .foot .tot { color: var(--scribe-ink-2); font-variant-numeric: tabular-nums; }
 /* The Library Storage sheet in the column. */
@@ -864,26 +879,35 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row .d { grid-area: 2 / 1 / 3 / -1; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row > .act, .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row > .acts { grid-area: 3 / 1 / 4 / -1; justify-self: start; margin-top: 6px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row .acts { flex-wrap: wrap; }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row.meta .m { grid-area: 2 / 1 / 3 / -1; }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row.meta .d { grid-area: 3 / 1 / 4 / -1; }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row.meta > .act, .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row.meta > .acts { grid-area: 4 / 1 / 5 / -1; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .loc, .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .inv { margin: 0; padding: 0; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .loc { padding-bottom: 8px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .lt { margin: 0; padding: 11px 14px 4px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .opt { padding: 5px 14px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .mv { flex-wrap: wrap; justify-content: flex-start; gap: 7px 8px; padding: 2px 14px 8px 36px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .mv > span { flex: 1 1 100%; }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .inv > .d { padding: 0 14px 10px; }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .inv .lt + .row { border-top: none; padding-top: 6px; }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .inv .rows > .d { padding: 0 14px 10px; }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .inv .rows > .row:first-child { border-top: none; padding-top: 6px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .foot { flex-wrap: wrap; gap: 8px 12px; margin: 0; padding: 12px 14px; }
 @container (min-width: 400px) {
   .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row { grid-template-columns: minmax(0, 1fr) auto auto; column-gap: 14px; align-items: center; }
+  .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row:has(> .acts) { grid-template-columns: minmax(0, 1fr) auto; }
   .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row .d { grid-area: 2 / 1; }
   .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row .sz { grid-area: 1 / 2 / 3 / 3; }
-  .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row > .act, .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row > .acts { grid-area: 1 / 3 / 3 / 4; margin-top: 0; }
-  .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row .acts { flex-wrap: nowrap; }
+  .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row > .act { grid-area: 1 / 3 / 3 / 4; margin-top: 0; }
+  .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row.meta .m { grid-area: 2 / 1; }
+  .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row.meta .d { grid-area: 3 / 1; }
+  .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row.meta .sz { grid-area: 1 / 2 / 4 / 3; }
+  .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row.meta > .act { grid-area: 1 / 3 / 4 / 4; }
 }
 @container (max-width: 239px) {
   .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row .l { grid-area: 1 / 1 / 2 / -1; }
   .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row > .act, .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row > .acts { grid-area: 3 / 1; }
   .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row .sz { grid-area: 3 / 2; align-self: center; margin-top: 6px; }
+  .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row.meta > .act, .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row.meta > .acts { grid-area: 4 / 1; }
+  .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-storage .row.meta .sz { grid-area: 4 / 2; }
 }
 /* Start screen: one sheet with the two ways in, and one Recent list of folders and files. */
 .scribe-pdf-viewer .scribe-library-sheet { width: 560px; max-width: calc(100% - 44px); margin: 44px auto 0; border: 1px solid color-mix(in srgb, var(--scribe-ink) 14%, transparent); border-radius: 10px; background: var(--scribe-surface); padding: 26px 28px 22px; box-sizing: border-box; -webkit-user-select: text; user-select: text; }
@@ -1414,6 +1438,14 @@ export function createLibraryInstance(viewer, opts) {
   let storageRecoverable = new Map();
   /** Whether the browser has agreed to keep this site's storage, or null while unknown. @type {?boolean} */
   let storagePersisted = null;
+  /** Whether the sheet's list of other folders is open. */
+  let storageOthersOpen = false;
+  /** Measurements that landed since the sheet was last drawn. @type {Set<'sizes'|'work'|'others'>} */
+  const storageFresh = new Set();
+  /** The mounted Library Storage sheet. @type {?{el: HTMLElement, store: LibraryStore, fill: () => void}} */
+  let storageSheet = null;
+  /** The sheet's rows whose action is running. @type {Set<'previews'|'index'|'notes'|'details'|'all'>} */
+  const storageBusy = new Set();
   /** Set while the folder's data is being deleted, so closing the folder does not write it back. */
   let discardOnClose = false;
 
@@ -3254,6 +3286,12 @@ export function createLibraryInstance(viewer, opts) {
     const renderSig = emptyLib ? 'empty-lib'
       : `r${recent.length ? 1 : 0}d${shownDirs.length || vacatedHere() ? 1 : 0}v${vacatedDocHere() ? 1 : 0}m${shown.length ? 1 : 0}o${shownOthers.length ? 1 : 0}e${emptyNote}j${justAdded.map((a) => a.relPath).join('\u0000')}g${listGroups ? listGroups.map((g) => g.key).join('\u0000') : ''}`;
 
+    // Updating in place preserves focus and an open Move prompt across measurement and indexing renders.
+    if (renderKey === 'storage' && lastRenderKey === 'storage' && storageSheet && storageSheet.store === store && storageSheet.el.isConnected) {
+      storageSheet.fill();
+      syncColumnHead();
+      return;
+    }
     // Updating in place preserves an open context menu, focus, and scroll position across frequent indexing renders.
     if (store && manifest && !fullTextResults && !storageOpen && !emptyLib
       && renderKey === lastRenderKey && renderSig === lastRenderSig) {
@@ -7306,6 +7344,7 @@ export function createLibraryInstance(viewer, opts) {
       };
     }
     jobResting = !!job?.resting;
+    if (storageBusy.has('index') && storageSheet?.el.isConnected) storageSheet.fill();
     if (!job) {
       clearJob();
       syncIndexingMenu();
@@ -7463,15 +7502,57 @@ export function createLibraryInstance(viewer, opts) {
     }
   };
 
-  /** Close every viewer tab holding `hash` without a checkpoint, so its edits cannot be written back over the sidecar. */
-  const closeTabsFor = (/** @type {string} */ hash) => {
-    for (let i = viewer._tabs.length - 1; i >= 0; i--) {
-      const tab = viewer._tabs[i];
+  /**
+   * Discard unsaved edits on tabs holding `hash` and wait for any in-flight save to finish.
+   * @param {string} hash
+   */
+  const quietTabsFor = async (hash) => {
+    for (const tab of viewer._tabs) {
       if (tab.libraryHash !== hash || !ownsTab(tab)) continue;
+      const landing = viewer._modes.commitInFlight(tab);
+      if (landing) await landing;
+      if (viewer._modes.dirty(tab)) await viewer._modes.settleTab(tab, 'discard');
       tab.libraryDirty = false;
-      viewer._closeTab(i, { force: true });
+      while (tab.librarySaving) await tab.librarySaving;
     }
+  };
+  /**
+   * Reopen every viewer tab holding `hash` in place from its saved files.
+   * Portfolio tabs close instead.
+   * @param {string} hash
+   */
+  const reloadTabsFor = async (hash) => {
     sessions.invalidate(hash);
+    for (const tab of viewer._tabs.filter((t) => t.libraryHash === hash && ownsTab(t) && !t.view)) {
+      const docs = manifest?.docs ?? {};
+      const relPath = tab.libraryRelPath && docs[tab.libraryRelPath]?.hash === hash ? tab.libraryRelPath : Object.keys(docs).find((p) => docs[p].hash === hash);
+      const entry = relPath ? docs[relPath] : null;
+      const shown = viewer._viewerShowing(tab.doc);
+      const page = shown ? shown.state.cp.n : (tab.lastPage ?? 0);
+      /** @type {?import('../basic-viewer/pdf-viewer.js').ProvisionalSeed} */
+      let seed = null;
+      if (relPath && entry && !entry.portfolio) {
+        // Drop the old sidecar's page dimensions so makeSeed does not apply them to the reopened document.
+        delete entry.pageDims;
+        seed = await loads.makeSeed(relPath, entry, page).catch(() => null);
+      }
+      if (!seed || !entry) {
+        tab.libraryDirty = false;
+        viewer._closeTab(viewer._tabs.indexOf(tab), { force: true });
+        continue;
+      }
+      const { doc } = seed;
+      entry.pageCount = doc.pageMetrics.length;
+      entry.pageDims = doc.pageMetrics.map((pm) => [
+        Math.round(pm.dims.width * 100) / 100, Math.round(pm.dims.height * 100) / 100, pm.rotation || 0,
+      ]);
+      saveManifestSoon();
+      tab.libraryDirty = false;
+      tab.libraryRecognized = false;
+      await viewer._replaceTabDoc(tab, seed);
+      wrapMutators(doc, tab);
+      sessions.lendTab(hash, doc);
+    }
   };
 
   /**
@@ -7482,13 +7563,16 @@ export function createLibraryInstance(viewer, opts) {
   const runRevert = async (relPath) => {
     const entry = manifest?.docs[relPath];
     if (!store || !ingest || !entry || !entry.hash) return;
+    await quietTabsFor(entry.hash);
     await store.backupSidecar(entry.hash);
-    closeTabsFor(entry.hash);
+    await store.deleteSidecar(entry.hash);
     revertUndo = {
       relPath, hash: entry.hash, editedAt: entry.editedAt, recognizedAt: entry.recognizedAt, phase: 'reverting',
     };
     if (ingest.dropRecognize(relPath)) silentStops.add(relPath);
-    await ingest.enqueue(relPath, {}, { resetSidecar: true });
+    await ingest.enqueue(relPath, {}, { resetSidecar: true, writeManifest: false });
+    await reloadTabsFor(entry.hash);
+    await store.writeManifest(ingest.manifest);
     render();
     ingest.start();
   };
@@ -7502,7 +7586,7 @@ export function createLibraryInstance(viewer, opts) {
     const entry = manifest.docs[relPath];
     if (!entry || entry.hash !== hash) return;
     if (!(await store.restoreSidecarBackup(hash))) return;
-    closeTabsFor(hash);
+    await quietTabsFor(hash);
     if (editedAt) entry.editedAt = editedAt;
     if (recognizedAt) entry.recognizedAt = recognizedAt;
     revertUndo.phase = 'restoring';
@@ -7511,7 +7595,9 @@ export function createLibraryInstance(viewer, opts) {
       revertFeedbackTimer = null;
     }
     revertFeedback = null;
-    await ingest.enqueue(relPath);
+    await ingest.enqueue(relPath, {}, { writeManifest: false });
+    await reloadTabsFor(hash);
+    await store.writeManifest(ingest.manifest);
     render();
     ingest.start();
   };
@@ -7522,10 +7608,10 @@ export function createLibraryInstance(viewer, opts) {
   let confirmClose = null;
 
   /**
-   * @param {{title: string, name: string, meta: string, intro: string, items: string[], note: string, confirmLabel: string, keep?: string, danger?: boolean}} spec
-   *   A `keep` label adds a checkbox under the list.
+   * @param {{title: string, name: string, meta: string, intro: string, items: string[], note: string, confirmLabel: string, alt?: {label: string, danger?: boolean}, danger?: boolean}} spec
+   *   An `alt` adds a second button beside Cancel, and an empty `confirmLabel` hides the confirm button.
    *   `danger` is off for a confirmation that deletes nothing.
-   * @returns {Promise<?{keep: boolean}>} Null when the dialog was dismissed.
+   * @returns {Promise<?('confirm'|'alt')>} Null when the dialog was dismissed.
    */
   const openStorageConfirm = (spec) => new Promise((resolve) => {
     confirmClose?.();
@@ -7563,8 +7649,6 @@ export function createLibraryInstance(viewer, opts) {
       li.textContent = text;
       list.appendChild(li);
     }
-    /** @type {?HTMLInputElement} */
-    let keepBox = null;
     const note = document.createElement('div');
     note.className = 'note';
     note.textContent = spec.note;
@@ -7573,28 +7657,29 @@ export function createLibraryInstance(viewer, opts) {
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.textContent = 'Cancel';
+    /** @type {?HTMLButtonElement} */
+    let alt = null;
+    if (spec.alt) {
+      alt = document.createElement('button');
+      alt.type = 'button';
+      alt.className = spec.alt.danger ? 'danger' : '';
+      alt.textContent = spec.alt.label;
+    }
     const confirm = document.createElement('button');
     confirm.type = 'button';
     confirm.className = spec.danger === false ? 'primary' : 'danger';
     confirm.textContent = spec.confirmLabel;
-    foot.append(cancel, confirm);
-    dlg.append(ttl, id, intro, list);
-    if (spec.keep) {
-      const label = document.createElement('label');
-      label.className = 'chk';
-      keepBox = document.createElement('input');
-      keepBox.type = 'checkbox';
-      const text = document.createElement('span');
-      text.textContent = spec.keep;
-      label.append(keepBox, text);
-      dlg.appendChild(label);
-    }
-    dlg.append(note, foot);
+    confirm.hidden = !spec.confirmLabel;
+    foot.append(cancel, ...(alt ? [alt] : []), confirm);
+    intro.hidden = !spec.intro;
+    list.hidden = !spec.items.length;
+    note.hidden = !spec.note;
+    dlg.append(ttl, id, intro, list, note, foot);
     scrim.appendChild(dlg);
     // The column can be narrower than the dialog, so there the dialog is centered on the whole viewer.
     (form === 'column' ? viewer.pdfViewerElem : surface).appendChild(scrim);
     confirmScrim = scrim;
-    /** @param {?{keep: boolean}} result */
+    /** @param {?('confirm'|'alt')} result */
     const close = (result) => {
       scrim.remove();
       document.removeEventListener('keydown', onKey, true);
@@ -7614,7 +7699,7 @@ export function createLibraryInstance(viewer, opts) {
         close(null);
       } else if (e.key === 'Tab') {
         e.preventDefault();
-        const order = /** @type {HTMLElement[]} */ ([keepBox, cancel, confirm].filter((el) => el));
+        const order = /** @type {HTMLElement[]} */ ([cancel, alt, confirm].filter((el) => el && !el.hidden));
         const at = order.indexOf(/** @type {HTMLElement} */(document.activeElement));
         order[(at + (e.shiftKey ? -1 : 1) + order.length) % order.length]?.focus();
       }
@@ -7624,7 +7709,8 @@ export function createLibraryInstance(viewer, opts) {
       if (e.target === scrim) close(null);
     });
     cancel.addEventListener('click', () => close(null));
-    confirm.addEventListener('click', () => close({ keep: !!keepBox?.checked }));
+    alt?.addEventListener('click', () => close('alt'));
+    confirm.addEventListener('click', () => close('confirm'));
     cancel.focus();
   });
 
@@ -7638,6 +7724,49 @@ export function createLibraryInstance(viewer, opts) {
     notes ? `saved work for ${notes} document${notes === 1 ? '' : 's'}` : '',
     details ? `details for ${details} document${details === 1 ? '' : 's'}` : '',
   ].filter(Boolean).join(' and ') || 'nothing';
+
+  /**
+   * A root folder that is not open, as the Library Storage sheet lists it.
+   * @typedef {Awaited<ReturnType<typeof LibraryStore.inventory>>[number]} OtherFolder
+   */
+
+  /**
+   * The saved work and details a root folder that is not open holds in the app, as phrases and confirmation lines.
+   * @param {OtherFolder} item
+   */
+  const workText = (item) => {
+    const { work } = item;
+    const hasWork = work.files > 0 || work.unknown;
+    const hasDetails = work.details > 0 || work.detailsFile;
+    const savedText = work.unknown ? 'saved work that could not be counted' : `saved work for ${work.files} document${work.files === 1 ? '' : 's'}`;
+    const detailsText = work.details ? `details for ${work.details} document${work.details === 1 ? '' : 's'}` : 'a details file with fields and no documents';
+    return {
+      hasWork,
+      hasDetails,
+      savedText,
+      detailsText,
+      notesLine: !item.notesBeside && hasWork ? `Notes, edits and recognized text, ${savedText} (${fmtBytes(item.sizes.notes)})` : '',
+      detailsLine: !item.notesBeside && hasDetails ? `${work.details ? `Document details for ${work.details} document${work.details === 1 ? '' : 's'}` : 'The document details file, with its fields and no document'} (${fmtBytes(item.sizes.details)})` : '',
+    };
+  };
+  /**
+   * A root folder's document count and last opening, for the line under its name.
+   * @param {OtherFolder} item
+   */
+  const folderFacts = (item) => [
+    item.docs ? `${item.docs} document${item.docs === 1 ? '' : 's'}` : '',
+    item.lastOpened ? `last opened ${listDateFormat.format(item.lastOpened)}` : '',
+  ].filter(Boolean).join(' · ');
+  /**
+   * Confirmation bullet lines for the data kept in this app for a closed root folder.
+   * @param {OtherFolder} item
+   * @param {boolean} [reconnecting] - Whether to note on the cache line that reconnecting skips re-indexing.
+   */
+  const keptLines = (item, reconnecting = false) => {
+    const { notesLine, detailsLine } = workText(item);
+    const cached = item.sizes.previews + item.sizes.index;
+    return [notesLine, detailsLine, cached ? `${fmtBytes(cached)} of page previews and search index${reconnecting ? ', with no re-indexing' : ''}` : ''].filter(Boolean);
+  };
 
   const docHashes = () => new Set(Object.values(manifest?.docs ?? {}).map((e) => e.hash).filter(Boolean));
 
@@ -7677,8 +7806,15 @@ export function createLibraryInstance(viewer, opts) {
     await s.takeSavedWork(from, taken, move);
     const details = await s.takeDetails(from, manifest.docs, move);
     if (store !== s || !manifest || !ingest) return { notes: taken.length, details };
-    for (const hash of taken) closeTabsFor(hash);
-    for (const [relPath, entry] of Object.entries(manifest.docs)) if (taken.includes(entry.hash)) await ingest.enqueue(relPath);
+    for (const [relPath, entry] of Object.entries(manifest.docs)) {
+      if (!taken.includes(entry.hash)) continue;
+      const recognizing = !!entry.ocrQueued || ingest.inFlight.some((t) => t.kind === 'recognize' && t.relPath === relPath);
+      if (ingest.dropRecognize(relPath)) silentStops.add(relPath);
+      await ingest.enqueue(relPath, {}, { writeManifest: false });
+      if (recognizing) await ingest.enqueueRecognize(relPath, { writeManifest: false });
+    }
+    for (const hash of taken) await reloadTabsFor(hash);
+    await s.writeManifest(ingest.manifest);
     render();
     ingest.start();
     return { notes: taken.length, details };
@@ -7731,45 +7867,231 @@ export function createLibraryInstance(viewer, opts) {
   /** @type {?Element} */
   let storageReturnFocus = null;
 
-  const openStorage = () => {
-    if (!store) return;
-    const s = store;
-    if (!storageOpen || !visible || surface.style.display === 'none') {
-      storageOpen = true;
-      storageSizes = null;
-      storageWork = null;
-      storageInventory = null;
-      storageReturnFocus = null;
-      if (columnReady()) columnOpen = true;
-      if (!visible) activate({ render: false });
-      else if (surface.style.display === 'none') applyForm({ render: false });
-      render();
-      if (visible && controlsIn === 'col') {
-        storageReturnFocus = document.activeElement;
-        colUpBtn.focus({ preventScroll: true });
-      }
-    }
-    Promise.all([
-      s.measure(), manifest ? s.savedWork(manifest) : null, isLibrary ? LibraryStore.inventory() : [],
-      shell || !navigator.storage?.persisted ? null : navigator.storage.persisted().catch(() => null),
-    ]).then(async ([sizes, work, inventory, persisted]) => {
-      const others = inventory.filter((item) => item.id !== s.id);
+  /**
+   * Measure the other folders' data and draw their rows.
+   * @param {LibraryStore} s
+   */
+  const measureOthers = async (s) => {
+    try {
+      const others = (await LibraryStore.inventory()).filter((item) => item.id !== s.id);
       const recoverable = new Map();
       for (const item of others) {
         const { n, details } = await recoverableFrom(s, item);
         recoverable.set(item.id, { n, details });
       }
       if (store !== s || !storageOpen) return;
-      storageSizes = sizes;
-      storageWork = work;
       storageInventory = others;
       storageRecoverable = recoverable;
+      storageFresh.add('others');
+      render();
+    } catch { /* The rows keep their placeholders. */ }
+  };
+  /**
+   * Ask, then delete everything the app keeps for a root folder that is not open, and drop it from Recent.
+   * @param {OtherFolder} item
+   * @returns {Promise<boolean>} Whether the data was deleted.
+   */
+  const forgetFolderData = async (item) => {
+    const who = item.name ?? 'this folder';
+    const {
+      hasDetails, savedText, detailsText, notesLine, detailsLine,
+    } = workText(item);
+    const ok = await openStorageConfirm({
+      title: item.handle ? `Forget ${who}?` : `Delete the data kept for ${who}?`,
+      name: who,
+      meta: item.notesBeside ? 'Notes beside the documents' : [savedText, hasDetails ? detailsText : ''].filter(Boolean).join(' · '),
+      intro: 'This deletes everything this app keeps for the folder:',
+      items: ['Page previews and thumbnails, document covers and the search index', notesLine, detailsLine].filter(Boolean),
+      note: item.name ? `Nothing in ${item.name} is changed. This cannot be undone.` : 'This cannot be undone.',
+      confirmLabel: item.handle ? 'Forget folder' : 'Delete',
+    });
+    if (!ok) return false;
+    await LibraryStore.deleteAppData(item.id);
+    if (item.handle) await LibraryStore.forgetFolder(item.handle);
+    recentFolders = await LibraryStore.recentFolders();
+    publishFolders();
+    return true;
+  };
+  /**
+   * Ask where a remembered root folder is now, and bind what the app keeps for it to that place.
+   * @param {OtherFolder} item
+   * @returns {Promise<?FileSystemDirectoryHandle>} The folder once reconnected, else null.
+   */
+  const locateFolder = async (item) => {
+    const who = item.name ?? 'this folder';
+    /** @type {FileSystemDirectoryHandle} */
+    let handle;
+    try {
+      handle = await LibraryStore.pickDirectory();
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) viewer._showToast(`Couldn't open the folder — ${err instanceof Error ? err.message.replace(/\.$/, '') : 'something went wrong'}.`);
+      return null;
+    }
+    const known = await LibraryStore.recordFor(handle);
+    if ((known?.id && known.id !== item.id) || (store && await sameEntry(store.root, handle))) {
+      shell?.folderPickCancel?.();
+      await openStorageConfirm({
+        title: `“${handle.name}” is already a library`,
+        name: handle.name,
+        meta: store && known?.id === store.id ? 'The open folder' : 'Connected on its own',
+        intro: `It cannot stand in for ${who} as well.`,
+        items: [],
+        note: '',
+        confirmLabel: '',
+        danger: false,
+      });
+      return null;
+    }
+    const kept = await LibraryStore.manifestIn(item.id);
+    const match = kept ? await LibraryStore.matchFolder(handle, kept) : { checked: 0, found: 0, moved: 0 };
+    const hits = match.found + match.moved;
+    if (!match.checked || hits < Math.ceil(match.checked * 0.8)) {
+      const evidence = !match.checked ? `${who} had no indexed documents to compare`
+        : hits === 0 ? `None of ${match.checked} documents of ${who} were found in it`
+          : `${hits} of ${match.checked} documents of ${who} were found in it`;
+      const lines = keptLines(item);
+      const choice = await openStorageConfirm({
+        title: `Reconnect ${who} to “${handle.name}”?`,
+        name: handle.name,
+        meta: evidence,
+        intro: `Reconnecting makes “${handle.name}” the folder's place${lines.length ? ', with:' : '.'}`,
+        items: lines,
+        note: 'Documents not found there are marked missing, and documents new there are indexed. The PDF files are not changed.',
+        confirmLabel: 'Reconnect anyway',
+        danger: false,
+      });
+      if (!choice) {
+        shell?.folderPickCancel?.();
+        return null;
+      }
+    }
+    const dir = await LibraryStore.relink(handle, item.id);
+    if (dir) folderDirs.set(item.id, dir);
+    recentFolders = await LibraryStore.recentFolders();
+    publishFolders();
+    return handle;
+  };
+  /**
+   * Tell the user a remembered root folder is not where it was, and offer to locate or forget it.
+   * @param {FileSystemDirectoryHandle} handle
+   * @param {LibraryStore} s - The store made for the folder's record.
+   */
+  const offerMissingFolder = async (handle, s) => {
+    const [work, sizes, record] = await Promise.all([LibraryStore.savedWorkIn(s.id), LibraryStore.sizesIn(s.id), LibraryStore.folderRecordIn(s.id)]);
+    /** @type {OtherFolder} */
+    const item = {
+      id: s.id, handle, name: handle.name, listed: true, available: false, notesBeside: !!s.notesBeside, sizes, work, docs: work.docs, lastOpened: record.lastOpened, path: null,
+    };
+    const choice = await openStorageConfirm({
+      title: `“${handle.name}” was not found`,
+      name: handle.name,
+      meta: folderFacts(item) || 'Moved, renamed or deleted since it was last opened',
+      intro: 'It was moved, renamed or deleted since it was last opened. This app still keeps:',
+      items: keptLines(item).length ? keptLines(item) : ['Its place in the Recent list'],
+      note: 'Locate it to reconnect what is kept. Forget deletes all of it.',
+      confirmLabel: 'Locate',
+      danger: false,
+      alt: { label: 'Forget', danger: true },
+    });
+    if (choice === 'alt') await forgetFolderData(item);
+    else if (choice === 'confirm') {
+      const found = await locateFolder(item);
+      if (found) await openRecentFolder(found);
+    }
+  };
+  /**
+   * Offer to reconnect a newly picked root folder to the data of a remembered folder that is no longer at its place and holds its documents.
+   * @param {LibraryStore} s
+   * @returns {Promise<LibraryStore>} The store to open, reconnected or as picked.
+   */
+  const offerReconnect = async (s) => {
+    if (!s.unrecorded) return s;
+    const candidates = [];
+    for (const r of await LibraryStore.recentRecords()) {
+      if (!r.id || typeof r.notesBeside !== 'boolean' || r.id === s.id || await LibraryStore.folderExists(r.handle)) continue;
+      const kept = await LibraryStore.manifestIn(r.id);
+      if (!kept) continue;
+      const match = await LibraryStore.matchFolder(s.root, kept);
+      if (match.checked && match.found >= Math.ceil(match.checked * 0.8)) candidates.push(r);
+    }
+    if (candidates.length !== 1) return s;
+    const [r] = candidates;
+    const id = /** @type {string} */ (r.id);
+    const [work, sizes, record] = await Promise.all([LibraryStore.savedWorkIn(id), LibraryStore.sizesIn(id), LibraryStore.folderRecordIn(id)]);
+    /** @type {OtherFolder} */
+    const item = {
+      id, handle: r.handle, name: r.handle.name, listed: r.listed !== false, available: false, notesBeside: !!r.notesBeside, sizes, work, docs: work.docs, lastOpened: record.lastOpened, path: null,
+    };
+    const lines = keptLines(item, true);
+    const choice = await openStorageConfirm({
+      title: `Reconnect “${r.handle.name}”?`,
+      name: s.root.name,
+      meta: folderFacts(item) || `The documents of “${r.handle.name}”`,
+      intro: `This folder holds the documents of “${r.handle.name}”, which is no longer at its place.${lines.length ? ' Reconnecting brings back:' : ''}`,
+      items: lines,
+      note: 'Declined, it opens as a new folder, and what is kept stays under Library storage.',
+      confirmLabel: 'Reconnect',
+      danger: false,
+    });
+    if (!choice) return s;
+    const dir = await LibraryStore.relink(s.root, id, s.id);
+    await LibraryStore.deleteAppData(s.id);
+    if (dir) folderDirs.set(id, dir);
+    const linked = await LibraryStore.forHandle(s.root);
+    linked.unrecorded = false;
+    return linked;
+  };
+  const openStorage = async () => {
+    if (!store) return;
+    const s = store;
+    const persistedP = shell || !navigator.storage?.persisted ? null : navigator.storage.persisted().catch(() => null);
+    if (!storageOpen || !visible || surface.style.display === 'none') {
+      storageOpen = true;
+      storageSizes = null;
+      storageWork = null;
+      storageInventory = null;
+      storageOthersOpen = false;
+      storageReturnFocus = null;
+      if (columnReady()) columnOpen = true;
+      if (!visible) activate({ render: false });
+      else if (surface.style.display === 'none') applyForm({ render: false });
+      // navigator.storage.persisted() reads no files, and awaiting it once avoids lengthening the location text after first paint.
+      if (persistedP && storagePersisted === null) storagePersisted = await persistedP;
+      if (store !== s || !storageOpen) return;
+      render();
+      if (visible && controlsIn === 'col') {
+        storageReturnFocus = document.activeElement;
+        colUpBtn.focus({ preventScroll: true });
+      }
+    }
+    persistedP?.then((persisted) => {
+      if (store !== s || !storageOpen || persisted === storagePersisted) return;
       storagePersisted = persisted;
       render();
+    });
+    s.measure().then((sizes) => {
+      if (store !== s || !storageOpen) return;
+      storageSizes = sizes;
+      storageFresh.add('sizes');
+      render();
     }).catch(() => { });
+    if (manifest) {
+      s.savedWork(manifest).then((work) => {
+        if (store !== s || !storageOpen) return;
+        storageWork = work;
+        storageFresh.add('work');
+        render();
+      }).catch(() => { });
+    }
+    if (isLibrary && storageOthersOpen) measureOthers(s);
+    else if (isLibrary) {
+      storageInventory = null;
+      storageRecoverable = new Map();
+    }
   };
   const closeStorage = () => {
     storageOpen = false;
+    storageSheet = null;
     render();
     const returnTo = /** @type {?HTMLElement} */ (storageReturnFocus);
     storageReturnFocus = null;
@@ -7782,48 +8104,67 @@ export function createLibraryInstance(viewer, opts) {
   });
 
   const deleteAllNotes = async () => {
-    if (!store || !manifest || !ingest) return;
+    if (!store || !manifest || !ingest || storageBusy.has('notes')) return;
     const s = store;
+    const queue = ingest;
     const name = s.root.name;
     const sizes = storageSizes ?? await s.measure();
-    const docs = Object.keys(manifest.docs).length;
-    const work = await s.savedWork(manifest);
+    const work = storageWork ?? await s.savedWork(manifest);
     const savedText = work.unknown ? 'documents that could not be counted' : `${work.files} document${work.files === 1 ? '' : 's'}`;
+    const unsaved = viewer._tabs.filter((t) => ownsTab(t) && t.libraryHash && (t.libraryDirty || viewer._modes.dirty(t) || !!viewer._modes.commitInFlight(t)));
     // Sidecars are deleted from both docs directories, so a directory left in the folder by an interrupted move counts as touching it.
     const touchesFolder = !!s.notesBeside || !!s.otherDocsDir;
     const choice = await openStorageConfirm({
       title: 'Delete all notes and edits?',
       name,
-      meta: `${docs} document${docs === 1 ? '' : 's'} · saved work for ${savedText}, kept ${notesWhere()}`,
+      meta: `Saved work for ${savedText}, kept ${notesWhere()}`,
       intro: 'This discards the saved work for every document in the folder:',
-      items: [`Notes, edits and recognized text for ${savedText} (${fmtBytes(sizes.notes)})`],
-      note: `${work.details ? 'The index, the previews and the document details' : 'The index and previews'}${touchesFolder ? ' in this app' : ''} are kept; ${touchesFolder ? 'the PDF files are not changed' : `nothing in ${name} is changed`}. This cannot be undone.`,
+      items: [
+        `Notes, edits and recognized text for ${savedText} (${fmtBytes(sizes.notes)})`,
+        unsaved.length ? `Unsaved edits in ${unsaved.length} open document${unsaved.length === 1 ? '' : 's'}` : '',
+      ].filter(Boolean),
+      note: `${work.details ? 'The index, the previews and the document details' : 'The index and previews'}${touchesFolder ? ' in this app' : ''} are kept, and only these documents are indexed again; ${touchesFolder ? 'the PDF files are not changed' : `nothing in ${name} is changed`}. This cannot be undone.`,
       confirmLabel: 'Delete notes and edits',
     });
-    if (!choice || store !== s || !manifest || !ingest) return;
+    if (!choice || store !== s || ingest !== queue || storageBusy.has('notes')) return;
     if (touchesFolder && !(await s.ensureWritable())) {
       viewer._showToast(`Editing ${name} wasn't allowed, so the notes inside its .scribe folder stay.`);
       return;
     }
-    for (const entry of Object.values(manifest.docs)) if (entry.hash) closeTabsFor(entry.hash);
-    await forgetDocs(Object.keys(manifest.docs));
-    storageOpen = false;
-    storageSizes = null;
-    storageWork = null;
-    storageInventory = null;
-    if (store !== s || !ingest) return;
-    try {
-      await ingest.scan();
-    } catch (err) {
-      if (store === s) reportRootFailure('refresh', name, err);
-    }
-    if (store !== s || !ingest) return;
+    storageBusy.add('notes');
     render();
-    ingest.start();
+    try {
+      const hashes = await s.savedWorkHashes();
+      for (const tab of unsaved) hashes.add(/** @type {string} */ (tab.libraryHash));
+      for (const hash of hashes) await quietTabsFor(hash);
+      if (store !== s || ingest !== queue) return;
+      for (const hash of hashes) {
+        await s.deleteSidecar(hash);
+        await s.deleteSidecarBackup(hash);
+      }
+      if (revertUndo && hashes.has(revertUndo.hash)) revertUndo = null;
+      let affected = 0;
+      for (const [relPath, entry] of Object.entries(queue.manifest.docs)) {
+        if (!entry.hash || !hashes.has(entry.hash)) continue;
+        affected++;
+        if (queue.dropRecognize(relPath)) silentStops.add(relPath);
+        await queue.enqueue(relPath, {}, { resetSidecar: true, writeManifest: false });
+      }
+      for (const hash of hashes) await reloadTabsFor(hash);
+      await s.writeManifest(queue.manifest);
+      if (store !== s || ingest !== queue) return;
+      render();
+      if (affected) queue.start();
+    } catch (err) {
+      if (store === s) reportRootFailure('delete the notes of', name, err);
+    } finally {
+      storageBusy.delete('notes');
+    }
+    if (store === s && storageOpen) openStorage();
   };
 
   const deleteAllDetails = async () => {
-    if (!store || !manifest) return;
+    if (!store || !manifest || storageBusy.has('details')) return;
     const s = store;
     const name = s.root.name;
     const sizes = storageSizes ?? await s.measure();
@@ -7842,7 +8183,19 @@ export function createLibraryInstance(viewer, opts) {
       viewer._showToast(`Editing ${name} wasn't allowed, so the details inside its .scribe folder stay.`);
       return;
     }
-    await s.deleteDetails();
+    storageBusy.add('details');
+    render();
+    try {
+      fieldFilters.clear();
+      filterAllFolders = false;
+      groupField = null;
+      foldedGroups.clear();
+      await s.deleteDetails();
+    } catch (err) {
+      if (store === s) reportRootFailure('delete the details of', name, err);
+    } finally {
+      storageBusy.delete('details');
+    }
     if (store === s && storageOpen) openStorage();
   };
 
@@ -7880,22 +8233,12 @@ export function createLibraryInstance(viewer, opts) {
         : `${docs} document${plural(docs)} · ${fmtBytes(inApp)} in this app`,
       intro: 'This deletes everything this app keeps for the folder:',
       items,
-      keep: saved || detailed
-        ? `Keep ${saved ? `notes and edits (${savedText})` : ''}${saved && detailed ? ' and ' : ''}${detailed ? detailsText : ''} (${fmtBytes(sizes.notes + sizes.details)}${beside ? ', beside the documents' : ''})`
-        : undefined,
       note: touchesFolder ? 'The PDF files are not changed. This cannot be undone.' : `Nothing in ${name} is changed. This cannot be undone.`,
       confirmLabel: 'Delete library data',
     });
-    if (!choice || store !== s || !manifest) return;
-    if (choice.keep) {
-      storageOpen = false;
-      storageSizes = null;
-      storageWork = null;
-      storageInventory = null;
-      render();
-      await rebuildIndex({ dropCaches: true });
-      return;
-    }
+    if (!choice || store !== s || !manifest || storageBusy.has('all')) return;
+    storageBusy.add('all');
+    render();
     // Asked before the folder closes, while the confirmation's click still counts as a user gesture.
     if (touchesFolder && !(await s.ensureWritable())) viewer._showToast(`Editing ${name} wasn't allowed, so the notes inside its .scribe folder stay.`);
     const handle = s.root;
@@ -7905,8 +8248,12 @@ export function createLibraryInstance(viewer, opts) {
       closed = await closeFolder();
     } finally {
       discardOnClose = false;
+      storageBusy.delete('all');
     }
-    if (!closed) return;
+    if (!closed) {
+      render();
+      return;
+    }
     await s.deleteAll();
     await LibraryStore.forgetFolder(handle);
     recentFolders = await LibraryStore.recentFolders();
@@ -7917,10 +8264,7 @@ export function createLibraryInstance(viewer, opts) {
   const buildStorageSheet = () => {
     const s = /** @type {LibraryStore} */ (store);
     const name = s.root.name;
-    const sizes = storageSizes;
     const docs = manifest ? Object.keys(manifest.docs).length : 0;
-    const saved = storageWork ? (storageWork.unknown ? null : storageWork.files) : 0;
-    const detailed = storageWork?.details ?? 0;
     const sheet = document.createElement('div');
     sheet.className = 'scribe-library-storage';
     if (controlsIn !== 'col') {
@@ -7938,55 +8282,146 @@ export function createLibraryInstance(viewer, opts) {
     sub.className = 'sub';
     sub.textContent = `What this app keeps for ${name}. The PDF files themselves are never touched.`;
     sheet.appendChild(sub);
+    /** Slot updaters run on mount and on in-place renders. @type {Array<() => void>} */
+    const fills = [];
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    /** @param {string} [kind] */
+    const bar = (kind) => {
+      const el = document.createElement('span');
+      el.className = kind ? `ph ${kind}` : 'ph';
+      return el;
+    };
     /**
-     * @param {string} label @param {string} detail @param {number} bytes @param {string} action @param {() => void} onAct @param {boolean} [danger]
-     * @param {boolean} [enabled] - Whether the action has anything to act on.
+     * Put `text` in `el` unless it shows it already.
+     * @param {HTMLElement} el @param {string} text
+     * @returns {boolean} Whether the text changed.
      */
-    const row = (label, detail, bytes, action, onAct, danger = false, enabled = bytes > 0) => {
+    const setText = (el, text) => {
+      if (!el.firstElementChild && el.textContent === text) return false;
+      el.textContent = text;
+      return true;
+    };
+    /** @param {HTMLElement} el @param {string} [kind] */
+    const setBar = (el, kind) => {
+      if (!el.firstElementChild?.classList.contains('ph')) el.replaceChildren(bar(kind));
+    };
+    /**
+     * Fade a slot in when the measurement that fills it has just landed.
+     * @param {HTMLElement} el @param {'sizes'|'work'|'others'} fact
+     */
+    const landed = (el, fact) => {
+      if (storageFresh.has(fact) && !reduced) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' });
+    };
+    /**
+     * @param {string} label @param {string} detail @param {(sizes: NonNullable<typeof storageSizes>) => number} bytes @param {string} action @param {() => void} onAct
+     * @param {{danger?: boolean, enabled?: (sizes: NonNullable<typeof storageSizes>) => boolean, count?: () => ?string, busy?: () => ?string}} [spec]
+     *   `enabled` says whether the action has anything to act on once measured.
+     *   `count` gives the line under the label, or null while still counting.
+     *   `busy` gives the verb to show in place of the action while it runs, or null.
+     */
+    const row = (label, detail, bytes, action, onAct, {
+      danger = false, enabled = (x) => bytes(x) > 0, count, busy,
+    } = {}) => {
       const el = document.createElement('div');
-      el.className = 'row';
+      el.className = count ? 'row meta' : 'row';
       const text = document.createElement('div');
       const l = document.createElement('div');
       l.className = 'l';
       l.textContent = label;
+      text.appendChild(l);
+      const m = document.createElement('div');
+      m.className = 'm';
+      if (count) text.appendChild(m);
       const d = document.createElement('div');
       d.className = 'd';
       d.textContent = detail;
-      text.append(l, d);
+      text.appendChild(d);
       const size = document.createElement('div');
       size.className = 'sz';
-      size.textContent = sizes ? fmtBytes(bytes) : 'Measuring…';
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = danger ? 'act danger' : 'act';
       btn.textContent = action;
-      btn.disabled = !sizes || !enabled;
       btn.addEventListener('click', onAct);
       el.append(text, size, btn);
       sheet.appendChild(el);
+      fills.push(() => {
+        const verb = busy?.() ?? null;
+        const sizes = storageSizes;
+        if (sizes && !verb) {
+          if (setText(size, fmtBytes(bytes(sizes)))) landed(size, 'sizes');
+        } else setBar(size);
+        btn.disabled = !!verb || !sizes || !enabled(sizes);
+        setText(btn, verb ?? action);
+        if (!count) return;
+        const c = count();
+        if (c === null) setBar(m, 'count');
+        else if (setText(m, c)) landed(m, 'work');
+      });
     };
     const previewsDetail = 'Cached page images for faster opening, page-thumbnail scrolling and search previews. Re-created automatically as you view pages.';
-    row('Page previews and thumbnails', previewsDetail, sizes?.previews ?? 0, 'Clear', async () => {
-      await sessions.clearPreviews(s);
-      storageSizes = await s.measure();
+    row('Page previews and thumbnails', previewsDetail, (x) => x.previews, 'Clear', async () => {
+      if (storageBusy.has('previews')) return;
+      storageBusy.add('previews');
+      render();
+      try {
+        await sessions.clearPreviews(s);
+        storageSizes = await s.measure();
+      } catch (err) {
+        if (store === s) reportRootFailure('clear the previews of', name, err);
+      } finally {
+        storageBusy.delete('previews');
+      }
       if (store === s && storageOpen) render();
-    });
+    }, { busy: () => (storageBusy.has('previews') ? 'Clearing' : null) });
     const indexDetail = 'Lets you search text across every document in this folder, including recognized text and edits. Rebuilding does not affect your files or saved work.';
+    const indexCount = () => {
+      if (!manifest) return 'No documents';
+      if (storageBusy.has('index')) return indexCounts.total ? `Rebuilding · ${indexCounts.done} of ${indexCounts.total}` : 'Rebuilding';
+      const n = Object.values(manifest.docs).filter((e) => e.status === 'indexed').length;
+      return n ? `${n} document${n === 1 ? '' : 's'}` : 'No documents';
+    };
     // The row's size counts the manifest too, which is there in a folder with nothing to rebuild.
-    row('Search index', indexDetail, sizes?.index ?? 0, 'Rebuild', () => {
-      closeStorage();
-      rebuildIndex();
-    }, false, docs > 0 || (sizes?.searchAndCovers ?? 0) > 0);
-    let notesDetail = `No document has saved work. Kept ${notesWhere()}.`;
-    if (!storageWork && form === 'column') notesDetail = `Kept ${notesWhere()}.`;
-    else if (saved === null) notesDetail = `The saved work could not be counted. Kept ${notesWhere()}.`;
-    else if (saved) notesDetail = `${saved} of ${docs} document${docs === 1 ? '' : 's'} ${saved === 1 ? 'has' : 'have'} saved work, which cannot be regenerated. Kept ${notesWhere()}.`;
-    row('Notes, edits and recognized text', notesDetail, sizes?.notes ?? 0, 'Delete…', deleteAllNotes, true);
-    let detailsDetail = `No document has details. Kept ${notesWhere()}.`;
-    if (!storageWork && form === 'column') detailsDetail = `Kept ${notesWhere()}.`;
-    else if (detailed) detailsDetail = `${detailed} of ${docs} document${docs === 1 ? '' : 's'} ${detailed === 1 ? 'has' : 'have'} details: title, authors, date and more. Kept ${notesWhere()}.`;
-    else if (storageWork?.detailsFile) detailsDetail = `No document has details yet, though the fields are set up. Kept ${notesWhere()}.`;
-    row('Document details', detailsDetail, sizes?.details ?? 0, 'Delete…', deleteAllDetails, true);
+    row('Search index', indexDetail, (x) => x.index, 'Rebuild', async () => {
+      if (!manifest || storageBusy.has('index')) return;
+      const choice = await openStorageConfirm({
+        title: 'Rebuild the search index?',
+        name,
+        meta: `${docs} document${docs === 1 ? '' : 's'}`,
+        intro: 'This indexes every document in the folder again:',
+        items: ['The search index and the document covers'],
+        note: `Notes, edits and recognized text are kept, and search finds less until the rebuild ends. ${s.notesBeside ? 'The PDF files are not changed' : `Nothing in ${name} is changed`}.`,
+        confirmLabel: 'Rebuild',
+        danger: false,
+      });
+      if (!choice || store !== s || storageBusy.has('index')) return;
+      storageBusy.add('index');
+      indexCounts = { done: 0, total: 0 };
+      render();
+      if (!(await rebuildIndex())) {
+        storageBusy.delete('index');
+        if (store === s && storageOpen) render();
+      }
+    }, { enabled: (x) => docs > 0 || x.searchAndCovers > 0, count: indexCount, busy: () => (storageBusy.has('index') ? 'Rebuilding' : null) });
+    const notesCount = () => {
+      if (!manifest) return 'No documents';
+      if (!storageWork) return null;
+      if (storageWork.unknown) return 'Not counted';
+      return storageWork.files ? `${storageWork.files} document${storageWork.files === 1 ? '' : 's'}` : 'No documents';
+    };
+    const detailsCount = () => {
+      if (!manifest) return 'No documents';
+      if (!storageWork) return null;
+      const n = storageWork.details;
+      if (n) return `${n} document${n === 1 ? '' : 's'}`;
+      return storageWork.detailsFile ? 'No documents (fields set up)' : 'No documents';
+    };
+    row('Notes, edits and recognized text', `Saved work cannot be regenerated. Kept ${notesWhere()}.`, (x) => x.notes, 'Delete', deleteAllNotes, {
+      danger: true, count: notesCount, busy: () => (storageBusy.has('notes') ? 'Deleting' : null),
+    });
+    row('Document details', `Title, authors, date and more. Kept ${notesWhere()}.`, (x) => x.details, 'Delete', deleteAllDetails, {
+      danger: true, count: detailsCount, busy: () => (storageBusy.has('details') ? 'Deleting' : null),
+    });
     const pickerWindow = /** @type {{showDirectoryPicker: (options: {mode: 'read'|'readwrite'}) => Promise<FileSystemDirectoryHandle>}} */ (/** @type {unknown} */ (window));
     /**
      * Copy saved work into a folder the user picks, and report it.
@@ -8018,13 +8453,13 @@ export function createLibraryInstance(viewer, opts) {
       const exp = document.createElement('button');
       exp.type = 'button';
       exp.className = 'act';
-      exp.textContent = 'Export…';
-      exp.disabled = !(sizes && sizes.notes + sizes.details > 0);
+      exp.textContent = 'Export';
       exp.addEventListener('click', () => exportTo((dest) => s.exportNotes(dest)));
+      fills.push(() => { exp.disabled = !(storageSizes && storageSizes.notes + storageSizes.details > 0); });
       const imp = document.createElement('button');
       imp.type = 'button';
       imp.className = 'act';
-      imp.textContent = 'Import…';
+      imp.textContent = 'Import';
       imp.disabled = docs === 0;
       imp.addEventListener('click', async () => {
         const src = await pickerWindow.showDirectoryPicker({ mode: 'read' }).catch(() => null);
@@ -8056,7 +8491,10 @@ export function createLibraryInstance(viewer, opts) {
     const current = s.notesBeside ? 'beside' : 'app';
     /** @type {HTMLInputElement[]} */
     const radios = [];
-    /** @param {'app'|'beside'} value @param {string} label @param {string} detail */
+    /**
+     * @param {'app'|'beside'} value @param {string} label @param {string} detail
+     * @returns {HTMLElement} The detail line.
+     */
     const option = (value, label, detail) => {
       const el = document.createElement('label');
       el.className = 'opt';
@@ -8076,14 +8514,18 @@ export function createLibraryInstance(viewer, opts) {
       el.append(input, text);
       radios.push(input);
       loc.appendChild(el);
+      return od;
     };
-    let appDetail = `Nothing is written into ${name}. Notes and document details are kept as files on this computer, in this app's own data folder.`;
-    if (!shell) {
-      appDetail = `Nothing is written into ${name}. Notes and document details are kept in this browser's storage for this site.`;
-      if (storagePersisted === true) appDetail += ' The browser keeps that storage until this site\'s data is cleared.';
-      else if (storagePersisted === false) appDetail += ' The browser can clear that storage when the device runs low on space, and a private window clears it on closing.';
-    }
-    option('app', 'In this app', appDetail);
+    const appDetail = option('app', 'In this app', '');
+    fills.push(() => {
+      let text = `Nothing is written into ${name}. Notes and document details are kept as files on this computer, in this app's own data folder.`;
+      if (!shell) {
+        text = `Nothing is written into ${name}. Notes and document details are kept in this browser's storage for this site.`;
+        if (storagePersisted === true) text += ' The browser keeps that storage until this site\'s data is cleared.';
+        else if (storagePersisted === false) text += ' The browser can clear that storage when the device runs low on space, and a private window clears it on closing.';
+      }
+      setText(appDetail, text);
+    });
     option('beside', 'Beside the documents', `A hidden .scribe folder inside ${name} holds your notes and document details, so they travel with the folder. Previews and the index stay in this app.${shell ? '' : ' The browser will ask for permission to edit the folder.'}`);
     const mv = document.createElement('div');
     mv.className = 'mv';
@@ -8100,6 +8542,8 @@ export function createLibraryInstance(viewer, opts) {
     mv.append(mvText, mvCancel, mvGo);
     loc.appendChild(mv);
     const chosen = () => (radios.find((r) => r.checked)?.value === 'beside' ? 'beside' : 'app');
+    const moveText = () => `Move ${storageSizes ? `${fmtBytes(storageSizes.notes + storageSizes.details)} of ` : 'the '}notes and details ${chosen() === 'beside' ? 'beside the documents' : 'into this app'}?`;
+    fills.push(() => { if (!mv.hidden) setText(mvText, moveText()); });
     const resetChoice = () => {
       for (const r of radios) r.checked = r.value === current;
       mv.hidden = true;
@@ -8110,7 +8554,7 @@ export function createLibraryInstance(viewer, opts) {
           mv.hidden = true;
           return;
         }
-        mvText.textContent = `Move ${sizes ? `${fmtBytes(sizes.notes + sizes.details)} of ` : 'the '}notes and details ${chosen() === 'beside' ? 'beside the documents' : 'into this app'}?`;
+        mvText.textContent = moveText();
         mv.hidden = false;
       });
     }
@@ -8130,6 +8574,8 @@ export function createLibraryInstance(viewer, opts) {
       } catch (err) {
         viewer._showToast(`Couldn't move the notes — ${err instanceof Error ? err.message.replace(/\.$/, '') : 'the files could not be moved'}.`);
       }
+      // Force a rebuild because s.notesBeside is baked into the row descriptions and radio defaults.
+      storageSheet = null;
       storageSizes = await s.measure();
       if (store === s && storageOpen) render();
     });
@@ -8137,127 +8583,190 @@ export function createLibraryInstance(viewer, opts) {
     foot.className = 'foot';
     const tot = document.createElement('span');
     tot.className = 'tot';
-    tot.textContent = sizes ? `${fmtBytes(sizes.previews + sizes.index + sizes.notes + sizes.details)} in all` : 'Measuring…';
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'act danger';
-    del.textContent = 'Delete Library Data…';
-    del.disabled = !sizes;
+    del.textContent = 'Delete Library Data';
     del.addEventListener('click', deleteLibraryData);
     foot.append(tot, del);
+    fills.push(() => {
+      if (storageSizes) {
+        if (setText(tot, `${fmtBytes(storageSizes.previews + storageSizes.index + storageSizes.notes + storageSizes.details)} in all`)) landed(tot, 'sizes');
+      } else setBar(tot, 'total');
+      del.disabled = !storageSizes || storageBusy.has('all');
+    });
     const inv = document.createElement('div');
     inv.className = 'inv';
-    const it = document.createElement('div');
-    it.className = 'lt';
-    it.textContent = 'Other folders this app keeps data for';
-    inv.appendChild(it);
-    if (!storageInventory) {
-      const measuring = document.createElement('div');
-      measuring.className = 'd';
-      measuring.textContent = 'Measuring…';
-      inv.appendChild(measuring);
-    } else if (!storageInventory.length) {
-      const none = document.createElement('div');
-      none.className = 'd';
-      none.textContent = 'None.';
-      inv.appendChild(none);
-    }
-    (storageInventory ?? []).forEach((item) => {
-      const el = document.createElement('div');
-      el.className = 'row';
-      const text = document.createElement('div');
-      const l = document.createElement('div');
-      l.className = 'l';
-      l.textContent = item.name ?? `A folder no longer remembered (${item.id.slice(0, 8)})`;
-      const d = document.createElement('div');
-      d.className = 'd';
-      const parts = [];
-      if (!item.handle) parts.push('No longer connected');
-      else if (!item.listed) parts.push('Not in the Recent list');
-      if (item.handle && !item.available) parts.push('Folder not found');
-      const savedText = item.work.unknown ? 'saved work that could not be counted' : `saved work for ${item.work.files} document${item.work.files === 1 ? '' : 's'}`;
-      const detailsText = item.work.details ? `details for ${item.work.details} document${item.work.details === 1 ? '' : 's'}` : 'a details file with fields and no documents';
-      const detailed = item.work.details > 0 || item.work.detailsFile;
-      parts.push(item.notesBeside ? 'Notes beside the documents' : savedText);
-      if (!item.notesBeside && detailed) parts.push(detailsText);
-      d.textContent = parts.join(' · ');
-      text.append(l, d);
-      const size = document.createElement('div');
-      size.className = 'sz';
-      size.textContent = fmtBytes(item.sizes.previews + item.sizes.index + item.sizes.notes + item.sizes.details);
-      const acts = document.createElement('div');
-      acts.className = 'acts';
-      if (item.work.files > 0 || item.work.unknown || detailed) {
-        const exp = document.createElement('button');
-        exp.type = 'button';
-        exp.className = 'act';
-        exp.textContent = 'Export…';
-        exp.addEventListener('click', () => exportTo((dest) => LibraryStore.exportNotes(item.id, dest)));
-        acts.appendChild(exp);
-      }
-      const recoverable = storageRecoverable.get(item.id);
-      if (recoverable && (recoverable.n || recoverable.details)) {
-        const rec = document.createElement('button');
-        rec.type = 'button';
-        rec.className = 'act';
-        rec.textContent = 'Recover…';
-        rec.addEventListener('click', async () => {
-          const ok = await openStorageConfirm({
-            title: `Recover saved work from ${item.name ?? 'this folder'}?`,
-            name,
-            meta: `${[
-              recoverable.n ? `${recoverable.n} of its documents ${recoverable.n === 1 ? 'has' : 'have'} saved work` : '',
-              recoverable.details ? `${recoverable.details} ${recoverable.n ? '' : 'of its documents '}${recoverable.details === 1 ? 'has' : 'have'} details` : '',
-            ].filter(Boolean).join(' and ')} kept for ${item.name ? `“${item.name}”` : 'the other folder'}`,
-            intro: `This moves into ${name}:`,
-            items: [
-              recoverable.n ? `Notes, edits and recognized text for ${recoverable.n} document${recoverable.n === 1 ? '' : 's'}` : '',
-              recoverable.details ? `Document details for ${recoverable.details} document${recoverable.details === 1 ? '' : 's'}` : '',
-            ].filter(Boolean),
-            note: 'Documents that already have saved work or a detail here keep it. The PDF files are not changed.',
-            confirmLabel: 'Recover',
-            danger: false,
-          });
-          const { from } = ok && store === s ? await recoverableFrom(s, item) : { from: null };
-          if (!from) return;
-          const n = await takeSavedWork(from, true);
-          if (!n.cancelled) viewer._showToast(`Recovered ${takenText(n.notes, n.details)}.`);
-          if (store === s && storageOpen) openStorage();
-        });
-        acts.appendChild(rec);
-      }
-      const forget = document.createElement('button');
-      forget.type = 'button';
-      forget.className = 'act danger';
-      forget.textContent = item.handle ? 'Forget…' : 'Delete…';
-      forget.addEventListener('click', async () => {
-        const who = item.name ?? 'this folder';
-        const ok = await openStorageConfirm({
-          title: item.handle ? `Forget ${who}?` : `Delete the data kept for ${who}?`,
-          name: who,
-          meta: item.notesBeside ? 'Notes beside the documents' : [savedText, detailed ? detailsText : ''].filter(Boolean).join(' · '),
-          intro: 'This deletes everything this app keeps for the folder:',
-          items: [
-            'Page previews and thumbnails, document covers and the search index',
-            !item.notesBeside && (item.work.files > 0 || item.work.unknown) ? `Notes, edits and recognized text, ${savedText} (${fmtBytes(item.sizes.notes)})` : '',
-            !item.notesBeside && detailed ? `${item.work.details ? `Document details for ${item.work.details} document${item.work.details === 1 ? '' : 's'}` : 'The document details file, with its fields and no document'} (${fmtBytes(item.sizes.details)})` : '',
-          ].filter(Boolean),
-          note: item.name ? `Nothing in ${item.name} is changed. This cannot be undone.` : 'This cannot be undone.',
-          confirmLabel: item.handle ? 'Forget folder' : 'Delete',
-        });
-        if (!ok) return;
-        await LibraryStore.deleteAppData(item.id);
-        if (item.handle) await LibraryStore.forgetFolder(item.handle);
-        recentFolders = await LibraryStore.recentFolders();
-        publishFolders();
-        storageInventory = storageInventory?.filter((other) => other.id !== item.id) ?? null;
-        if (store === s && storageOpen) render();
-      });
-      acts.appendChild(forget);
-      el.append(text, size, acts);
-      inv.appendChild(el);
+    const it = document.createElement('button');
+    it.type = 'button';
+    it.className = 'lt disc';
+    it.innerHTML = `<span class="chev">${slotIcon('chevron12')}</span><span class="lbl"></span><span class="n"></span>`;
+    /** @type {HTMLElement} */ (it.querySelector('.lbl')).textContent = 'Other folders this app keeps data for';
+    const invCount = /** @type {HTMLElement} */ (it.querySelector('.n'));
+    const rows = document.createElement('div');
+    rows.className = 'rows';
+    it.addEventListener('click', () => {
+      storageOthersOpen = !storageOthersOpen;
+      render();
+      if (storageOthersOpen && !storageInventory) measureOthers(s);
     });
-    sheet.append(loc, isLibrary ? inv : document.createDocumentFragment(), foot);
+    inv.append(it, rows);
+    /** What the rows were last built for. */
+    let rowsFor = { inv: /** @type {unknown} */ (undefined), open: false, remembered: -1 };
+    fills.push(() => {
+      const remembered = recentFolders.filter((r) => r.id && r.id !== s.id && typeof r.notesBeside === 'boolean');
+      if (it.getAttribute('aria-expanded') !== String(storageOthersOpen)) it.setAttribute('aria-expanded', String(storageOthersOpen));
+      setText(invCount, String(storageInventory ? storageInventory.length : remembered.length));
+      // Rows are rebuilt only when what they show changes, so a button in them keeps focus through other fills.
+      if (rowsFor.inv === storageInventory && rowsFor.open === storageOthersOpen && rowsFor.remembered === remembered.length) return;
+      rowsFor = { inv: storageInventory, open: storageOthersOpen, remembered: remembered.length };
+      rows.replaceChildren();
+      if (!storageOthersOpen) return;
+      if (!storageInventory) {
+        remembered.forEach((r) => {
+          const el = document.createElement('div');
+          el.className = 'row';
+          const text = document.createElement('div');
+          const l = document.createElement('div');
+          l.className = 'l';
+          l.textContent = r.handle.name;
+          const d = document.createElement('div');
+          d.className = 'd';
+          d.appendChild(bar('wide'));
+          text.append(l, d);
+          const size = document.createElement('div');
+          size.className = 'sz';
+          size.appendChild(bar());
+          const acts = document.createElement('div');
+          acts.className = 'acts';
+          const forget = document.createElement('button');
+          forget.type = 'button';
+          forget.className = 'act danger';
+          forget.textContent = 'Forget';
+          forget.disabled = true;
+          acts.appendChild(forget);
+          el.append(text, size, acts);
+          rows.appendChild(el);
+        });
+        return;
+      }
+      if (!storageInventory.length) {
+        const none = document.createElement('div');
+        none.className = 'd';
+        none.textContent = 'None.';
+        rows.appendChild(none);
+        return;
+      }
+      storageInventory.forEach((item) => {
+        const el = document.createElement('div');
+        const text = document.createElement('div');
+        const l = document.createElement('div');
+        l.className = 'l';
+        l.textContent = item.name ?? `A folder no longer remembered (${item.id.slice(0, 8)})`;
+        text.appendChild(l);
+        const facts = folderFacts(item);
+        el.className = facts ? 'row meta' : 'row';
+        if (facts) {
+          const m = document.createElement('div');
+          m.className = 'm';
+          m.textContent = facts;
+          text.appendChild(m);
+        }
+        const d = document.createElement('div');
+        d.className = 'd';
+        const {
+          hasWork, hasDetails, savedText, detailsText,
+        } = workText(item);
+        const state = !item.handle ? 'No longer connected' : !item.available ? 'Folder not found' : !item.listed ? 'Not in the Recent list' : '';
+        let stakes;
+        if (item.notesBeside) stakes = 'Cached index and previews · notes travel with the folder';
+        else if (!hasWork && !hasDetails) stakes = 'Cached index and previews · no saved notes';
+        else {
+          const kept = [hasWork ? savedText : '', hasDetails ? detailsText : ''].filter(Boolean).join(' and ');
+          stakes = `${kept.charAt(0).toUpperCase()}${kept.slice(1)} kept in this app`;
+        }
+        d.textContent = [state, stakes].filter(Boolean).join(' · ');
+        text.appendChild(d);
+        const size = document.createElement('div');
+        size.className = 'sz';
+        size.textContent = fmtBytes(item.sizes.previews + item.sizes.index + item.sizes.notes + item.sizes.details);
+        const acts = document.createElement('div');
+        acts.className = 'acts';
+        if (!item.available) {
+          const locate = document.createElement('button');
+          locate.type = 'button';
+          locate.className = 'act';
+          locate.textContent = 'Locate';
+          locate.addEventListener('click', async () => {
+            if (!(await locateFolder(item)) || store !== s || !storageOpen) return;
+            storageInventory = null;
+            storageRecoverable = new Map();
+            render();
+            measureOthers(s);
+          });
+          acts.appendChild(locate);
+        }
+        if (hasWork || hasDetails) {
+          const exp = document.createElement('button');
+          exp.type = 'button';
+          exp.className = 'act';
+          exp.textContent = 'Export';
+          exp.addEventListener('click', () => exportTo((dest) => LibraryStore.exportNotes(item.id, dest)));
+          acts.appendChild(exp);
+        }
+        const recoverable = storageRecoverable.get(item.id);
+        if (recoverable && (recoverable.n || recoverable.details)) {
+          const rec = document.createElement('button');
+          rec.type = 'button';
+          rec.className = 'act';
+          rec.textContent = 'Recover';
+          rec.addEventListener('click', async () => {
+            const ok = await openStorageConfirm({
+              title: `Recover saved work from ${item.name ?? 'this folder'}?`,
+              name,
+              meta: `${[
+                recoverable.n ? `${recoverable.n} of its documents ${recoverable.n === 1 ? 'has' : 'have'} saved work` : '',
+                recoverable.details ? `${recoverable.details} ${recoverable.n ? '' : 'of its documents '}${recoverable.details === 1 ? 'has' : 'have'} details` : '',
+              ].filter(Boolean).join(' and ')} kept for ${item.name ? `“${item.name}”` : 'the other folder'}`,
+              intro: `This moves into ${name}:`,
+              items: [
+                recoverable.n ? `Notes, edits and recognized text for ${recoverable.n} document${recoverable.n === 1 ? '' : 's'}` : '',
+                recoverable.details ? `Document details for ${recoverable.details} document${recoverable.details === 1 ? '' : 's'}` : '',
+              ].filter(Boolean),
+              note: 'Documents that already have saved work or a detail here keep it. The PDF files are not changed.',
+              confirmLabel: 'Recover',
+              danger: false,
+            });
+            const { from } = ok && store === s ? await recoverableFrom(s, item) : { from: null };
+            if (!from) return;
+            const n = await takeSavedWork(from, true);
+            if (!n.cancelled) viewer._showToast(`Recovered ${takenText(n.notes, n.details)}.`);
+            if (store === s && storageOpen) openStorage();
+          });
+          acts.appendChild(rec);
+        }
+        const forget = document.createElement('button');
+        forget.type = 'button';
+        forget.className = 'act danger';
+        forget.textContent = item.handle ? 'Forget' : 'Delete';
+        forget.addEventListener('click', async () => {
+          if (!(await forgetFolderData(item)) || store !== s || !storageOpen) return;
+          storageInventory = storageInventory?.filter((other) => other.id !== item.id) ?? null;
+          render();
+        });
+        acts.appendChild(forget);
+        el.append(text, size, acts);
+        rows.appendChild(el);
+      });
+      landed(rows, 'others');
+    });
+    sheet.append(loc, foot, isLibrary ? inv : document.createDocumentFragment());
+    const fill = () => {
+      for (const f of fills) f();
+      storageFresh.clear();
+    };
+    storageSheet = { el: sheet, store: s, fill };
+    fill();
     return sheet;
   };
 
@@ -8314,9 +8823,8 @@ export function createLibraryInstance(viewer, opts) {
     li('Text edits, page changes, form entries, and bookmarks');
     const note = document.createElement('div');
     note.className = 'note';
-    const openTab = viewer._tabs.some((tab) => tab.libraryHash === entry.hash && ownsTab(tab));
     const recog = recognizingPath === relPath ? ' Its text recognition under way will be discarded.' : entry.ocrQueued ? ' Its queued text recognition will be dropped.' : '';
-    note.textContent = `The PDF file in your folder is not changed. You can undo this right afterward.${openTab ? ' Its open tab will close.' : ''}${recog}`;
+    note.textContent = `The PDF file in your folder is not changed. You can undo this right afterward.${recog}`;
     const foot = document.createElement('div');
     foot.className = 'foot';
     const cancel = document.createElement('button');
@@ -8502,31 +9010,14 @@ export function createLibraryInstance(viewer, opts) {
   /** @type {Awaited<ReturnType<typeof LibraryStore.recentFolders>>} */
   let recentFolders = [];
   /**
-   * Take a folder off the Recent list, leaving its saved work and details where they are.
-   * A closed folder with neither saved work nor a details file in the app loses its record and its data.
-   * One with either keeps its record, unlisted, and loses its regenerable data.
-   * The open folder is only unlisted.
+   * Take a folder off the Recent list while keeping its stored data.
    * @param {FileSystemDirectoryHandle} h
    */
   const hideFolder = async (h) => {
     const rec = await LibraryStore.recordFor(h);
     if (!rec) return;
-    if (!rec.id) {
-      await LibraryStore.forgetFolder(h);
-      return;
-    }
-    if (store && await sameEntry(store.root, h)) {
-      await LibraryStore.updateRecord(h, { listed: false });
-      return;
-    }
-    const work = await LibraryStore.savedWorkIn(rec.id);
-    if (work.files > 0 || work.unknown || work.details > 0 || work.detailsFile) {
-      await LibraryStore.deleteCachesIn(rec.id);
-      await LibraryStore.updateRecord(h, { listed: false });
-    } else {
-      await LibraryStore.deleteAppData(rec.id);
-      await LibraryStore.forgetFolder(h);
-    }
+    if (!rec.id) await LibraryStore.forgetFolder(h);
+    else await LibraryStore.updateRecord(h, { listed: false });
   };
   const publishFolders = () => {
     if (!isLibrary) return;
@@ -8600,7 +9091,9 @@ export function createLibraryInstance(viewer, opts) {
     const paths = [...changedPaths];
     changedPaths.clear();
     if (!visible || fullTextResults || !manifest || !paths.length) return;
-    let whole = storageOpen || Object.keys(manifest.docs).length !== lastListed.entries
+    // The sheet draws no document, and closing it draws the list afresh.
+    if (storageOpen) return;
+    let whole = Object.keys(manifest.docs).length !== lastListed.entries
       || new Set(manifest.dirs ?? []).size !== lastListed.dirs || (manifest.others?.length ?? 0) !== lastListed.others;
     if (!whole) {
       if (!lastListed.at) lastListed.at = new Map(lastListed.docs.map(([p], i) => [p, i]));
@@ -8790,6 +9283,10 @@ export function createLibraryInstance(viewer, opts) {
           ranSinceEnd = false;
           recognizeStopping = false;
           syncJob();
+          if (storageBusy.has('index') && !rebuildPreparing && !ingest?.pendingCount()) {
+            storageBusy.delete('index');
+            if (storageOpen) openStorage();
+          }
           const run = queueRun;
           // Keep `queueRun` open if `recognizeGate` held remaining recognition tasks when the loop exited.
           if (!ingest?.recognizeLane.length) {
@@ -9285,6 +9782,7 @@ export function createLibraryInstance(viewer, opts) {
     ingest?.close();
     resetRunState();
     storageOpen = false;
+    storageBusy.clear();
     storageSizes = null;
     storageWork = null;
     storageInventory = null;
@@ -9351,8 +9849,9 @@ export function createLibraryInstance(viewer, opts) {
     return true;
   };
   const openFolder = async () => {
-    const s = await pickFolder();
-    if (!s) return;
+    const picked = await pickFolder();
+    if (!picked) return;
+    const s = await offerReconnect(picked);
     if (await heldElsewhere(s.id)) {
       refuseHeldElsewhere(s);
       return;
@@ -9381,6 +9880,11 @@ export function createLibraryInstance(viewer, opts) {
       viewer._showToast(`Couldn't open “${handle.name}” — ${err instanceof Error ? err.message.replace(/\.$/, '') : 'the folder is not available'}.`);
       return;
     }
+    // Probe after permission is granted, because folderExists returns true when an unpermitted handle throws NotAllowedError.
+    if (!(await LibraryStore.folderExists(handle))) {
+      await offerMissingFolder(handle, s);
+      return;
+    }
     if (await heldElsewhere(s.id)) {
       refuseHeldElsewhere(s);
       return;
@@ -9395,9 +9899,10 @@ export function createLibraryInstance(viewer, opts) {
    * Rebuild the search index from an empty one, and with it every document's cover.
    * Sidecars are untouched, so rebuilding the derived data cannot lose a user edit.
    * @param {{dropCaches?: boolean}} [opts] - `dropCaches` also deletes the covers and the page previews.
+   * @returns {Promise<boolean>} Whether the rebuild started.
    */
   const rebuildIndex = async ({ dropCaches = false } = {}) => {
-    if (!store || !manifest || !ingest || fsOpBusy || rebuildPreparing) return;
+    if (!store || !manifest || !ingest || fsOpBusy || rebuildPreparing) return false;
     const s = store;
     const queue = ingest;
     rebuildPreparing = true;
@@ -9410,20 +9915,20 @@ export function createLibraryInstance(viewer, opts) {
       await queue.settling;
       // A folder move or rename that began meanwhile ends first as well, since the scan must not walk a half-moved tree.
       while (fsOpBusy) await new Promise((resolve) => { setTimeout(resolve, 50); });
-      if (store !== s || ingest !== queue) return;
+      if (store !== s || ingest !== queue) return false;
       fsOpBusy = true;
       scanning = true;
       if (dropCaches) {
         sessions.reset();
         await s.deleteCaches();
-        if (store !== s) return;
+        if (store !== s) return false;
       }
       // The one search client answers for whichever folder is open, so no await stands between the check above and this call.
       await engine.reset().catch((err) => console.error('The search index could not be emptied.', err));
-      if (store !== s || ingest !== queue) return;
+      if (store !== s || ingest !== queue) return false;
       queue.discoveryLane.length = 0;
       await queue.scan().catch(() => { });
-      if (store !== s || ingest !== queue) return;
+      if (store !== s || ingest !== queue) return false;
       queue.enqueueRebuild();
       await s.writeManifest(queue.manifest);
     } finally {
@@ -9431,10 +9936,11 @@ export function createLibraryInstance(viewer, opts) {
       if (scanning) fsOpBusy = false;
       rebuildPreparing = false;
     }
-    if (store !== s || ingest !== queue) return;
+    if (store !== s || ingest !== queue) return false;
     render();
     if (fullTextResults) runFullTextSearch(fullTextQuery);
     queue.start();
+    return true;
   };
   // --- Folder actions -----------------------------------------------------
   const previewClose = (/** @type {boolean} */ on) => viewer._tabStripElem?.classList.toggle('scribe-tab-close-preview', on);

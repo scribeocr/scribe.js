@@ -2279,6 +2279,47 @@ class ScribePDFViewer {
   async openProvisional(seed, {
     activate = true, group = 0, preview = false, program = false, fitWidth = false, openAddress = null, ...fields
   } = {}) {
+    const doc = this._hookProvisional(seed);
+    return this._openDocAsTab(doc, seed.name || 'Document', {
+      ...fields, lastPage: seed.initialPage ?? 0, activate, group, preview, program, fitWidth, openAddress,
+    });
+  }
+
+  /**
+   * Replace `tab`'s document in place with `seed`, keeping its strip position, page, and zoom.
+   * @param {{doc: import('../../js/containers/scribeDoc.js').ScribeDoc, lastPage: number, asleep: boolean, waking: boolean}} tab
+   * @param {ProvisionalSeed} seed
+   */
+  async _replaceTabDoc(tab, seed) {
+    const prev = tab.doc;
+    const doc = this._hookProvisional(seed);
+    const page = Math.min(seed.initialPage ?? tab.lastPage ?? 0, Math.max(0, doc.inputData.pageCount - 1));
+    tab.doc = doc;
+    tab.lastPage = page;
+    tab.asleep = false;
+    tab.waking = false;
+    this._modes.rebase(tab);
+    const g = this._rightGroup;
+    if (this.doc === prev) {
+      const zoom = this.scribe.zoomLevel;
+      await this._setDoc(doc, page, false, false, { keepSurface: true });
+      this.zoomTo(zoom);
+    } else if (g && g.viewer.doc === prev) {
+      g.active = null;
+      await this._activateGroupTab(tab);
+    } else {
+      this._renderTabs();
+    }
+    prev.close().catch(() => {});
+    this._applyTabResourcePolicy();
+  }
+
+  /**
+   * Wire a provisional seed's preview and search hooks onto its document.
+   * @param {ProvisionalSeed} seed
+   * @returns {import('../../js/containers/scribeDoc.js').ScribeDoc}
+   */
+  _hookProvisional(seed) {
     const { doc } = seed;
     // Fonts back the word-object layer (search marks, carets).
     // The call is memoized process-wide, so it is not awaited here.
@@ -2327,9 +2368,7 @@ class ScribePDFViewer {
       this._showToast(`Couldn't load “${seed.name || 'this document'}” — the preview stays available.`);
       this._modes.laneTextSettled(doc);
     });
-    return this._openDocAsTab(doc, seed.name || 'Document', {
-      ...fields, lastPage: seed.initialPage ?? 0, activate, group, preview, program, fitWidth, openAddress,
-    });
+    return doc;
   }
 
   /**

@@ -337,7 +337,7 @@ const sizeOfDir = async (dir, skip = new Set()) => {
  * @property {(id: string, name: string, bytes: ArrayBuffer) => Promise<void>} write
  * @property {(id: string, name: string) => Promise<void>} delete
  * @property {(id: string) => Promise<Array<{name: string, size: number}>>} list
- * @property {() => Promise<Array<{id: string, name: ?string, files: Array<{name: string, size: number}>}>>} dirs
+ * @property {() => Promise<Array<{id: string, name: ?string, path: ?string, lastOpened: number, files: Array<{name: string, size: number}>}>>} dirs
  * @property {(id: string) => Promise<void>} remove
  */
 
@@ -349,6 +349,7 @@ const sizeOfDir = async (dir, skip = new Set()) => {
  * @property {() => void} [folderPickCancel]
  * @property {(folder: {id: ?string, freshId: string, name: string, listing: ?{count: number, head: Array<[string, number]>}}) =>
  *   Promise<{id: string, path: ?string, dir: ?string, needsListing?: boolean}>} [bindFolder]
+ * @property {(fromId: string, toId: string) => Promise<{path: ?string, dir: ?string}>} [rebindFolder]
  */
 
 /**
@@ -655,24 +656,52 @@ export class LibraryStore {
   }
 
   /**
-   * Prompt the user to pick a library folder. Must run within a user gesture.
-   * @returns {Promise<LibraryStore>}
+   * Ask the user for a folder.
+   * Must run within a user gesture.
+   * @returns {Promise<FileSystemDirectoryHandle>}
    */
-  static async connectNew() {
+  static async pickDirectory() {
     const shell = shellBridge();
     // Opening only reads the folder, so the browser's prompt asks to view it, and each action that writes asks to edit.
     // The desktop shell grants the picker's write request without a prompt and learns the folder's path from it, so there the picker still asks to edit.
     const mode = shell ? 'readwrite' : 'read';
-    // The shell counts the permission requests of this window from here to the bind below as this pick's.
+    // The shell counts the permission requests of this window from here to the next bind as this pick's.
     shell?.folderPickBegin?.();
-    let handle;
     try {
       // @ts-ignore - showDirectoryPicker is Chromium-only and absent from lib.dom.
-      handle = await window.showDirectoryPicker({ mode });
+      return await window.showDirectoryPicker({ mode });
     } catch (err) {
       shell?.folderPickCancel?.();
       throw err;
     }
+  }
+
+  /**
+   * Bind `handle` to the data kept under `id`, as the folder's new place.
+   * @param {FileSystemDirectoryHandle} handle
+   * @param {string} id
+   * @param {?string} [from] - A fresh id the handle was bound under by the pick that found it, whose binding moves to `id`.
+   * @returns {Promise<?string>} The folder's directory as the desktop shell shows it, or null in a browser.
+   */
+  static async relink(handle, id, from = null) {
+    const rebind = shellBridge()?.rebindFolder;
+    // A second bind has no pick to learn the path from, so the first bind's path moves over instead.
+    const bound = from && rebind ? await rebind(from, id) : await LibraryStore.bindFolder(handle, id);
+    const old = (await LibraryStore.recentRecords()).find((r) => r.id === id);
+    // Recent records without a boolean notesBeside are skipped as uninitialized.
+    const notesBeside = typeof old?.notesBeside === 'boolean' ? old.notesBeside
+      : !!(await handle.getDirectoryHandle(DATA_DIR).then((d) => d.getDirectoryHandle('docs')).catch(() => null));
+    await LibraryStore.persistHandle(handle, { id, notesBeside });
+    return bound?.dir ?? null;
+  }
+
+  /**
+   * Prompt the user to pick a root folder for the document library.
+   * Must run within a user gesture.
+   * @returns {Promise<LibraryStore>}
+   */
+  static async connectNew() {
+    const handle = await LibraryStore.pickDirectory();
     const known = await LibraryStore.recordFor(handle);
     const bound = await LibraryStore.bindFolder(handle, known?.id ?? null);
     await LibraryStore.persistHandle(handle, bound ? { id: bound.id } : {});
@@ -1335,36 +1364,41 @@ export class LibraryStore {
   /**
    * Every root folder the app keeps data for, whether the registry lists it or its data outlived its record.
    * A root folder without a record has a null `handle`, and the name its data directory recorded, when it recorded one.
+   * `docs` is its manifest's document count, or null without a manifest, and `path` is where the desktop shell last saw it.
    * @returns {Promise<Array<{id: string, handle: ?FileSystemDirectoryHandle, name: ?string, listed: boolean, available: boolean,
    *   notesBeside: boolean, sizes: {previews: number, index: number, notes: number, details: number},
-   *   work: {files: number, edited: number, recognized: number, details: number, detailsFile: boolean, unknown: boolean}}>>}
+   *   work: {files: number, edited: number, recognized: number, details: number, detailsFile: boolean, unknown: boolean, docs: ?number},
+   *   docs: ?number, lastOpened: number, path: ?string}>>}
    */
   static async inventory() {
     const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR).catch(() => null);
-    /** @type {Map<string, FileSystemDirectoryHandle>} */
-    const dirs = new Map();
+    /** @type {Set<string>} */
+    const dirs = new Set();
     // @ts-ignore - entries() is missing from lib.dom's FileSystemDirectoryHandle.
-    if (appRoot) for await (const [name, handle] of appRoot.entries()) if (handle.kind === 'directory') dirs.set(name, handle);
+    if (appRoot) for await (const [name, handle] of appRoot.entries()) if (handle.kind === 'directory') dirs.add(name);
     // On the desktop a root folder's saved work sits outside the site's storage, and can outlive everything kept there.
-    /** @type {Map<string, ?string>} */
-    const shellNames = new Map();
-    for (const dir of await shellBridge()?.savedWork?.dirs() ?? []) shellNames.set(dir.id, dir.name);
-    /** @param {string} id */
-    const sizesOf = async (id) => {
-      const dir = dirs.get(id) ?? null;
-      let notes = 0;
-      let details = 0;
-      try {
-        for (const file of await (await LibraryStore.appDocs(id, false))?.list() ?? []) {
-          if (file.name === DETAILS_FILE) details += file.size;
-          else notes += file.size;
-        }
-      } catch { /* A directory that cannot be read counts as nothing, and `savedWorkIn` reports it as not counted. */ }
+    /** @type {Map<string, {name: ?string, path: ?string, lastOpened: number}>} */
+    const shellRecords = new Map();
+    for (const dir of await shellBridge()?.savedWork?.dirs() ?? []) shellRecords.set(dir.id, { name: dir.name, path: dir.path ?? null, lastOpened: dir.lastOpened ?? 0 });
+    /**
+     * @param {string} id
+     * @param {?FileSystemDirectoryHandle} handle
+     * @param {{listed: boolean, available: boolean, notesBeside: boolean}} state
+     */
+    const item = async (id, handle, state) => {
+      const record = await LibraryStore.folderRecordIn(id);
+      const shellRecord = shellRecords.get(id);
+      const work = await LibraryStore.savedWorkIn(id);
       return {
-        previews: await sizeOfDir(dir ? await dir.getDirectoryHandle('pages').catch(() => null) : null),
-        index: await sizeOfDir(dir, new Set(['pages', 'docs', FOLDER_FILE])),
-        notes,
-        details,
+        id,
+        handle,
+        name: handle?.name ?? shellRecord?.name ?? record.name,
+        ...state,
+        sizes: await LibraryStore.sizesIn(id),
+        work,
+        docs: work.docs,
+        lastOpened: record.lastOpened || shellRecord?.lastOpened || 0,
+        path: shellRecord?.path ?? null,
       };
     };
     const out = [];
@@ -1373,40 +1407,133 @@ export class LibraryStore {
       // A record whose root folder never finished opening has no notesBeside setting and no stored data.
       if (!r.id || typeof r.notesBeside !== 'boolean') continue;
       recorded.add(r.id);
-      out.push({
-        id: r.id,
-        handle: r.handle,
-        name: r.handle.name,
-        listed: r.listed !== false,
-        available: await LibraryStore.folderExists(r.handle),
-        notesBeside: r.notesBeside,
-        sizes: await sizesOf(r.id),
-        work: await LibraryStore.savedWorkIn(r.id),
-      });
+      out.push(await item(r.id, r.handle, { listed: r.listed !== false, available: await LibraryStore.folderExists(r.handle), notesBeside: r.notesBeside }));
     }
-    for (const id of new Set([...dirs.keys(), ...shellNames.keys()])) {
-      if (recorded.has(id)) continue;
-      let name = shellNames.get(id) ?? null;
-      const dir = dirs.get(id);
-      const file = !name && dir ? await readFileIn(dir, FOLDER_FILE) : null;
-      if (file) {
-        try {
-          const record = JSON.parse(await file.text());
-          if (typeof record?.name === 'string') name = record.name;
-        } catch { /* A directory whose record cannot be read is listed without a name. */ }
-      }
-      out.push({
-        id,
-        handle: null,
-        name,
-        listed: false,
-        available: false,
-        notesBeside: false,
-        sizes: await sizesOf(id),
-        work: await LibraryStore.savedWorkIn(id),
-      });
+    for (const id of new Set([...dirs, ...shellRecords.keys()])) {
+      if (!recorded.has(id)) out.push(await item(id, null, { listed: false, available: false, notesBeside: false }));
     }
     return out;
+  }
+
+  /**
+   * The manifest kept for a root folder, open or closed.
+   * @param {string} id
+   * @returns {Promise<?LibraryManifest>} Null when none is stored or it cannot be read.
+   */
+  static async manifestIn(id) {
+    if (!id) return null;
+    const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR).catch(nullIfAbsent);
+    const dataDir = appRoot ? await appRoot.getDirectoryHandle(id).catch(nullIfAbsent) : null;
+    const file = dataDir ? await readFileIn(dataDir, MANIFEST_FILE) : null;
+    if (!file) return null;
+    try {
+      const manifest = JSON.parse(await file.text());
+      return manifest && typeof manifest === 'object' && manifest.docs ? manifest : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The name and last opening a root folder's data directory recorded.
+   * @param {string} id
+   * @returns {Promise<{name: ?string, lastOpened: number}>}
+   */
+  static async folderRecordIn(id) {
+    const none = { name: null, lastOpened: 0 };
+    if (!id) return none;
+    const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR).catch(nullIfAbsent);
+    const dataDir = appRoot ? await appRoot.getDirectoryHandle(id).catch(nullIfAbsent) : null;
+    const file = dataDir ? await readFileIn(dataDir, FOLDER_FILE) : null;
+    if (!file) return none;
+    try {
+      const record = JSON.parse(await file.text());
+      return { name: typeof record?.name === 'string' ? record.name : null, lastOpened: typeof record?.lastOpened === 'number' ? record.lastOpened : 0 };
+    } catch {
+      return none;
+    }
+  }
+
+  /**
+   * Byte totals of what the app keeps for a root folder, open or closed.
+   * @param {string} id
+   * @returns {Promise<{previews: number, index: number, notes: number, details: number}>}
+   */
+  static async sizesIn(id) {
+    const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR).catch(nullIfAbsent);
+    const dir = appRoot && id ? await appRoot.getDirectoryHandle(id).catch(nullIfAbsent) : null;
+    let notes = 0;
+    let details = 0;
+    try {
+      for (const file of await (await LibraryStore.appDocs(id, false))?.list() ?? []) {
+        if (file.name === DETAILS_FILE) details += file.size;
+        else notes += file.size;
+      }
+    } catch { /* A directory that cannot be read counts as nothing, and `savedWorkIn` reports it as not counted. */ }
+    return {
+      previews: await sizeOfDir(dir ? await dir.getDirectoryHandle('pages').catch(() => null) : null),
+      index: await sizeOfDir(dir, new Set(['pages', 'docs', FOLDER_FILE])),
+      notes,
+      details,
+    };
+  }
+
+  /**
+   * How far a folder matches the documents a manifest lists.
+   * Up to 30 documents spread through the manifest are looked for at their recorded paths with their recorded sizes.
+   * When most are not there, the folder's first 2,000 entries are searched for the rest by name and size, which finds documents moved within it.
+   * @param {FileSystemDirectoryHandle} handle
+   * @param {LibraryManifest} manifest
+   * @returns {Promise<{checked: number, found: number, moved: number}>}
+   */
+  static async matchFolder(handle, manifest) {
+    const entries = Object.entries(manifest.docs).filter(([, e]) => e && e.size > 0);
+    const step = Math.max(1, Math.floor(entries.length / 30));
+    /** @type {typeof entries} */
+    const sample = [];
+    for (let i = 0; i < entries.length && sample.length < 30; i += step) sample.push(entries[i]);
+    /** @type {Map<string, number>} Documents not at their recorded paths, by name and size. */
+    const missing = new Map();
+    let found = 0;
+    for (const [relPath, e] of sample) {
+      const parts = relPath.split('/');
+      const name = /** @type {string} */ (parts.pop());
+      try {
+        let dir = handle;
+        for (const part of parts) dir = await dir.getDirectoryHandle(part);
+        if ((await (await dir.getFileHandle(name)).getFile()).size === e.size) {
+          found++;
+          continue;
+        }
+      } catch { /* Not at its recorded path. */ }
+      const key = `${name}\u0000${e.size}`;
+      missing.set(key, (missing.get(key) ?? 0) + 1);
+    }
+    let moved = 0;
+    if (missing.size && found < Math.ceil(sample.length * 0.8)) {
+      const names = new Set([...missing.keys()].map((key) => key.slice(0, key.indexOf('\u0000'))));
+      const stack = [handle];
+      let seen = 0;
+      while (stack.length && seen < 2000) {
+        const dir = /** @type {{entries(): AsyncIterable<[string, FileSystemDirectoryHandle | FileSystemFileHandle]>}} */ (/** @type {unknown} */ (stack.pop()));
+        try {
+          for await (const [name, h] of dir.entries()) {
+            if (++seen > 2000) break;
+            if (name.startsWith('.')) continue;
+            if (h.kind === 'directory') stack.push(h);
+            else if (names.has(name)) {
+              const key = `${name}\u0000${(await h.getFile()).size}`;
+              const left = missing.get(key) ?? 0;
+              if (left) {
+                moved++;
+                missing.set(key, left - 1);
+              }
+            }
+          }
+        } catch { /* A folder that cannot be listed holds nothing to match. */ }
+      }
+    }
+    return { checked: sample.length, found, moved };
   }
 
   /**
@@ -1539,6 +1666,21 @@ export class LibraryStore {
     };
   }
 
+  /**
+   * Hashes with a sidecar or a sidecar backup in either docs directory.
+   * @returns {Promise<Set<string>>}
+   */
+  async savedWorkHashes() {
+    const out = new Set();
+    for (const dir of [this.docsDir, this.otherDocsDir]) {
+      for (const file of dir ? await dir.list() : []) {
+        const m = /^([0-9a-f]{16})\.work(?:\.bak)?$/.exec(file.name);
+        if (m) out.add(m[1]);
+      }
+    }
+    return out;
+  }
+
   async clearPreviews() {
     const pagesDir = /** @type {FileSystemDirectoryHandle} */ (this.pagesDir);
     const names = [];
@@ -1609,8 +1751,9 @@ export class LibraryStore {
   /**
    * Whether a closed folder holds saved work in the app, how many documents its details file covers, and whether that file exists at all.
    * A caller treats a result with `unknown` set as saved work present, since nothing may be deleted on a count that failed.
+   * `docs` is the manifest's document count, or null without a manifest.
    * @param {string} id
-   * @returns {Promise<{files: number, edited: number, recognized: number, details: number, detailsFile: boolean, unknown: boolean}>}
+   * @returns {Promise<{files: number, edited: number, recognized: number, details: number, detailsFile: boolean, unknown: boolean, docs: ?number}>}
    */
   static async savedWorkIn(id) {
     try {
@@ -1625,16 +1768,20 @@ export class LibraryStore {
           details = Object.keys(parseDetails(await text.text()).docs).length;
         } catch { /* Corrupt details.json. */ }
       }
-      const appRoot = await (await navigator.storage.getDirectory()).getDirectoryHandle(APP_DATA_DIR).catch(nullIfAbsent);
-      const dataDir = appRoot ? await appRoot.getDirectoryHandle(id).catch(nullIfAbsent) : null;
-      const file = dataDir ? await readFileIn(dataDir, MANIFEST_FILE) : null;
-      const entries = file ? Object.values(JSON.parse(await file.text())?.docs ?? {}) : [];
+      const manifest = await LibraryStore.manifestIn(id);
+      const entries = Object.values(manifest?.docs ?? {});
       return {
-        files, edited: entries.filter((e) => e && e.editedAt).length, recognized: entries.filter((e) => e && e.recognizedAt).length, details, detailsFile, unknown: false,
+        files,
+        edited: entries.filter((e) => e && e.editedAt).length,
+        recognized: entries.filter((e) => e && e.recognizedAt).length,
+        details,
+        detailsFile,
+        unknown: false,
+        docs: manifest ? entries.length : null,
       };
     } catch {
       return {
-        files: 0, edited: 0, recognized: 0, details: 0, detailsFile: false, unknown: true,
+        files: 0, edited: 0, recognized: 0, details: 0, detailsFile: false, unknown: true, docs: null,
       };
     }
   }

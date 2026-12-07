@@ -752,7 +752,11 @@ ipcMain.handle('saved-work-delete', async (_event, id, name) => {
   });
 });
 ipcMain.handle('saved-work-list', (_event, id) => savedWorkFiles(savedWorkPath(id)));
-ipcMain.handle('saved-work-dirs', async () => (await folderRecords()).map(({ id, name, files }) => ({ id, name, files })));
+ipcMain.handle('saved-work-dirs', async () => (await folderRecords()).map(({
+  id, name, path: folderPath, lastOpened, files,
+}) => ({
+  id, name, path: folderPath, lastOpened, files,
+})));
 ipcMain.handle('saved-work-remove', async (_event, id) => {
   const dir = savedWorkPath(id);
   return inTurn(id, async () => {
@@ -764,6 +768,21 @@ ipcMain.handle('saved-work-remove', async (_event, id) => {
       await writeFolderPathsFile();
     }
   });
+});
+ipcMain.handle('folder-rebind', async (_event, fromId, toId) => {
+  if (!FOLDER_ID.test(fromId) || !FOLDER_ID.test(toId) || fromId === toId) throw new Error('Not a folder.');
+  const real = shellState.folderPaths[fromId];
+  if (!real) return { path: null, dir: null };
+  delete shellState.folderPaths[fromId];
+  shellState.folderPaths[toId] = real;
+  saveShellState();
+  await writeFolderPathsFile();
+  await inTurn(toId, async () => {
+    if (fs.existsSync(savedWorkPath(toId))) await writeFolderRecord(toId);
+  });
+  const home = app.getPath('home');
+  const parent = path.dirname(real);
+  return { path: real, dir: parent === home || parent.startsWith(home + path.sep) ? `~${parent.slice(home.length)}` : parent };
 });
 
 // File System Access handles carry no path, so permission traffic is the only place the shell sees where a root folder sits on disk.

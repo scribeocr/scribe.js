@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   folderPickBegin: () => ipcRenderer.send('folder-pick-begin'),
   folderPickCancel: () => ipcRenderer.send('folder-pick-cancel'),
   bindFolder: (folder) => ipcRenderer.invoke('folder-bind', folder),
+  rebindFolder: (fromId, toId) => ipcRenderer.invoke('folder-rebind', fromId, toId),
   // Reads go through `/_saved-work/<id>/<name>` on the app's origin.
   savedWork: {
     opened: (id, name) => ipcRenderer.invoke('saved-work-opened', id, name),
