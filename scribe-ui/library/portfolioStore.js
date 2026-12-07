@@ -1,6 +1,6 @@
 // The library store's method surface over a PDF portfolio's embedded files, held in memory while the portfolio is open.
 // The library view, its ingest and its preview panes call these methods without knowing the files live inside another PDF, so this surface has to stay in step with LibraryStore.
-import { RASTER_BUDGET_BYTES } from './libraryStore.js';
+import { RASTER_BUDGET_BYTES, previewId, liveEditPreviewIds } from './libraryStore.js';
 
 /**
  * @typedef {Object} PortfolioMember
@@ -229,9 +229,10 @@ export class PortfolioStore {
   }
 
   /**
-   * @param {Map<string, Map<number, Blob>>} byHash
+   * @template {number|string} K
+   * @param {Map<string, Map<K, Blob>>} byHash
    * @param {string} hash
-   * @param {number} n
+   * @param {K} n
    * @param {Blob} blob
    */
   #writePageBlob(byHash, hash, n, blob) {
@@ -245,17 +246,26 @@ export class PortfolioStore {
     pages.set(n, blob);
   }
 
-  /** @param {string} hash @param {number} n @param {Blob} blob */
-  async writePageRaster(hash, n, blob) {
-    this.#writePageBlob(this.rasters, hash, n, blob);
+  /** @param {string} hash @param {number} sourcePageN @param {Blob} blob @param {string} [key] */
+  async writePageRaster(hash, sourcePageN, blob, key = '') {
+    this.#writePageBlob(this.rasters, hash, previewId(sourcePageN, key), blob);
   }
 
-  /** @param {string} hash @param {number} n @returns {Promise<?Blob>} */
-  async readPageRaster(hash, n) {
-    return this.rasters.get(hash)?.get(n) ?? null;
+  /** @param {string} hash @param {number} sourcePageN @param {string} [key] @returns {Promise<?Blob>} */
+  async readPageRaster(hash, sourcePageN, key = '') {
+    return this.rasters.get(hash)?.get(previewId(sourcePageN, key)) ?? null;
   }
 
-  /** @param {string} hash @returns {Promise<Set<number>>} The pages of `hash` that have a stored raster. */
+  /** @param {string} hash @param {number} sourcePageN @param {string} key */
+  async deletePageRaster(hash, sourcePageN, key) {
+    const pages = this.rasters.get(hash);
+    const blob = pages?.get(previewId(sourcePageN, key));
+    if (!pages || !blob) return;
+    pages.delete(previewId(sourcePageN, key));
+    this.rasterBytes = (this.rasterBytes ?? 0) - blob.size;
+  }
+
+  /** @param {string} hash @returns {Promise<Set<string>>} Stored page-preview ids for `hash`. */
   async listPageRasters(hash) {
     return new Set(this.rasters.get(hash)?.keys());
   }
@@ -292,6 +302,13 @@ export class PortfolioStore {
         for (const hash of [...map.keys()]) {
           if (!inUse.has(hash)) map.delete(hash);
         }
+      }
+    }
+    for (const [hash, pages] of this.rasters) {
+      const live = liveEditPreviewIds(entries, hash);
+      if (!live) continue;
+      for (const id of [...pages.keys()]) {
+        if (id.includes('-') && !live.has(id)) pages.delete(id);
       }
     }
     /** @type {Map<string, number>} */

@@ -286,7 +286,7 @@ export function createResultsView({
         if (myGen !== resultsGen) break;
         const t = /** @type {ThumbItem} */ (thumbQueue.shift());
         try {
-          const url = await sessions.pageImage(t.hash, t.pageN);
+          const url = await sessions.pageImage(t.hash, t.pageN, { hash: t.hash, relPath: t.relPath, entry: t.entry });
           if (myGen !== resultsGen) break;
           if (url || t.marks) t.img.innerHTML = `${url ? `<img alt="" src="${url}">` : ''}${t.marks || ''}`;
           if (!url && !rasterless.includes(t)) rasterless.push(t);

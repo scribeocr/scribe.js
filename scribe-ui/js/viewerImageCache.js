@@ -360,10 +360,13 @@ export class ViewerImageCache {
       // Re-rendering an expensive page would hitch the zoom, so reuse the off-width raster.
       if (haveW < wantW) this._ensureCapUpgrade(n);
     } else if (!slot || !sufficient) {
-      const render = () => images.renderViewerRaster(n, wantW, lane).then((w) => {
-        if (w && w !== SKIPPED && w.imageBitmap) doc.rasterRendered?.(n, w.imageBitmap);
-        return w;
-      });
+      const render = () => {
+        const color = scribe.ScribeDoc.defaults.colorMode === 'color';
+        return images.renderViewerRaster(n, wantW, lane).then((w) => {
+          if (color && w && w !== SKIPPED && w.imageBitmap) doc.rasterRendered?.(n, w.imageBitmap);
+          return w;
+        });
+      };
       // An empty slot does not mean the page is unchanged, because an edit clears the slot too.
       // The change count is the document's, not this viewer's `_contentSeq`, so every viewer refuses the stored raster of an edited page.
       const storedRaster = !slot && images.renderInvalidations(n) === 0 ? doc.storedRaster : null;

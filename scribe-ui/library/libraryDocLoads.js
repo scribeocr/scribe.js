@@ -5,7 +5,7 @@ import scribeLib from '../../scribe.js';
 import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
 import { openDocumentFromFile } from '../js/controls/tools.js';
 import { matchByPlace } from '../js/viewerSearch.js';
-import { titleOf } from './libraryStore.js';
+import { filedAs, titleOf } from './libraryStore.js';
 
 /**
  * @typedef {Array<{page: number, tier: number, count: number, marks: Array<[number, number]>}>} NearMatches
@@ -135,8 +135,8 @@ export function createDocLoads({ sessions, engine, getStore }) {
       doc,
       initialPage: Math.min(pageN, doc.pageMetrics.length - 1),
       name: titleOf(relPath),
-      raster: (n) => (edited() ? null : sessions.pageImage(hash, n)),
-      rendered: (n, bitmap) => { if (!edited()) sessions.storeFromBitmap(ref, n, bitmap).catch(() => {}); },
+      raster: (n) => (edited() ? null : sessions.pageImage(hash, n, ref, filedAs(doc, n))),
+      rendered: (n, bitmap) => { if (!edited()) sessions.storeFromBitmap(ref, n, bitmap, filedAs(doc, n)).catch(() => {}); },
       find: findThroughIndex(hash, doc),
       failed,
     };

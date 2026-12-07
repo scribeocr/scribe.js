@@ -12,7 +12,7 @@ import { CM_COPY_SVG } from '../js/viewerCanvasInteraction.js';
 import { filesNamedForPdf } from '../js/controls/tools.js';
 import {
   LibraryStore, folderNameProblem, handleDocs, sameEntry, titleOf,
-  hashBytes,
+  hashBytes, previewId, previewKeysOf,
 } from './libraryStore.js';
 import { PortfolioStore } from './portfolioStore.js';
 import { createSearchClient } from './search/searchClient.js';
@@ -2410,10 +2410,26 @@ export function createLibraryInstance(viewer, opts) {
       delete entry.ocrError;
     }
     // A save can delete, insert or rotate pages, and a provisional document lays its pages out from these.
+    const pagesBefore = entry.pageCount;
     entry.pageCount = doc.pageMetrics.length;
     entry.pageDims = doc.pageMetrics.map((pm) => [
       Math.round(pm.dims.width * 100) / 100, Math.round(pm.dims.height * 100) / 100, pm.rotation || 0,
     ]);
+    const keys = await previewKeysOf(doc);
+    const before = JSON.stringify([pagesBefore, entry.pageSources ?? null, entry.pageEdits ?? null]);
+    const live = new Set(Object.entries(keys.pageEdits ?? {}).map(([n, key]) => previewId(keys.pageSources?.[Number(n)] ?? Number(n), key)));
+    /** @type {Array<[number, string]>} The edit previews this save retired. */
+    const retired = [];
+    for (const [n, key] of Object.entries(entry.pageEdits ?? {})) {
+      const sourcePageN = entry.pageSources?.[Number(n)] ?? Number(n);
+      if (!live.has(previewId(sourcePageN, key))) retired.push([sourcePageN, key]);
+    }
+    if (keys.pageSources) entry.pageSources = keys.pageSources;
+    else delete entry.pageSources;
+    if (keys.pageEdits) entry.pageEdits = keys.pageEdits;
+    else delete entry.pageEdits;
+    // The session keeps its pictures by page position, so a save that moved or edited pages has made them stale.
+    if (JSON.stringify([entry.pageCount, entry.pageSources ?? null, entry.pageEdits ?? null]) !== before) sessions.resetPages(hash, retired);
     saveManifestSoon();
     try {
       const pictured = await coverOf(doc);
@@ -2440,19 +2456,27 @@ export function createLibraryInstance(viewer, opts) {
   const saveTabIfDirty = async (tab, { lift = false } = {}) => {
     // A tab another instance opened (the document library's, or another portfolio's) checkpoints through that instance.
     if (!ownsTab(tab)) return;
-    // This checkpoint is the only per-tab exit hook, so clean tabs persist their visited rasters here too.
-    if (tab?.libraryHash && store && manifest) {
-      const entry = Object.values(manifest.docs).find((e) => e.hash === tab.libraryHash);
-      if (entry && tab.libraryRelPath) loads.persistRasterWindow(tab.libraryRelPath, entry, /** @type {any} */(tab).lastPage ?? 0);
-    }
     if (!tab || !tab.libraryHash || !store) return;
+    const hash = tab.libraryHash;
+    // This checkpoint is the only per-tab exit hook, so a tab's visited pages are persisted here too.
+    // Dirty tabs wait until after writing the sidecar because `persistRasterWindow` renders from saved files on disk.
+    const persistVisited = () => {
+      const entry = manifest ? Object.values(manifest.docs).find((e) => e.hash === hash) : null;
+      if (entry && tab.libraryRelPath) loads.persistRasterWindow(tab.libraryRelPath, entry, tab.lastPage ?? 0);
+    };
     // A line edit still committing lands first, so the hold below sees it and a lifted save carries it.
     const landing = viewer._modes?.commitInFlight(tab);
     if (landing) await landing;
-    if (!lift && viewer._modes?.dirty(tab)) return;
+    if (!lift && viewer._modes?.dirty(tab)) {
+      persistVisited();
+      return;
+    }
     // What is edited during a save is still unsaved after it, and is saved here.
     while (tab.librarySaving) await tab.librarySaving;
-    if (!tab.libraryDirty) return;
+    if (!tab.libraryDirty) {
+      persistVisited();
+      return;
+    }
     tab.libraryDirty = false;
     tab.librarySaving = (async () => {
       const importing = ingest;
@@ -2483,6 +2507,7 @@ export function createLibraryInstance(viewer, opts) {
         tab.librarySaveFailed = undefined;
         await indexed;
         await afterSidecarSaved(tab.libraryHash, tab.doc, recognized);
+        persistVisited();
       } catch (err) {
         tab.libraryDirty = true;
         // Unsaved edits live only in the open tab, so keep a banner visible instead of a transient toast.

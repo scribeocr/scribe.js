@@ -29,6 +29,75 @@ export const RASTER_BUDGET_BYTES = 1.5 * 1024 * 1024 * 1024;
  */
 export const PAGE_THUMB_VERSION = 2;
 
+/**
+ * Identifier under which a stored page preview is listed, combining `sourcePageN` and any edit key.
+ * @param {number} sourcePageN
+ * @param {string} key
+ */
+export const previewId = (sourcePageN, key) => (key ? `${sourcePageN}-${key}` : `${sourcePageN}`);
+
+/**
+ * Preview ids of the edited pages currently referenced by manifest entries for `hash`.
+ * @param {LibraryDocEntry[]} entries
+ * @param {string} hash
+ * @returns {?Set<string>} Null when `hash` has no manifest entry or has a pending ingest.
+ */
+export const liveEditPreviewIds = (entries, hash) => {
+  const owners = entries.filter((e) => e.hash === hash);
+  if (!owners.length || owners.some((e) => e.status === 'pending')) return null;
+  return new Set(owners.flatMap((e) => Object.entries(e.pageEdits ?? {}).map(([n, key]) => previewId(e.pageSources?.[Number(n)] ?? Number(n), key))));
+};
+
+/**
+ * The key of display slot `n`'s content edits and stamp annotation overrides, or '' when it has none.
+ * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
+ * @param {number} n
+ * @returns {Promise<string>}
+ */
+export const pageEditKeyOf = async (doc, n) => {
+  const edits = doc.images.renderEdits(n);
+  if (!edits || (edits.records.length === 0 && !edits.stamps)) return '';
+  return hashBytes(new TextEncoder().encode(JSON.stringify([edits.records, edits.stamps ?? null])).buffer);
+};
+
+/**
+ * Source page index and edit hash describing display slot `n`'s rendered preview.
+ * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
+ * @param {number} n
+ * @returns {Promise<{sourcePageN: number, key: string}>} `sourcePageN` is -1 for a page from another file, and `key` is `''` when unedited.
+ */
+export const filedAs = async (doc, n) => {
+  const pm = doc.pageMetrics[n];
+  const sourcePageN = pm?.sourcePageN ?? n;
+  const ownPage = (pm?.sourceId ?? doc.images.primarySourceId) === doc.images.primarySourceId && sourcePageN >= 0;
+  if (!ownPage) return { sourcePageN: -1, key: '' };
+  return { sourcePageN, key: doc.images.sourcePageAsFiled(n) >= 0 ? '' : await pageEditKeyOf(doc, n) };
+};
+
+/**
+ * Compute a manifest entry's `pageSources` and `pageEdits` fields for `doc`, omitting `pageSources` when every page is the file's own page at its own index and `pageEdits` when none are edited.
+ * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
+ * @returns {Promise<{pageSources?: number[], pageEdits?: Object<string, string>}>}
+ */
+export const previewKeysOf = async (doc) => {
+  /** @type {number[]} */
+  const pageSources = [];
+  /** @type {Object<string, string>} */
+  const pageEdits = {};
+  let inOrder = true;
+  let edited = false;
+  for (let n = 0; n < doc.pageMetrics.length; n++) {
+    const { sourcePageN, key } = await filedAs(doc, n);
+    pageSources.push(sourcePageN);
+    if (sourcePageN !== n) inOrder = false;
+    if (key) {
+      pageEdits[n] = key;
+      edited = true;
+    }
+  }
+  return { pageSources: inOrder ? undefined : pageSources, pageEdits: edited ? pageEdits : undefined };
+};
+
 // Display names are always the file name, never PDF metadata.
 // Info Titles in the wild are word-processor template paths, "untitled", and similar junk.
 /** @param {string} relPath */
@@ -81,6 +150,10 @@ export const folderNameProblem = (name) => {
  * @property {number} [arrived] - Epoch ms when a drag last moved the document into its current folder; absent until then.
  * @property {Array<[number, number, number]>} [pageDims] - Per-page `[width, height, rotation]` in points, captured at ingest.
  *    Recorded only from an open the app performs anyway, never from one run to measure.
+ * @property {number[]} [pageSources] - Source PDF page index for each display page, or -1 for a page from another file.
+ *    Omitted while every page is the file's own page at its own index.
+ * @property {Object<string, string>} [pageEdits] - Content and stamp-annotation edit hash by display page index for edited own pages.
+ *    Omitted when no own page is edited.
  * @property {boolean} [portfolio] - The file is a PDF portfolio (a catalog with a collection dictionary), so opening it lists its embedded files rather than showing its cover page.
  * @property {boolean} [checkHash] - The next ingest must find the file's bytes still under `hash`, and badges the entry changed when it does not.
  * @property {string} [coverOf] - What the stored cover pictures: the first page's source page, its rotation and a hash of the edits to its content.
@@ -1135,44 +1208,63 @@ export class LibraryStore {
   }
 
   /**
+   * First capture-group match for every file in `hash`'s page directory matching `pattern`.
    * @param {string} hash
    * @param {RegExp} pattern
-   * @returns {Promise<Set<number>>}
+   * @returns {Promise<Set<string>>}
    */
   async #listPageFiles(hash, pattern) {
-    /** @type {Set<number>} */
+    /** @type {Set<string>} */
     const out = new Set();
     const dir = await /** @type {FileSystemDirectoryHandle} */ (this.pagesDir).getDirectoryHandle(hash).catch(() => null);
     if (!dir) return out;
     // @ts-ignore - entries() is missing from lib.dom's FileSystemDirectoryHandle.
     for await (const [name, handle] of dir.entries()) {
       const m = pattern.exec(name);
-      if (m && handle.kind === 'file') out.add(Number(m[1]));
+      if (m && handle.kind === 'file') out.add(m[1]);
     }
     return out;
   }
 
   /**
+   * Store a page preview for `sourcePageN` and optional edit `key`.
    * @param {string} hash
-   * @param {number} n - 0-indexed page.
+   * @param {number} sourcePageN
    * @param {Blob} blob
+   * @param {string} [key]
    */
-  async writePageRaster(hash, n, blob) {
-    await this.#writePageFile(hash, `r${PAGE_THUMB_VERSION}-${n}.webp`, blob);
+  async writePageRaster(hash, sourcePageN, blob, key = '') {
+    await this.#writePageFile(hash, `${key ? 'e' : 'p'}${PAGE_THUMB_VERSION}-${previewId(sourcePageN, key)}.webp`, blob);
   }
 
-  /** @param {string} hash @param {number} n @returns {Promise<?Blob>} */
-  async readPageRaster(hash, n) {
-    return this.#readPageFile(hash, `r${PAGE_THUMB_VERSION}-${n}.webp`);
+  /** @param {string} hash @param {number} sourcePageN @param {string} [key] @returns {Promise<?Blob>} */
+  async readPageRaster(hash, sourcePageN, key = '') {
+    return this.#readPageFile(hash, `${key ? 'e' : 'p'}${PAGE_THUMB_VERSION}-${previewId(sourcePageN, key)}.webp`);
   }
 
   /**
-   * The pages of `hash` that have a raster stored by this version of the renderer.
+   * Delete a stored page preview.
    * @param {string} hash
-   * @returns {Promise<Set<number>>}
+   * @param {number} sourcePageN
+   * @param {string} key
+   */
+  async deletePageRaster(hash, sourcePageN, key) {
+    const dir = await /** @type {FileSystemDirectoryHandle} */ (this.pagesDir).getDirectoryHandle(hash).catch(() => null);
+    if (!dir) return;
+    const name = `${key ? 'e' : 'p'}${PAGE_THUMB_VERSION}-${previewId(sourcePageN, key)}.webp`;
+    const file = await readFileIn(dir, name);
+    if (!file) return;
+    await deleteFileIn(dir, name);
+    if (this.rasterBytes !== null) this.rasterBytes -= file.size;
+  }
+
+  /**
+   * Stored page-preview ids for `hash` written by the current renderer version.
+   * @param {string} hash
+   * @returns {Promise<Set<string>>}
    */
   async listPageRasters(hash) {
-    return this.#listPageFiles(hash, new RegExp(`^r${PAGE_THUMB_VERSION}-(\\d+)\\.webp$`));
+    return this.#listPageFiles(hash, new RegExp(`^[pe]${PAGE_THUMB_VERSION}-(\\d+(?:-[0-9a-f]+)?)\\.webp$`));
   }
 
   /**
@@ -1196,7 +1288,7 @@ export class LibraryStore {
    * @returns {Promise<Set<number>>}
    */
   async listPageThumbs(hash) {
-    return this.#listPageFiles(hash, new RegExp(`^t${PAGE_THUMB_VERSION}-(\\d+)\\.jpg$`));
+    return new Set([...await this.#listPageFiles(hash, new RegExp(`^t${PAGE_THUMB_VERSION}-(\\d+)\\.jpg$`))].map(Number));
   }
 
   /**
@@ -1653,14 +1745,17 @@ export class LibraryStore {
       let bytes = 0;
       /** @type {Array<[string, number]>} */
       const obsolete = [];
+      const live = liveEditPreviewIds(entries, hash);
       // @ts-ignore - entries() is missing from lib.dom's FileSystemDirectoryHandle.
       for await (const [name, fileHandle] of handle.entries()) {
         if (fileHandle.kind !== 'file') continue;
         const { size } = await fileHandle.getFile();
         bytes += size;
-        // A raster stored before rasters carried a version is named by its page alone.
-        const version = /^(?:t|r)(\d+)-\d+\.(?:jpg|webp)$/.exec(name)?.[1];
-        if ((version !== undefined && Number(version) !== PAGE_THUMB_VERSION) || /^\d+\.webp$/.test(name)) obsolete.push([name, size]);
+        // Unversioned `<n>.webp` and position-keyed `r<v>-<n>.webp` files are legacy preview formats.
+        const version = /^[tpe](\d+)-/.exec(name)?.[1];
+        const edit = /^e\d+-(\d+-[0-9a-f]+)\.webp$/.exec(name)?.[1];
+        if ((version !== undefined && Number(version) !== PAGE_THUMB_VERSION) || /^(?:r\d+-)?\d+\.webp$/.test(name)
+          || (edit !== undefined && live !== null && !live.has(edit))) obsolete.push([name, size]);
       }
       for (const [name, size] of obsolete) {
         try {

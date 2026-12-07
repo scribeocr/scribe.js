@@ -558,19 +558,29 @@ export class ImageStore {
   };
 
   /**
+   * 0-based source page index when display slot `n` shows a page from this document's own PDF with no content edits or stamp-annotation overrides, or -1.
+   * @param {number} n - Page number
+   * @param {?RenderEdits} [edits] - Precomputed render edits for slot `n`.
+   * @returns {number}
+   */
+  sourcePageAsFiled = (n, edits = this.#editsForPage(n, false)) => {
+    const pm = this.#pageMetrics[n];
+    const sourcePageN = pm?.sourcePageN ?? n;
+    const ownPage = (pm?.sourceId ?? this.primarySourceId) === this.primarySourceId && sourcePageN >= 0;
+    // Viewers and thumbnail rails overlay highlights in the DOM, so text-markup annotations do not disqualify caching.
+    const asFiled = !edits || (edits.records.length === 0 && !edits.stamps);
+    return ownPage && asFiled ? sourcePageN : -1;
+  };
+
+  /**
    * The source page under which display slot `n`'s thumbnail is filed in the host's thumbnail store, or -1 when it is not kept there.
    * @param {number} n - Page number
    * @param {?RenderEdits} edits
    * @returns {number}
    */
   #thumbCachePage = (n, edits) => {
-    const pm = this.#pageMetrics[n];
-    const sourcePageN = pm?.sourcePageN ?? n;
-    const ownPage = (pm?.sourceId ?? this.primarySourceId) === this.primarySourceId && sourcePageN >= 0;
-    // `edits.textMarkup` is `[]` on every non-image render because the rail overlays highlights in DOM, so only content edits or stamp annotation overrides disqualify caching.
-    const asSource = !edits || (edits.records.length === 0 && !edits.stamps);
-    const kept = this.#thumbCache && this.inputModes.pdf && this.pdfDims300[n] && ownPage && asSource && !this.#ephemeralRecords.has(n);
-    return kept ? sourcePageN : -1;
+    const kept = this.#thumbCache && this.inputModes.pdf && this.pdfDims300[n] && !this.#ephemeralRecords.has(n);
+    return kept ? this.sourcePageAsFiled(n, edits) : -1;
   };
 
   /**

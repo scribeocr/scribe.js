@@ -11,7 +11,7 @@ import { TEXT_MARKUP_ANNOT_TYPES } from '../../js/addHighlights.js';
  */
 import { openDocumentFromFile, filesNamedForPdf } from '../js/controls/tools.js';
 import { poolCap, poolStats } from '../../js/pdfWorkerPool.js';
-import { hashBytes } from './libraryStore.js';
+import { hashBytes, pageEditKeyOf, previewKeysOf } from './libraryStore.js';
 import { openLibraryDoc } from './libraryDocLoads.js';
 
 /** Byte budget past which no additional source file starts while another is in flight. */
@@ -60,14 +60,11 @@ export const PRISTINE_COVER = ':0:0:';
  */
 export const coverOf = async (doc) => {
   const pm = doc.pageMetrics[0];
-  const edits = doc.contentEdits?.pages?.[0];
-  const editsHash = edits?.length ? await hashBytes(new TextEncoder().encode(JSON.stringify(edits)).buffer) : '';
-  const stamps = doc.images.renderEdits(0)?.stamps;
-  const stampsHash = stamps ? await hashBytes(new TextEncoder().encode(JSON.stringify(stamps)).buffer) : '';
+  const editKey = await pageEditKeyOf(doc, 0);
   const markup = (doc.annotations?.pages?.[0] || []).filter((a) => a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type));
   const markupHash = markup.length ? await hashBytes(new TextEncoder().encode(JSON.stringify(markup)).buffer) : '';
   const ownPage = (pm?.sourceId ?? doc.images.primarySourceId) === doc.images.primarySourceId;
-  return `${ownPage ? '' : pm.sourceId}:${pm?.sourcePageN ?? 0}:${pm?.rotation || 0}:${editsHash}${stampsHash ? `:${stampsHash}` : ''}${markupHash ? `:m${markupHash}` : ''}`;
+  return `${ownPage ? '' : pm.sourceId}:${pm?.sourcePageN ?? 0}:${pm?.rotation || 0}:${editKey}${markupHash ? `:m${markupHash}` : ''}`;
 };
 
 /**
@@ -882,12 +879,15 @@ export class LibraryIngest {
         outcome = 'pending';
         return;
       }
+      /** @type {Awaited<ReturnType<typeof previewKeysOf>>} */
+      let keys = {};
       if (sidecar) {
         const sourceDims = doc.pageMetrics.map((pm) => pm.dims);
         await doc.close();
         doc = await scribeLib.openDocument({ pdfFiles: [new File([buf], relPath.split('/').pop() || relPath)] }, { pdfWorkerN: 1, saved: { records, work: sidecar, text: false } });
         // Restore any OCR-file page dimensions, since opening with `saved` sizes pages from the PDF alone.
         for (const [i, pm] of doc.pageMetrics.entries()) pm.dims = sourceDims[pm.sourcePageN ?? i] ?? pm.dims;
+        keys = await previewKeysOf(doc);
         // No await sits between this check and addDoc below, so any save starting afterwards queues behind addDoc in the search client.
         if (entry.editedAt !== editedAtRead || this.savesInFlight.has(hash)) {
           outcome = 'pending';
@@ -900,6 +900,11 @@ export class LibraryIngest {
       entry.pageDims = doc.pageMetrics.map((pm) => [
         Math.round(pm.dims.width * 100) / 100, Math.round(pm.dims.height * 100) / 100, pm.rotation || 0,
       ]);
+      if (keys.pageSources) entry.pageSources = keys.pageSources;
+      else delete entry.pageSources;
+      if (JSON.stringify(entry.pageEdits ?? null) !== JSON.stringify(keys.pageEdits ?? null)) this.store.trimDue = true;
+      if (keys.pageEdits) entry.pageEdits = keys.pageEdits;
+      else delete entry.pageEdits;
       recordTextSignals(entry, doc);
       if (sidecar && doc.sessionMarks.editedAt != null) entry.editedAt = doc.sessionMarks.editedAt;
       else delete entry.editedAt;

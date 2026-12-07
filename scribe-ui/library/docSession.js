@@ -4,6 +4,7 @@ import scribeLib from '../../scribe.js';
 import {
   renderPageRaster, PAGE_RASTER_WIDTH, RASTER_LOSSY_QUALITY, RASTER_LOSSLESS_CAP,
 } from './libraryIngest.js';
+import { filedAs, previewId } from './libraryStore.js';
 
 /** How many idle live documents the pool keeps open before evicting the least recently used. */
 const MAX_IDLE_LIVE = 2;
@@ -23,6 +24,14 @@ const COVER_URL_SLACK = 40;
  * @returns {Promise<string>}
  */
 const stableUrl = async (blob) => URL.createObjectURL(new Blob([await blob.arrayBuffer()], { type: blob.type }));
+
+/**
+ * Source page index and edit key for display slot `n` from `entry`, defaulting to unedited slot `n`.
+ * @param {?import('./libraryStore.js').LibraryDocEntry} [entry]
+ * @param {number} n
+ * @returns {{sourcePageN: number, key: string}}
+ */
+const filedByEntry = (entry, n) => ({ sourcePageN: entry?.pageSources?.[n] ?? n, key: entry?.pageEdits?.[n] ?? '' });
 
 /** @param {DocSession} s */
 const closePixels = (s) => {
@@ -59,12 +68,14 @@ class DocSession {
     this.coverPromise = null;
     /** @type {Map<number, string>} Page -> object URL over the page's raster, stored or rendered this session. */
     this.pageUrls = new Map();
-    /** @type {Map<number, Blob>} Rasters rendered this session and not stored, kept so a later view of the page can store them. */
+    /** @type {Map<number, PendingRaster>} Rasters rendered this session and not stored, kept so a later view of the page can store them. */
     this.pageBlobs = new Map();
     /** @type {Map<number, Promise<?string>>} */
     this.rasterPending = new Map();
-    /** @type {?Promise<Set<number>>} The pages with a stored raster, listed once, so a page without one is answered without a file read. */
+    /** @type {?Promise<Set<string>>} Stored page-preview ids for this document. */
     this.storedPages = null;
+    /** @type {?Promise<boolean>} Whether the file on disk still matches an indexed entry's size and modification time. */
+    this.fileAsIndexed = null;
     /** @type {?Promise<Set<number>>} The source pages with a stored thumbnail. */
     this.storedThumbs = null;
     /** Whether the pool has asked this session's pixel source to close once its running job settles. */
@@ -77,6 +88,14 @@ class DocSession {
  * @property {string} hash
  * @property {string} relPath
  * @property {import('./libraryStore.js').LibraryDocEntry} entry
+ */
+
+/**
+ * Unstored page preview rendered this session alongside its storage key.
+ * @typedef {Object} PendingRaster
+ * @property {Blob} blob
+ * @property {number} sourcePageN
+ * @property {string} key
  */
 
 export class DocSessions {
@@ -216,8 +235,26 @@ export class DocSessions {
     } : {
       pdfWorkerN: 1, usePDFText: { native: { main: false, supp: false }, ocr: { main: false, supp: false } },
     });
-    doc.images.setThumbCache(await this.thumbCache(ref, file));
+    const cache = await this.thumbCache(ref, file);
+    s.fileAsIndexed = Promise.resolve(cache !== null);
+    doc.images.setThumbCache(cache);
     return doc;
+  }
+
+  /**
+   * Whether the file on disk for `ref` still matches an indexed entry's size and modification time.
+   * @param {DocRef} ref
+   * @returns {Promise<boolean>}
+   */
+  #fileAsIndexed(ref) {
+    const s = this.session(ref.hash);
+    if (!s.fileAsIndexed) {
+      const store = this.store;
+      const { entry } = ref;
+      s.fileAsIndexed = !store || entry.status !== 'indexed' ? Promise.resolve(false)
+        : store.readFile(ref.relPath).then((file) => file.size === entry.size && file.lastModified === entry.mtime).catch(() => false);
+    }
+    return s.fileAsIndexed;
   }
 
   /**
@@ -398,20 +435,28 @@ export class DocSessions {
   }
 
   /**
-   * Object URL over one page's raster, stored or rendered this session, or null when there is none.
+   * Object URL over one page's preview, rendered this session or read from the store, or null when there is none.
    * @param {string} hash
-   * @param {number} n
+   * @param {number} n - The page's index in the document as saved.
+   * @param {?DocRef} [ref] - Document reference used to resolve manifest preview keys and verify the file on disk.
+   * @param {?Promise<{sourcePageN: number, key: string}>} [filed] - Source page index and edit key from the open document, overriding `ref.entry`.
    * @returns {Promise<?string>}
    */
-  async pageImage(hash, n) {
+  async pageImage(hash, n, ref = null, filed = null) {
     const s = this.session(hash);
     const cached = s.pageUrls.get(n);
     if (cached) return cached;
     const store = this.store;
     if (!store) return null;
+    const entry = ref?.entry;
+    if (entry && entry.status !== 'indexed') return null;
+    const { sourcePageN, key } = (await filed) ?? filedByEntry(entry, n);
+    if (sourcePageN < 0) return s.pageUrls.get(n) ?? null;
     if (!s.storedPages) s.storedPages = store.listPageRasters(hash).catch(() => new Set());
-    if (!(await s.storedPages).has(n)) return s.pageUrls.get(n) ?? null;
-    const blob = await store.readPageRaster(hash, n).catch(() => null);
+    if (!(await s.storedPages).has(previewId(sourcePageN, key))) return s.pageUrls.get(n) ?? null;
+    // Checked after the listing, so a search over documents with nothing stored opens none of their files.
+    if (ref && !(await this.#fileAsIndexed(ref))) return s.pageUrls.get(n) ?? null;
+    const blob = await store.readPageRaster(hash, sourcePageN, key).catch(() => null);
     if (!blob) return s.pageUrls.get(n) ?? null;
     const again = s.pageUrls.get(n);
     if (again) return again;
@@ -431,36 +476,28 @@ export class DocSessions {
    */
   raster(ref, n, persist) {
     const s = this.session(ref.hash);
-    const store = this.store;
-    const storeBlob = (/** @type {Blob} */ blob) => {
-      if (!store || (store.rasterBytes !== null && store.rasterBytes > store.rasterBudget)) return;
-      s.pageBlobs.delete(n);
-      this.writeQueue = this.writeQueue.then(async () => {
-        if (this.store !== store) return;
-        await store.writePageRaster(ref.hash, n, blob);
-        (await s.storedPages)?.add(n);
-      }).catch(() => {});
-    };
     const cached = s.pageUrls.get(n);
     if (cached) {
       const unstored = s.pageBlobs.get(n);
-      if (persist && unstored) storeBlob(unstored);
+      if (persist && unstored) this.#storeBlob(ref, n, unstored);
       return Promise.resolve(cached);
     }
     const pending = s.rasterPending.get(n);
     if (pending) return pending;
     const p = (async () => {
-      const stored = await this.pageImage(ref.hash, n);
+      const stored = await this.pageImage(ref.hash, n, ref);
       if (stored) return stored;
       const doc = await this.pixels(ref);
+      // Capture the key before awaiting the render in case a lent tab document is edited mid-render.
+      const picture = await filedAs(doc, n);
       const blob = await renderPageRaster(doc, n);
       if (!blob) return null;
       const again = s.pageUrls.get(n);
       if (again) return again;
       const url = URL.createObjectURL(blob);
       this.#rememberUrl(s, n, url);
-      if (persist) storeBlob(blob);
-      else s.pageBlobs.set(n, blob);
+      s.pageBlobs.set(n, { blob, ...picture });
+      if (persist) this.#storeBlob(ref, n, { blob, ...picture });
       return url;
     })().catch(() => null);
     s.rasterPending.set(n, p);
@@ -477,12 +514,18 @@ export class DocSessions {
    * @param {DocRef} ref
    * @param {number} n
    * @param {ImageBitmap} bitmap
+   * @param {?Promise<{sourcePageN: number, key: string}>} [filed] - Source page index and edit key from the open document.
    * @returns {Promise<void>}
    */
-  async storeFromBitmap(ref, n, bitmap) {
+  async storeFromBitmap(ref, n, bitmap, filed = null) {
     const s = this.session(ref.hash);
     const store = this.store;
-    if (!store || s.pageUrls.has(n) || s.rasterPending.has(n)) return;
+    if (!store || s.rasterPending.has(n)) return;
+    if (s.pageUrls.has(n)) {
+      const unstored = s.pageBlobs.get(n);
+      if (unstored) this.#storeBlob(ref, n, unstored);
+      return;
+    }
     if (bitmap.width < PAGE_RASTER_WIDTH || typeof OffscreenCanvas === 'undefined') {
       await this.raster(ref, n, true);
       return;
@@ -492,20 +535,14 @@ export class DocSessions {
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     const p = (async () => {
+      const picture = (await filed) ?? filedByEntry(ref.entry, n);
       let blob = await canvas.convertToBlob({ type: 'image/webp', quality: 1.0 });
       if (blob.size > RASTER_LOSSLESS_CAP) blob = await canvas.convertToBlob({ type: 'image/webp', quality: RASTER_LOSSY_QUALITY });
       if (s.pageUrls.has(n)) return s.pageUrls.get(n) ?? null;
       const url = URL.createObjectURL(blob);
       this.#rememberUrl(s, n, url);
-      if (store.rasterBytes !== null && store.rasterBytes > store.rasterBudget) {
-        s.pageBlobs.set(n, blob);
-        return url;
-      }
-      this.writeQueue = this.writeQueue.then(async () => {
-        if (this.store !== store) return;
-        await store.writePageRaster(ref.hash, n, blob);
-        (await s.storedPages)?.add(n);
-      }).catch(() => {});
+      s.pageBlobs.set(n, { blob, ...picture });
+      this.#storeBlob(ref, n, { blob, ...picture });
       return url;
     })().catch(() => null);
     s.rasterPending.set(n, p);
@@ -513,6 +550,29 @@ export class DocSessions {
       if (s.rasterPending.get(n) === p) s.rasterPending.delete(n);
     });
     await p;
+  }
+
+  /**
+   * Queue a rendered page preview to be written to the store within the raster budget.
+   * @param {DocRef} ref
+   * @param {number} n
+   * @param {PendingRaster} pending
+   */
+  #storeBlob(ref, n, pending) {
+    const s = this.session(ref.hash);
+    const store = this.store;
+    if (!store) return;
+    if (pending.sourcePageN < 0) {
+      s.pageBlobs.delete(n);
+      return;
+    }
+    if (store.rasterBytes !== null && store.rasterBytes > store.rasterBudget) return;
+    s.pageBlobs.delete(n);
+    this.writeQueue = this.writeQueue.then(async () => {
+      if (this.store !== store || !(await this.#fileAsIndexed(ref))) return;
+      await store.writePageRaster(ref.hash, pending.sourcePageN, pending.blob, pending.key);
+      (await s.storedPages)?.add(previewId(pending.sourcePageN, pending.key));
+    }).catch(() => {});
   }
 
   /**
@@ -553,6 +613,28 @@ export class DocSessions {
     });
     this.writeQueue = cleared.catch(() => {});
     return cleared;
+  }
+
+  /**
+   * Drop `hash`'s in-memory page previews and delete any retired edit previews from the store.
+   * @param {string} hash
+   * @param {Array<[number, string]>} retired - `[sourcePageN, key]` pairs of superseded edit previews to delete.
+   */
+  resetPages(hash, retired) {
+    const s = this.map.get(hash);
+    if (s) {
+      for (const url of s.pageUrls.values()) URL.revokeObjectURL(url);
+      s.pageUrls.clear();
+      s.pageBlobs.clear();
+      s.storedPages = null;
+    }
+    const store = this.store;
+    if (!store || !retired.length) return;
+    // The deletions take their turn in the write queue, so a write queued before them cannot put a file back afterwards.
+    this.writeQueue = this.writeQueue.then(async () => {
+      if (this.store !== store) return;
+      for (const [sourcePageN, key] of retired) await store.deletePageRaster(hash, sourcePageN, key);
+    }).catch(() => {});
   }
 
   /**
