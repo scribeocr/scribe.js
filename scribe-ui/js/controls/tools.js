@@ -3027,6 +3027,7 @@ export function filesNamedForPdf(pdfName, names) {
  * @param {Promise<unknown>} [options.textStart] - With `deferText`, start text extraction once this promise settles.
  * @param {boolean} [options.skipFontOpt]
  * @param {number} [options.pdfWorkerN]
+ * @param {boolean} [options.pinned] - Keep the document's PDF workers out of the pool's room-making from its first lease.
  * @param {File[]} [options.ocrFiles]
  * @param {File[]} [options.scribeFiles]
  * @param {(err: Error & {ocrPages?: number, pageCount?: number}) => void} [options.onOcrFileRejected] - Called when importing with `ocrFiles` fails, before retrying without them.
@@ -3034,7 +3035,7 @@ export function filesNamedForPdf(pdfName, names) {
  * @returns {Promise<import('../../../js/containers/scribeDoc.js').ScribeDoc>}
  */
 export async function openDocumentFromFile(file, {
-  deferText = false, textStart = undefined, skipFontOpt = false, pdfWorkerN = undefined, ocrFiles = [], scribeFiles = [], onOcrFileRejected = undefined, onProgress = undefined,
+  deferText = false, textStart = undefined, skipFontOpt = false, pdfWorkerN = undefined, pinned = false, ocrFiles = [], scribeFiles = [], onOcrFileRejected = undefined, onProgress = undefined,
 } = {}) {
   /** @type {Parameters<typeof scribeLib.openDocument>[0]} */
   let input;
@@ -3062,14 +3063,14 @@ export async function openDocumentFromFile(file, {
 
   let doc;
   try {
-    doc = await scribeLib.openDocument(input, (deferText || skipFontOpt || pdfWorkerN || onProgress) ? {
-      deferText, textStart, skipFontOpt, pdfWorkerN, onProgress,
+    doc = await scribeLib.openDocument(input, (deferText || skipFontOpt || pdfWorkerN || pinned || onProgress) ? {
+      deferText, textStart, skipFontOpt, pdfWorkerN, pinned, onProgress,
     } : undefined);
   } catch (err) {
     if (!ocrFiles.length) throw err;
     onOcrFileRejected?.(err instanceof Error ? err : new Error(String(err)));
     return openDocumentFromFile(file, {
-      deferText, textStart, skipFontOpt, pdfWorkerN, scribeFiles, onProgress,
+      deferText, textStart, skipFontOpt, pdfWorkerN, pinned, scribeFiles, onProgress,
     });
   }
 

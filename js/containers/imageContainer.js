@@ -125,13 +125,18 @@ const WARM_IMAGE_CACHE_BYTES = 16 * 1024 * 1024;
 /** @type {Set<RenderSource>} Sources with a live scheduler, for the pool's room-making. */
 const liveSources = new Set();
 
+/** Whether the pool may take `src`'s workers back. */
+const reclaimable = (/** @type {RenderSource} */ src) => src.scheduler instanceof PdfScheduler && !src.pinned && !src.scheduler.busy && !(src.isExtracting && src.isExtracting());
+
+/** The sources the pool may take workers back from, least recently used first. */
+const idleSources = () => [...liveSources].filter(reclaimable).sort((a, b) => a.lastUse - b.lastUse);
+
 setRoomMaker(async (shortfall) => {
   let freed = 0;
-  const idle = [...liveSources]
-    .filter((src) => src.scheduler instanceof PdfScheduler && !src.pinned && !src.scheduler.busy && !(src.isExtracting && src.isExtracting()))
-    .sort((a, b) => a.lastUse - b.lastUse);
-  for (const src of idle) {
+  for (const src of idleSources()) {
     if (freed >= shortfall) break;
+    // The source may have been suspended or put to work while an earlier one gave up its workers.
+    if (!reclaimable(src)) continue;
     const n = src.scheduler instanceof PdfScheduler ? src.scheduler.workers.length : 0;
     if (n > 1) {
       await src.setWorkerTarget(1);
@@ -141,7 +146,7 @@ setRoomMaker(async (shortfall) => {
       freed += n;
     }
   }
-});
+}, () => idleSources().reduce((n, src) => n + (src.scheduler instanceof PdfScheduler ? src.scheduler.workers.length : 0), 0));
 
 /**
  * One render origin: a PDF's worker pool and its bytes.
@@ -185,7 +190,7 @@ export class RenderSource {
   /** @type {?number} Fixed worker-pool size for this source. Null uses the global sizing. */
   workerN = null;
 
-  /** @type {boolean} Set by a host for the source of the document on screen, which the pool's room-making leaves alone. */
+  /** @type {boolean} Set by a host for the source of a document on screen or being indexed, which the pool's room-making leaves alone. */
   pinned = false;
 
   /** @type {number} When this source last took a job, for the pool's room-making. */
@@ -1560,10 +1565,12 @@ export class ImageStore {
    * @param {boolean} [options.usePdfSharedBuffer] - Share the loaded PDF across PDF workers via
    *    SharedArrayBuffer instead of cloning per worker. Defaults to `opt.usePdfSharedBuffer`.
    * @param {number} [options.pdfWorkerN] - Fixed worker-pool size for this document's source.
+   * @param {boolean} [options.pinned] - Keep the source's workers out of the pool's room-making from its first lease.
    */
   openMainPDF = async (fileData, options = {}) => {
     const usePdfSharedBuffer = options.usePdfSharedBuffer ?? opt.usePdfSharedBuffer;
     if (options.pdfWorkerN) this.#ensurePrimarySource().workerN = options.pdfWorkerN;
+    if (options.pinned) this.#ensurePrimarySource().pinned = true;
 
     const pdfScheduler = await this.getPdfScheduler();
 

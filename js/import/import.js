@@ -606,6 +606,7 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
  * @param {boolean} [options.skipFontOpt]
  * @param {boolean} [options.usePdfSharedBuffer]
  * @param {number} [options.pdfWorkerN] - Fixed PDF worker-pool size for this document.
+ * @param {boolean} [options.pinned] - Internal option that keeps the document's PDF workers out of the pool's room-making from its first lease.
  * @param {'width' | 'sentence'} [options.docxLineSplitMode]
  * @param {boolean} [options.deferText] - For PDF inputs, resolve once renderable and run text extraction in the background behind `doc.textReady`.
  * @param {Promise<unknown>} [options.textStart] - With `deferText`, wait for this promise to settle before starting background text extraction.
@@ -756,7 +757,7 @@ export async function importFiles(doc, files, options = {}) {
 
   if (doc.inputData.pdfMode) {
     // If no XML data is provided, page sizes are calculated using muPDF alone
-    await doc.images.openMainPDF(pdfFiles[0], { usePdfSharedBuffer, pdfWorkerN: options.pdfWorkerN });
+    await doc.images.openMainPDF(pdfFiles[0], { usePdfSharedBuffer, pdfWorkerN: options.pdfWorkerN, pinned: options.pinned });
 
     pageCountImage = doc.images.pageCount;
     doc.images.loadCount = doc.images.pageCount;

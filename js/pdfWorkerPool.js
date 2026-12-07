@@ -110,8 +110,6 @@ export async function initPdfWorker() {
 /** How long a released worker gets to answer the unload probe before it is judged wedged and destroyed. */
 const RELEASE_PROBE_MS = 3000;
 
-const MAX_SPARE = 6;
-
 /** @type {Array<Object>} */
 const spare = [];
 
@@ -121,17 +119,21 @@ const leased = new Set();
 /** @type {Set<Promise<void>>} Workers on their way back from a shrinking lease; each settles once its worker is a spare again or destroyed. */
 const retiring = new Set();
 
-/** @type {?(shortfall: number) => Promise<void>} */
+/** @type {?{free: (shortfall: number) => Promise<void>, reclaimable: () => number}} */
 let roomMaker = null;
+
+/** @type {Promise<void>} The room-making under way. */
+let makingRoom = Promise.resolve();
 
 let warnedOverCap = false;
 
 /**
- * Register the step that frees workers when a lease would pass the cap.
- * @param {(shortfall: number) => Promise<void>} fn
+ * Register the steps that free workers when a lease would pass the cap.
+ * @param {(shortfall: number) => Promise<void>} free - Takes back at least `shortfall` workers from idle leases, as far as there are any.
+ * @param {() => number} reclaimable - How many leased workers `free` could take back now.
  */
-export function setRoomMaker(fn) {
-  roomMaker = fn;
+export function setRoomMaker(free, reclaimable) {
+  roomMaker = { free, reclaimable };
 }
 
 /** The pool's normal maximum of leased workers: half the hardware threads, between four and eight. */
@@ -143,6 +145,14 @@ export function poolCap() {
 /** The pool's counts, for tests and diagnostics. */
 export function poolStats() {
   return { spare: spare.length, leased: leased.size, retiring: retiring.size };
+}
+
+/**
+ * The workers a lease can take without passing the cap.
+ * Counts the room under the cap and the workers idle leases would give back.
+ */
+export function poolRoom() {
+  return poolCap() - leased.size + (roomMaker?.reclaimable() ?? 0);
 }
 
 /**
@@ -180,15 +190,22 @@ export async function acquireWorkers(n) {
     await Promise.allSettled([...retiring].slice(0, n - out.length));
     takeSpares();
   }
-  let shortfall = n - out.length;
-  if (shortfall > 0 && leased.size + shortfall > poolCap() && roomMaker) {
-    try {
-      await roomMaker(leased.size + shortfall - poolCap());
-    } catch { /* A room maker that fails leaves the spawn below to cover the lease. */ }
-    if (retiring.size > 0) await Promise.allSettled([...retiring]);
-    takeSpares();
-    shortfall = n - out.length;
+  if (out.length < n && leased.size + n - out.length > poolCap() && roomMaker) {
+    // Leases make room one at a time, so each sees what the one before it freed and asks only for what it still lacks.
+    const turn = makingRoom.then(async () => {
+      takeSpares();
+      const shortfall = n - out.length;
+      if (shortfall <= 0 || leased.size + shortfall <= poolCap()) return;
+      try {
+        await /** @type {NonNullable<typeof roomMaker>} */ (roomMaker).free(leased.size + shortfall - poolCap());
+      } catch { /* A room maker that fails leaves the spawn below to cover the lease. */ }
+      if (retiring.size > 0) await Promise.allSettled([...retiring]);
+      takeSpares();
+    });
+    makingRoom = turn.catch(() => {});
+    await turn;
   }
+  const shortfall = n - out.length;
   if (shortfall > 0) {
     if (leased.size + shortfall > poolCap() && !warnedOverCap) {
       warnedOverCap = true;
@@ -228,7 +245,7 @@ export async function releaseWorkers(workers) {
       // The worker stays in `leased` through the probe so a concurrent destroyAllPdfWorkers can still terminate it.
       // A failed delete means teardown got there first, so the now-dead worker must not be returned.
       if (leased.delete(w)) {
-        if (spare.length < MAX_SPARE) spare.push(w);
+        if (spare.length < poolCap()) spare.push(w);
         else w.terminate();
       }
     } catch {

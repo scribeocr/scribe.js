@@ -1,8 +1,10 @@
 import {
-  describe, test, expect, afterAll, vi,
+  describe, test, expect, afterAll, afterEach, vi,
 } from 'vitest';
 import scribe from '../../scribe.js';
-import { poolStats } from '../../js/pdfWorkerPool.js';
+import {
+  acquireWorkers, releaseWorkers, destroyAllPdfWorkers, poolCap, poolRoom, poolStats,
+} from '../../js/pdfWorkerPool.js';
 import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
 import { ASSETS_PATH } from './_paths.js';
 
@@ -118,5 +120,44 @@ describe('Shared PDF worker pool crash containment', () => {
     await growing;
     await running;
     expect(poolStats().leased, 'a document closed while its lease grows returns every worker').toBe(0);
+  }, 60000);
+});
+
+describe('Shared PDF worker pool capacity', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  // Broken at scribe.js@0ca92cea: the pool kept six spares at most, so on a machine with a cap of eight two of eight returned workers were destroyed and respawned by the next lease.
+  test('the pool keeps as many spare workers as its cap', async () => {
+    vi.stubGlobal('navigator', { hardwareConcurrency: 16 });
+    expect([poolCap(), poolStats().leased], 'precondition: a cap of eight and nothing leased').toEqual([8, 0]);
+    const workers = await acquireWorkers(8);
+    expect(poolStats().leased, 'eight workers leased at once on a cap of eight').toBe(8);
+    await releaseWorkers(workers);
+    expect(poolStats(), 'every one of the eight returned workers is kept as a spare').toEqual({ spare: 8, leased: 0, retiring: 0 });
+  }, 60000);
+
+  // Broken at scribe.js@0ca92cea: leases that asked for room at the same time each counted the same idle document's workers as freed, and the ones left short spawned past the cap with a warning.
+  test('leases asking for room at once take an idle document\'s workers in turn and never spawn past the cap', async () => {
+    await destroyAllPdfWorkers();
+    vi.stubGlobal('navigator', { hardwareConcurrency: 8 });
+    const warnings = vi.spyOn(scribe.opt, 'warningHandler').mockImplementation(() => {});
+    const idle = await scribe.openDocument([`${ASSETS_PATH}/academic_article_1.pdf`], { pdfWorkerN: 3 });
+    const pinned = await scribe.openDocument([`${ASSETS_PATH}/academic_article_1.pdf`], { pdfWorkerN: 1 });
+    pinned.images.setPinned(true);
+    try {
+      expect([poolCap(), poolStats().leased, poolRoom()], 'precondition: the two documents hold the cap of four, and the idle one\'s three workers are the room a lease can find').toEqual([4, 4, 3]);
+      const leases = await Promise.all([1, 1, 1].map((n) => acquireWorkers(n)));
+      expect([leases.flat().length, poolStats().leased, idle.images.pdfScheduler, pinned.images.pdfScheduler?.workers.length, poolRoom(), warnings.mock.calls.length],
+        'the three leases got the idle document\'s three workers, the pinned document kept its one, and the pool is at its cap with no room left and no warning')
+        .toEqual([3, 4, null, 1, 0, 0]);
+      await releaseWorkers(leases.flat());
+    } finally {
+      warnings.mockRestore();
+      await idle.close();
+      await pinned.close();
+    }
+    expect(poolStats().leased, 'every worker is back once the leases and documents are released').toBe(0);
   }, 60000);
 });

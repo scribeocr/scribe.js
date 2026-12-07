@@ -10,7 +10,7 @@ import { TEXT_MARKUP_ANNOT_TYPES } from '../../js/addHighlights.js';
  *   Records completed OCR when `recognized` is true.
  */
 import { openDocumentFromFile, filesNamedForPdf } from '../js/controls/tools.js';
-import { poolCap, poolStats } from '../../js/pdfWorkerPool.js';
+import { poolRoom } from '../../js/pdfWorkerPool.js';
 import { hashBytes, pageEditKeyOf, previewKeysOf } from './libraryStore.js';
 import { openLibraryDoc } from './libraryDocLoads.js';
 
@@ -122,8 +122,11 @@ export class LibraryIngest {
    */
   static stallTimeoutMs = 240 * 1000;
 
-  /** The most index and verify tasks in flight at once. */
+  /** The most index and verify tasks running at once, excluding closed documents waiting on the search worker. */
   static maxInFlight = 4;
+
+  /** The count of closed documents waiting on the search worker at which no new task starts. */
+  static maxIndexing = 4;
 
   /**
    * @param {import('./libraryStore.js').LibraryStore} store
@@ -220,7 +223,8 @@ export class LibraryIngest {
      * `size` is the source file's size as the manifest records it.
      * `workers` is how many PDF workers the document opens with.
      * `leasing` stays true until the document has taken them from the pool.
-     * @type {Array<{relPath: string, kind: 'ingest'|'verify'|'recognize', bulk: boolean, size: number, workers: number, leasing: boolean, ocrName?: string}>}
+     * `indexing` is true once the document is closed and only the search worker's add is awaited.
+     * @type {Array<{relPath: string, kind: 'ingest'|'verify'|'recognize', bulk: boolean, size: number, workers: number, leasing: boolean, indexing: boolean, ocrName?: string}>}
      */
     this.inFlight = [];
     /** @type {?(() => void)} Wakes the running loop when new work is queued while tasks are in flight. */
@@ -598,10 +602,12 @@ export class LibraryIngest {
           if (this.inFlight.some((t) => t.kind === 'recognize')) fits = false;
           else if (lane) {
             size = this.manifest.docs[lane[0].relPath]?.size ?? 0;
-            // Always admit a lone task so files larger than IN_FLIGHT_BYTES still run and acquireWorkers can reclaim idle tab workers at poolCap.
-            fits = !this.inFlight.length || (this.inFlight.length < LibraryIngest.maxInFlight
-              && poolStats().leased + this.inFlight.reduce((n, t) => n + (t.leasing ? t.workers : 0), 0) < poolCap()
-              && this.inFlight.reduce((n, t) => n + t.size, 0) + size <= IN_FLIGHT_BYTES);
+            const open = this.inFlight.filter((t) => !t.indexing);
+            // Always admit a lone task so files larger than IN_FLIGHT_BYTES still run.
+            fits = !this.inFlight.length || (open.length < LibraryIngest.maxInFlight
+              && this.inFlight.length - open.length < LibraryIngest.maxIndexing
+              && this.inFlight.reduce((n, t) => n + (t.leasing ? t.workers : 0), 0) < poolRoom()
+              && open.reduce((n, t) => n + t.size, 0) + size <= IN_FLIGHT_BYTES);
             if (fits) task = lane.shift();
           } else if (!this.inFlight.length && this.recognizeLane.length && this.recognizeGate?.(this.recognizeLane[0].explicit)) {
             task = this.recognizeLane.shift();
@@ -615,8 +621,9 @@ export class LibraryIngest {
             kind: started.kind,
             bulk: lane === this.discoveryLane,
             size,
-            workers: alone ? Math.min(3, Math.max(1, poolCap() - poolStats().leased)) : 1,
+            workers: alone ? Math.min(3, Math.max(1, poolRoom())) : 1,
             leasing: started.kind === 'ingest',
+            indexing: false,
             ocrName: started.kind === 'ingest' ? started.ocrName : undefined,
           };
           this.inFlight.push(record);
@@ -738,6 +745,8 @@ export class LibraryIngest {
     const entry = this.manifest.docs[relPath];
     if (!entry) return;
     const task = this.inFlight.find((t) => t.relPath === relPath && t.kind !== 'recognize');
+    // A verify task that re-imports its document takes a worker too.
+    if (task) task.leasing = true;
     /** @type {?import('../../js/containers/scribeDoc.js').ScribeDoc} */
     let doc = null;
     /** @type {?number} */
@@ -746,8 +755,6 @@ export class LibraryIngest {
     let timedOut = false;
     let outcome = /** @type {'indexed'|'changed'|'pending'} */ ('indexed');
     let lastProgress = performance.now();
-    // Pause the per-page stall timer during the wait for `this.engine.addDoc`, which emits no progress events and enforces its own timeout.
-    let indexing = false;
     /** @type {?Promise<unknown>} The add posted to the search index, awaited once the document is closed. */
     let added = null;
     const work = (async () => {
@@ -847,6 +854,8 @@ export class LibraryIngest {
       // The hashed buffer doubles as the import input, so the file's bytes are read and held once.
       doc = await openDocumentFromFile(buf, {
         pdfWorkerN: task?.workers,
+        // The pool takes workers back from idle documents, and an indexing document is briefly idle between parse, layout and cover render.
+        pinned: true,
         // Fit font metrics when importing an OCR file because viewer tabs open from the records file without re-running font optimization.
         skipFontOpt: !ocrFile,
         ocrFiles: ocrFile ? [ocrFile] : [],
@@ -855,7 +864,14 @@ export class LibraryIngest {
             ? `Text data not used — PDF has ${pages(err.pageCount ?? 0)}, text data (${ocrName}) has ${pages(err.ocrPages ?? 0)}. Text data could not be aligned with PDF.`
             : `Text data not used — ${ocrName} could not be read as text data.`;
         },
-        onProgress: () => { lastProgress = performance.now(); },
+        onProgress: () => {
+          lastProgress = performance.now();
+          // The first page parsed shows the document holds its workers, so the queue stops reserving room for them.
+          if (task?.leasing) {
+            task.leasing = false;
+            this.wake?.();
+          }
+        },
       });
       if (task) task.leasing = false;
       if (ocrFile && !entry.ocrFileError) {
@@ -883,8 +899,13 @@ export class LibraryIngest {
       let keys = {};
       if (sidecar) {
         const sourceDims = doc.pageMetrics.map((pm) => pm.dims);
+        if (task) {
+          task.workers = 1;
+          task.leasing = true;
+        }
         await doc.close();
-        doc = await scribeLib.openDocument({ pdfFiles: [new File([buf], relPath.split('/').pop() || relPath)] }, { pdfWorkerN: 1, saved: { records, work: sidecar, text: false } });
+        doc = await scribeLib.openDocument({ pdfFiles: [new File([buf], relPath.split('/').pop() || relPath)] }, { pdfWorkerN: 1, pinned: true, saved: { records, work: sidecar, text: false } });
+        if (task) task.leasing = false;
         // Restore any OCR-file page dimensions, since opening with `saved` sizes pages from the PDF alone.
         for (const [i, pm] of doc.pageMetrics.entries()) pm.dims = sourceDims[pm.sourcePageN ?? i] ?? pm.dims;
         keys = await previewKeysOf(doc);
@@ -932,13 +953,18 @@ export class LibraryIngest {
       // Close before awaiting `added` so the document's PDF workers and memory are released while the search worker indexes it.
       await doc.close().catch((err) => console.error(err));
       doc = null;
+      if (task) {
+        task.indexing = true;
+        this.wake?.();
+      }
     })();
     try {
       await Promise.race([
         work,
         new Promise((resolve, reject) => {
           timer = setInterval(() => {
-            if (indexing || performance.now() - lastProgress < LibraryIngest.stallTimeoutMs) return;
+            // The wait for the search worker's add reports no progress and has a timeout of its own.
+            if (task?.indexing || performance.now() - lastProgress < LibraryIngest.stallTimeoutMs) return;
             timedOut = true;
             const err = new Error(`No page finished in ${Math.round(LibraryIngest.stallTimeoutMs / 1000)}s.`);
             err.name = 'IngestTimeoutError';
@@ -946,10 +972,7 @@ export class LibraryIngest {
           }, Math.min(1000, LibraryIngest.stallTimeoutMs));
         }),
       ]);
-      if (added) {
-        indexing = true;
-        await added;
-      }
+      if (added) await added;
       if (outcome === 'pending') {
         if (!this.closed) {
           (task?.bulk ? this.discoveryLane : this.userLane).unshift({
