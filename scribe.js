@@ -12,6 +12,7 @@ import {
 } from './js/extractTables.js';
 import { loadBuiltInFontsRaw } from './js/fontContainerMain.js';
 import { GlobalFonts } from './js/containers/fontContainer.js';
+import { ocrLayerQualityCache } from './js/containers/ocrLayerQualityCache.js';
 import { gs } from './js/generalWorkerMain.js';
 import { destroyAllPdfWorkers } from './js/pdfWorkerPool.js';
 import { combineOCRPage, buildConsensusLayer } from './js/modifyOCR.js';
@@ -436,6 +437,7 @@ const terminate = async () => {
 
   await gs.terminate();
   GlobalFonts.raw = null;
+  ocrLayerQualityCache.tables = null;
 };
 
 export default {
