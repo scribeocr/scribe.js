@@ -41,12 +41,13 @@ function hexToLatin1(hex) {
  *   | { type: 'mesh', patches: Array<{points: number[][][], colors: number[][]}>, matrix?: number[], stops?: undefined }} PatternShading
  *
  * @typedef {{ type: 'image', name: string, ctm: number[], fillAlpha: number, strokeAlpha: number,
- *   fillColor: string, strokeColor?: string,
- *   patternShading?: PatternShading, tilingPattern?: TilingPatternRef,
+ *   fillColor: string, strokeColor?: string|null,
+ *   patternShading?: PatternShading|null, tilingPattern?: TilingPatternRef|null,
  *   overprint?: boolean, fillColorInherited?: boolean, strokeColorInherited?: boolean,
  *   fillAlphaInherited?: boolean, strokeAlphaInherited?: boolean,
  *   smask?: SmaskRef|null, outerSmask?: SmaskRef|null, groupId?: number,
- *   blendMode?: string, clips?: ClipEntry[] }} ImageDrawOp
+ *   blendMode?: string|null, clips?: ClipEntry[]|null,
+ *   textState?: { tc: number, tw: number, tl: number, tz: number, trise: number }|null }} ImageDrawOp
  * @typedef {{ type: 'type3glyph', charProcObjNum: number, transform: number[], ctm?: number[],
  *   advEm?: number,
  *   fillColor: string, fillAlpha: number, strokeAlpha?: number,
@@ -61,11 +62,11 @@ function hexToLatin1(hex) {
  *   bold: boolean, italic: boolean, x: number, y: number,
  *   a: number, b: number, c: number, d: number, fillColor: string, fillAlpha: number,
  *   textRenderMode: number, strokeColor: string, strokeAlpha: number, lineWidth: number,
- *   ctm?: number[], patternShading?: PatternShading, tilingPattern?: TilingPatternRef,
+ *   ctm?: number[], patternShading?: PatternShading|null, tilingPattern?: TilingPatternRef|null,
  *   overprint?: boolean, fillColorInherited?: boolean, strokeColorInherited?: boolean,
  *   fillAlphaInherited?: boolean, strokeAlphaInherited?: boolean,
  *   smask?: SmaskRef|null, outerSmask?: SmaskRef|null, groupId?: number,
- *   blendMode?: string, clips?: ClipEntry[],
+ *   blendMode?: string|null, clips?: ClipEntry[]|null,
  *   pdfGlyphWidth?: number,
  *   advEm?: number, vertical?: boolean,
  * }} Type0TextOp
@@ -76,31 +77,162 @@ function hexToLatin1(hex) {
  *   lineWidth: number, lineCap: number, lineJoin: number,
  *   miterLimit: number, dashArray: number[], dashPhase: number,
  *   fillAlpha: number, strokeAlpha: number,
- *   patternShading?: PatternShading, strokePatternShading?: PatternShading,
- *   tilingPattern?: TilingPatternRef, strokeTilingPattern?: TilingPatternRef,
+ *   patternShading?: PatternShading|null, strokePatternShading?: PatternShading|null,
+ *   tilingPattern?: TilingPatternRef|null, strokeTilingPattern?: TilingPatternRef|null,
  *   overprint?: boolean, fillColorInherited?: boolean, strokeColorInherited?: boolean,
  *   fillAlphaInherited?: boolean, strokeAlphaInherited?: boolean,
  *   smask?: SmaskRef|null, outerSmask?: SmaskRef|null, groupId?: number,
- *   blendMode?: string, clips?: ClipEntry[],
+ *   blendMode?: string|null, clips?: ClipEntry[]|null,
  * }} PathDrawOp
  * @typedef {{ type: 'shading', shading: object, ctm: number[], fillAlpha: number,
  *   fillColor?: string, strokeColor?: string, strokeAlpha?: number,
- *   patternShading?: PatternShading, tilingPattern?: TilingPatternRef,
+ *   patternShading?: PatternShading|null, tilingPattern?: TilingPatternRef|null,
  *   overprint?: boolean, fillColorInherited?: boolean, strokeColorInherited?: boolean,
  *   fillAlphaInherited?: boolean, strokeAlphaInherited?: boolean,
  *   smask?: SmaskRef|null, outerSmask?: SmaskRef|null, groupId?: number,
- *   blendMode?: string, clips?: ClipEntry[] }} ShadingDrawOp
+ *   blendMode?: string|null, clips?: ClipEntry[]|null }} ShadingDrawOp
  * @typedef {{ type: 'inlineImage', dictText: string, imageData: string, ctm: number[],
  *   fillColor: string, fillAlpha: number, strokeColor?: string, strokeAlpha?: number,
- *   patternShading?: PatternShading, tilingPattern?: TilingPatternRef,
+ *   patternShading?: PatternShading|null, tilingPattern?: TilingPatternRef|null,
  *   overprint?: boolean, fillColorInherited?: boolean, strokeColorInherited?: boolean,
  *   fillAlphaInherited?: boolean, strokeAlphaInherited?: boolean,
  *   smask?: SmaskRef|null, outerSmask?: SmaskRef|null, groupId?: number,
- *   blendMode?: string, clips?: ClipEntry[],
+ *   blendMode?: string|null, clips?: ClipEntry[]|null,
  *   colorSpaces?: Map<string, {type: string, tintSamples: Uint8Array|null, nComponents: number, deviceNGrid?: object|null, indexedInfo?: object|null, labWhitePoint?: number[]|null}>,
  * }} InlineImageOp
  * @typedef {ImageDrawOp | Type3GlyphOp | Type0TextOp | PathDrawOp | ShadingDrawOp | InlineImageOp} DrawOp
  */
+
+const IDENTITY_TRANSFORM = [1, 0, 0, 1, 0, 0];
+// Transition to PACKED_DOUBLE_ELEMENTS so slices share one V8 elements kind with fractional transforms.
+IDENTITY_TRANSFORM[0] = 0.5;
+IDENTITY_TRANSFORM[0] = 1;
+
+// Dummy ops that force every field of V8's shared op shapes to Tagged, so a page whose numbers switch between whole and fractional keeps one hidden class per op kind.
+// The keys are those of the op literals in parseDrawOps, in their order.
+// They are rooted on `globalThis`, since a minifier drops an unused module constant.
+Reflect.set(globalThis, Symbol.for('scribe.js tagged draw ops'), [
+  {
+    type: 'type0text',
+    text: '',
+    fontSize: null,
+    fontFamily: '',
+    bold: false,
+    italic: false,
+    x: null,
+    y: null,
+    a: null,
+    b: null,
+    c: null,
+    d: null,
+    fillColor: '',
+    fillAlpha: null,
+    textRenderMode: null,
+    strokeColor: '',
+    strokeAlpha: null,
+    lineWidth: null,
+    advEm: null,
+    vertical: false,
+    pdfGlyphWidth: undefined,
+    fillColorInherited: false,
+    fillAlphaInherited: false,
+    strokeColorInherited: false,
+    strokeAlphaInherited: false,
+    clips: null,
+    patternShading: null,
+    tilingPattern: null,
+    smask: null,
+    outerSmask: null,
+    blendMode: null,
+    overprint: false,
+    groupId: undefined,
+  },
+  {
+    type: 'path',
+    commands: null,
+    ctm: null,
+    fill: false,
+    stroke: false,
+    evenOdd: false,
+    fillColor: '',
+    strokeColor: '',
+    lineWidth: null,
+    lineCap: null,
+    lineJoin: null,
+    miterLimit: null,
+    dashArray: null,
+    dashPhase: null,
+    fillAlpha: null,
+    strokeAlpha: null,
+    smask: null,
+    blendMode: null,
+    patternShading: null,
+    tilingPattern: null,
+    strokePatternShading: null,
+    strokeTilingPattern: null,
+    fillColorInherited: false,
+    fillAlphaInherited: false,
+    strokeColorInherited: false,
+    strokeAlphaInherited: false,
+    clips: null,
+    outerSmask: null,
+    overprint: false,
+    groupId: undefined,
+  },
+  {
+    type: 'image',
+    name: '',
+    ctm: null,
+    fillAlpha: null,
+    strokeAlpha: null,
+    fillColor: '',
+    strokeColor: null,
+    tilingPattern: null,
+    patternShading: null,
+    overprint: false,
+    blendMode: null,
+    clips: null,
+    smask: null,
+    fillColorInherited: false,
+    fillAlphaInherited: false,
+    strokeColorInherited: false,
+    strokeAlphaInherited: false,
+    textState: null,
+    outerSmask: null,
+    groupId: undefined,
+  },
+  {
+    type: 'shading',
+    shading: null,
+    ctm: null,
+    fillAlpha: null,
+    clips: null,
+    smask: null,
+    blendMode: null,
+    outerSmask: null,
+    overprint: false,
+    groupId: undefined,
+  },
+  {
+    type: 'inlineImage',
+    dictText: '',
+    imageData: '',
+    ctm: null,
+    fillColor: '',
+    fillAlpha: null,
+    colorSpaces: null,
+    tilingPattern: null,
+    patternShading: null,
+    clips: null,
+    fillColorInherited: false,
+    fillAlphaInherited: false,
+    smask: null,
+    outerSmask: null,
+    blendMode: null,
+    overprint: false,
+    groupId: undefined,
+  },
+]);
 
 /**
  * Parse a content stream and extract image draw operations, Type3 glyph
@@ -138,7 +270,7 @@ export function parseDrawOps(
   let nextStreamBoundaryIdx = 0;
 
   // Graphics state
-  let ctm = [1, 0, 0, 1, 0, 0];
+  let ctm = IDENTITY_TRANSFORM.slice();
   /** @type {any[]} */
   const gsStack = [];
 
@@ -188,11 +320,15 @@ export function parseDrawOps(
   // false get an inheritance marker that flattenDrawOps resolves against the
   // parent op's color when expanding the form.
   let fillColorExplicit = false;
+  /** @type {PatternShading|null} */
   let fillPatternShading = null; // shading data for pattern fills (gradient info)
+  /** @type {TilingPatternRef|null} */
   let fillTilingPattern = null; // tiling pattern data for pattern fills
   let strokeColor = 'rgb(0,0,0)';
   let strokeColorExplicit = false;
+  /** @type {PatternShading|null} */
   let strokePatternShading = null; // shading data for pattern strokes
+  /** @type {TilingPatternRef|null} */
   let strokeTilingPattern = null; // tiling pattern data for pattern strokes
   let fillColorSpaceType = '';
   let strokeColorSpaceType = '';
@@ -356,12 +492,21 @@ export function parseDrawOps(
           strokeAlpha,
           lineWidth: lineWidth * Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2])),
           advEm: rawWidth / 1000,
+          vertical: !!currentFont.verticalMode,
+          pdfGlyphWidth: undefined,
+          fillColorInherited: !fillColorExplicit,
+          fillAlphaInherited: !fillAlphaExplicit,
+          strokeColorInherited: !strokeColorExplicit,
+          strokeAlphaInherited: !strokeAlphaExplicit,
+          clips: null,
+          patternShading: null,
+          tilingPattern: null,
+          smask: null,
+          outerSmask: null,
+          blendMode: null,
+          overprint: false,
+          groupId: undefined,
         };
-        if (currentFont.verticalMode) textOp.vertical = true;
-        if (!fillColorExplicit) textOp.fillColorInherited = true;
-        if (!fillAlphaExplicit) textOp.fillAlphaInherited = true;
-        if (!strokeColorExplicit) textOp.strokeColorInherited = true;
-        if (!strokeAlphaExplicit) textOp.strokeAlphaInherited = true;
         ops.push(textOp);
       }
       const isWordSpace = numBytes === 1 && charCode === 0x20;
@@ -440,12 +585,21 @@ export function parseDrawOps(
             strokeAlpha,
             lineWidth: lineWidth * Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2])),
             advEm: rawWidth / 1000,
+            vertical: !!currentFont.verticalMode,
+            pdfGlyphWidth: undefined,
+            fillColorInherited: !fillColorExplicit,
+            fillAlphaInherited: !fillAlphaExplicit,
+            strokeColorInherited: !strokeColorExplicit,
+            strokeAlphaInherited: !strokeAlphaExplicit,
+            clips: null,
+            patternShading: null,
+            tilingPattern: null,
+            smask: null,
+            outerSmask: null,
+            blendMode: null,
+            overprint: false,
+            groupId: undefined,
           };
-          if (currentFont.verticalMode) textOp.vertical = true;
-          if (!fillColorExplicit) textOp.fillColorInherited = true;
-          if (!fillAlphaExplicit) textOp.fillAlphaInherited = true;
-          if (!strokeColorExplicit) textOp.strokeColorInherited = true;
-          if (!strokeAlphaExplicit) textOp.strokeAlphaInherited = true;
           ops.push(textOp);
         }
       }
@@ -542,15 +696,21 @@ export function parseDrawOps(
             strokeAlpha,
             lineWidth: lineWidth * Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2])),
             advEm: rawWidth / 1000,
+            vertical: !!currentFont.verticalMode,
+            pdfGlyphWidth: isNonEmbedded && !sc.applied && !currentFont.widthsUnreliable ? rawWidth : undefined,
+            fillColorInherited: !fillColorExplicit,
+            fillAlphaInherited: !fillAlphaExplicit,
+            strokeColorInherited: !strokeColorExplicit,
+            strokeAlphaInherited: !strokeAlphaExplicit,
+            clips: null,
+            patternShading: null,
+            tilingPattern: null,
+            smask: null,
+            outerSmask: null,
+            blendMode: null,
+            overprint: false,
+            groupId: undefined,
           };
-          if (currentFont.verticalMode) opObj.vertical = true;
-          if (isNonEmbedded && !sc.applied && !currentFont.widthsUnreliable) {
-            opObj.pdfGlyphWidth = rawWidth;
-          }
-          if (!fillColorExplicit) opObj.fillColorInherited = true;
-          if (!fillAlphaExplicit) opObj.fillAlphaInherited = true;
-          if (!strokeColorExplicit) opObj.strokeColorInherited = true;
-          if (!strokeAlphaExplicit) opObj.strokeAlphaInherited = true;
           ops.push(opObj);
         }
       }
@@ -680,13 +840,22 @@ export function parseDrawOps(
           strokeColor,
           strokeAlpha,
           lineWidth: lineWidth * Math.sqrt(Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2])),
+          advEm: rawWidth / 1000,
+          vertical: !!currentFont.verticalMode,
+          pdfGlyphWidth: isNonEmbedded && !sc.applied && !currentFont.widthsUnreliable ? rawWidth : undefined,
+          fillColorInherited: !fillColorExplicit,
+          fillAlphaInherited: !fillAlphaExplicit,
+          strokeColorInherited: !strokeColorExplicit,
+          strokeAlphaInherited: !strokeAlphaExplicit,
+          clips: null,
+          patternShading: null,
+          tilingPattern: null,
+          smask: null,
+          outerSmask: null,
+          blendMode: null,
+          overprint: false,
+          groupId: undefined,
         };
-        opObj.advEm = rawWidth / 1000;
-        if (isNonEmbedded && !sc.applied && !currentFont.widthsUnreliable) opObj.pdfGlyphWidth = rawWidth;
-        if (!fillColorExplicit) opObj.fillColorInherited = true;
-        if (!fillAlphaExplicit) opObj.fillAlphaInherited = true;
-        if (!strokeColorExplicit) opObj.strokeColorInherited = true;
-        if (!strokeAlphaExplicit) opObj.strokeAlphaInherited = true;
         ops.push(opObj);
       }
       const advance = (glyphWidth + tc + (charCode === 0x20 ? tw : 0)) * tz / 100;
@@ -717,131 +886,13 @@ export function parseDrawOps(
     }
   }
 
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
-
-    // Handle inline images (BI/ID/EI) — the tokenizer produces a single 'inlineImage' token
-    // containing the image dict text and binary data.
-    if (tok.type === 'inlineImage') {
-      if (ocHidden) continue;
-      const { dictText, imageData } = tok.value;
-      /** @type {InlineImageOp} */
-      const inlineOp = {
-        type: 'inlineImage',
-        dictText,
-        imageData,
-        ctm: ctm.slice(),
-        fillColor,
-        fillAlpha,
-        colorSpaces, // carry the active color space registry so Form XObject inline images resolve correctly
-      };
-      if (fillTilingPattern) inlineOp.tilingPattern = fillTilingPattern;
-      if (fillPatternShading) inlineOp.patternShading = fillPatternShading;
-      if (clipStack.length > 0) {
-        inlineOp.clips = clipStack.map((c) => {
-          const entry = { path: c.path ? c.path.slice() : null, ctm: c.ctm.slice(), evenOdd: c.evenOdd };
-          if (c.textClip) entry.textClip = c.textClip;
-          return entry;
-        });
-      }
-      if (!fillColorExplicit) inlineOp.fillColorInherited = true;
-      if (!fillAlphaExplicit) inlineOp.fillAlphaInherited = true;
-      ops.push(inlineOp);
-      continue;
-    }
-
-    if (tok.type !== 'operator') {
-      // Non-finite numbers (NaN from garbled tokens like "4.58984938980.04") signal
-      // corrupted content stream data. Flush the current path to preserve clean content
-      // already accumulated, and enter corruption-skip mode: discard all subsequent
-      // path construction until a painting operator resets the state.
-      if (tok.type === 'number' && !Number.isFinite(tok.value)) {
-        operandStack.length = 0;
-        if (currentPath.length > 0) {
-          /** @type {PathDrawOp} */
-          const flushOp = {
-            type: 'path',
-            commands: currentPath,
-            ctm: ctm.slice(),
-            fill: false,
-            stroke: true,
-            evenOdd: false,
-            fillColor,
-            strokeColor,
-            lineWidth,
-            lineCap,
-            lineJoin,
-            miterLimit,
-            dashArray: dashArray.length > 0 ? dashArray.slice() : dashArray,
-            dashPhase,
-            fillAlpha,
-            strokeAlpha,
-          };
-          if (currentSmask) flushOp.smask = currentSmask;
-          if (blendMode !== 'Normal') flushOp.blendMode = blendMode;
-          ops.push(flushOp);
-          currentPath = [];
-        }
-        skipCorruptedPath = true;
-        continue;
-      }
-      operandStack.push(tok);
-      continue;
-    }
-
-    // Stream boundary: corruption doesn't carry across /Contents entries, so reset
-    // the suppression state here. A corrupted entry may also leave operands dangling.
-    if (nextStreamBoundaryIdx < streamBoundaryOffsets.length && tok.start != null
-      && tok.start >= streamBoundaryOffsets[nextStreamBoundaryIdx]) {
-      while (nextStreamBoundaryIdx < streamBoundaryOffsets.length
-        && tok.start >= streamBoundaryOffsets[nextStreamBoundaryIdx]) nextStreamBoundaryIdx++;
-      if (streamCorrupted || skipCorruptedPath) operandStack.length = 0;
-      pathAnomalyCount = 0;
-      streamCorrupted = false;
-      skipCorruptedPath = false;
-      corruptionThreshold = recoveredStreamFlags[nextStreamBoundaryIdx] ? 1 : 5;
-    }
-
-    // If enough path anomalies accumulated (excess operands, leftover operands before paint ops),
-    // the content stream is corrupted (e.g. damaged deflate data).
-    // Stop emitting draw ops to prevent garbled fills from covering valid content.
-    // A partially-recovered stream trips on the first anomaly.
-    if (pathAnomalyCount >= corruptionThreshold && !streamCorrupted) {
-      streamCorrupted = true;
-      console.warn(`[renderPdfPage] Content stream appears corrupted (${pathAnomalyCount} path/color operand anomalies). Suppressing remaining draw operations to preserve valid content.`);
-    }
-    if (streamCorrupted) {
-      operandStack.length = 0;
-      continue;
-    }
-
-    // Content inside an `/OC /<name> BDC ... EMC` whose OCG is OFF is still
-    // processed for graphics-state changes, but nothing it would paint is kept.
-    if (tok.value === 'BDC' || tok.value === 'BMC') {
-      let nowHidden = ocHidden;
-      if (!nowHidden && tok.value === 'BDC' && hiddenOCMCNames.size > 0) {
-        const tagTok = operandStack[operandStack.length - 2];
-        const propTok = operandStack[operandStack.length - 1];
-        if (tagTok && tagTok.type === 'name' && tagTok.value === 'OC'
-          && propTok && propTok.type === 'name' && hiddenOCMCNames.has(propTok.value)) {
-          nowHidden = true;
-        }
-      }
-      mcStack.push(nowHidden);
-      ocHidden = nowHidden;
-      operandStack.length = 0;
-      continue;
-    }
-    if (tok.value === 'EMC') {
-      if (mcStack.length > 0) mcStack.pop();
-      ocHidden = mcStack.length > 0 && mcStack[mcStack.length - 1];
-      operandStack.length = 0;
-      continue;
-    }
-
-    const opsLenBeforeOp = ops.length;
-
-    switch (tok.value) {
+  // The operator switch is split into one closure per operator group, so each tiers on its own and stays compiled across calls while the token loop stays short.
+  /**
+   * Execute a graphics-state operator.
+   * @param {string} op
+   */
+  function graphicsStateOperators(op) {
+    switch (op) {
       // Graphics state
       case 'q':
         gsStack.push({
@@ -887,8 +938,9 @@ export function parseDrawOps(
           currentFontTag,
           clipStack: clipStack.length > 0 ? clipStack.map((c) => {
             /** @type {ClipEntry} */
-            const entry = { path: c.path ? c.path.slice() : null, ctm: c.ctm.slice(), evenOdd: c.evenOdd };
-            if (c.textClip) entry.textClip = c.textClip;
+            const entry = {
+              path: c.path ? c.path.slice() : null, ctm: c.ctm.slice(), evenOdd: c.evenOdd, textClip: c.textClip, fromFormObjNum: undefined,
+            };
             return entry;
           }) : [],
           currentSmask,
@@ -985,35 +1037,56 @@ export function parseDrawOps(
         }
         operandStack.length = 0;
         break;
+      default:
+        break;
+    }
+  }
 
+  /**
+   * Execute an XObject or shading paint operator.
+   * @param {string} op
+   */
+  function objectOperators(op) {
+    switch (op) {
       // XObject
       case 'Do':
         if (operandStack.length >= 1) {
           const name = operandStack[operandStack.length - 1].value;
           /** @type {ImageDrawOp} */
           const doOp = {
-            type: 'image', name, ctm: ctm.slice(), fillAlpha, strokeAlpha, fillColor, strokeColor,
+            type: 'image',
+            name,
+            ctm: ctm.slice(),
+            fillAlpha,
+            strokeAlpha,
+            fillColor,
+            strokeColor,
+            tilingPattern: fillTilingPattern || null,
+            patternShading: fillPatternShading || null,
+            overprint,
+            blendMode: blendMode !== 'Normal' ? blendMode : null,
+            clips: null,
+            smask: currentSmask || null,
+            fillColorInherited: !fillColorExplicit,
+            fillAlphaInherited: !fillAlphaExplicit,
+            strokeColorInherited: !strokeColorExplicit,
+            strokeAlphaInherited: !strokeAlphaExplicit,
+            // Form XObject inherits the caller's text state at Do time.
+            textState: {
+              tc, tw, tl, tz, trise,
+            },
+            outerSmask: null,
+            groupId: undefined,
           };
-          if (fillTilingPattern) doOp.tilingPattern = fillTilingPattern;
-          if (fillPatternShading) doOp.patternShading = fillPatternShading;
-          if (overprint) doOp.overprint = true;
-          if (blendMode !== 'Normal') doOp.blendMode = blendMode;
           if (clipStack.length > 0) {
             doOp.clips = clipStack.map((c) => {
-              const entry = { path: c.path ? c.path.slice() : null, ctm: c.ctm.slice(), evenOdd: c.evenOdd };
-              if (c.textClip) entry.textClip = c.textClip;
+              /** @type {ClipEntry} */
+              const entry = {
+                path: c.path ? c.path.slice() : null, ctm: c.ctm.slice(), evenOdd: c.evenOdd, textClip: c.textClip, fromFormObjNum: undefined,
+              };
               return entry;
             });
           }
-          if (currentSmask) doOp.smask = currentSmask;
-          if (!fillColorExplicit) doOp.fillColorInherited = true;
-          if (!fillAlphaExplicit) doOp.fillAlphaInherited = true;
-          if (!strokeColorExplicit) doOp.strokeColorInherited = true;
-          if (!strokeAlphaExplicit) doOp.strokeAlphaInherited = true;
-          // Form XObject inherits the caller's text state at Do time.
-          doOp.textState = {
-            tc, tw, tl, tz, trise,
-          };
           ops.push(doOp);
         }
         operandStack.length = 0;
@@ -1027,23 +1100,42 @@ export function parseDrawOps(
           if (shading) {
             /** @type {ShadingDrawOp} */
             const shOp = {
-              type: 'shading', shading, ctm: ctm.slice(), fillAlpha,
+              type: 'shading',
+              shading,
+              ctm: ctm.slice(),
+              fillAlpha,
+              clips: null,
+              smask: currentSmask || null,
+              blendMode: blendMode !== 'Normal' ? blendMode : null,
+              outerSmask: null,
+              overprint: false,
+              groupId: undefined,
             };
             if (clipStack.length > 0) {
               shOp.clips = clipStack.map((c) => {
-                const entry = { path: c.path ? c.path.slice() : null, ctm: c.ctm.slice(), evenOdd: c.evenOdd };
-                if (c.textClip) entry.textClip = c.textClip;
+                /** @type {ClipEntry} */
+                const entry = {
+                  path: c.path ? c.path.slice() : null, ctm: c.ctm.slice(), evenOdd: c.evenOdd, textClip: c.textClip, fromFormObjNum: undefined,
+                };
                 return entry;
               });
             }
-            if (currentSmask) shOp.smask = currentSmask;
-            if (blendMode !== 'Normal') shOp.blendMode = blendMode;
             ops.push(shOp);
           }
         }
         operandStack.length = 0;
         break;
+      default:
+        break;
+    }
+  }
 
+  /**
+   * Execute a text-object, text-state, or text-positioning operator.
+   * @param {string} op
+   */
+  function textStateOperators(op) {
+    switch (op) {
       // Text object
       case 'BT':
         skipCorruptedPath = false;
@@ -1056,7 +1148,9 @@ export function parseDrawOps(
         // Text rendering modes 4-7 accumulate text into the clipping path.
         // At ET, push the accumulated text shapes as a text clip entry.
         if (textClipChars.length > 0) {
-          clipStack.push({ textClip: textClipChars.slice(), ctm: [1, 0, 0, 1, 0, 0], evenOdd: false });
+          clipStack.push({
+            path: null, ctm: IDENTITY_TRANSFORM.slice(), evenOdd: false, textClip: textClipChars.slice(), fromFormObjNum: undefined,
+          });
           textClipChars = [];
         }
         operandStack.length = 0;
@@ -1147,7 +1241,17 @@ export function parseDrawOps(
         operandStack.length = 0;
         break;
       }
+      default:
+        break;
+    }
+  }
 
+  /**
+   * Execute a text-showing operator.
+   * @param {string} op
+   */
+  function showTextOperators(op) {
+    switch (op) {
       // Show string operators
       case 'Tj':
         if (operandStack.length >= 1 && currentFont) {
@@ -1203,7 +1307,17 @@ export function parseDrawOps(
         operandStack.length = 0;
         break;
       }
+      default:
+        break;
+    }
+  }
 
+  /**
+   * Execute a color or color-space operator.
+   * @param {string} op
+   */
+  function colorOperators(op) {
+    switch (op) {
       // ── Fill color operators ──────────────────────────────────────
       case 'g':
         fillPatternShading = null;
@@ -1619,7 +1733,17 @@ export function parseDrawOps(
         operandStack.length = 0;
         break;
       }
+      default:
+        break;
+    }
+  }
 
+  /**
+   * Execute a line-style operator.
+   * @param {string} op
+   */
+  function lineStyleOperators(op) {
+    switch (op) {
       // ── Line style operators ───────────────────────────────────────
       case 'w': // line width
         if (operandStack.length >= 1) lineWidth = operandStack[operandStack.length - 1].value;
@@ -1646,7 +1770,17 @@ export function parseDrawOps(
         }
         operandStack.length = 0;
         break;
+      default:
+        break;
+    }
+  }
 
+  /**
+   * Execute a path-construction operator.
+   * @param {string} op
+   */
+  function pathConstructionOperators(op) {
+    switch (op) {
       // ── Path construction operators ────────────────────────────────
       case 'm': { // moveto
         if (skipCorruptedPath) { operandStack.length = 0; break; }
@@ -1762,12 +1896,24 @@ export function parseDrawOps(
         operandStack.length = 0;
         break;
       }
+      default:
+        break;
+    }
+  }
 
+  /**
+   * Execute a path-painting or clipping operator.
+   * @param {string} op
+   */
+  function pathPaintingOperators(op) {
+    switch (op) {
       // ── Path painting operators ────────────────────────────────────
       case 'S': // stroke
         if (operandStack.length > 0) pathAnomalyCount++;
         if (pendingClip && currentPath.length > 0) {
-          clipStack.push({ path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd });
+          clipStack.push({
+            path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd, textClip: undefined, fromFormObjNum: undefined,
+          });
         }
         pendingClip = false;
         pendingClipEvenOdd = false;
@@ -1790,13 +1936,21 @@ export function parseDrawOps(
             dashPhase,
             fillAlpha,
             strokeAlpha,
+            smask: currentSmask || null,
+            blendMode: blendMode !== 'Normal' ? blendMode : null,
+            patternShading: null,
+            tilingPattern: null,
+            strokePatternShading: strokePatternShading || null,
+            strokeTilingPattern: strokeTilingPattern || null,
+            fillColorInherited: false,
+            fillAlphaInherited: false,
+            strokeColorInherited: !strokeColorExplicit,
+            strokeAlphaInherited: !strokeAlphaExplicit,
+            clips: null,
+            outerSmask: null,
+            overprint: false,
+            groupId: undefined,
           };
-          if (currentSmask) pathOpS.smask = currentSmask;
-          if (blendMode !== 'Normal') pathOpS.blendMode = blendMode;
-          if (strokePatternShading) pathOpS.strokePatternShading = strokePatternShading;
-          if (strokeTilingPattern) pathOpS.strokeTilingPattern = strokeTilingPattern;
-          if (!strokeColorExplicit) pathOpS.strokeColorInherited = true;
-          if (!strokeAlphaExplicit) pathOpS.strokeAlphaInherited = true;
           ops.push(pathOpS);
         }
         currentPath = [];
@@ -1806,7 +1960,9 @@ export function parseDrawOps(
         if (operandStack.length > 0) pathAnomalyCount++;
         currentPath.push({ type: 'Z' });
         if (pendingClip && currentPath.length > 0) {
-          clipStack.push({ path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd });
+          clipStack.push({
+            path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd, textClip: undefined, fromFormObjNum: undefined,
+          });
         }
         pendingClip = false;
         pendingClipEvenOdd = false;
@@ -1829,13 +1985,21 @@ export function parseDrawOps(
             dashPhase,
             fillAlpha,
             strokeAlpha,
+            smask: currentSmask || null,
+            blendMode: blendMode !== 'Normal' ? blendMode : null,
+            patternShading: null,
+            tilingPattern: null,
+            strokePatternShading: strokePatternShading || null,
+            strokeTilingPattern: strokeTilingPattern || null,
+            fillColorInherited: false,
+            fillAlphaInherited: false,
+            strokeColorInherited: !strokeColorExplicit,
+            strokeAlphaInherited: !strokeAlphaExplicit,
+            clips: null,
+            outerSmask: null,
+            overprint: false,
+            groupId: undefined,
           };
-          if (currentSmask) pathOps2.smask = currentSmask;
-          if (blendMode !== 'Normal') pathOps2.blendMode = blendMode;
-          if (strokePatternShading) pathOps2.strokePatternShading = strokePatternShading;
-          if (strokeTilingPattern) pathOps2.strokeTilingPattern = strokeTilingPattern;
-          if (!strokeColorExplicit) pathOps2.strokeColorInherited = true;
-          if (!strokeAlphaExplicit) pathOps2.strokeAlphaInherited = true;
           ops.push(pathOps2);
         }
         currentPath = [];
@@ -1846,7 +2010,9 @@ export function parseDrawOps(
         if (pathAnomalyCount >= corruptionThreshold) { streamCorrupted = true; currentPath = []; operandStack.length = 0; break; }
         // Per PDF spec §4.4.3, W/W* before a paint operator establishes the clip
         if (pendingClip && currentPath.length > 0) {
-          clipStack.push({ path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd });
+          clipStack.push({
+            path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd, textClip: undefined, fromFormObjNum: undefined,
+          });
         }
         pendingClip = false;
         pendingClipEvenOdd = false;
@@ -1869,13 +2035,21 @@ export function parseDrawOps(
             dashPhase,
             fillAlpha,
             strokeAlpha,
+            smask: currentSmask || null,
+            blendMode: blendMode !== 'Normal' ? blendMode : null,
+            patternShading: fillPatternShading || null,
+            tilingPattern: fillTilingPattern || null,
+            strokePatternShading: null,
+            strokeTilingPattern: null,
+            fillColorInherited: !fillColorExplicit,
+            fillAlphaInherited: !fillAlphaExplicit,
+            strokeColorInherited: false,
+            strokeAlphaInherited: false,
+            clips: null,
+            outerSmask: null,
+            overprint: false,
+            groupId: undefined,
           };
-          if (currentSmask) pathOpF.smask = currentSmask;
-          if (blendMode !== 'Normal') pathOpF.blendMode = blendMode;
-          if (fillPatternShading) pathOpF.patternShading = fillPatternShading;
-          if (fillTilingPattern) pathOpF.tilingPattern = fillTilingPattern;
-          if (!fillColorExplicit) pathOpF.fillColorInherited = true;
-          if (!fillAlphaExplicit) pathOpF.fillAlphaInherited = true;
           ops.push(pathOpF);
         }
         currentPath = [];
@@ -1884,7 +2058,9 @@ export function parseDrawOps(
       case 'f*': // fill (even-odd)
         if (operandStack.length > 0) pathAnomalyCount++;
         if (pendingClip && currentPath.length > 0) {
-          clipStack.push({ path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd });
+          clipStack.push({
+            path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd, textClip: undefined, fromFormObjNum: undefined,
+          });
         }
         pendingClip = false;
         pendingClipEvenOdd = false;
@@ -1907,13 +2083,21 @@ export function parseDrawOps(
             dashPhase,
             fillAlpha,
             strokeAlpha,
+            smask: currentSmask || null,
+            blendMode: blendMode !== 'Normal' ? blendMode : null,
+            patternShading: fillPatternShading || null,
+            tilingPattern: fillTilingPattern || null,
+            strokePatternShading: null,
+            strokeTilingPattern: null,
+            fillColorInherited: !fillColorExplicit,
+            fillAlphaInherited: !fillAlphaExplicit,
+            strokeColorInherited: false,
+            strokeAlphaInherited: false,
+            clips: null,
+            outerSmask: null,
+            overprint: false,
+            groupId: undefined,
           };
-          if (currentSmask) pathOpFS.smask = currentSmask;
-          if (blendMode !== 'Normal') pathOpFS.blendMode = blendMode;
-          if (fillPatternShading) pathOpFS.patternShading = fillPatternShading;
-          if (fillTilingPattern) pathOpFS.tilingPattern = fillTilingPattern;
-          if (!fillColorExplicit) pathOpFS.fillColorInherited = true;
-          if (!fillAlphaExplicit) pathOpFS.fillAlphaInherited = true;
           ops.push(pathOpFS);
         }
         currentPath = [];
@@ -1922,7 +2106,9 @@ export function parseDrawOps(
       case 'B': // fill + stroke (non-zero)
         if (operandStack.length > 0) pathAnomalyCount++;
         if (pendingClip && currentPath.length > 0) {
-          clipStack.push({ path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd });
+          clipStack.push({
+            path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd, textClip: undefined, fromFormObjNum: undefined,
+          });
         }
         pendingClip = false;
         pendingClipEvenOdd = false;
@@ -1945,17 +2131,21 @@ export function parseDrawOps(
             dashPhase,
             fillAlpha,
             strokeAlpha,
+            smask: currentSmask || null,
+            blendMode: blendMode !== 'Normal' ? blendMode : null,
+            patternShading: fillPatternShading || null,
+            tilingPattern: fillTilingPattern || null,
+            strokePatternShading: strokePatternShading || null,
+            strokeTilingPattern: strokeTilingPattern || null,
+            fillColorInherited: !fillColorExplicit,
+            fillAlphaInherited: !fillAlphaExplicit,
+            strokeColorInherited: !strokeColorExplicit,
+            strokeAlphaInherited: !strokeAlphaExplicit,
+            clips: null,
+            outerSmask: null,
+            overprint: false,
+            groupId: undefined,
           };
-          if (currentSmask) pathOpB.smask = currentSmask;
-          if (blendMode !== 'Normal') pathOpB.blendMode = blendMode;
-          if (fillPatternShading) pathOpB.patternShading = fillPatternShading;
-          if (fillTilingPattern) pathOpB.tilingPattern = fillTilingPattern;
-          if (strokePatternShading) pathOpB.strokePatternShading = strokePatternShading;
-          if (strokeTilingPattern) pathOpB.strokeTilingPattern = strokeTilingPattern;
-          if (!fillColorExplicit) pathOpB.fillColorInherited = true;
-          if (!fillAlphaExplicit) pathOpB.fillAlphaInherited = true;
-          if (!strokeColorExplicit) pathOpB.strokeColorInherited = true;
-          if (!strokeAlphaExplicit) pathOpB.strokeAlphaInherited = true;
           ops.push(pathOpB);
         }
         currentPath = [];
@@ -1964,7 +2154,9 @@ export function parseDrawOps(
       case 'B*': // fill + stroke (even-odd)
         if (operandStack.length > 0) pathAnomalyCount++;
         if (pendingClip && currentPath.length > 0) {
-          clipStack.push({ path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd });
+          clipStack.push({
+            path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd, textClip: undefined, fromFormObjNum: undefined,
+          });
         }
         pendingClip = false;
         pendingClipEvenOdd = false;
@@ -1987,17 +2179,21 @@ export function parseDrawOps(
             dashPhase,
             fillAlpha,
             strokeAlpha,
+            smask: currentSmask || null,
+            blendMode: blendMode !== 'Normal' ? blendMode : null,
+            patternShading: fillPatternShading || null,
+            tilingPattern: fillTilingPattern || null,
+            strokePatternShading: strokePatternShading || null,
+            strokeTilingPattern: strokeTilingPattern || null,
+            fillColorInherited: !fillColorExplicit,
+            fillAlphaInherited: !fillAlphaExplicit,
+            strokeColorInherited: !strokeColorExplicit,
+            strokeAlphaInherited: !strokeAlphaExplicit,
+            clips: null,
+            outerSmask: null,
+            overprint: false,
+            groupId: undefined,
           };
-          if (currentSmask) pathOpBS.smask = currentSmask;
-          if (blendMode !== 'Normal') pathOpBS.blendMode = blendMode;
-          if (fillPatternShading) pathOpBS.patternShading = fillPatternShading;
-          if (fillTilingPattern) pathOpBS.tilingPattern = fillTilingPattern;
-          if (strokePatternShading) pathOpBS.strokePatternShading = strokePatternShading;
-          if (strokeTilingPattern) pathOpBS.strokeTilingPattern = strokeTilingPattern;
-          if (!fillColorExplicit) pathOpBS.fillColorInherited = true;
-          if (!fillAlphaExplicit) pathOpBS.fillAlphaInherited = true;
-          if (!strokeColorExplicit) pathOpBS.strokeColorInherited = true;
-          if (!strokeAlphaExplicit) pathOpBS.strokeAlphaInherited = true;
           ops.push(pathOpBS);
         }
         currentPath = [];
@@ -2007,7 +2203,9 @@ export function parseDrawOps(
         if (operandStack.length > 0) pathAnomalyCount++;
         currentPath.push({ type: 'Z' });
         if (pendingClip && currentPath.length > 0) {
-          clipStack.push({ path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd });
+          clipStack.push({
+            path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd, textClip: undefined, fromFormObjNum: undefined,
+          });
         }
         pendingClip = false;
         pendingClipEvenOdd = false;
@@ -2030,17 +2228,21 @@ export function parseDrawOps(
             dashPhase,
             fillAlpha,
             strokeAlpha,
+            smask: currentSmask || null,
+            blendMode: blendMode !== 'Normal' ? blendMode : null,
+            patternShading: fillPatternShading || null,
+            tilingPattern: fillTilingPattern || null,
+            strokePatternShading: strokePatternShading || null,
+            strokeTilingPattern: strokeTilingPattern || null,
+            fillColorInherited: !fillColorExplicit,
+            fillAlphaInherited: !fillAlphaExplicit,
+            strokeColorInherited: !strokeColorExplicit,
+            strokeAlphaInherited: !strokeAlphaExplicit,
+            clips: null,
+            outerSmask: null,
+            overprint: false,
+            groupId: undefined,
           };
-          if (currentSmask) pathOpb.smask = currentSmask;
-          if (blendMode !== 'Normal') pathOpb.blendMode = blendMode;
-          if (fillPatternShading) pathOpb.patternShading = fillPatternShading;
-          if (fillTilingPattern) pathOpb.tilingPattern = fillTilingPattern;
-          if (strokePatternShading) pathOpb.strokePatternShading = strokePatternShading;
-          if (strokeTilingPattern) pathOpb.strokeTilingPattern = strokeTilingPattern;
-          if (!fillColorExplicit) pathOpb.fillColorInherited = true;
-          if (!fillAlphaExplicit) pathOpb.fillAlphaInherited = true;
-          if (!strokeColorExplicit) pathOpb.strokeColorInherited = true;
-          if (!strokeAlphaExplicit) pathOpb.strokeAlphaInherited = true;
           ops.push(pathOpb);
         }
         currentPath = [];
@@ -2050,7 +2252,9 @@ export function parseDrawOps(
         if (operandStack.length > 0) pathAnomalyCount++;
         currentPath.push({ type: 'Z' });
         if (pendingClip && currentPath.length > 0) {
-          clipStack.push({ path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd });
+          clipStack.push({
+            path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd, textClip: undefined, fromFormObjNum: undefined,
+          });
         }
         pendingClip = false;
         pendingClipEvenOdd = false;
@@ -2073,17 +2277,21 @@ export function parseDrawOps(
             dashPhase,
             fillAlpha,
             strokeAlpha,
+            smask: currentSmask || null,
+            blendMode: blendMode !== 'Normal' ? blendMode : null,
+            patternShading: fillPatternShading || null,
+            tilingPattern: fillTilingPattern || null,
+            strokePatternShading: strokePatternShading || null,
+            strokeTilingPattern: strokeTilingPattern || null,
+            fillColorInherited: !fillColorExplicit,
+            fillAlphaInherited: !fillAlphaExplicit,
+            strokeColorInherited: !strokeColorExplicit,
+            strokeAlphaInherited: !strokeAlphaExplicit,
+            clips: null,
+            outerSmask: null,
+            overprint: false,
+            groupId: undefined,
           };
-          if (currentSmask) pathOpbS.smask = currentSmask;
-          if (blendMode !== 'Normal') pathOpbS.blendMode = blendMode;
-          if (fillPatternShading) pathOpbS.patternShading = fillPatternShading;
-          if (fillTilingPattern) pathOpbS.tilingPattern = fillTilingPattern;
-          if (strokePatternShading) pathOpbS.strokePatternShading = strokePatternShading;
-          if (strokeTilingPattern) pathOpbS.strokeTilingPattern = strokeTilingPattern;
-          if (!fillColorExplicit) pathOpbS.fillColorInherited = true;
-          if (!fillAlphaExplicit) pathOpbS.fillAlphaInherited = true;
-          if (!strokeColorExplicit) pathOpbS.strokeColorInherited = true;
-          if (!strokeAlphaExplicit) pathOpbS.strokeAlphaInherited = true;
           ops.push(pathOpbS);
         }
         currentPath = [];
@@ -2092,7 +2300,9 @@ export function parseDrawOps(
       case 'n': // end path (no paint — used for clipping)
         if (operandStack.length > 0) pathAnomalyCount++;
         if (pendingClip && currentPath.length > 0) {
-          clipStack.push({ path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd });
+          clipStack.push({
+            path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd, textClip: undefined, fromFormObjNum: undefined,
+          });
         }
         pendingClip = false;
         pendingClipEvenOdd = false;
@@ -2101,10 +2311,186 @@ export function parseDrawOps(
         break;
       case 'W': case 'W*': // clipping (path stays for next paint/n)
         pendingClip = true;
-        pendingClipEvenOdd = (tok.value === 'W*');
+        pendingClipEvenOdd = (op === 'W*');
         operandStack.length = 0;
         break;
+      default:
+        break;
+    }
+  }
 
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+
+    // Handle inline images (BI/ID/EI) — the tokenizer produces a single 'inlineImage' token
+    // containing the image dict text and binary data.
+    if (tok.type === 'inlineImage') {
+      if (ocHidden) continue;
+      const { dictText, imageData } = tok.value;
+      /** @type {InlineImageOp} */
+      const inlineOp = {
+        type: 'inlineImage',
+        dictText,
+        imageData,
+        ctm: ctm.slice(),
+        fillColor,
+        fillAlpha,
+        colorSpaces, // carry the active color space registry so Form XObject inline images resolve correctly
+        tilingPattern: fillTilingPattern || null,
+        patternShading: fillPatternShading || null,
+        clips: null,
+        fillColorInherited: !fillColorExplicit,
+        fillAlphaInherited: !fillAlphaExplicit,
+        smask: null,
+        outerSmask: null,
+        blendMode: null,
+        overprint: false,
+        groupId: undefined,
+      };
+      if (clipStack.length > 0) {
+        inlineOp.clips = clipStack.map((c) => {
+          /** @type {ClipEntry} */
+          const entry = {
+            path: c.path ? c.path.slice() : null, ctm: c.ctm.slice(), evenOdd: c.evenOdd, textClip: c.textClip, fromFormObjNum: undefined,
+          };
+          return entry;
+        });
+      }
+      ops.push(inlineOp);
+      continue;
+    }
+
+    if (tok.type !== 'operator') {
+      // Non-finite numbers (NaN from garbled tokens like "4.58984938980.04") signal
+      // corrupted content stream data. Flush the current path to preserve clean content
+      // already accumulated, and enter corruption-skip mode: discard all subsequent
+      // path construction until a painting operator resets the state.
+      if (tok.type === 'number' && !Number.isFinite(tok.value)) {
+        operandStack.length = 0;
+        if (currentPath.length > 0) {
+          /** @type {PathDrawOp} */
+          const flushOp = {
+            type: 'path',
+            commands: currentPath,
+            ctm: ctm.slice(),
+            fill: false,
+            stroke: true,
+            evenOdd: false,
+            fillColor,
+            strokeColor,
+            lineWidth,
+            lineCap,
+            lineJoin,
+            miterLimit,
+            dashArray: dashArray.length > 0 ? dashArray.slice() : dashArray,
+            dashPhase,
+            fillAlpha,
+            strokeAlpha,
+            smask: currentSmask || null,
+            blendMode: blendMode !== 'Normal' ? blendMode : null,
+            patternShading: null,
+            tilingPattern: null,
+            strokePatternShading: null,
+            strokeTilingPattern: null,
+            fillColorInherited: false,
+            fillAlphaInherited: false,
+            strokeColorInherited: false,
+            strokeAlphaInherited: false,
+            clips: null,
+            outerSmask: null,
+            overprint: false,
+            groupId: undefined,
+          };
+          ops.push(flushOp);
+          currentPath = [];
+        }
+        skipCorruptedPath = true;
+        continue;
+      }
+      operandStack.push(tok);
+      continue;
+    }
+
+    // Stream boundary: corruption doesn't carry across /Contents entries, so reset
+    // the suppression state here. A corrupted entry may also leave operands dangling.
+    if (nextStreamBoundaryIdx < streamBoundaryOffsets.length && tok.start != null
+      && tok.start >= streamBoundaryOffsets[nextStreamBoundaryIdx]) {
+      while (nextStreamBoundaryIdx < streamBoundaryOffsets.length
+        && tok.start >= streamBoundaryOffsets[nextStreamBoundaryIdx]) nextStreamBoundaryIdx++;
+      if (streamCorrupted || skipCorruptedPath) operandStack.length = 0;
+      pathAnomalyCount = 0;
+      streamCorrupted = false;
+      skipCorruptedPath = false;
+      corruptionThreshold = recoveredStreamFlags[nextStreamBoundaryIdx] ? 1 : 5;
+    }
+
+    // If enough path anomalies accumulated (excess operands, leftover operands before paint ops),
+    // the content stream is corrupted (e.g. damaged deflate data).
+    // Stop emitting draw ops to prevent garbled fills from covering valid content.
+    // A partially-recovered stream trips on the first anomaly.
+    if (pathAnomalyCount >= corruptionThreshold && !streamCorrupted) {
+      streamCorrupted = true;
+      console.warn(`[renderPdfPage] Content stream appears corrupted (${pathAnomalyCount} path/color operand anomalies). Suppressing remaining draw operations to preserve valid content.`);
+    }
+    if (streamCorrupted) {
+      operandStack.length = 0;
+      continue;
+    }
+
+    // Content inside an `/OC /<name> BDC ... EMC` whose OCG is OFF is still
+    // processed for graphics-state changes, but nothing it would paint is kept.
+    if (tok.value === 'BDC' || tok.value === 'BMC') {
+      let nowHidden = ocHidden;
+      if (!nowHidden && tok.value === 'BDC' && hiddenOCMCNames.size > 0) {
+        const tagTok = operandStack[operandStack.length - 2];
+        const propTok = operandStack[operandStack.length - 1];
+        if (tagTok && tagTok.type === 'name' && tagTok.value === 'OC'
+          && propTok && propTok.type === 'name' && hiddenOCMCNames.has(propTok.value)) {
+          nowHidden = true;
+        }
+      }
+      mcStack.push(nowHidden);
+      ocHidden = nowHidden;
+      operandStack.length = 0;
+      continue;
+    }
+    if (tok.value === 'EMC') {
+      if (mcStack.length > 0) mcStack.pop();
+      ocHidden = mcStack.length > 0 && mcStack[mcStack.length - 1];
+      operandStack.length = 0;
+      continue;
+    }
+
+    const opsLenBeforeOp = ops.length;
+
+    switch (tok.value) {
+      case 'q': case 'Q': case 'cm': case 'gs':
+        graphicsStateOperators(tok.value);
+        break;
+      case 'Do': case 'sh':
+        objectOperators(tok.value);
+        break;
+      case 'BT': case 'ET': case 'Tf': case 'Tc': case 'Tw': case 'Tz': case 'Tr': case 'Ts': case 'TL':
+      case 'Tm': case 'Td': case 'TD': case 'T*':
+        textStateOperators(tok.value);
+        break;
+      case 'Tj': case 'TJ': case "'": case '"':
+        showTextOperators(tok.value);
+        break;
+      case 'g': case 'rg': case 'k': case 'G': case 'RG': case 'K': case 'cs': case 'CS': case 'sc':
+      case 'scn': case 'SC': case 'SCN':
+        colorOperators(tok.value);
+        break;
+      case 'w': case 'J': case 'j': case 'M': case 'd':
+        lineStyleOperators(tok.value);
+        break;
+      case 'm': case 'l': case 'c': case 'v': case 'y': case 'h': case 're':
+        pathConstructionOperators(tok.value);
+        break;
+      case 'S': case 's': case 'f': case 'F': case 'f*': case 'B': case 'B*': case 'b': case 'b*':
+      case 'n': case 'W': case 'W*':
+        pathPaintingOperators(tok.value);
+        break;
       default:
         operandStack.length = 0;
         break;
@@ -2120,8 +2506,10 @@ export function parseDrawOps(
       for (let j = opsLenBeforeOp; j < ops.length; j++) {
         if (!ops[j].clips) {
           ops[j].clips = clipStack.map((c) => {
-            const entry = { path: c.path ? c.path.slice() : null, ctm: c.ctm.slice(), evenOdd: c.evenOdd };
-            if (c.textClip) entry.textClip = c.textClip;
+            /** @type {ClipEntry} */
+            const entry = {
+              path: c.path ? c.path.slice() : null, ctm: c.ctm.slice(), evenOdd: c.evenOdd, textClip: c.textClip, fromFormObjNum: undefined,
+            };
             return entry;
           });
         }

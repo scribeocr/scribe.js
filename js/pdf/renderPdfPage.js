@@ -2033,6 +2033,7 @@ async function flattenDrawOps(
     const fullName = prefix + op.name;
 
     if (images.has(fullName)) {
+      // The fields and their order are those of the parser's image op, so image ops keep one hidden class.
       /** @type {ImageDrawOp} */
       const imgOp = {
         type: 'image',
@@ -2041,15 +2042,21 @@ async function flattenDrawOps(
         fillAlpha: op.fillAlpha,
         strokeAlpha: op.strokeAlpha,
         fillColor: op.fillColor,
+        strokeColor: null,
+        tilingPattern: op.tilingPattern || null,
+        patternShading: null,
+        overprint: !!op.overprint,
+        blendMode: op.blendMode || null,
+        clips: op.clips || null,
+        smask: null,
+        fillColorInherited: !!op.fillColorInherited,
+        fillAlphaInherited: !!op.fillAlphaInherited,
+        strokeColorInherited: !!op.strokeColorInherited,
+        strokeAlphaInherited: !!op.strokeAlphaInherited,
+        textState: null,
+        outerSmask: null,
+        groupId: undefined,
       };
-      if (op.clips) imgOp.clips = op.clips;
-      if (op.overprint) imgOp.overprint = true;
-      if (op.blendMode) imgOp.blendMode = op.blendMode;
-      if (op.tilingPattern) imgOp.tilingPattern = op.tilingPattern;
-      if (op.fillColorInherited) imgOp.fillColorInherited = true;
-      if (op.fillAlphaInherited) imgOp.fillAlphaInherited = true;
-      if (op.strokeColorInherited) imgOp.strokeColorInherited = true;
-      if (op.strokeAlphaInherited) imgOp.strokeAlphaInherited = true;
       flattened.push(imgOp);
       continue;
     }
@@ -2066,7 +2073,7 @@ async function flattenDrawOps(
 
     const composedBase = matMul(formMatrix, op.ctm);
 
-    /** @type {{path: any[], ctm: number[], evenOdd: boolean, fromFormObjNum?: number}|null} */
+    /** @type {ClipEntry|null} */
     let bboxClip = null;
     if (formInfo.bbox && formInfo.bbox.length === 4) {
       // Per PDF spec section 8.10.2 the BBox is in form-local space, so its clip CTM is the composed form transform.
@@ -2085,6 +2092,7 @@ async function flattenDrawOps(
         ],
         ctm: composedBase.slice(),
         evenOdd: false,
+        textClip: undefined,
         fromFormObjNum: formInfo.objNum,
       };
     }
@@ -2318,18 +2326,19 @@ async function flattenDrawOps(
     const hasFormSiblingSmasks = op.smask && expandedFormOps.some((fop) => fop.smask);
     for (const innerOp of expandedFormOps) {
       const transformed = applyFormTransform(innerOp, composedBase);
+      // A resolved flag is cleared by assignment, since a delete would leave the copy in dictionary mode.
       if (innerOp.fillColorInherited) {
         transformed.fillColor = formInheritedFill;
-        delete transformed.fillColorInherited;
+        transformed.fillColorInherited = false;
       }
       if (innerOp.strokeColorInherited) {
         transformed.strokeColor = formInheritedStroke;
-        delete transformed.strokeColorInherited;
+        transformed.strokeColorInherited = false;
       }
       const fillAlphaInherited = innerOp.fillAlphaInherited;
       const strokeAlphaInherited = innerOp.strokeAlphaInherited;
-      delete transformed.fillAlphaInherited;
-      delete transformed.strokeAlphaInherited;
+      if (fillAlphaInherited) transformed.fillAlphaInherited = false;
+      if (strokeAlphaInherited) transformed.strokeAlphaInherited = false;
       // Clone each clip because the rotation transform mutates ctm in place, which would corrupt references shared across sibling ops.
       if (op.clips && op.clips.length > 0) {
         if (!transformed.clips) transformed.clips = [];
@@ -6861,10 +6870,10 @@ export async function renderPdfPageAsImage(
 
     /**
      * Render a path op synchronously.
-     * @returns {boolean} true if handled, false if caller should use renderSingleOp
+     * @returns {boolean} true if handled, false if caller should use renderStrokePatternPathOp
      */
     function renderPathOpSync(rCtx, op) {
-      // Duplicated from the async path to avoid one microtask transition per op on pages with tens of thousands of vector elements.
+      // Kept separate from renderStrokePatternPathOp, which paints tiling-pattern fills as flat op.fillColor on pattern-stroked paths.
       if (op.type !== 'path') return false;
       if (op.stroke && (op.strokePatternShading || op.strokeTilingPattern)) return false;
       rCtx.save();
@@ -7002,18 +7011,969 @@ export async function renderPdfPageAsImage(
       return true;
     }
 
-    async function renderSingleOp(rCtx, op) {
-      if (op.type === 'image') {
-        const imageInfo = images.get(op.name);
-        if (!imageInfo) return;
+    /**
+     * Draw one op with the handler of its kind.
+     * @returns {Promise<void>|undefined} A promise only when the op must decode a bitmap before it draws.
+     */
+    function renderSingleOp(rCtx, op) {
+      switch (op.type) {
+        case 'type0text':
+          renderTextOp(rCtx, op);
+          return undefined;
+        case 'path':
+          if (!renderPathOpSync(rCtx, op)) renderStrokePatternPathOp(rCtx, op);
+          return undefined;
+        case 'shading':
+          renderShadingOp(rCtx, op);
+          return undefined;
+        case 'image':
+          return renderImageOp(rCtx, op);
+        case 'type3glyph':
+          return renderType3GlyphOp(rCtx, op);
+        case 'inlineImage':
+          return renderInlineImageOp(rCtx, op);
+        default:
+          return undefined;
+      }
+    }
 
-        if (imageInfo.imageMask && op.tilingPattern) {
+    /**
+     * Draw an image op.
+     * @returns {Promise<void>|undefined} A promise when the bitmap must be decoded first, or the op is an image mask filled with a pattern.
+     */
+    function renderImageOp(rCtx, op) {
+      const imageInfo = images.get(op.name);
+      if (!imageInfo) return undefined;
+
+      const maskFillColor = op.fillColor;
+      let maxW = Math.ceil(Math.hypot(op.ctm[0], op.ctm[1]) * scale - 0.001);
+      let maxH = Math.ceil(Math.hypot(op.ctm[2], op.ctm[3]) * scale - 0.001);
+      // Zero maxW/maxH when no reduced-decode gate can fire (leaving oversampled CMYK JPEGs bounded), so full-size decodes share one cache key across zooms.
+      const isJpx = imageInfo.filter === 'JPXDecode';
+      const sMaskW = imageInfo.sMaskWidth || 0;
+      const sMaskH = imageInfo.sMaskHeight || 0;
+      const drawnArea = Math.min(imageInfo.width, maxW) * Math.min(imageInfo.height, maxH);
+      const reduced = ((isJpx || imageInfo.filter === 'DCTDecode') && (sMaskW > imageInfo.width || sMaskH > imageInfo.height)
+          && (sMaskW > maxW * REDUCED_DECODE_MARGIN || sMaskH > maxH * REDUCED_DECODE_MARGIN))
+        || ((imageInfo.width > maxW || imageInfo.height > maxH) && ((isJpx && jpxReduceLevels(imageInfo.width, imageInfo.height, maxW, maxH) > 0)
+          || ((imageInfo.imageMask || imageInfo.bitsPerComponent === 1) && imageInfo.width * imageInfo.height >= drawnArea * 16)
+          || (!isJpx && imageInfo.filter !== 'DCTDecode' && imageInfo.width * imageInfo.height >= 40e6 && imageInfo.width * imageInfo.height >= drawnArea * 2)
+          || (imageInfo.filter === 'DCTDecode' && imageInfo.colorSpace === 'DeviceCMYK')));
+      if (!reduced) {
+        maxW = 0;
+        maxH = 0;
+      }
+      // Fall back to the doc-wide decoded-image cache when the per-page bitmapCache misses.
+      // Its key is the objNum (stable across pages, unlike the per-page `op.name`), so a bitmap decoded for this image on another page can be reused.
+      const docImgCache = objCache && objCache.decodedImageCache;
+      const canDocCache = !!docImgCache && imageInfo.objNum != null;
+      const docKey = canDocCache ? decodedImageKey(imageInfo, maskFillColor, maxW, maxH) : '';
+      const pageKey = `${op.name}|${maxW}x${maxH}`;
+      let cachedBitmap = bitmapCache.get(pageKey);
+      if (!cachedBitmap && canDocCache) {
+        const dc = docImgCache.get(docKey);
+        if (dc) cachedBitmap = dc.bitmap;
+      }
+      // Keep the async decode in its own function so non-pattern cache hits stay synchronous and allocate no promise.
+      if (!cachedBitmap || (imageInfo.imageMask && (op.tilingPattern || op.patternShading))) {
+        return decodeImageOp(rCtx, op, imageInfo, cachedBitmap, maxW, maxH, canDocCache, docKey, pageKey);
+      }
+      drawImageOp(rCtx, op, imageInfo, cachedBitmap);
+      return undefined;
+    }
+
+    /**
+     * Draw an image op that must decode first, or an image mask filled with a pattern.
+     * @param {import('./parsePdfImages.js').ImageInfo} imageInfo
+     * @param {ImageBitmap|undefined} cachedBitmap - Cached bitmap, passed only for pattern-filled image masks.
+     * @param {number} maxW
+     * @param {number} maxH
+     * @param {boolean} canDocCache
+     * @param {string} docKey
+     * @param {string} pageKey
+     */
+    async function decodeImageOp(rCtx, op, imageInfo, cachedBitmap, maxW, maxH, canDocCache, docKey, pageKey) {
+      if (imageInfo.imageMask && op.tilingPattern) {
+        const tileCvs = tilingPatternCache.get(tileKeyOf(op.tilingPattern));
+        const canvasPat = tileCvs ? rCtx.createPattern(tileCvs, 'repeat') : null; if (canvasPat) transientPatterns.push(canvasPat);
+        if (canvasPat) {
+          const tileMaskKey = `${op.name}|rgb(255,255,255)`;
+          const cachedTileMask = bitmapCache.get(tileMaskKey);
+          const maskBitmap = cachedTileMask || await imageMaskToBitmap(imageInfo, 'rgb(255,255,255)', objCache);
+          const imgW = Math.max(1, Math.round(Math.sqrt(op.ctm[0] * op.ctm[0] + op.ctm[1] * op.ctm[1]) * scale));
+          const imgH = Math.max(1, Math.round(Math.sqrt(op.ctm[2] * op.ctm[2] + op.ctm[3] * op.ctm[3]) * scale));
+          if (imgW <= 4096 && imgH <= 4096) {
+            const tmpCanvas = ca.makeCanvas(imgW, imgH);
+            const tmpCtx = tmpCanvas.getContext('2d', { willReadFrequently: true });
+            tmpCtx.drawImage(maskBitmap, 0, 0, imgW, imgH);
+            tmpCtx.globalCompositeOperation = 'source-in';
+            const tp = op.tilingPattern;
+            const bboxW = tp.bbox[2] - tp.bbox[0];
+            const bboxH = tp.bbox[3] - tp.bbox[1];
+            const matScaleX = Math.sqrt(tp.matrix[0] * tp.matrix[0] + tp.matrix[1] * tp.matrix[1]) || 1;
+            const matScaleY = Math.sqrt(tp.matrix[2] * tp.matrix[2] + tp.matrix[3] * tp.matrix[3]) || 1;
+            const { tileW, tileH } = tilingTilePixelDims(bboxW, bboxH, matScaleX, matScaleY, scale);
+            const sx = bboxW / tileW * scale;
+            const sy = bboxH / tileH * scale;
+            const patOriginX = (tp.matrix[0] * tp.bbox[0] + tp.matrix[2] * (tp.bbox[1] + bboxH) + tp.matrix[4] - boxOriginX) * scale;
+            const patOriginY = (pageHeightPts + boxOriginY - tp.matrix[1] * tp.bbox[0] - tp.matrix[3] * (tp.bbox[1] + bboxH) - tp.matrix[5]) * scale;
+            const imgOriginX = (op.ctm[4] - boxOriginX) * scale;
+            const imgOriginY = (pageHeightPts + boxOriginY - op.ctm[5]) * scale;
+            canvasPat.setTransform(new DOMMatrix([
+              tp.matrix[0] * sx, -tp.matrix[1] * sx, -tp.matrix[2] * sy, tp.matrix[3] * sy,
+              patOriginX - imgOriginX, patOriginY - imgOriginY,
+            ]));
+            tmpCtx.fillStyle = canvasPat;
+            tmpCtx.fillRect(0, 0, imgW, imgH);
+            rCtx.save();
+            if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
+            applyClips(rCtx, op);
+            rCtx.setTransform(
+              op.ctm[0] * scale, -op.ctm[1] * scale, op.ctm[2] * scale, -op.ctm[3] * scale,
+              (op.ctm[4] - boxOriginX) * scale, (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
+            );
+            rCtx.transform(1, 0, 0, -1, 0, 1);
+            rCtx.drawImage(tmpCanvas, 0, 0, 1, 1);
+            ca.closeDrawable(tmpCanvas);
+            rCtx.restore();
+          }
+          if (!cachedTileMask) ca.closeDrawable(maskBitmap);
+          return;
+        }
+      }
+
+      // For image masks filled with a shading pattern (axial ShadingType 2 or radial type 3), composite the shading through the mask alpha.
+      // The mask is drawn at the image transform to set the alpha, then the gradient is painted in pattern->page->device space
+      // (the same mapping the path shading-pattern fill uses) under source-in.
+      if (imageInfo.imageMask && op.patternShading
+        && (op.patternShading.type === 2 || op.patternShading.type === 3)
+        && op.patternShading.stops) {
+        const sh = op.patternShading;
+        const maskBitmap = await imageMaskToBitmap(imageInfo, 'rgb(0,0,0)', objCache);
+        if (maskBitmap) {
+          const tmpCanvas = ca.makeCanvas(canvasWidth, canvasHeight);
+          const tmpCtx = tmpCanvas.getContext('2d', { willReadFrequently: true });
+          tmpCtx.setTransform(
+            op.ctm[0] * scale, -op.ctm[1] * scale, op.ctm[2] * scale, -op.ctm[3] * scale,
+            (op.ctm[4] - boxOriginX) * scale, (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
+          );
+          tmpCtx.transform(1, 0, 0, -1, 0, 1);
+          tmpCtx.drawImage(maskBitmap, 0, 0, 1, 1);
+          tmpCtx.setTransform(scale, 0, 0, -scale, -boxOriginX * scale, (pageHeightPts + boxOriginY) * scale);
+          if (op.patternBaseCTM) tmpCtx.transform(...op.patternBaseCTM);
+          if (sh.matrix) tmpCtx.transform(...sh.matrix);
+          tmpCtx.globalCompositeOperation = 'source-in';
+          const grad = sh.type === 2
+            ? tmpCtx.createLinearGradient(sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3])
+            : tmpCtx.createRadialGradient(sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3], sh.coords[4], sh.coords[5]);
+          for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
+          tmpCtx.fillStyle = grad;
+          tmpCtx.fillRect(-1e9, -1e9, 2e9, 2e9);
+          rCtx.save();
+          if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
+          applyClips(rCtx, op);
+          rCtx.setTransform(1, 0, 0, 1, 0, 0);
+          rCtx.drawImage(tmpCanvas, 0, 0);
+          rCtx.restore();
+          ca.closeDrawable(tmpCanvas);
+          ca.closeDrawable(maskBitmap);
+          return;
+        }
+      }
+
+      // The image's visible region in image-pixel coordinates, so the expensive pure-JS CMYK JPEG decode can skip pixels clipped off the page canvas.
+      let imageRoi = null;
+      // Downscale factor (1/2/4/8) for a heavily-oversampled image drawn much smaller than native (thumbnails, zoomed-out views): decode at 1/decodeScale.
+      let decodeScale = 1;
+      if (!cachedBitmap && !imageInfo.imageMask && imageInfo.filter === 'DCTDecode'
+        && imageInfo.colorSpace === 'DeviceCMYK' && imageInfo.width > 0 && imageInfo.height > 0) {
+        const s0 = op.ctm[0] * scale;
+        const s1 = -op.ctm[1] * scale;
+        const s2 = op.ctm[2] * scale;
+        const s3 = -op.ctm[3] * scale;
+        const s4 = (op.ctm[4] - boxOriginX) * scale;
+        const s5 = (pageHeightPts + boxOriginY - op.ctm[5]) * scale;
+        const W = imageInfo.width;
+        const H = imageInfo.height;
+        // Downscale decode when the image is oversampled >=2x in both axes.
+        // drawW/drawH are the image's on-canvas extent in device px = lengths of the placement transform's column vectors (its unit square's edges).
+        const drawW = Math.hypot(s0, s1);
+        const drawH = Math.hypot(s2, s3);
+        if (drawW > 0 && drawH > 0) {
+          const over = Math.min(W / drawW, H / drawH);
+          decodeScale = over >= 8 ? 8 : over >= 4 ? 4 : over >= 2 ? 2 : 1;
+        }
+        // image pixel (ix,iy) -> device: dx = a*ix + c*iy + e, dy = b*ix + d*iy + f
+        const a = s0 / W;
+        const c = -s2 / H;
+        const e = s2 + s4;
+        const b = s1 / W;
+        const d = -s3 / H;
+        const f = s3 + s5;
+        const det = a * d - b * c;
+        if (Math.abs(det) > 1e-9) {
+          let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let
+            maxY = -Infinity;
+          for (let corner = 0; corner < 4; corner++) {
+            const gx = (corner & 1) ? canvasWidth : 0;
+            const gy = (corner & 2) ? canvasHeight : 0;
+            const ix = (d * (gx - e) - c * (gy - f)) / det;
+            const iy = (a * (gy - f) - b * (gx - e)) / det;
+            if (ix < minX) minX = ix; if (ix > maxX) maxX = ix;
+            if (iy < minY) minY = iy; if (iy > maxY) maxY = iy;
+          }
+          const x0 = Math.max(0, Math.floor(minX) - 8);
+          const y0 = Math.max(0, Math.floor(minY) - 8);
+          const x1 = Math.min(W, Math.ceil(maxX) + 8);
+          const y1 = Math.min(H, Math.ceil(maxY) + 8);
+          // Only worth it when a real fraction is clipped away and the visible region is non-empty.
+          if (x1 > x0 && y1 > y0 && (x1 - x0) * (y1 - y0) < 0.85 * W * H) {
+            imageRoi = {
+              x0, y0, x1, y1,
+            };
+          }
+        }
+      }
+      let decodeMs = 0;
+      let bitmap = cachedBitmap;
+      if (!bitmap) {
+        const t0 = performance.now();
+        bitmap = imageInfo.imageMask
+          ? await imageMaskToBitmap(imageInfo, op.fillColor, objCache, maxW, maxH)
+          : await imageInfoToBitmap(imageInfo, objCache, maxW, maxH, imageRoi, decodeScale);
+        decodeMs = performance.now() - t0;
+      }
+      if (!bitmap) return;
+      drawImageOp(rCtx, op, imageInfo, bitmap);
+
+      if (!cachedBitmap) {
+        let costly = decodeMs >= DECODED_IMAGE_MIN_DECODE_MS;
+        if (imageInfo.filter === 'JPXDecode' && imageInfo.imageData) {
+          const levels = jpxReduceLevels(imageInfo.width, imageInfo.height, maxW, maxH);
+          const decodedPx = Math.floor(imageInfo.width / 2 ** levels) * Math.floor(imageInfo.height / 2 ** levels);
+          costly = decodedPx + 2 * imageInfo.imageData.length >= DECODED_IMAGE_MIN_JPX_COST;
+        }
+        // Neither cache keys on a region or a decode scale, so a region-of-interest or scaled decode goes in neither.
+        const bytes = (bitmap.width || canvasWidth) * (bitmap.height || canvasHeight) * 4;
+        if (canDocCache && !imageRoi && decodeScale === 1 && costly
+          && putDecodedImage(objCache, docKey, bitmap, bytes, decodeMs, imageInfo.filter === 'JPXDecode')) {
+          // Admitted to the doc cache, so this decode will be a cache hit on a re-render.
+          perf.decodeMs += decodeMs;
+        } else if (!imageInfo.imageMask && !imageRoi && decodeScale === 1 && imageDrawCounts.get(op.name) > 1) {
+          bitmapCache.set(pageKey, bitmap);
+        } else {
+          ca.closeDrawable(bitmap);
+        }
+      }
+    }
+
+    /**
+     * Draw an image op's bitmap.
+     * @param {import('./parsePdfImages.js').ImageInfo} imageInfo
+     * @param {ImageBitmap} bitmap
+     */
+    function drawImageOp(rCtx, op, imageInfo, bitmap) {
+      // Chrome's canvas clip() is not anti-aliased, so an image clipped to a curved or diagonal outline gets jagged edges.
+      // Fill the clip path with the image as a 'no-repeat' pattern instead, since path fills are anti-aliased.
+      // Rectilinear clips (axis-aligned edges only) do not jag, so they stay on the cheaper clip() path.
+      // Only one path can be pattern-filled, so when several qualify the longest wins and the rest still use clip().
+      let aaClip = null;
+      if (op.clips && op.clips.length > 0) {
+        for (const clip of op.clips) {
+          if (clip.textClip || !clip.path) continue;
+          if (aaClip && clip.path.length <= aaClip.path.length) continue;
+          const [ma, mb, mc, md] = clip.ctm;
+          // Diagonal in device space: both direction components are non-negligible relative to the magnitude (zero-length segments pass).
+          const diagonal = (x0, y0, x1, y1) => {
+            const dx = ma * (x1 - x0) + mc * (y1 - y0);
+            const dy = mb * (x1 - x0) + md * (y1 - y0);
+            return Math.min(Math.abs(dx), Math.abs(dy)) > 1e-7 * Math.max(Math.abs(dx), Math.abs(dy));
+          };
+          let needsAa = false;
+          let sx = NaN; let sy = NaN; let px = NaN; let py = NaN;
+          for (const cmd of clip.path) {
+            if (cmd.type === 'C') { needsAa = true; break; }
+            if (cmd.type === 'M') {
+              // Fill and clip implicitly close an open subpath, so test that edge too.
+              if (!Number.isNaN(px) && diagonal(px, py, sx, sy)) { needsAa = true; break; }
+              sx = cmd.x;
+              sy = cmd.y;
+              px = cmd.x;
+              py = cmd.y;
+            } else if (cmd.type === 'L') {
+              if (diagonal(px, py, cmd.x, cmd.y)) { needsAa = true; break; }
+              px = cmd.x; py = cmd.y;
+            } else if (cmd.type === 'Z') {
+              if (diagonal(px, py, sx, sy)) { needsAa = true; break; }
+              px = sx; py = sy;
+            }
+          }
+          if (!needsAa && !Number.isNaN(px) && diagonal(px, py, sx, sy)) needsAa = true;
+          if (needsAa) aaClip = clip;
+        }
+      }
+      rCtx.save();
+      if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
+      if (op.overprint && (imageInfo.colorSpace === 'Separation')) {
+        rCtx.globalCompositeOperation = 'multiply';
+      } else if (op.blendMode && op.blendMode !== 'Normal') {
+        rCtx.globalCompositeOperation = pdfBlendToCanvas[op.blendMode] || op.blendMode.toLowerCase();
+      }
+      const aaPattern = aaClip ? rCtx.createPattern(bitmap, 'no-repeat') : null;
+      if (aaPattern) transientPatterns.push(aaPattern);
+      // If the pattern could not be created, fall back to clip() for aaClip too.
+      applyClips(rCtx, op, aaPattern ? aaClip : null);
+
+      if (aaPattern) {
+        // Canvas bakes path points into device space as they are issued, so the clip path must be built under the clip's own transform.
+        // The transform then switches to the image placement before the fill, so the pattern lands exactly where drawImage(bitmap, 0, 0, 1, 1) would.
+        rCtx.setTransform(
+          aaClip.ctm[0] * scale,
+          -aaClip.ctm[1] * scale,
+          aaClip.ctm[2] * scale,
+          -aaClip.ctm[3] * scale,
+          (aaClip.ctm[4] - boxOriginX) * scale,
+          (pageHeightPts + boxOriginY - aaClip.ctm[5]) * scale,
+        );
+        rCtx.beginPath();
+        for (const cmd of aaClip.path) {
+          if (cmd.type === 'M') rCtx.moveTo(cmd.x, cmd.y);
+          else if (cmd.type === 'L') rCtx.lineTo(cmd.x, cmd.y);
+          else if (cmd.type === 'C') rCtx.bezierCurveTo(cmd.x1, cmd.y1, cmd.x2, cmd.y2, cmd.x, cmd.y);
+          else if (cmd.type === 'Z') rCtx.closePath();
+        }
+      }
+      rCtx.setTransform(
+        op.ctm[0] * scale,
+        -op.ctm[1] * scale,
+        op.ctm[2] * scale,
+        -op.ctm[3] * scale,
+        (op.ctm[4] - boxOriginX) * scale,
+        (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
+      );
+      rCtx.transform(1, 0, 0, -1, 0, 1);
+      if (aaPattern) {
+        aaPattern.setTransform(new DOMMatrix([1 / (bitmap.width || 1), 0, 0, 1 / (bitmap.height || 1), 0, 0]));
+        rCtx.fillStyle = aaPattern;
+        rCtx.fill(aaClip.evenOdd ? 'evenodd' : 'nonzero');
+      } else {
+        rCtx.drawImage(bitmap, 0, 0, 1, 1);
+      }
+      rCtx.restore();
+    }
+
+    /**
+     * Draw a Type 3 glyph.
+     * @returns {Promise<void>|undefined} A promise only when the glyph's image must be decoded.
+     */
+    function renderType3GlyphOp(rCtx, op) {
+      let pathData = glyphPathCache.get(op.charProcObjNum);
+      if (!pathData) {
+        const stBytes = objCache.getStreamBytes(op.charProcObjNum);
+        if (!stBytes) return undefined;
+        pathData = parseGlyphStreamPaths(bytesToLatin1(stBytes));
+        glyphPathCache.set(op.charProcObjNum, pathData);
+      }
+
+      if (pathData.doXObject && op.type3XObjects) return drawType3XObjectGlyph(rCtx, op, pathData);
+      if (pathData.inlineImage) {
+        // Type3 glyph uses an inline bitmap image (BI/ID/EI)
+        try {
+          // The document cache owns the glyph bitmap and closes it on eviction or unload, so the draw below leaves it open.
+          const glyphCache = objCache.type3GlyphBitmapCache;
+          const glyphKey = `${op.charProcObjNum}|${op.fillColor || 'rgb(0,0,0)'}`;
+          const bitmap = glyphCache.get(glyphKey);
+          if (!bitmap) return decodeType3InlineGlyph(rCtx, op, pathData, glyphKey);
+          drawType3InlineGlyph(rCtx, op, pathData, bitmap);
+        } catch { /* skip failed Type3 inline image */ }
+        return undefined;
+      }
+      if (pathData.nestedText) {
+      // Type3 CharProc that delegates to another embedded font via
+      //   q <cm> cm BT /FontName <size> Tf <tm> Tm (char)Tj ET Q
+      // Compose the effective text rendering matrix:
+      //   trm = [innerSize,0,0,innerSize,0,0] * innerTm * innerCM * op.transform
+      // op.transform already equals `Type3FontMatrix * [outerSize,...] * outerTm * CTM`
+      // (i.e., the CTM the CharProc sees on entry), so composing innerCM and the
+      // inner text state on top gives the final glyph→device transform. We then
+      // draw the char with fillText using the target font's registered CSS name.
+        const nt = pathData.nestedText;
+        const innerFont = fonts.get(nt.fontName);
+        const innerReg = registeredFontNames.get(nt.fontName);
+        if (innerFont && innerReg) {
+          const sizeMat = [nt.fontSize, 0, 0, nt.fontSize, 0, 0];
+          const t1 = matMul(sizeMat, nt.tm);
+          const t2 = matMul(t1, nt.cm);
+          const trm = matMul(t2, op.transform);
+
+          // Map the single-byte Tj string to what fillText should draw.
+          // Use the target font's encoding/toUnicode mapping, matching the
+          // logic in advanceLiteral() for standalone Type1 text.
+          const charCode = nt.text.charCodeAt(0);
+          const unicode = innerFont.toUnicode.get(charCode) || nt.text;
+          const drawText = innerFont.encodingUnicode?.get(charCode) || unicode;
+
+          if (drawText && drawText.trim().length > 0) {
+            rCtx.save();
+            if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
+            applyClips(rCtx, op);
+
+            rCtx.font = /[",]/.test(innerReg)
+              ? `1px ${innerReg}`
+              : `1px "${innerReg}"`;
+            rCtx.textBaseline = 'alphabetic';
+            rCtx.fillStyle = op.fillColor || 'black';
+            rCtx.setTransform(
+              trm[0] * scale, -trm[1] * scale,
+              -trm[2] * scale, trm[3] * scale,
+              (trm[4] - boxOriginX) * scale,
+              (pageHeightPts + boxOriginY - trm[5]) * scale,
+            );
+            rCtx.fillText(drawText, 0, 0);
+            rCtx.restore();
+          }
+        }
+      } else if (pathData.commands.length > 0) {
+        rCtx.save();
+        if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
+        applyClips(rCtx, op);
+
+        rCtx.setTransform(
+          op.transform[0] * scale,
+          -op.transform[1] * scale,
+          op.transform[2] * scale,
+          -op.transform[3] * scale,
+          (op.transform[4] - boxOriginX) * scale,
+          (pageHeightPts + boxOriginY - op.transform[5]) * scale,
+        );
+        rCtx.beginPath();
+        for (const cmd of pathData.commands) {
+          switch (cmd.type) {
+            case 'M': rCtx.moveTo(cmd.x, cmd.y); break;
+            case 'L': rCtx.lineTo(cmd.x, cmd.y); break;
+            case 'C': rCtx.bezierCurveTo(cmd.x1, cmd.y1, cmd.x2, cmd.y2, cmd.x, cmd.y); break;
+            case 'Z': rCtx.closePath(); break;
+            default: break;
+          }
+        }
+        const mode = pathData.paintMode || 'fill';
+        if (mode === 'fill' || mode === 'fillStroke') {
+          rCtx.fillStyle = pathData.fillColor || op.fillColor || 'black';
+          rCtx.fill(pathData.evenOdd ? 'evenodd' : 'nonzero');
+        }
+        if (mode === 'stroke' || mode === 'fillStroke') {
+          rCtx.strokeStyle = pathData.strokeColor || op.fillColor || 'black';
+          // Stroke-based Type3 glyphs (e.g. Korean outline fonts) set a sub-pixel line width in glyph space (a hairline).
+          // Skia renders that as nearly nothing, dropping whole glyphs.
+          // Clamp to a 1-device-pixel minimum, the thinnest visible line, matching how mupdf paints these strokes.
+          const glyphToDevice = Math.sqrt(Math.abs(op.transform[0] * op.transform[3] - op.transform[1] * op.transform[2])) * scale || 1;
+          rCtx.lineWidth = Math.max(pathData.lineWidth || 1, 1 / glyphToDevice);
+          if (pathData.dashArray && pathData.dashArray.length > 0) {
+            rCtx.setLineDash(pathData.dashArray);
+            rCtx.lineDashOffset = pathData.dashPhase || 0;
+          }
+          rCtx.stroke();
+        }
+        rCtx.restore();
+      }
+      return undefined;
+    }
+
+    /**
+     * Draw a Type 3 glyph that paints an image XObject.
+     */
+    async function drawType3XObjectGlyph(rCtx, op, pathData) {
+      try {
+        const xObjNum = op.type3XObjects[pathData.doXObject.name];
+        if (xObjNum !== undefined) {
+          const xObjText = objCache.getObjectText(xObjNum);
+          if (xObjText && /\/Subtype\s*\/Image/.test(xObjText)) {
+            const imageInfo = parseImageObject(xObjText, xObjNum, objCache);
+            if (imageInfo) {
+              const placement = matMul(pathData.doXObject.cm, op.transform);
+              const extentW = Math.ceil(Math.hypot(placement[0], placement[1]) * scale - 0.001);
+              const extentH = Math.ceil(Math.hypot(placement[2], placement[3]) * scale - 0.001);
+              const bitmap = imageInfo.imageMask
+                ? await imageMaskToBitmap(imageInfo, op.fillColor || 'rgb(0,0,0)', objCache)
+                : await imageInfoToBitmap(imageInfo, objCache, extentW, extentH);
+              rCtx.save();
+              if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
+              applyClips(rCtx, op);
+              rCtx.setTransform(
+                op.transform[0] * scale, -op.transform[1] * scale,
+                op.transform[2] * scale, -op.transform[3] * scale,
+                (op.transform[4] - boxOriginX) * scale,
+                (pageHeightPts + boxOriginY - op.transform[5]) * scale,
+              );
+              rCtx.transform(pathData.doXObject.cm[0], pathData.doXObject.cm[1], pathData.doXObject.cm[2], pathData.doXObject.cm[3], pathData.doXObject.cm[4], pathData.doXObject.cm[5]);
+              rCtx.transform(1, 0, 0, -1, 0, 1);
+              rCtx.drawImage(bitmap, 0, 0, 1, 1);
+              rCtx.restore();
+              ca.closeDrawable(bitmap);
+            }
+          }
+        }
+      } catch { /* skip failed Type3 Do XObject */ }
+    }
+
+    /**
+     * Decode a Type 3 glyph's inline image into the document's glyph cache, then draw it.
+     * @param {string} glyphKey
+     */
+    async function decodeType3InlineGlyph(rCtx, op, pathData, glyphKey) {
+      try {
+        const glyphCache = objCache.type3GlyphBitmapCache;
+        const syntheticOp = {
+          dictText: pathData.inlineImage.dictText,
+          imageData: pathData.inlineImage.imageData,
+          fillColor: op.fillColor || 'rgb(0,0,0)',
+        };
+        const bitmap = await decodeInlineImage(syntheticOp);
+        if (bitmap) {
+          glyphCache.set(glyphKey, bitmap);
+          objCache.type3GlyphBitmapCacheBytes += (bitmap.width || 0) * (bitmap.height || 0) * 4;
+          while (objCache.type3GlyphBitmapCacheBytes > TYPE3_GLYPH_CACHE_BUDGET && glyphCache.size > 1) {
+            const [oldKey, old] = glyphCache.entries().next().value;
+            if (oldKey === glyphKey) break;
+            glyphCache.delete(oldKey);
+            objCache.type3GlyphBitmapCacheBytes -= (old.width || 0) * (old.height || 0) * 4;
+            ca.closeDrawable(old);
+          }
+          drawType3InlineGlyph(rCtx, op, pathData, bitmap);
+        }
+      } catch { /* skip failed Type3 inline image */ }
+    }
+
+    /**
+     * Draw a Type 3 glyph's inline image.
+     * @param {ImageBitmap} bitmap
+     */
+    function drawType3InlineGlyph(rCtx, op, pathData, bitmap) {
+      rCtx.save();
+      if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
+      applyClips(rCtx, op);
+      rCtx.setTransform(
+        op.transform[0] * scale, -op.transform[1] * scale,
+        op.transform[2] * scale, -op.transform[3] * scale,
+        (op.transform[4] - boxOriginX) * scale,
+        (pageHeightPts + boxOriginY - op.transform[5]) * scale,
+      );
+      rCtx.transform(pathData.inlineImage.cm[0], pathData.inlineImage.cm[1], pathData.inlineImage.cm[2], pathData.inlineImage.cm[3], pathData.inlineImage.cm[4], pathData.inlineImage.cm[5]);
+      rCtx.transform(1, 0, 0, -1, 0, 1);
+      rCtx.drawImage(bitmap, 0, 0, 1, 1);
+      rCtx.restore();
+    }
+
+    /**
+     * Draw a text op.
+     * @param {number} [runStep] - 1 to draw the first glyph of a shared-state run without restoring, or 2 to draw a subsequent glyph inside that run.
+     */
+    function renderTextOp(rCtx, op, runStep) {
+      if (runStep !== 2) {
+        rCtx.save();
+        if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
+        applyClips(rCtx, op);
+      }
+
+      const isEmbedded = /^"?_pdf_/.test(op.fontFamily);
+      if (runStep !== 2) {
+        const weight = (!isEmbedded && op.bold) ? 'bold' : 'normal';
+        const style = (!isEmbedded && op.italic) ? 'italic' : 'normal';
+        rCtx.font = /[",]/.test(op.fontFamily)
+          ? `${style} ${weight} 1px ${op.fontFamily}`
+          : `${style} ${weight} 1px "${op.fontFamily}"`;
+        rCtx.textBaseline = 'alphabetic';
+      }
+
+      // Scale glyph width to match PDF-specified width when using a substitute font.
+      // Cap at 2.0× to reject CJK-on-Latin mismatches and TJ-compensated wide Widths.
+      let hScale = 1;
+      if (op.pdfGlyphWidth !== undefined) {
+        const measuredWidth = rCtx.measureText(op.text).width;
+        if (measuredWidth > 0) {
+          hScale = op.pdfGlyphWidth / (1000 * measuredWidth);
+          if (!isEmbedded && hScale > 2.0) hScale = 1;
+        }
+      }
+
+      // Canvas stores clips in device coordinates, so this clip survives the per-glyph setTransform below.
+      if (op.patternShading && op.patternShading.type === 2
+          && op.patternShading.extend
+          && (!op.patternShading.extend[0] || !op.patternShading.extend[1])
+          && op.patternShading.coords) {
+        const shExt = op.patternShading;
+        rCtx.setTransform(
+          scale, 0, 0, -scale,
+          -boxOriginX * scale,
+          (pageHeightPts + boxOriginY) * scale,
+        );
+        if (op.patternBaseCTM) {
+          rCtx.transform(op.patternBaseCTM[0], op.patternBaseCTM[1], op.patternBaseCTM[2], op.patternBaseCTM[3], op.patternBaseCTM[4], op.patternBaseCTM[5]);
+        }
+        if (shExt.matrix) rCtx.transform(...shExt.matrix);
+        clipAxialExtend(rCtx, shExt.coords, shExt.extend);
+      }
+
+      rCtx.setTransform(
+        op.a * scale * hScale,
+        -op.b * scale * hScale,
+        -op.c * scale,
+        op.d * scale,
+        (op.x - boxOriginX) * scale,
+        (pageHeightPts + boxOriginY - op.y) * scale,
+      );
+
+      // Apply pattern fills (tiling or shading) to text, same as for paths.
+      if (op.tilingPattern) {
+        const tileCvs = tilingPatternCache.get(tileKeyOf(op.tilingPattern));
+        const canvasPat = tileCvs ? rCtx.createPattern(tileCvs, 'repeat') : null; if (canvasPat) transientPatterns.push(canvasPat);
+        if (canvasPat) {
+          const tp = op.tilingPattern;
+          const bboxW = tp.bbox[2] - tp.bbox[0];
+          const bboxH = tp.bbox[3] - tp.bbox[1];
+          const matScaleX = Math.sqrt(tp.matrix[0] * tp.matrix[0] + tp.matrix[1] * tp.matrix[1]);
+          const matScaleY = Math.sqrt(tp.matrix[2] * tp.matrix[2] + tp.matrix[3] * tp.matrix[3]);
+          const { tileW, tileH } = tilingTilePixelDims(bboxW, bboxH, matScaleX, matScaleY, scale);
+          const sx = bboxW / tileW * scale;
+          const sy = bboxH / tileH * scale;
+          // Device-space pattern matrix: maps pattern source pixels to device pixels.
+          const dm = new DOMMatrix([
+            tp.matrix[0] * sx, -tp.matrix[1] * sx,
+            -tp.matrix[2] * sy, tp.matrix[3] * sy,
+            (tp.matrix[0] * tp.bbox[0] + tp.matrix[2] * (tp.bbox[1] + bboxH) + tp.matrix[4] - boxOriginX) * scale,
+            (pageHeightPts + boxOriginY - tp.matrix[1] * tp.bbox[0] - tp.matrix[3] * (tp.bbox[1] + bboxH) - tp.matrix[5]) * scale,
+          ]);
+          // CanvasPattern.setTransform composes with the canvas CTM at paint time.
+          // Passing dm directly would scale it again by the per-glyph transform, flattening the fill to one color.
+          const ctmNow = rCtx.getTransform();
+          const composed = ctmNow.inverse().multiply(dm);
+          canvasPat.setTransform(composed);
+          rCtx.fillStyle = canvasPat;
+        } else {
+          rCtx.fillStyle = op.fillColor || 'black';
+        }
+      } else if (op.patternShading) {
+        const sh = op.patternShading;
+        const det = op.a * op.d - op.b * op.c;
+        if (det !== 0 && sh.coords && sh.stops) {
+          const shMat = sh.matrix;
+          const bctm = op.patternBaseCTM;
+          const toPage = (px, py) => {
+            let x = px;
+            let y = py;
+            if (shMat) {
+              x = shMat[0] * px + shMat[2] * py + shMat[4];
+              y = shMat[1] * px + shMat[3] * py + shMat[5];
+            }
+            if (bctm) {
+              const ox = bctm[0] * x + bctm[2] * y + bctm[4];
+              const oy = bctm[1] * x + bctm[3] * y + bctm[5];
+              x = ox;
+              y = oy;
+            }
+            return [x, y];
+          };
+          const txCoord = (px, py) => {
+            const dx = px - op.x;
+            const dy = op.y - py;
+            return [
+              (op.d * dx + op.c * dy) / (det * hScale),
+              (op.a * dy + op.b * dx) / det,
+            ];
+          };
+          let grad;
+          if (sh.type === 2) {
+            const [px0, py0] = toPage(sh.coords[0], sh.coords[1]);
+            const [px1, py1] = toPage(sh.coords[2], sh.coords[3]);
+            const [x0, y0] = txCoord(px0, py0);
+            const [x1, y1] = txCoord(px1, py1);
+            grad = rCtx.createLinearGradient(x0, y0, x1, y1);
+          } else if (sh.type === 3) {
+            const [px0, py0] = toPage(sh.coords[0], sh.coords[1]);
+            const [px1, py1] = toPage(sh.coords[3], sh.coords[4]);
+            const [x0, y0] = txCoord(px0, py0);
+            const [x1, y1] = txCoord(px1, py1);
+            const shScale = shMat ? Math.sqrt(Math.abs(shMat[0] * shMat[3] - shMat[1] * shMat[2])) : 1;
+            const avgScale = Math.sqrt(Math.abs(det)) * hScale / shScale;
+            const r0 = sh.coords[2] / avgScale;
+            const r1 = sh.coords[5] / avgScale;
+            grad = rCtx.createRadialGradient(x0, y0, r0, x1, y1, r1);
+          }
+          if (grad) {
+            for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
+            rCtx.fillStyle = grad;
+          } else {
+            rCtx.fillStyle = op.fillColor || 'black';
+          }
+        } else {
+          rCtx.fillStyle = op.fillColor || 'black';
+        }
+      } else if (runStep !== 2) {
+        rCtx.fillStyle = op.fillColor || 'black';
+      }
+
+      const trMode = op.textRenderMode || 0;
+      if (trMode === 0 || trMode === 2) {
+        rCtx.fillText(op.text, 0, 0);
+      }
+      if (trMode === 1 || trMode === 2) {
+        rCtx.strokeStyle = op.strokeColor || 'black';
+        if (op.strokeAlpha < 1) rCtx.globalAlpha = op.strokeAlpha;
+        rCtx.lineWidth = op.lineWidth / (Math.sqrt(op.a * op.a + op.b * op.b) || 1);
+        rCtx.strokeText(op.text, 0, 0);
+      }
+      if (!runStep) rCtx.restore();
+    }
+
+    /**
+     * Draw a path op stroked with a shading or tiling pattern.
+     */
+    function renderStrokePatternPathOp(rCtx, op) {
+      rCtx.save();
+      if (op.blendMode && op.blendMode !== 'Normal') {
+        rCtx.globalCompositeOperation = pdfBlendToCanvas[op.blendMode] || op.blendMode.toLowerCase();
+      }
+      applyClips(rCtx, op);
+
+      rCtx.setTransform(
+        op.ctm[0] * scale,
+        -op.ctm[1] * scale,
+        op.ctm[2] * scale,
+        -op.ctm[3] * scale,
+        (op.ctm[4] - boxOriginX) * scale,
+        (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
+      );
+      rCtx.beginPath();
+      for (const cmd of op.commands) {
+        switch (cmd.type) {
+          case 'M': rCtx.moveTo(cmd.x, cmd.y); break;
+          case 'L': rCtx.lineTo(cmd.x, cmd.y); break;
+          case 'C': rCtx.bezierCurveTo(cmd.x1, cmd.y1, cmd.x2, cmd.y2, cmd.x, cmd.y); break;
+          case 'Z': rCtx.closePath(); break;
+          default: break;
+        }
+      }
+      if (op.fill) {
+        rCtx.globalAlpha = op.fillAlpha;
+        if (op.patternShading) {
+          const sh = op.patternShading;
+          const bctm = op.patternBaseCTM;
+          if (sh.type === 'mesh') {
+            rCtx.save();
+            rCtx.clip(op.evenOdd ? 'evenodd' : 'nonzero');
+            rCtx.setTransform(scale, 0, 0, -scale, -boxOriginX * scale, (pageHeightPts + boxOriginY) * scale);
+            if (bctm) rCtx.transform(bctm[0], bctm[1], bctm[2], bctm[3], bctm[4], bctm[5]);
+            if (sh.matrix) rCtx.transform(...sh.matrix);
+            renderMeshPatches(rCtx, sh.patches);
+            rCtx.restore();
+          } else if (sh.type === 'gouraud') {
+            rCtx.save();
+            rCtx.clip(op.evenOdd ? 'evenodd' : 'nonzero');
+            rCtx.setTransform(scale, 0, 0, -scale, -boxOriginX * scale, (pageHeightPts + boxOriginY) * scale);
+            if (bctm) rCtx.transform(bctm[0], bctm[1], bctm[2], bctm[3], bctm[4], bctm[5]);
+            if (sh.matrix) rCtx.transform(...sh.matrix);
+            renderGouraudTriangles(rCtx, sh.triangles, gouraudClipBounds);
+            rCtx.restore();
+          } else {
+            rCtx.save();
+            rCtx.clip(op.evenOdd ? 'evenodd' : 'nonzero');
+            rCtx.setTransform(scale, 0, 0, -scale, -boxOriginX * scale, (pageHeightPts + boxOriginY) * scale);
+            if (bctm) rCtx.transform(bctm[0], bctm[1], bctm[2], bctm[3], bctm[4], bctm[5]);
+            if (sh.matrix) rCtx.transform(...sh.matrix);
+            if (sh.bbox) {
+              rCtx.beginPath();
+              rCtx.rect(sh.bbox[0], sh.bbox[1], sh.bbox[2] - sh.bbox[0], sh.bbox[3] - sh.bbox[1]);
+              rCtx.clip();
+            }
+            if (sh.extend && (!sh.extend[0] || !sh.extend[1]) && sh.type === 2) {
+              clipAxialExtend(rCtx, sh.coords, sh.extend);
+            }
+            let grad;
+            if (sh.type === 2) {
+              grad = rCtx.createLinearGradient(sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3]);
+            } else if (sh.type === 3) {
+              grad = rCtx.createRadialGradient(sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3], sh.coords[4], sh.coords[5]);
+            }
+            if (grad) {
+              for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
+              rCtx.fillStyle = grad;
+              rCtx.fillRect(-1e9, -1e9, 2e9, 2e9);
+            } else {
+              rCtx.fillStyle = op.fillColor;
+              rCtx.fillRect(-1e9, -1e9, 2e9, 2e9);
+            }
+            rCtx.restore();
+          }
+        } else {
+          rCtx.fillStyle = op.fillColor;
+          rCtx.fill(op.evenOdd ? 'evenodd' : 'nonzero');
+        }
+      }
+      if (op.stroke) {
+        rCtx.globalAlpha = op.strokeAlpha;
+        let strokeStyleVal = op.strokeColor;
+        if (op.strokePatternShading) {
+          const sh = op.strokePatternShading;
+          if ((sh.type === 2 || sh.type === 3) && sh.coords && sh.stops) {
+            const m = sh.matrix || [1, 0, 0, 1, 0, 0];
+            const bm = op.patternBaseCTM;
+            const userX = (px, py) => {
+              const ux = m[0] * px + m[2] * py + m[4];
+              const uy = m[1] * px + m[3] * py + m[5];
+              if (bm) {
+                return [bm[0] * ux + bm[2] * uy + bm[4], bm[1] * ux + bm[3] * uy + bm[5]];
+              }
+              return [ux, uy];
+            };
+            const opM = op.ctm;
+            const det = opM[0] * opM[3] - opM[1] * opM[2];
+            const invOp = det !== 0 ? [
+              opM[3] / det, -opM[1] / det, -opM[2] / det, opM[0] / det,
+              (opM[2] * opM[5] - opM[3] * opM[4]) / det,
+              (opM[1] * opM[4] - opM[0] * opM[5]) / det,
+            ] : [1, 0, 0, 1, 0, 0];
+            const localCoord = (ux, uy) => [
+              invOp[0] * ux + invOp[2] * uy + invOp[4],
+              invOp[1] * ux + invOp[3] * uy + invOp[5],
+            ];
+            let grad;
+            if (sh.type === 2) {
+              const [u0x, u0y] = userX(sh.coords[0], sh.coords[1]);
+              const [u1x, u1y] = userX(sh.coords[2], sh.coords[3]);
+              const [lx0, ly0] = localCoord(u0x, u0y);
+              const [lx1, ly1] = localCoord(u1x, u1y);
+              grad = rCtx.createLinearGradient(lx0, ly0, lx1, ly1);
+            } else {
+              const [u0x, u0y] = userX(sh.coords[0], sh.coords[1]);
+              const [u1x, u1y] = userX(sh.coords[3], sh.coords[4]);
+              const [lx0, ly0] = localCoord(u0x, u0y);
+              const [lx1, ly1] = localCoord(u1x, u1y);
+              const avgScale = Math.sqrt(Math.abs(det)) * Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
+              grad = rCtx.createRadialGradient(lx0, ly0, sh.coords[2] / avgScale, lx1, ly1, sh.coords[5] / avgScale);
+            }
+            for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
+            strokeStyleVal = grad;
+          }
+        } else if (op.strokeTilingPattern) {
+          const tileCvs = tilingPatternCache.get(tileKeyOf(op.strokeTilingPattern));
+          if (tileCvs) {
+            const tp = op.strokeTilingPattern;
+            const bboxW = tp.bbox[2] - tp.bbox[0];
+            const bboxH = tp.bbox[3] - tp.bbox[1];
+            const matScaleX = Math.sqrt(tp.matrix[0] * tp.matrix[0] + tp.matrix[1] * tp.matrix[1]) || 1;
+            const matScaleY = Math.sqrt(tp.matrix[2] * tp.matrix[2] + tp.matrix[3] * tp.matrix[3]) || 1;
+            const { tileW, tileH } = tilingTilePixelDims(bboxW, bboxH, matScaleX, matScaleY, scale);
+            const sx = bboxW / tileW * scale;
+            const sy = bboxH / tileH * scale;
+            const canvasPat = rCtx.createPattern(tileCvs, 'repeat');
+            transientPatterns.push(canvasPat);
+            const dm = new DOMMatrix([
+              tp.matrix[0] * sx, -tp.matrix[1] * sx,
+              -tp.matrix[2] * sy, tp.matrix[3] * sy,
+              (tp.matrix[0] * tp.bbox[0] + tp.matrix[2] * (tp.bbox[1] + bboxH) + tp.matrix[4] - boxOriginX) * scale,
+              (pageHeightPts + boxOriginY - tp.matrix[1] * tp.bbox[0] - tp.matrix[3] * (tp.bbox[1] + bboxH) - tp.matrix[5]) * scale,
+            ]);
+            const ctmNow = rCtx.getTransform();
+            canvasPat.setTransform(ctmNow.inverse().multiply(dm));
+            strokeStyleVal = canvasPat;
+          }
+        }
+        rCtx.strokeStyle = strokeStyleVal;
+        // PDF spec: lineWidth 0 = thinnest line (1 device pixel).
+        // Canvas ignores lineWidth=0, so compute a hairline width instead.
+        if (op.lineWidth > 0) {
+          rCtx.lineWidth = op.lineWidth;
+        } else {
+          const sx = Math.sqrt(op.ctm[0] * op.ctm[0] + op.ctm[1] * op.ctm[1]) * scale;
+          const sy = Math.sqrt(op.ctm[2] * op.ctm[2] + op.ctm[3] * op.ctm[3]) * scale;
+          rCtx.lineWidth = 1 / (Math.max(sx, sy) || 1);
+        }
+        rCtx.lineCap = /** @type {CanvasLineCap} */ (['butt', 'round', 'square'][op.lineCap] || 'butt');
+        rCtx.lineJoin = /** @type {CanvasLineJoin} */ (['miter', 'round', 'bevel'][op.lineJoin] || 'miter');
+        rCtx.miterLimit = op.miterLimit;
+        if (op.dashArray.length > 0) {
+          rCtx.setLineDash(op.dashArray);
+          rCtx.lineDashOffset = op.dashPhase;
+        }
+        rCtx.stroke();
+      }
+      rCtx.restore();
+    }
+
+    /**
+     * Draw a shading op.
+     */
+    function renderShadingOp(rCtx, op) {
+      const sh = op.shading;
+      if (!sh) return;
+      rCtx.save();
+      if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
+      // Apply blend mode from graphics state (e.g. Multiply from ExtGState).
+      if (op.blendMode && op.blendMode !== 'Normal') {
+        rCtx.globalCompositeOperation = pdfBlendToCanvas[op.blendMode] || op.blendMode.toLowerCase();
+      }
+      applyClips(rCtx, op);
+
+      rCtx.setTransform(
+        op.ctm[0] * scale,
+        -op.ctm[1] * scale,
+        op.ctm[2] * scale,
+        -op.ctm[3] * scale,
+        (op.ctm[4] - boxOriginX) * scale,
+        (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
+      );
+
+      if (sh.type === 2) {
+        if (sh.bbox) {
+          rCtx.beginPath();
+          rCtx.rect(sh.bbox[0], sh.bbox[1], sh.bbox[2] - sh.bbox[0], sh.bbox[3] - sh.bbox[1]);
+          rCtx.clip();
+        }
+        if (sh.extend && (!sh.extend[0] || !sh.extend[1])) {
+          clipAxialExtend(rCtx, sh.coords, sh.extend);
+        }
+        const grad = rCtx.createLinearGradient(sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3]);
+        for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
+        rCtx.fillStyle = grad;
+        rCtx.fillRect(-1e9, -1e9, 2e9, 2e9);
+      } else if (sh.type === 3) {
+        if (sh.bbox) {
+          rCtx.beginPath();
+          rCtx.rect(sh.bbox[0], sh.bbox[1], sh.bbox[2] - sh.bbox[0], sh.bbox[3] - sh.bbox[1]);
+          rCtx.clip();
+        }
+        fillRadialExtendBehind(rCtx, sh);
+        const grad = rCtx.createRadialGradient(
+          sh.coords[0], sh.coords[1], sh.coords[2],
+          sh.coords[3], sh.coords[4], sh.coords[5],
+        );
+        for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
+        rCtx.fillStyle = grad;
+        rCtx.fillRect(-1e9, -1e9, 2e9, 2e9);
+      } else if (sh.type === 'mesh') {
+        renderMeshPatches(rCtx, sh.patches);
+      } else if (sh.type === 'gouraud') {
+        renderGouraudTriangles(rCtx, sh.triangles, null, [canvasWidth, canvasHeight]);
+      }
+      rCtx.restore();
+    }
+
+    /**
+     * Decode and draw an inline image (BI/ID/EI).
+     */
+    async function renderInlineImageOp(rCtx, op) {
+      try {
+      // Skip degenerate transforms (zero-size images from pattern sub-streams).
+        if (Math.abs(op.ctm[0] * op.ctm[3] - op.ctm[1] * op.ctm[2]) < 1e-9) {
+        // degenerate CTM — skip
+        } else if (op.tilingPattern) {
+        // Image mask with tiling pattern fill: render mask as white bitmap,
+        // composite cached tiling pattern through it via source-in, then draw result.
           const tileCvs = tilingPatternCache.get(tileKeyOf(op.tilingPattern));
           const canvasPat = tileCvs ? rCtx.createPattern(tileCvs, 'repeat') : null; if (canvasPat) transientPatterns.push(canvasPat);
-          if (canvasPat) {
-            const tileMaskKey = `${op.name}|rgb(255,255,255)`;
-            const cachedTileMask = bitmapCache.get(tileMaskKey);
-            const maskBitmap = cachedTileMask || await imageMaskToBitmap(imageInfo, 'rgb(255,255,255)', objCache);
+          const maskOp = { ...op, fillColor: 'rgb(255,255,255)' };
+          const maskBitmap = canvasPat ? await decodeInlineImage(maskOp) : null;
+          if (maskBitmap && canvasPat) {
             const imgW = Math.max(1, Math.round(Math.sqrt(op.ctm[0] * op.ctm[0] + op.ctm[1] * op.ctm[1]) * scale));
             const imgH = Math.max(1, Math.round(Math.sqrt(op.ctm[2] * op.ctm[2] + op.ctm[3] * op.ctm[3]) * scale));
             if (imgW <= 4096 && imgH <= 4096) {
@@ -7043,874 +8003,41 @@ export async function renderPdfPageAsImage(
               if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
               applyClips(rCtx, op);
               rCtx.setTransform(
-                op.ctm[0] * scale, -op.ctm[1] * scale, op.ctm[2] * scale, -op.ctm[3] * scale,
-                (op.ctm[4] - boxOriginX) * scale, (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
-              );
-              rCtx.transform(1, 0, 0, -1, 0, 1);
-              rCtx.drawImage(tmpCanvas, 0, 0, 1, 1);
-              ca.closeDrawable(tmpCanvas);
-              rCtx.restore();
-            }
-            if (!cachedTileMask) ca.closeDrawable(maskBitmap);
-            return;
-          }
-        }
-
-        // For image masks filled with a shading pattern (axial ShadingType 2 or radial type 3), composite the shading through the mask alpha.
-        // The mask is drawn at the image transform to set the alpha, then the gradient is painted in pattern->page->device space
-        // (the same mapping the path shading-pattern fill uses) under source-in.
-        if (imageInfo.imageMask && op.patternShading
-          && (op.patternShading.type === 2 || op.patternShading.type === 3)
-          && op.patternShading.stops) {
-          const sh = op.patternShading;
-          const maskBitmap = await imageMaskToBitmap(imageInfo, 'rgb(0,0,0)', objCache);
-          if (maskBitmap) {
-            const tmpCanvas = ca.makeCanvas(canvasWidth, canvasHeight);
-            const tmpCtx = tmpCanvas.getContext('2d', { willReadFrequently: true });
-            tmpCtx.setTransform(
-              op.ctm[0] * scale, -op.ctm[1] * scale, op.ctm[2] * scale, -op.ctm[3] * scale,
-              (op.ctm[4] - boxOriginX) * scale, (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
-            );
-            tmpCtx.transform(1, 0, 0, -1, 0, 1);
-            tmpCtx.drawImage(maskBitmap, 0, 0, 1, 1);
-            tmpCtx.setTransform(scale, 0, 0, -scale, -boxOriginX * scale, (pageHeightPts + boxOriginY) * scale);
-            if (op.patternBaseCTM) tmpCtx.transform(...op.patternBaseCTM);
-            if (sh.matrix) tmpCtx.transform(...sh.matrix);
-            tmpCtx.globalCompositeOperation = 'source-in';
-            const grad = sh.type === 2
-              ? tmpCtx.createLinearGradient(sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3])
-              : tmpCtx.createRadialGradient(sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3], sh.coords[4], sh.coords[5]);
-            for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
-            tmpCtx.fillStyle = grad;
-            tmpCtx.fillRect(-1e9, -1e9, 2e9, 2e9);
-            rCtx.save();
-            if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
-            applyClips(rCtx, op);
-            rCtx.setTransform(1, 0, 0, 1, 0, 0);
-            rCtx.drawImage(tmpCanvas, 0, 0);
-            rCtx.restore();
-            ca.closeDrawable(tmpCanvas);
-            ca.closeDrawable(maskBitmap);
-            return;
-          }
-        }
-
-        const maskFillColor = op.fillColor;
-        let maxW = Math.ceil(Math.hypot(op.ctm[0], op.ctm[1]) * scale - 0.001);
-        let maxH = Math.ceil(Math.hypot(op.ctm[2], op.ctm[3]) * scale - 0.001);
-        // Zero maxW/maxH when no reduced-decode gate can fire (leaving oversampled CMYK JPEGs bounded), so full-size decodes share one cache key across zooms.
-        const isJpx = imageInfo.filter === 'JPXDecode';
-        const sMaskW = imageInfo.sMaskWidth || 0;
-        const sMaskH = imageInfo.sMaskHeight || 0;
-        const drawnArea = Math.min(imageInfo.width, maxW) * Math.min(imageInfo.height, maxH);
-        const reduced = ((isJpx || imageInfo.filter === 'DCTDecode') && (sMaskW > imageInfo.width || sMaskH > imageInfo.height)
-            && (sMaskW > maxW * REDUCED_DECODE_MARGIN || sMaskH > maxH * REDUCED_DECODE_MARGIN))
-          || ((imageInfo.width > maxW || imageInfo.height > maxH) && ((isJpx && jpxReduceLevels(imageInfo.width, imageInfo.height, maxW, maxH) > 0)
-            || ((imageInfo.imageMask || imageInfo.bitsPerComponent === 1) && imageInfo.width * imageInfo.height >= drawnArea * 16)
-            || (!isJpx && imageInfo.filter !== 'DCTDecode' && imageInfo.width * imageInfo.height >= 40e6 && imageInfo.width * imageInfo.height >= drawnArea * 2)
-            || (imageInfo.filter === 'DCTDecode' && imageInfo.colorSpace === 'DeviceCMYK')));
-        if (!reduced) {
-          maxW = 0;
-          maxH = 0;
-        }
-        // Fall back to the doc-wide decoded-image cache when the per-page bitmapCache misses.
-        // Its key is the objNum (stable across pages, unlike the per-page `op.name`), so a bitmap decoded for this image on another page can be reused.
-        const docImgCache = objCache && objCache.decodedImageCache;
-        const canDocCache = !!docImgCache && imageInfo.objNum != null;
-        const docKey = canDocCache ? decodedImageKey(imageInfo, maskFillColor, maxW, maxH) : '';
-        const pageKey = `${op.name}|${maxW}x${maxH}`;
-        let cachedBitmap = bitmapCache.get(pageKey);
-        if (!cachedBitmap && canDocCache) {
-          const dc = docImgCache.get(docKey);
-          if (dc) cachedBitmap = dc.bitmap;
-        }
-        // The image's visible region in image-pixel coordinates, so the expensive pure-JS CMYK JPEG decode can skip pixels clipped off the page canvas.
-        let imageRoi = null;
-        // Downscale factor (1/2/4/8) for a heavily-oversampled image drawn much smaller than native (thumbnails, zoomed-out views): decode at 1/decodeScale.
-        let decodeScale = 1;
-        if (!cachedBitmap && !imageInfo.imageMask && imageInfo.filter === 'DCTDecode'
-          && imageInfo.colorSpace === 'DeviceCMYK' && imageInfo.width > 0 && imageInfo.height > 0) {
-          const s0 = op.ctm[0] * scale; const s1 = -op.ctm[1] * scale; const s2 = op.ctm[2] * scale; const
-            s3 = -op.ctm[3] * scale;
-          const s4 = (op.ctm[4] - boxOriginX) * scale; const
-            s5 = (pageHeightPts + boxOriginY - op.ctm[5]) * scale;
-          const W = imageInfo.width; const
-            H = imageInfo.height;
-          // Downscale decode when the image is oversampled >=2x in both axes.
-          // drawW/drawH are the image's on-canvas extent in device px = lengths of the placement transform's column vectors (its unit square's edges).
-          const drawW = Math.hypot(s0, s1); const drawH = Math.hypot(s2, s3);
-          if (drawW > 0 && drawH > 0) {
-            const over = Math.min(W / drawW, H / drawH);
-            decodeScale = over >= 8 ? 8 : over >= 4 ? 4 : over >= 2 ? 2 : 1;
-          }
-          // image pixel (ix,iy) -> device: dx = a*ix + c*iy + e, dy = b*ix + d*iy + f
-          const a = s0 / W; const c = -s2 / H; const
-            e = s2 + s4;
-          const b = s1 / W; const d = -s3 / H; const
-            f = s3 + s5;
-          const det = a * d - b * c;
-          if (Math.abs(det) > 1e-9) {
-            let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let
-              maxY = -Infinity;
-            for (let corner = 0; corner < 4; corner++) {
-              const gx = (corner & 1) ? canvasWidth : 0;
-              const gy = (corner & 2) ? canvasHeight : 0;
-              const ix = (d * (gx - e) - c * (gy - f)) / det;
-              const iy = (a * (gy - f) - b * (gx - e)) / det;
-              if (ix < minX) minX = ix; if (ix > maxX) maxX = ix;
-              if (iy < minY) minY = iy; if (iy > maxY) maxY = iy;
-            }
-            const x0 = Math.max(0, Math.floor(minX) - 8); const
-              y0 = Math.max(0, Math.floor(minY) - 8);
-            const x1 = Math.min(W, Math.ceil(maxX) + 8); const
-              y1 = Math.min(H, Math.ceil(maxY) + 8);
-            // Only worth it when a real fraction is clipped away and the visible region is non-empty.
-            if (x1 > x0 && y1 > y0 && (x1 - x0) * (y1 - y0) < 0.85 * W * H) {
-              imageRoi = {
-                x0, y0, x1, y1,
-              };
-            }
-          }
-        }
-        let decodeMs = 0;
-        let bitmap = cachedBitmap;
-        if (!bitmap) {
-          const t0 = performance.now();
-          bitmap = imageInfo.imageMask
-            ? await imageMaskToBitmap(imageInfo, maskFillColor, objCache, maxW, maxH)
-            : await imageInfoToBitmap(imageInfo, objCache, maxW, maxH, imageRoi, decodeScale);
-          decodeMs = performance.now() - t0;
-        }
-        if (!bitmap) return;
-        // Chrome's canvas clip() is not anti-aliased, so an image clipped to a curved or diagonal outline gets jagged edges.
-        // Fill the clip path with the image as a 'no-repeat' pattern instead, since path fills are anti-aliased.
-        // Rectilinear clips (axis-aligned edges only) do not jag, so they stay on the cheaper clip() path.
-        // Only one path can be pattern-filled, so when several qualify the longest wins and the rest still use clip().
-        let aaClip = null;
-        if (op.clips && op.clips.length > 0) {
-          for (const clip of op.clips) {
-            if (clip.textClip || !clip.path) continue;
-            if (aaClip && clip.path.length <= aaClip.path.length) continue;
-            const [ma, mb, mc, md] = clip.ctm;
-            // Diagonal in device space: both direction components are non-negligible relative to the magnitude (zero-length segments pass).
-            const diagonal = (x0, y0, x1, y1) => {
-              const dx = ma * (x1 - x0) + mc * (y1 - y0);
-              const dy = mb * (x1 - x0) + md * (y1 - y0);
-              return Math.min(Math.abs(dx), Math.abs(dy)) > 1e-7 * Math.max(Math.abs(dx), Math.abs(dy));
-            };
-            let needsAa = false;
-            let sx = NaN; let sy = NaN; let px = NaN; let py = NaN;
-            for (const cmd of clip.path) {
-              if (cmd.type === 'C') { needsAa = true; break; }
-              if (cmd.type === 'M') {
-                // Fill and clip implicitly close an open subpath, so test that edge too.
-                if (!Number.isNaN(px) && diagonal(px, py, sx, sy)) { needsAa = true; break; }
-                sx = cmd.x; sy = cmd.y; px = cmd.x; py = cmd.y;
-              } else if (cmd.type === 'L') {
-                if (diagonal(px, py, cmd.x, cmd.y)) { needsAa = true; break; }
-                px = cmd.x; py = cmd.y;
-              } else if (cmd.type === 'Z') {
-                if (diagonal(px, py, sx, sy)) { needsAa = true; break; }
-                px = sx; py = sy;
-              }
-            }
-            if (!needsAa && !Number.isNaN(px) && diagonal(px, py, sx, sy)) needsAa = true;
-            if (needsAa) aaClip = clip;
-          }
-        }
-        rCtx.save();
-        if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
-        if (op.overprint && (imageInfo.colorSpace === 'Separation')) {
-          rCtx.globalCompositeOperation = 'multiply';
-        } else if (op.blendMode && op.blendMode !== 'Normal') {
-          rCtx.globalCompositeOperation = pdfBlendToCanvas[op.blendMode] || op.blendMode.toLowerCase();
-        }
-        const aaPattern = aaClip ? rCtx.createPattern(bitmap, 'no-repeat') : null;
-        if (aaPattern) transientPatterns.push(aaPattern);
-        // If the pattern could not be created, fall back to clip() for aaClip too.
-        applyClips(rCtx, op, aaPattern ? aaClip : null);
-
-        if (aaPattern) {
-          // Canvas bakes path points into device space as they are issued, so the clip path must be built under the clip's own transform.
-          // The transform then switches to the image placement before the fill, so the pattern lands exactly where drawImage(bitmap, 0, 0, 1, 1) would.
-          rCtx.setTransform(
-            aaClip.ctm[0] * scale,
-            -aaClip.ctm[1] * scale,
-            aaClip.ctm[2] * scale,
-            -aaClip.ctm[3] * scale,
-            (aaClip.ctm[4] - boxOriginX) * scale,
-            (pageHeightPts + boxOriginY - aaClip.ctm[5]) * scale,
-          );
-          rCtx.beginPath();
-          for (const cmd of aaClip.path) {
-            if (cmd.type === 'M') rCtx.moveTo(cmd.x, cmd.y);
-            else if (cmd.type === 'L') rCtx.lineTo(cmd.x, cmd.y);
-            else if (cmd.type === 'C') rCtx.bezierCurveTo(cmd.x1, cmd.y1, cmd.x2, cmd.y2, cmd.x, cmd.y);
-            else if (cmd.type === 'Z') rCtx.closePath();
-          }
-        }
-        rCtx.setTransform(
-          op.ctm[0] * scale,
-          -op.ctm[1] * scale,
-          op.ctm[2] * scale,
-          -op.ctm[3] * scale,
-          (op.ctm[4] - boxOriginX) * scale,
-          (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
-        );
-        rCtx.transform(1, 0, 0, -1, 0, 1);
-        if (aaPattern) {
-          aaPattern.setTransform(new DOMMatrix([1 / (bitmap.width || 1), 0, 0, 1 / (bitmap.height || 1), 0, 0]));
-          rCtx.fillStyle = aaPattern;
-          rCtx.fill(aaClip.evenOdd ? 'evenodd' : 'nonzero');
-        } else {
-          rCtx.drawImage(bitmap, 0, 0, 1, 1);
-        }
-        rCtx.restore();
-
-        if (!cachedBitmap) {
-          let costly = decodeMs >= DECODED_IMAGE_MIN_DECODE_MS;
-          if (imageInfo.filter === 'JPXDecode' && imageInfo.imageData) {
-            const levels = jpxReduceLevels(imageInfo.width, imageInfo.height, maxW, maxH);
-            const decodedPx = Math.floor(imageInfo.width / 2 ** levels) * Math.floor(imageInfo.height / 2 ** levels);
-            costly = decodedPx + 2 * imageInfo.imageData.length >= DECODED_IMAGE_MIN_JPX_COST;
-          }
-          // Neither cache keys on a region or a decode scale, so a region-of-interest or scaled decode goes in neither.
-          const bytes = (bitmap.width || canvasWidth) * (bitmap.height || canvasHeight) * 4;
-          if (canDocCache && !imageRoi && decodeScale === 1 && costly
-            && putDecodedImage(objCache, docKey, bitmap, bytes, decodeMs, imageInfo.filter === 'JPXDecode')) {
-            // Admitted to the doc cache, so this decode will be a cache hit on a re-render.
-            perf.decodeMs += decodeMs;
-          } else if (!imageInfo.imageMask && !imageRoi && decodeScale === 1 && imageDrawCounts.get(op.name) > 1) {
-            bitmapCache.set(pageKey, bitmap);
-          } else {
-            ca.closeDrawable(bitmap);
-          }
-        }
-      } else if (op.type === 'type3glyph') {
-        let pathData = glyphPathCache.get(op.charProcObjNum);
-        if (!pathData) {
-          const stBytes = objCache.getStreamBytes(op.charProcObjNum);
-          if (!stBytes) return;
-          pathData = parseGlyphStreamPaths(bytesToLatin1(stBytes));
-          glyphPathCache.set(op.charProcObjNum, pathData);
-        }
-
-        if (pathData.doXObject && op.type3XObjects) {
-        // Type3 glyph paints an XObject image via Do operator
-          try {
-            const xObjNum = op.type3XObjects[pathData.doXObject.name];
-            if (xObjNum !== undefined) {
-              const xObjText = objCache.getObjectText(xObjNum);
-              if (xObjText && /\/Subtype\s*\/Image/.test(xObjText)) {
-                const imageInfo = parseImageObject(xObjText, xObjNum, objCache);
-                if (imageInfo) {
-                  const placement = matMul(pathData.doXObject.cm, op.transform);
-                  const extentW = Math.ceil(Math.hypot(placement[0], placement[1]) * scale - 0.001);
-                  const extentH = Math.ceil(Math.hypot(placement[2], placement[3]) * scale - 0.001);
-                  const bitmap = imageInfo.imageMask
-                    ? await imageMaskToBitmap(imageInfo, op.fillColor || 'rgb(0,0,0)', objCache)
-                    : await imageInfoToBitmap(imageInfo, objCache, extentW, extentH);
-                  rCtx.save();
-                  if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
-                  applyClips(rCtx, op);
-                  rCtx.setTransform(
-                    op.transform[0] * scale, -op.transform[1] * scale,
-                    op.transform[2] * scale, -op.transform[3] * scale,
-                    (op.transform[4] - boxOriginX) * scale,
-                    (pageHeightPts + boxOriginY - op.transform[5]) * scale,
-                  );
-                  rCtx.transform(pathData.doXObject.cm[0], pathData.doXObject.cm[1], pathData.doXObject.cm[2], pathData.doXObject.cm[3], pathData.doXObject.cm[4], pathData.doXObject.cm[5]);
-                  rCtx.transform(1, 0, 0, -1, 0, 1);
-                  rCtx.drawImage(bitmap, 0, 0, 1, 1);
-                  rCtx.restore();
-                  ca.closeDrawable(bitmap);
-                }
-              }
-            }
-          } catch { /* skip failed Type3 Do XObject */ }
-        } else if (pathData.inlineImage) {
-        // Type3 glyph uses an inline bitmap image (BI/ID/EI)
-          try {
-            // The document cache owns the glyph bitmap and closes it on eviction or unload, so the draw below leaves it open.
-            const glyphCache = objCache.type3GlyphBitmapCache;
-            const glyphKey = `${op.charProcObjNum}|${op.fillColor || 'rgb(0,0,0)'}`;
-            let bitmap = glyphCache.get(glyphKey);
-            if (!bitmap) {
-              const syntheticOp = {
-                dictText: pathData.inlineImage.dictText,
-                imageData: pathData.inlineImage.imageData,
-                fillColor: op.fillColor || 'rgb(0,0,0)',
-              };
-              bitmap = await decodeInlineImage(syntheticOp);
-              if (bitmap) {
-                glyphCache.set(glyphKey, bitmap);
-                objCache.type3GlyphBitmapCacheBytes += (bitmap.width || 0) * (bitmap.height || 0) * 4;
-                while (objCache.type3GlyphBitmapCacheBytes > TYPE3_GLYPH_CACHE_BUDGET && glyphCache.size > 1) {
-                  const [oldKey, old] = glyphCache.entries().next().value;
-                  if (oldKey === glyphKey) break;
-                  glyphCache.delete(oldKey);
-                  objCache.type3GlyphBitmapCacheBytes -= (old.width || 0) * (old.height || 0) * 4;
-                  ca.closeDrawable(old);
-                }
-              }
-            }
-            if (bitmap) {
-              rCtx.save();
-              if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
-              applyClips(rCtx, op);
-              rCtx.setTransform(
-                op.transform[0] * scale, -op.transform[1] * scale,
-                op.transform[2] * scale, -op.transform[3] * scale,
-                (op.transform[4] - boxOriginX) * scale,
-                (pageHeightPts + boxOriginY - op.transform[5]) * scale,
-              );
-              rCtx.transform(pathData.inlineImage.cm[0], pathData.inlineImage.cm[1], pathData.inlineImage.cm[2], pathData.inlineImage.cm[3], pathData.inlineImage.cm[4], pathData.inlineImage.cm[5]);
-              rCtx.transform(1, 0, 0, -1, 0, 1);
-              rCtx.drawImage(bitmap, 0, 0, 1, 1);
-              rCtx.restore();
-            }
-          } catch { /* skip failed Type3 inline image */ }
-        } else if (pathData.nestedText) {
-        // Type3 CharProc that delegates to another embedded font via
-        //   q <cm> cm BT /FontName <size> Tf <tm> Tm (char)Tj ET Q
-        // Compose the effective text rendering matrix:
-        //   trm = [innerSize,0,0,innerSize,0,0] * innerTm * innerCM * op.transform
-        // op.transform already equals `Type3FontMatrix * [outerSize,...] * outerTm * CTM`
-        // (i.e., the CTM the CharProc sees on entry), so composing innerCM and the
-        // inner text state on top gives the final glyph→device transform. We then
-        // draw the char with fillText using the target font's registered CSS name.
-          const nt = pathData.nestedText;
-          const innerFont = fonts.get(nt.fontName);
-          const innerReg = registeredFontNames.get(nt.fontName);
-          if (innerFont && innerReg) {
-            const sizeMat = [nt.fontSize, 0, 0, nt.fontSize, 0, 0];
-            const t1 = matMul(sizeMat, nt.tm);
-            const t2 = matMul(t1, nt.cm);
-            const trm = matMul(t2, op.transform);
-
-            // Map the single-byte Tj string to what fillText should draw.
-            // Use the target font's encoding/toUnicode mapping, matching the
-            // logic in advanceLiteral() for standalone Type1 text.
-            const charCode = nt.text.charCodeAt(0);
-            const unicode = innerFont.toUnicode.get(charCode) || nt.text;
-            const drawText = innerFont.encodingUnicode?.get(charCode) || unicode;
-
-            if (drawText && drawText.trim().length > 0) {
-              rCtx.save();
-              if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
-              applyClips(rCtx, op);
-
-              rCtx.font = /[",]/.test(innerReg)
-                ? `1px ${innerReg}`
-                : `1px "${innerReg}"`;
-              rCtx.textBaseline = 'alphabetic';
-              rCtx.fillStyle = op.fillColor || 'black';
-              rCtx.setTransform(
-                trm[0] * scale, -trm[1] * scale,
-                -trm[2] * scale, trm[3] * scale,
-                (trm[4] - boxOriginX) * scale,
-                (pageHeightPts + boxOriginY - trm[5]) * scale,
-              );
-              rCtx.fillText(drawText, 0, 0);
-              rCtx.restore();
-            }
-          }
-        } else if (pathData.commands.length > 0) {
-          rCtx.save();
-          if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
-          applyClips(rCtx, op);
-
-          rCtx.setTransform(
-            op.transform[0] * scale,
-            -op.transform[1] * scale,
-            op.transform[2] * scale,
-            -op.transform[3] * scale,
-            (op.transform[4] - boxOriginX) * scale,
-            (pageHeightPts + boxOriginY - op.transform[5]) * scale,
-          );
-          rCtx.beginPath();
-          for (const cmd of pathData.commands) {
-            switch (cmd.type) {
-              case 'M': rCtx.moveTo(cmd.x, cmd.y); break;
-              case 'L': rCtx.lineTo(cmd.x, cmd.y); break;
-              case 'C': rCtx.bezierCurveTo(cmd.x1, cmd.y1, cmd.x2, cmd.y2, cmd.x, cmd.y); break;
-              case 'Z': rCtx.closePath(); break;
-              default: break;
-            }
-          }
-          const mode = pathData.paintMode || 'fill';
-          if (mode === 'fill' || mode === 'fillStroke') {
-            rCtx.fillStyle = pathData.fillColor || op.fillColor || 'black';
-            rCtx.fill(pathData.evenOdd ? 'evenodd' : 'nonzero');
-          }
-          if (mode === 'stroke' || mode === 'fillStroke') {
-            rCtx.strokeStyle = pathData.strokeColor || op.fillColor || 'black';
-            // Stroke-based Type3 glyphs (e.g. Korean outline fonts) set a sub-pixel line width in glyph space (a hairline).
-            // Skia renders that as nearly nothing, dropping whole glyphs.
-            // Clamp to a 1-device-pixel minimum, the thinnest visible line, matching how mupdf paints these strokes.
-            const glyphToDevice = Math.sqrt(Math.abs(op.transform[0] * op.transform[3] - op.transform[1] * op.transform[2])) * scale || 1;
-            rCtx.lineWidth = Math.max(pathData.lineWidth || 1, 1 / glyphToDevice);
-            if (pathData.dashArray && pathData.dashArray.length > 0) {
-              rCtx.setLineDash(pathData.dashArray);
-              rCtx.lineDashOffset = pathData.dashPhase || 0;
-            }
-            rCtx.stroke();
-          }
-          rCtx.restore();
-        }
-      } else if (op.type === 'type0text') {
-        rCtx.save();
-        if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
-        applyClips(rCtx, op);
-
-        const isEmbedded = /^"?_pdf_/.test(op.fontFamily);
-        const weight = (!isEmbedded && op.bold) ? 'bold' : 'normal';
-        const style = (!isEmbedded && op.italic) ? 'italic' : 'normal';
-        rCtx.font = /[",]/.test(op.fontFamily)
-          ? `${style} ${weight} 1px ${op.fontFamily}`
-          : `${style} ${weight} 1px "${op.fontFamily}"`;
-        rCtx.textBaseline = 'alphabetic';
-
-        // Scale glyph width to match PDF-specified width when using a substitute font.
-        // Cap at 2.0× to reject CJK-on-Latin mismatches and TJ-compensated wide Widths.
-        let hScale = 1;
-        if (op.pdfGlyphWidth !== undefined) {
-          const measuredWidth = rCtx.measureText(op.text).width;
-          if (measuredWidth > 0) {
-            hScale = op.pdfGlyphWidth / (1000 * measuredWidth);
-            if (!isEmbedded && hScale > 2.0) hScale = 1;
-          }
-        }
-
-        // Canvas stores clips in device coordinates, so this clip survives the per-glyph setTransform below.
-        if (op.patternShading && op.patternShading.type === 2
-            && op.patternShading.extend
-            && (!op.patternShading.extend[0] || !op.patternShading.extend[1])
-            && op.patternShading.coords) {
-          const shExt = op.patternShading;
-          rCtx.setTransform(
-            scale, 0, 0, -scale,
-            -boxOriginX * scale,
-            (pageHeightPts + boxOriginY) * scale,
-          );
-          if (op.patternBaseCTM) {
-            rCtx.transform(op.patternBaseCTM[0], op.patternBaseCTM[1], op.patternBaseCTM[2], op.patternBaseCTM[3], op.patternBaseCTM[4], op.patternBaseCTM[5]);
-          }
-          if (shExt.matrix) rCtx.transform(...shExt.matrix);
-          clipAxialExtend(rCtx, shExt.coords, shExt.extend);
-        }
-
-        rCtx.setTransform(
-          op.a * scale * hScale,
-          -op.b * scale * hScale,
-          -op.c * scale,
-          op.d * scale,
-          (op.x - boxOriginX) * scale,
-          (pageHeightPts + boxOriginY - op.y) * scale,
-        );
-
-        // Apply pattern fills (tiling or shading) to text, same as for paths.
-        if (op.tilingPattern) {
-          const tileCvs = tilingPatternCache.get(tileKeyOf(op.tilingPattern));
-          const canvasPat = tileCvs ? rCtx.createPattern(tileCvs, 'repeat') : null; if (canvasPat) transientPatterns.push(canvasPat);
-          if (canvasPat) {
-            const tp = op.tilingPattern;
-            const bboxW = tp.bbox[2] - tp.bbox[0];
-            const bboxH = tp.bbox[3] - tp.bbox[1];
-            const matScaleX = Math.sqrt(tp.matrix[0] * tp.matrix[0] + tp.matrix[1] * tp.matrix[1]);
-            const matScaleY = Math.sqrt(tp.matrix[2] * tp.matrix[2] + tp.matrix[3] * tp.matrix[3]);
-            const { tileW, tileH } = tilingTilePixelDims(bboxW, bboxH, matScaleX, matScaleY, scale);
-            const sx = bboxW / tileW * scale;
-            const sy = bboxH / tileH * scale;
-            // Device-space pattern matrix: maps pattern source pixels to device pixels.
-            const dm = new DOMMatrix([
-              tp.matrix[0] * sx, -tp.matrix[1] * sx,
-              -tp.matrix[2] * sy, tp.matrix[3] * sy,
-              (tp.matrix[0] * tp.bbox[0] + tp.matrix[2] * (tp.bbox[1] + bboxH) + tp.matrix[4] - boxOriginX) * scale,
-              (pageHeightPts + boxOriginY - tp.matrix[1] * tp.bbox[0] - tp.matrix[3] * (tp.bbox[1] + bboxH) - tp.matrix[5]) * scale,
-            ]);
-            // CanvasPattern.setTransform composes with the canvas CTM at paint time.
-            // Passing dm directly would scale it again by the per-glyph transform, flattening the fill to one color.
-            const ctmNow = rCtx.getTransform();
-            const composed = ctmNow.inverse().multiply(dm);
-            canvasPat.setTransform(composed);
-            rCtx.fillStyle = canvasPat;
-          } else {
-            rCtx.fillStyle = op.fillColor || 'black';
-          }
-        } else if (op.patternShading) {
-          const sh = op.patternShading;
-          const det = op.a * op.d - op.b * op.c;
-          if (det !== 0 && sh.coords && sh.stops) {
-            const shMat = sh.matrix;
-            const bctm = op.patternBaseCTM;
-            const toPage = (px, py) => {
-              let x = px;
-              let y = py;
-              if (shMat) {
-                x = shMat[0] * px + shMat[2] * py + shMat[4];
-                y = shMat[1] * px + shMat[3] * py + shMat[5];
-              }
-              if (bctm) {
-                const ox = bctm[0] * x + bctm[2] * y + bctm[4];
-                const oy = bctm[1] * x + bctm[3] * y + bctm[5];
-                x = ox;
-                y = oy;
-              }
-              return [x, y];
-            };
-            const txCoord = (px, py) => {
-              const dx = px - op.x;
-              const dy = op.y - py;
-              return [
-                (op.d * dx + op.c * dy) / (det * hScale),
-                (op.a * dy + op.b * dx) / det,
-              ];
-            };
-            let grad;
-            if (sh.type === 2) {
-              const [px0, py0] = toPage(sh.coords[0], sh.coords[1]);
-              const [px1, py1] = toPage(sh.coords[2], sh.coords[3]);
-              const [x0, y0] = txCoord(px0, py0);
-              const [x1, y1] = txCoord(px1, py1);
-              grad = rCtx.createLinearGradient(x0, y0, x1, y1);
-            } else if (sh.type === 3) {
-              const [px0, py0] = toPage(sh.coords[0], sh.coords[1]);
-              const [px1, py1] = toPage(sh.coords[3], sh.coords[4]);
-              const [x0, y0] = txCoord(px0, py0);
-              const [x1, y1] = txCoord(px1, py1);
-              const shScale = shMat ? Math.sqrt(Math.abs(shMat[0] * shMat[3] - shMat[1] * shMat[2])) : 1;
-              const avgScale = Math.sqrt(Math.abs(det)) * hScale / shScale;
-              const r0 = sh.coords[2] / avgScale;
-              const r1 = sh.coords[5] / avgScale;
-              grad = rCtx.createRadialGradient(x0, y0, r0, x1, y1, r1);
-            }
-            if (grad) {
-              for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
-              rCtx.fillStyle = grad;
-            } else {
-              rCtx.fillStyle = op.fillColor || 'black';
-            }
-          } else {
-            rCtx.fillStyle = op.fillColor || 'black';
-          }
-        } else {
-          rCtx.fillStyle = op.fillColor || 'black';
-        }
-
-        const trMode = op.textRenderMode || 0;
-        if (trMode === 0 || trMode === 2) {
-          rCtx.fillText(op.text, 0, 0);
-        }
-        if (trMode === 1 || trMode === 2) {
-          rCtx.strokeStyle = op.strokeColor || 'black';
-          if (op.strokeAlpha < 1) rCtx.globalAlpha = op.strokeAlpha;
-          rCtx.lineWidth = op.lineWidth / (Math.sqrt(op.a * op.a + op.b * op.b) || 1);
-          rCtx.strokeText(op.text, 0, 0);
-        }
-        rCtx.restore();
-      } else if (op.type === 'path') {
-        rCtx.save();
-        if (op.blendMode && op.blendMode !== 'Normal') {
-          rCtx.globalCompositeOperation = pdfBlendToCanvas[op.blendMode] || op.blendMode.toLowerCase();
-        }
-        applyClips(rCtx, op);
-
-        rCtx.setTransform(
-          op.ctm[0] * scale,
-          -op.ctm[1] * scale,
-          op.ctm[2] * scale,
-          -op.ctm[3] * scale,
-          (op.ctm[4] - boxOriginX) * scale,
-          (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
-        );
-        rCtx.beginPath();
-        for (const cmd of op.commands) {
-          switch (cmd.type) {
-            case 'M': rCtx.moveTo(cmd.x, cmd.y); break;
-            case 'L': rCtx.lineTo(cmd.x, cmd.y); break;
-            case 'C': rCtx.bezierCurveTo(cmd.x1, cmd.y1, cmd.x2, cmd.y2, cmd.x, cmd.y); break;
-            case 'Z': rCtx.closePath(); break;
-            default: break;
-          }
-        }
-        if (op.fill) {
-          rCtx.globalAlpha = op.fillAlpha;
-          if (op.patternShading) {
-            const sh = op.patternShading;
-            const bctm = op.patternBaseCTM;
-            if (sh.type === 'mesh') {
-              rCtx.save();
-              rCtx.clip(op.evenOdd ? 'evenodd' : 'nonzero');
-              rCtx.setTransform(scale, 0, 0, -scale, -boxOriginX * scale, (pageHeightPts + boxOriginY) * scale);
-              if (bctm) rCtx.transform(bctm[0], bctm[1], bctm[2], bctm[3], bctm[4], bctm[5]);
-              if (sh.matrix) rCtx.transform(...sh.matrix);
-              renderMeshPatches(rCtx, sh.patches);
-              rCtx.restore();
-            } else if (sh.type === 'gouraud') {
-              rCtx.save();
-              rCtx.clip(op.evenOdd ? 'evenodd' : 'nonzero');
-              rCtx.setTransform(scale, 0, 0, -scale, -boxOriginX * scale, (pageHeightPts + boxOriginY) * scale);
-              if (bctm) rCtx.transform(bctm[0], bctm[1], bctm[2], bctm[3], bctm[4], bctm[5]);
-              if (sh.matrix) rCtx.transform(...sh.matrix);
-              renderGouraudTriangles(rCtx, sh.triangles, gouraudClipBounds);
-              rCtx.restore();
-            } else {
-              rCtx.save();
-              rCtx.clip(op.evenOdd ? 'evenodd' : 'nonzero');
-              rCtx.setTransform(scale, 0, 0, -scale, -boxOriginX * scale, (pageHeightPts + boxOriginY) * scale);
-              if (bctm) rCtx.transform(bctm[0], bctm[1], bctm[2], bctm[3], bctm[4], bctm[5]);
-              if (sh.matrix) rCtx.transform(...sh.matrix);
-              if (sh.bbox) {
-                rCtx.beginPath();
-                rCtx.rect(sh.bbox[0], sh.bbox[1], sh.bbox[2] - sh.bbox[0], sh.bbox[3] - sh.bbox[1]);
-                rCtx.clip();
-              }
-              if (sh.extend && (!sh.extend[0] || !sh.extend[1]) && sh.type === 2) {
-                clipAxialExtend(rCtx, sh.coords, sh.extend);
-              }
-              let grad;
-              if (sh.type === 2) {
-                grad = rCtx.createLinearGradient(sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3]);
-              } else if (sh.type === 3) {
-                grad = rCtx.createRadialGradient(sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3], sh.coords[4], sh.coords[5]);
-              }
-              if (grad) {
-                for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
-                rCtx.fillStyle = grad;
-                rCtx.fillRect(-1e9, -1e9, 2e9, 2e9);
-              } else {
-                rCtx.fillStyle = op.fillColor;
-                rCtx.fillRect(-1e9, -1e9, 2e9, 2e9);
-              }
-              rCtx.restore();
-            }
-          } else {
-            rCtx.fillStyle = op.fillColor;
-            rCtx.fill(op.evenOdd ? 'evenodd' : 'nonzero');
-          }
-        }
-        if (op.stroke) {
-          rCtx.globalAlpha = op.strokeAlpha;
-          let strokeStyleVal = op.strokeColor;
-          if (op.strokePatternShading) {
-            const sh = op.strokePatternShading;
-            if ((sh.type === 2 || sh.type === 3) && sh.coords && sh.stops) {
-              const m = sh.matrix || [1, 0, 0, 1, 0, 0];
-              const bm = op.patternBaseCTM;
-              const userX = (px, py) => {
-                const ux = m[0] * px + m[2] * py + m[4];
-                const uy = m[1] * px + m[3] * py + m[5];
-                if (bm) {
-                  return [bm[0] * ux + bm[2] * uy + bm[4], bm[1] * ux + bm[3] * uy + bm[5]];
-                }
-                return [ux, uy];
-              };
-              const opM = op.ctm;
-              const det = opM[0] * opM[3] - opM[1] * opM[2];
-              const invOp = det !== 0 ? [
-                opM[3] / det, -opM[1] / det, -opM[2] / det, opM[0] / det,
-                (opM[2] * opM[5] - opM[3] * opM[4]) / det,
-                (opM[1] * opM[4] - opM[0] * opM[5]) / det,
-              ] : [1, 0, 0, 1, 0, 0];
-              const localCoord = (ux, uy) => [
-                invOp[0] * ux + invOp[2] * uy + invOp[4],
-                invOp[1] * ux + invOp[3] * uy + invOp[5],
-              ];
-              let grad;
-              if (sh.type === 2) {
-                const [u0x, u0y] = userX(sh.coords[0], sh.coords[1]);
-                const [u1x, u1y] = userX(sh.coords[2], sh.coords[3]);
-                const [lx0, ly0] = localCoord(u0x, u0y);
-                const [lx1, ly1] = localCoord(u1x, u1y);
-                grad = rCtx.createLinearGradient(lx0, ly0, lx1, ly1);
-              } else {
-                const [u0x, u0y] = userX(sh.coords[0], sh.coords[1]);
-                const [u1x, u1y] = userX(sh.coords[3], sh.coords[4]);
-                const [lx0, ly0] = localCoord(u0x, u0y);
-                const [lx1, ly1] = localCoord(u1x, u1y);
-                const avgScale = Math.sqrt(Math.abs(det)) * Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
-                grad = rCtx.createRadialGradient(lx0, ly0, sh.coords[2] / avgScale, lx1, ly1, sh.coords[5] / avgScale);
-              }
-              for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
-              strokeStyleVal = grad;
-            }
-          } else if (op.strokeTilingPattern) {
-            const tileCvs = tilingPatternCache.get(tileKeyOf(op.strokeTilingPattern));
-            if (tileCvs) {
-              const tp = op.strokeTilingPattern;
-              const bboxW = tp.bbox[2] - tp.bbox[0];
-              const bboxH = tp.bbox[3] - tp.bbox[1];
-              const matScaleX = Math.sqrt(tp.matrix[0] * tp.matrix[0] + tp.matrix[1] * tp.matrix[1]) || 1;
-              const matScaleY = Math.sqrt(tp.matrix[2] * tp.matrix[2] + tp.matrix[3] * tp.matrix[3]) || 1;
-              const { tileW, tileH } = tilingTilePixelDims(bboxW, bboxH, matScaleX, matScaleY, scale);
-              const sx = bboxW / tileW * scale;
-              const sy = bboxH / tileH * scale;
-              const canvasPat = rCtx.createPattern(tileCvs, 'repeat');
-              transientPatterns.push(canvasPat);
-              const dm = new DOMMatrix([
-                tp.matrix[0] * sx, -tp.matrix[1] * sx,
-                -tp.matrix[2] * sy, tp.matrix[3] * sy,
-                (tp.matrix[0] * tp.bbox[0] + tp.matrix[2] * (tp.bbox[1] + bboxH) + tp.matrix[4] - boxOriginX) * scale,
-                (pageHeightPts + boxOriginY - tp.matrix[1] * tp.bbox[0] - tp.matrix[3] * (tp.bbox[1] + bboxH) - tp.matrix[5]) * scale,
-              ]);
-              const ctmNow = rCtx.getTransform();
-              canvasPat.setTransform(ctmNow.inverse().multiply(dm));
-              strokeStyleVal = canvasPat;
-            }
-          }
-          rCtx.strokeStyle = strokeStyleVal;
-          // PDF spec: lineWidth 0 = thinnest line (1 device pixel).
-          // Canvas ignores lineWidth=0, so compute a hairline width instead.
-          if (op.lineWidth > 0) {
-            rCtx.lineWidth = op.lineWidth;
-          } else {
-            const sx = Math.sqrt(op.ctm[0] * op.ctm[0] + op.ctm[1] * op.ctm[1]) * scale;
-            const sy = Math.sqrt(op.ctm[2] * op.ctm[2] + op.ctm[3] * op.ctm[3]) * scale;
-            rCtx.lineWidth = 1 / (Math.max(sx, sy) || 1);
-          }
-          rCtx.lineCap = /** @type {CanvasLineCap} */ (['butt', 'round', 'square'][op.lineCap] || 'butt');
-          rCtx.lineJoin = /** @type {CanvasLineJoin} */ (['miter', 'round', 'bevel'][op.lineJoin] || 'miter');
-          rCtx.miterLimit = op.miterLimit;
-          if (op.dashArray.length > 0) {
-            rCtx.setLineDash(op.dashArray);
-            rCtx.lineDashOffset = op.dashPhase;
-          }
-          rCtx.stroke();
-        }
-        rCtx.restore();
-      } else if (op.type === 'shading') {
-        const sh = op.shading;
-        if (!sh) return;
-        rCtx.save();
-        if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
-        // Apply blend mode from graphics state (e.g. Multiply from ExtGState).
-        if (op.blendMode && op.blendMode !== 'Normal') {
-          rCtx.globalCompositeOperation = pdfBlendToCanvas[op.blendMode] || op.blendMode.toLowerCase();
-        }
-        applyClips(rCtx, op);
-
-        rCtx.setTransform(
-          op.ctm[0] * scale,
-          -op.ctm[1] * scale,
-          op.ctm[2] * scale,
-          -op.ctm[3] * scale,
-          (op.ctm[4] - boxOriginX) * scale,
-          (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
-        );
-
-        if (sh.type === 2) {
-          if (sh.bbox) {
-            rCtx.beginPath();
-            rCtx.rect(sh.bbox[0], sh.bbox[1], sh.bbox[2] - sh.bbox[0], sh.bbox[3] - sh.bbox[1]);
-            rCtx.clip();
-          }
-          if (sh.extend && (!sh.extend[0] || !sh.extend[1])) {
-            clipAxialExtend(rCtx, sh.coords, sh.extend);
-          }
-          const grad = rCtx.createLinearGradient(sh.coords[0], sh.coords[1], sh.coords[2], sh.coords[3]);
-          for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
-          rCtx.fillStyle = grad;
-          rCtx.fillRect(-1e9, -1e9, 2e9, 2e9);
-        } else if (sh.type === 3) {
-          if (sh.bbox) {
-            rCtx.beginPath();
-            rCtx.rect(sh.bbox[0], sh.bbox[1], sh.bbox[2] - sh.bbox[0], sh.bbox[3] - sh.bbox[1]);
-            rCtx.clip();
-          }
-          fillRadialExtendBehind(rCtx, sh);
-          const grad = rCtx.createRadialGradient(
-            sh.coords[0], sh.coords[1], sh.coords[2],
-            sh.coords[3], sh.coords[4], sh.coords[5],
-          );
-          for (const stop of sh.stops) grad.addColorStop(stop.offset, stop.color);
-          rCtx.fillStyle = grad;
-          rCtx.fillRect(-1e9, -1e9, 2e9, 2e9);
-        } else if (sh.type === 'mesh') {
-          renderMeshPatches(rCtx, sh.patches);
-        } else if (sh.type === 'gouraud') {
-          renderGouraudTriangles(rCtx, sh.triangles, null, [canvasWidth, canvasHeight]);
-        }
-        rCtx.restore();
-      } else if (op.type === 'inlineImage') {
-      // Decode and render an inline image (BI/ID/EI)
-        try {
-        // Skip degenerate transforms (zero-size images from pattern sub-streams).
-          if (Math.abs(op.ctm[0] * op.ctm[3] - op.ctm[1] * op.ctm[2]) < 1e-9) {
-          // degenerate CTM — skip
-          } else if (op.tilingPattern) {
-          // Image mask with tiling pattern fill: render mask as white bitmap,
-          // composite cached tiling pattern through it via source-in, then draw result.
-            const tileCvs = tilingPatternCache.get(tileKeyOf(op.tilingPattern));
-            const canvasPat = tileCvs ? rCtx.createPattern(tileCvs, 'repeat') : null; if (canvasPat) transientPatterns.push(canvasPat);
-            const maskOp = { ...op, fillColor: 'rgb(255,255,255)' };
-            const maskBitmap = canvasPat ? await decodeInlineImage(maskOp) : null;
-            if (maskBitmap && canvasPat) {
-              const imgW = Math.max(1, Math.round(Math.sqrt(op.ctm[0] * op.ctm[0] + op.ctm[1] * op.ctm[1]) * scale));
-              const imgH = Math.max(1, Math.round(Math.sqrt(op.ctm[2] * op.ctm[2] + op.ctm[3] * op.ctm[3]) * scale));
-              if (imgW <= 4096 && imgH <= 4096) {
-                const tmpCanvas = ca.makeCanvas(imgW, imgH);
-                const tmpCtx = tmpCanvas.getContext('2d', { willReadFrequently: true });
-                tmpCtx.drawImage(maskBitmap, 0, 0, imgW, imgH);
-                tmpCtx.globalCompositeOperation = 'source-in';
-                const tp = op.tilingPattern;
-                const bboxW = tp.bbox[2] - tp.bbox[0];
-                const bboxH = tp.bbox[3] - tp.bbox[1];
-                const matScaleX = Math.sqrt(tp.matrix[0] * tp.matrix[0] + tp.matrix[1] * tp.matrix[1]) || 1;
-                const matScaleY = Math.sqrt(tp.matrix[2] * tp.matrix[2] + tp.matrix[3] * tp.matrix[3]) || 1;
-                const { tileW, tileH } = tilingTilePixelDims(bboxW, bboxH, matScaleX, matScaleY, scale);
-                const sx = bboxW / tileW * scale;
-                const sy = bboxH / tileH * scale;
-                const patOriginX = (tp.matrix[0] * tp.bbox[0] + tp.matrix[2] * (tp.bbox[1] + bboxH) + tp.matrix[4] - boxOriginX) * scale;
-                const patOriginY = (pageHeightPts + boxOriginY - tp.matrix[1] * tp.bbox[0] - tp.matrix[3] * (tp.bbox[1] + bboxH) - tp.matrix[5]) * scale;
-                const imgOriginX = (op.ctm[4] - boxOriginX) * scale;
-                const imgOriginY = (pageHeightPts + boxOriginY - op.ctm[5]) * scale;
-                canvasPat.setTransform(new DOMMatrix([
-                  tp.matrix[0] * sx, -tp.matrix[1] * sx, -tp.matrix[2] * sy, tp.matrix[3] * sy,
-                  patOriginX - imgOriginX, patOriginY - imgOriginY,
-                ]));
-                tmpCtx.fillStyle = canvasPat;
-                tmpCtx.fillRect(0, 0, imgW, imgH);
-                rCtx.save();
-                if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
-                applyClips(rCtx, op);
-                rCtx.setTransform(
-                  op.ctm[0] * scale, -op.ctm[1] * scale,
-                  op.ctm[2] * scale, -op.ctm[3] * scale,
-                  (op.ctm[4] - boxOriginX) * scale,
-                  (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
-                );
-                rCtx.transform(1, 0, 0, -1, 0, 1);
-                rCtx.drawImage(tmpCanvas, 0, 0, 1, 1);
-                ca.closeDrawable(tmpCanvas);
-                rCtx.restore();
-              }
-              ca.closeDrawable(maskBitmap);
-            }
-          } else {
-            const bitmap = await decodeInlineImage(op);
-            if (bitmap) {
-              rCtx.save();
-              if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
-              // Disable interpolation for small 1-bit images (QR codes, barcodes) to preserve sharp edges
-              if (bitmap.width <= 256 && bitmap.height <= 256) {
-                rCtx.imageSmoothingEnabled = false;
-              }
-              applyClips(rCtx, op);
-              rCtx.setTransform(
                 op.ctm[0] * scale, -op.ctm[1] * scale,
                 op.ctm[2] * scale, -op.ctm[3] * scale,
                 (op.ctm[4] - boxOriginX) * scale,
                 (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
               );
               rCtx.transform(1, 0, 0, -1, 0, 1);
-              rCtx.drawImage(bitmap, 0, 0, 1, 1);
+              rCtx.drawImage(tmpCanvas, 0, 0, 1, 1);
+              ca.closeDrawable(tmpCanvas);
               rCtx.restore();
-              ca.closeDrawable(bitmap);
             }
+            ca.closeDrawable(maskBitmap);
           }
-        } catch { /* skip failed inline images */ }
-      }
+        } else {
+          const bitmap = await decodeInlineImage(op);
+          if (bitmap) {
+            rCtx.save();
+            if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
+            // Disable interpolation for small 1-bit images (QR codes, barcodes) to preserve sharp edges
+            if (bitmap.width <= 256 && bitmap.height <= 256) {
+              rCtx.imageSmoothingEnabled = false;
+            }
+            applyClips(rCtx, op);
+            rCtx.setTransform(
+              op.ctm[0] * scale, -op.ctm[1] * scale,
+              op.ctm[2] * scale, -op.ctm[3] * scale,
+              (op.ctm[4] - boxOriginX) * scale,
+              (pageHeightPts + boxOriginY - op.ctm[5]) * scale,
+            );
+            rCtx.transform(1, 0, 0, -1, 0, 1);
+            rCtx.drawImage(bitmap, 0, 0, 1, 1);
+            rCtx.restore();
+            ca.closeDrawable(bitmap);
+          }
+        }
+      } catch { /* skip failed inline images */ }
     }
 
     let gouraudClipBounds = null;
@@ -8001,7 +8128,8 @@ export async function renderPdfPageAsImage(
             subCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (textClipCanvas.getContext('2d', { willReadFrequently: true }));
           }
 
-          if (!renderPathOpSync(subCtx, op)) await renderSingleOp(subCtx, op);
+          const pending = renderSingleOp(subCtx, op);
+          if (pending) await pending;
 
           if (textClipCanvas && textClipCharsForOp) {
             const mCanvas = ca.makeCanvas(canvasWidth, canvasHeight);
@@ -8142,7 +8270,8 @@ export async function renderPdfPageAsImage(
       const dy = by / scale;
       for (const op of ops) {
         const shiftedOp = shiftOpBy(op, dx, dy);
-        if (!renderPathOpSync(tightCtx, shiftedOp)) await renderSingleOp(tightCtx, shiftedOp);
+        const pending = renderSingleOp(tightCtx, shiftedOp);
+        if (pending) await pending;
       }
       tightCtx.globalCompositeOperation = 'destination-in';
       tightCtx.drawImage(mask, 0, 0);
@@ -8418,7 +8547,8 @@ export async function renderPdfPageAsImage(
                     : c.ctm,
                 })) : fastOp.clips,
               };
-              await renderSingleOp(tightCtx, shiftedOp);
+              const pending = renderSingleOp(tightCtx, shiftedOp);
+              if (pending) await pending;
               // Apply smask (already bbox-sized) directly onto the tight canvas.
               tightCtx.globalCompositeOperation = 'destination-in';
               tightCtx.drawImage(fastMaskCanvas, 0, 0);
@@ -8552,7 +8682,8 @@ export async function renderPdfPageAsImage(
             opCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (textClipCanvas.getContext('2d', { willReadFrequently: true }));
           }
 
-          if (!renderPathOpSync(opCtx, op)) await renderSingleOp(opCtx, op);
+          const pending = renderSingleOp(opCtx, op);
+          if (pending) await pending;
 
           if (textClipCanvas && textClipCharsForOp) {
             const mCanvas = ca.makeCanvas(canvasWidth, canvasHeight);
@@ -8591,10 +8722,28 @@ export async function renderPdfPageAsImage(
         const grpShift = tgtEntry.offX !== 0 || tgtEntry.offY !== 0;
         const grpDx = -tgtEntry.offX / scale;
         const grpDy = tgtEntry.offY / scale;
+        let runFirst = null;
         for (let opIdx = 0; opIdx < group.ops.length; opIdx++) {
           const op = grpShift ? shiftOpBy(group.ops[opIdx], grpDx, grpDy) : group.ops[opIdx];
 
           const textClipCharsForOp = getTextClip(op);
+
+          // Clipped glyphs keep their own save, clip, and restore because merging them changes anti-aliased pixels in Chromium.
+          let runStep = 0;
+          if (op.type === 'type0text' && (!op.clips || op.clips.length === 0) && !op.textRenderMode && !op.tilingPattern && !op.patternShading) {
+            const sameState = runFirst !== null && op.fontFamily === runFirst.fontFamily && op.bold === runFirst.bold
+              && op.italic === runFirst.italic && op.fillColor === runFirst.fillColor && op.fillAlpha === runFirst.fillAlpha;
+            runStep = sameState ? 2 : 1;
+          }
+          if (runFirst && runStep !== 2) {
+            currentCtx.restore();
+            runFirst = null;
+          }
+          if (runStep) {
+            if (runStep === 1) runFirst = op;
+            renderTextOp(currentCtx, op, runStep);
+            continue;
+          }
 
           if (textClipCharsForOp) {
             const tb = textClipDeviceBBox(textClipCharsForOp);
@@ -8604,7 +8753,8 @@ export async function renderPdfPageAsImage(
               const tightCanvas = ca.makeCanvas(tb.w, tb.h);
               const tightCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (tightCanvas.getContext('2d', { willReadFrequently: true }));
               const shiftedOp = shiftOpBy(op, dxPdf, dyPdf);
-              if (!renderPathOpSync(tightCtx, shiftedOp)) await renderSingleOp(tightCtx, shiftedOp);
+              const pending = renderSingleOp(tightCtx, shiftedOp);
+              if (pending) await pending;
               const shiftedChars = textClipCharsForOp.map((/** @type {any} */ ch) => ({ ...ch, x: ch.x + dxPdf, y: ch.y + dyPdf }));
               const mCanvas = ca.makeCanvas(tb.w, tb.h);
               drawTextClipMask(mCanvas, shiftedChars);
@@ -8626,7 +8776,8 @@ export async function renderPdfPageAsImage(
             opCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (textClipCanvas.getContext('2d', { willReadFrequently: true }));
           }
 
-          if (!renderPathOpSync(opCtx, op)) await renderSingleOp(opCtx, op);
+          const pending = renderSingleOp(opCtx, op);
+          if (pending) await pending;
 
           if (textClipCanvas && textClipCharsForOp) {
             const mCanvas = ca.makeCanvas(canvasWidth, canvasHeight);
@@ -8640,6 +8791,7 @@ export async function renderPdfPageAsImage(
             flushComposites();
           }
         }
+        if (runFirst) currentCtx.restore();
       }
       flushComposites();
     }
