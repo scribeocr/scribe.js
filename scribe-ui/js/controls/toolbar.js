@@ -4000,6 +4000,8 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       overflow-x: hidden;
       padding: 8px 0;
       box-sizing: border-box;
+      /* The resize cap is measured from the viewport width at drag start, so a bar that appears mid-drag must not change that width. */
+      scrollbar-gutter: stable;
     }
 
     .${r} .scribe-thumb-scroll::-webkit-scrollbar {
@@ -4017,6 +4019,11 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
 
     .${r} .scribe-thumb-scroll::-webkit-scrollbar-thumb:hover {
       background: var(--scribe-scrollbar);
+    }
+
+    /* Firefox reports selector(::-webkit-scrollbar) as supported, so the Firefox-only guard tests -moz-appearance instead. */
+    @supports (-moz-appearance: none) {
+      .${r} .scribe-thumb-scroll { scrollbar-width: thin; scrollbar-color: var(--scribe-scrollbar) transparent; }
     }
 
     .${r} .scribe-thumb-resize {
@@ -4842,10 +4849,8 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-cm-quote.expanded.scroll::-webkit-scrollbar { width: 5px; }
     .${r} .scribe-cm-quote.expanded.scroll::-webkit-scrollbar-track { background: transparent; }
     .${r} .scribe-cm-quote.expanded.scroll::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
-    /* Firefox lacks ::-webkit-scrollbar and shows a fat native bar in this narrow box.
-       Scope the standard thin-scrollbar fallback to non-webkit engines: setting scrollbar-width
-       unconditionally would make Chrome drop the 7px custom bar above for a wider native one. */
-    @supports not selector(::-webkit-scrollbar) {
+    /* Firefox reports selector(::-webkit-scrollbar) as supported, so the Firefox-only guard tests -moz-appearance instead. */
+    @supports (-moz-appearance: none) {
       .${r} .scribe-cm-quote.expanded.scroll { scrollbar-width: thin; scrollbar-color: var(--scribe-scrollbar) transparent; }
     }
     .${r} .scribe-cm-kind {

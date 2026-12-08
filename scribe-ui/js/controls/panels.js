@@ -1250,9 +1250,10 @@ export function createThumbnailPanel(scribe, {
     measureViewport();
     const maxCols = compact ? COMPACT_MAX_COLS : MAX_COLS;
     const min = panelWidthForCols(1, cellW);
+    // panelWidthForCols leaves 14px past 2 * PAD for border and scrollbar, so fall back to measured extraW when a native scrollbar is wider.
     const extraW = Math.max(0, (parseFloat(panelElem.style.width) || min) - viewportW);
     const containerW = (panelElem.parentElement && panelElem.parentElement.clientWidth) || min;
-    const max = Math.min(maxCols * cellW + (maxCols - 1) * GRID_GAP + 2 * PAD + extraW, containerW);
+    const max = Math.min(Math.max(maxCols * cellW + (maxCols - 1) * GRID_GAP + 2 * PAD + extraW, panelWidthForCols(maxCols, cellW)), containerW);
     return { min, max };
   }
 
@@ -1456,8 +1457,8 @@ export function createThumbnailPanel(scribe, {
   // Thumbnail size is fixed, so the width only changes how many columns fit.
   let resizeStartX = 0;
   let resizeStartPanelW = 0;
-  let resizeContainerW = 0;
   let resizeLivePanelW = 0;
+  let resizeBounds = { min: 0, max: 0 };
   // The page pinned at drag start, plus its fractional position, so every reflow re-centers the same page.
   let resizeAnchorPage = -1;
   let resizeAnchorFrac = 0;
@@ -1531,17 +1532,9 @@ export function createThumbnailPanel(scribe, {
     step(t0);
     return to;
   }
-  // The panel's extra width (scrollbar gutter + padding + border) measured at drag start.
-  let resizeExtraW = 0;
-
   /** @param {PointerEvent} event */
   function onResizeMove(event) {
-    // The upper bound uses the measured extra width (resizeExtraW), not the PANEL_EXTRA_W estimate,
-    // so the real scrollbar gutter decides whether the last column fits.
-    const minPanelW = panelWidthForCols(1, cellW);
-    const maxColsInnerW = MAX_COLS * cellW + (MAX_COLS - 1) * GRID_GAP + 2 * PAD;
-    const maxPanelW = Math.min(maxColsInnerW + resizeExtraW, resizeContainerW);
-    resizeLivePanelW = Math.max(minPanelW, Math.min(maxPanelW, resizeStartPanelW + (event.clientX - resizeStartX)));
+    resizeLivePanelW = Math.max(resizeBounds.min, Math.min(resizeBounds.max, resizeStartPanelW + (event.clientX - resizeStartX)));
     panelElem.style.width = `${resizeLivePanelW}px`;
     // The width just changed. Refresh the cache once here so reflow/gridColsFor/windowRange read it without each forcing a layout.
     measureViewport();
@@ -1561,11 +1554,9 @@ export function createThumbnailPanel(scribe, {
     event.preventDefault();
     cancelWidthAnim();
     resizeStartX = event.clientX;
-    resizeStartPanelW = panelElem.getBoundingClientRect().width;
+    resizeStartPanelW = parseFloat(panelElem.style.width) || panelElem.getBoundingClientRect().width;
     resizeLivePanelW = resizeStartPanelW;
-    resizeContainerW = (panelElem.parentElement && panelElem.parentElement.clientWidth) || resizeStartPanelW;
-    measureViewport();
-    resizeExtraW = resizeStartPanelW - viewportW;
+    resizeBounds = getResizeBounds();
     pinResizeAnchor();
     if (onResize) onResize(resizeStartPanelW, 'start');
     window.addEventListener('pointermove', onResizeMove);
