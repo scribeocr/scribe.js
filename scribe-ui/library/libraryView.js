@@ -332,11 +332,11 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-colname { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .scribe-pdf-viewer .scribe-library-colhead .scribe-library-hicon { width: 24px; height: 24px; padding: 2px; border-radius: 6px; flex-shrink: 0; }
 .scribe-pdf-viewer .scribe-library-colup { margin-left: -4px; }
-.scribe-pdf-viewer .scribe-library-colbar .scribe-library-field { position: absolute; right: 32px; top: 6px; width: 24px; height: 24px; margin: 0; padding: 0 4px; border-radius: 6px; border-color: transparent; background: none; opacity: 0; visibility: hidden; overflow: clip; cursor: text; }
+.scribe-pdf-viewer .scribe-library-colbar .scribe-library-field { position: absolute; right: 32px; top: 6px; width: 24px; height: 24px; margin: 0; padding: 0 4px; border-radius: 6px; border-color: transparent; background: none; opacity: 0; visibility: hidden; overflow: clip; cursor: text; pointer-events: none; }
 .scribe-pdf-viewer .scribe-library-colbar:has(> .scribe-library-colmore[hidden]) .scribe-library-field { right: 8px; }
 .scribe-pdf-viewer .scribe-library-colbar .scribe-library-search { width: 100%; min-width: 0; flex: 1; opacity: 0; }
 .scribe-pdf-viewer .scribe-library-colbar .scribe-library-clear { display: block; opacity: 0; }
-.scribe-pdf-viewer .scribe-library-colbar.searching .scribe-library-field { width: calc(100% - 40px); height: 28px; top: 4px; padding: 0 8px; border-radius: 5px; border-color: var(--scribe-line-strong); background: var(--scribe-sunken); opacity: 1; visibility: visible; }
+.scribe-pdf-viewer .scribe-library-colbar.searching .scribe-library-field { width: calc(100% - 40px); height: 28px; top: 4px; padding: 0 8px; border-radius: 5px; border-color: var(--scribe-line-strong); background: var(--scribe-sunken); opacity: 1; visibility: visible; pointer-events: auto; }
 .scribe-pdf-viewer .scribe-library-colbar.searching .scribe-library-field:focus-within { border-color: var(--scribe-accent); }
 .scribe-pdf-viewer .scribe-library-colbar.searching .scribe-library-search, .scribe-pdf-viewer .scribe-library-colbar.searching .scribe-library-clear { opacity: 1; }
 .scribe-pdf-viewer .scribe-library-colbar.searching > :not(.scribe-library-field):not(.scribe-library-colmore) { opacity: 0; visibility: hidden; pointer-events: none; }
