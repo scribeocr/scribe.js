@@ -639,6 +639,9 @@ export class ImageStore {
       const canvas = ca.makeCanvas(THUMBNAIL_W, Math.max(1, Math.round(THUMBNAIL_W * (raster.height / raster.width))));
       const ctx = canvas.getContext('2d');
       ctx.imageSmoothingQuality = 'high';
+      // JPEG serialization composites unfilled pixels onto black, so back transparent rasters with white.
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(raster, 0, 0, canvas.width, canvas.height);
       const p = canvas.convertToBlob({ type: 'image/jpeg', quality: 0.6 }).then((blob) => {
         ca.closeDrawable(canvas);
@@ -1363,6 +1366,9 @@ export class ImageStore {
       const bitmap = await ca.getImageBitmap(native.src);
       const canvas = ca.makeCanvas(widthPx, Math.max(1, Math.round(widthPx * (bitmap.height / bitmap.width))));
       const ctx = canvas.getContext('2d');
+      // Back transparent images with white so thumbnails match the page sheet and JPEG encoding does not turn them black.
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
       ca.closeDrawable(bitmap);
       // `type` for browsers, `mime` for the Node canvas fork: both are needed to get the requested (not PNG) encoding.

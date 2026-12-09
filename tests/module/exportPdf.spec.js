@@ -2540,7 +2540,7 @@ describe('Check page-subset export of an image-input document keeps each page\'s
   // A multi-page export not starting at page 0 then drew the wrong image on every page.
   test('Each page of a minPage export carries its own source image', () => {
     const imageDims = {};
-    for (const m of pdfText.matchAll(/(\d+) 0 obj\s*<<[\s\S]{0,100}?\/Subtype\s*\/Image\s*\/Width\s+(\d+)\s*\/Height\s+(\d+)/g)) {
+    for (const m of pdfText.matchAll(/(\d+) 0 obj\s*<<\s*\/Type\s*\/XObject\s*\/Subtype\s*\/Image\s*\/Width\s+(\d+)\s*\/Height\s+(\d+)/g)) {
       imageDims[m[1]] = `${m[2]}x${m[3]}`;
     }
     const resourceImage = {};
@@ -2584,7 +2584,7 @@ describe('Check page-subset export of an image-input document keeps each page\'s
     expect([...regionPdfText.matchAll(/\/MediaBox\[([^\]]*)\]/g)].map((m) => m[1]), 'the export contains exactly the requested page at its own size').toEqual(['0 0 957 307']);
 
     const imageDims = {};
-    for (const m of regionPdfText.matchAll(/(\d+) 0 obj\s*<<[\s\S]{0,100}?\/Subtype\s*\/Image\s*\/Width\s+(\d+)\s*\/Height\s+(\d+)/g)) {
+    for (const m of regionPdfText.matchAll(/(\d+) 0 obj\s*<<\s*\/Type\s*\/XObject\s*\/Subtype\s*\/Image\s*\/Width\s+(\d+)\s*\/Height\s+(\d+)/g)) {
       imageDims[m[1]] = `${m[2]}x${m[3]}`;
     }
     const resourceEntries = [...regionPdfText.matchAll(/\/(Im\d) (\d+) 0 R/g)].map((m) => `${m[1]}=${imageDims[m[2]]}`);
@@ -2596,6 +2596,216 @@ describe('Check page-subset export of an image-input document keeps each page\'s
 
   afterAll(async () => {
     if (doc) await doc.clear();
+  });
+});
+
+// A placed image on this scan drops the page's invisible text layer from the export, so the placements cannot share the overlay round-trip above, which counts that text.
+describe('Check placed images keep their transparency over the page on PDF export.', () => {
+  /** @type {Uint8Array} */
+  let sourcePdf;
+  /** @type {Uint8Array} */
+  let exportPdf;
+
+  beforeAll(async () => {
+    const placedDoc = await scribe.openDocument([`${ASSETS_PATH}/scribe_test_pdf1.pdf`]);
+    const placements = [
+      ['png_rgba_transparent.png', {
+        left: 60, top: 1000, right: 660, bottom: 1600,
+      }],
+      ['png_gray_alpha.png', {
+        left: 60, top: 1700, right: 660, bottom: 2300,
+      }],
+    ];
+    for (const [name, bbox] of placements) {
+      const pngBytes = await readPdfBytes(`${ASSETS_PATH}/${name}`);
+      let binary = '';
+      for (let i = 0; i < pngBytes.length; i++) binary += String.fromCharCode(pngBytes[i]);
+      placedDoc.addScribeFillSignImage(0, { bbox, imageData: `data:image/png;base64,${btoa(binary)}` });
+    }
+    sourcePdf = new Uint8Array(placedDoc.images.pdfData);
+    exportPdf = new Uint8Array(/** @type {ArrayBuffer} */ (await placedDoc.exportData('pdf')));
+    await placedDoc.clear();
+  });
+
+  test('The page under each image\'s transparent field is unchanged and each opaque body draws', async () => {
+    const render = async (bytes) => {
+      const { dataUrl } = await renderPdfPage(bytes, 0, 'color');
+      const img = await ca.createImageBitmapFromData(dataUrlToPngBytes(dataUrl));
+      const canvas = ca.makeCanvas(img.width, img.height);
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      return { width: img.width, data: ctx.getImageData(0, 0, img.width, img.height).data };
+    };
+    const source = await render(sourcePdf);
+    const exported = await render(exportPdf);
+    const px = (r, x, y) => { const p = (y * r.width + x) * 4; return [r.data[p], r.data[p + 1], r.data[p + 2]]; };
+    const unchanged = (x0, y0, x1, y1) => {
+      let changed = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const p = (y * source.width + x) * 4;
+          if (source.data[p] !== exported.data[p] || source.data[p + 1] !== exported.data[p + 1] || source.data[p + 2] !== exported.data[p + 2]) changed++;
+        }
+      }
+      return changed;
+    };
+    expect(px(exported, 250, 2000), 'the gray-with-alpha image\'s opaque disc draws over the margin').toEqual([128, 128, 128]);
+    expect(px(exported, 630, 1020), 'the RGBA image\'s transparent field shows the page').toEqual(px(source, 630, 1020));
+    // Columns 600-659 lie beyond the RGBA disc and its rings, and rows 1060-1180 hold the page's first body text line.
+    expect(unchanged(600, 1060, 660, 1180), 'page text under the RGBA image\'s transparent field is drawn unchanged').toBe(0);
+    expect(unchanged(600, 1700, 660, 2300), 'the page under the gray-with-alpha image\'s transparent field is drawn unchanged').toBe(0);
+  });
+});
+
+describe('Check every PNG and JPEG flavor of an image-input document embeds correctly on PDF export.', () => {
+  /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
+  let stackDoc;
+  /** @type {Uint8Array} */
+  let pdfBytes;
+  /** @type {string} */
+  let pdfText;
+  const PAGE = {
+    cmykJpeg: 0, grayJpeg: 1, gray1: 2, grayAlpha: 3, palette: 4, rgb16: 5, interlaced: 6, trns: 7, rgba: 8,
+  };
+
+  beforeAll(async () => {
+    stackDoc = await scribe.openDocument([
+      `${ASSETS_PATH}/jpeg_cmyk_adobe.jpg`,
+      `${ASSETS_PATH}/jpeg_gray.jpg`,
+      `${ASSETS_PATH}/png_gray1.png`,
+      `${ASSETS_PATH}/png_gray_alpha.png`,
+      `${ASSETS_PATH}/png_palette.png`,
+      `${ASSETS_PATH}/png_rgb16.png`,
+      `${ASSETS_PATH}/png_rgb_interlaced.png`,
+      `${ASSETS_PATH}/png_rgb_trns.png`,
+      `${ASSETS_PATH}/png_rgba_transparent.png`,
+    ]);
+    stackDoc.addRedactions([{
+      page: PAGE.interlaced,
+      bbox: {
+        left: 0, top: 0, right: 32, bottom: 32,
+      },
+    }]);
+    pdfBytes = new Uint8Array(/** @type {ArrayBuffer} */ (await stackDoc.exportData('pdf')));
+    pdfText = new TextDecoder('latin1').decode(pdfBytes);
+  });
+
+  /**
+   * The image XObject dictionary of export page `n`, with whitespace runs collapsed.
+   * @param {number} n
+   */
+  const imageDict = (n) => {
+    const pages = [...pdfText.matchAll(/<<\/Type\/Page\/MediaBox\[[^\]]*\][^>]*?\/Resources (\d+) 0 R/g)];
+    const resource = new RegExp(`${pages[n][1]} 0 obj\\s*<<\\s*/XObject\\s*<<\\s*/Im0 (\\d+) 0 R`).exec(pdfText);
+    const dict = new RegExp(`\\n${resource[1]} 0 obj\\n<<([\\s\\S]*?)>>\\nstream`).exec(pdfText);
+    return dict[1].replace(/\s+/g, ' ');
+  };
+
+  /**
+   * Render export page `n` and return an `(x, y) => [r, g, b]` reader in source-image pixel coordinates.
+   * @param {number} n
+   */
+  const renderProbe = async (n) => {
+    const { dataUrl } = await renderPdfPage(pdfBytes, n, 'color');
+    const img = await ca.createImageBitmapFromData(dataUrlToPngBytes(dataUrl));
+    const canvas = ca.makeCanvas(img.width, img.height);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const data = ctx.getImageData(0, 0, img.width, img.height).data;
+    const { width, height } = stackDoc.pageMetrics[n].dims;
+    return (x, y) => {
+      const p = (Math.floor((y + 0.5) * (img.height / height)) * img.width + Math.floor((x + 0.5) * (img.width / width))) * 4;
+      return [data[p], data[p + 1], data[p + 2]];
+    };
+  };
+
+  test('Every flavor becomes a page at its pixel size, and no image is written under DeviceN or a soft mask', () => {
+    expect(stackDoc.pageMetrics.map((pm) => `${pm.dims.width}x${pm.dims.height}`), 'each image file becomes a page sized to its pixels').toEqual([
+      '200x150', '139x138', '64x64', '64x64', '64x64', '64x64', '64x64', '64x64', '96x96',
+    ]);
+    expect(pdfText.match(/\/Type\/Page\/MediaBox/g)?.length, 'the export holds one page per image').toBe(9);
+    expect(pdfText.includes('/DeviceN'), 'no image is written under the alpha-discarding DeviceN space').toBe(false);
+    expect(pdfText.includes('/SMask'), 'full-page images flatten onto white rather than carrying a soft mask').toBe(false);
+  });
+
+  test('A transparent RGBA PNG exports flattened onto white, with no black field and no fringe', async () => {
+    expect(imageDict(PAGE.rgba), 'the RGBA page is written as plain 8-bit RGB').toContain('/ColorSpace /DeviceRGB /BitsPerComponent 8');
+    const at = await renderProbe(PAGE.rgba);
+    expect(at(4, 4), 'the field stored black under alpha 0 renders white').toEqual([255, 255, 255]);
+    expect(at(48, 48), 'the nearly opaque body keeps its color over white').toEqual([2, 2, 255]);
+    expect(at(48, 13), 'the alpha-2 blue fringe fades into the white page').toEqual([253, 253, 255]);
+    expect(at(14, 14), 'the faint white glow vanishes on white').toEqual([255, 255, 255]);
+  });
+
+  test('The thumbnail of a transparent PNG page composites on white, not on the JPEG encoder\'s black', async () => {
+    const blob = await stackDoc.images.renderThumbnail(PAGE.rgba, 300, 0.6, true, 'jpeg');
+    const img = await ca.createImageBitmapFromData(new Uint8Array(await blob.arrayBuffer()));
+    const canvas = ca.makeCanvas(img.width, img.height);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const data = ctx.getImageData(0, 0, img.width, img.height).data;
+    expect([img.width, img.height], 'the thumbnail is 300 px wide at the page aspect').toEqual([300, 300]);
+    const p = (10 * 300 + 10) * 4;
+    expect([data[p], data[p + 1], data[p + 2]], 'the transparent field of the thumbnail is white').toEqual([255, 255, 255]);
+  });
+
+  test('A 1-bit gray PNG embeds verbatim at 1 bit per sample and renders uncorrupted', async () => {
+    const dict = imageDict(PAGE.gray1);
+    expect(dict, 'the 1-bit page keeps its depth in the image dictionary').toContain('/ColorSpace /DeviceGray /BitsPerComponent 1');
+    expect(dict, 'the predictor parameters carry the depth too, since their default of 8 misreads 1-bit rows')
+      .toContain('/DecodeParms <</Predictor 15 /Colors 1 /BitsPerComponent 1 /Columns 64 >>');
+    const at = await renderProbe(PAGE.gray1);
+    expect([at(16, 16), at(48, 16), at(16, 48), at(48, 48)], 'the 1-bit quadrants render black, white, white, black')
+      .toEqual([[0, 0, 0], [255, 255, 255], [255, 255, 255], [0, 0, 0]]);
+  });
+
+  test('A 16-bit RGB PNG embeds verbatim at 16 bits per sample', async () => {
+    const dict = imageDict(PAGE.rgb16);
+    expect(dict, 'the 16-bit page keeps its depth in the image dictionary').toContain('/ColorSpace /DeviceRGB /BitsPerComponent 16');
+    expect(dict, 'the predictor parameters carry the 16-bit depth').toContain('/DecodeParms <</Predictor 15 /Colors 3 /BitsPerComponent 16 /Columns 64 >>');
+    const at = await renderProbe(PAGE.rgb16);
+    expect([at(16, 16), at(48, 16), at(16, 48), at(48, 48)], 'the 16-bit quadrants render at their high bytes')
+      .toEqual([[64, 0, 0], [0, 192, 0], [0, 0, 255], [128, 128, 128]]);
+  });
+
+  test('Palette, interlaced, color-keyed and gray-with-alpha PNGs decode to plain samples, and a redaction keeps the page in color', async () => {
+    expect(imageDict(PAGE.palette), 'the palette page is written as 8-bit RGB').toContain('/ColorSpace /DeviceRGB /BitsPerComponent 8');
+    const palette = await renderProbe(PAGE.palette);
+    expect([palette(16, 16), palette(48, 16), palette(16, 48), palette(48, 48)], 'palette entries render as their colors')
+      .toEqual([[200, 30, 30], [30, 160, 60], [40, 60, 220], [255, 255, 255]]);
+
+    expect(imageDict(PAGE.interlaced), 'the redacted color page is still written as 8-bit RGB').toContain('/ColorSpace /DeviceRGB /BitsPerComponent 8');
+    const interlaced = await renderProbe(PAGE.interlaced);
+    expect(interlaced(16, 16), 'the redaction mark paints the red quadrant black').toEqual([0, 0, 0]);
+    expect([interlaced(48, 16), interlaced(16, 48), interlaced(48, 48)], 'the unredacted interlaced quadrants keep their colors and white')
+      .toEqual([[40, 180, 60], [40, 70, 230], [255, 255, 255]]);
+
+    expect(imageDict(PAGE.trns), 'the color-keyed page is written as 8-bit RGB').toContain('/ColorSpace /DeviceRGB /BitsPerComponent 8');
+    const keyed = await renderProbe(PAGE.trns);
+    expect([keyed(16, 16), keyed(48, 16), keyed(16, 48), keyed(48, 48)], 'the tRNS key renders white and the other quadrants keep their colors')
+      .toEqual([[255, 255, 255], [220, 40, 40], [40, 180, 60], [40, 70, 230]]);
+
+    expect(imageDict(PAGE.grayAlpha), 'the gray-with-alpha page is written as 8-bit gray').toContain('/ColorSpace /DeviceGray /BitsPerComponent 8');
+    const grayAlpha = await renderProbe(PAGE.grayAlpha);
+    expect([grayAlpha(32, 32), grayAlpha(4, 4)], 'the gray disc keeps its level and its transparent field renders white')
+      .toEqual([[128, 128, 128], [255, 255, 255]]);
+  });
+
+  test('A grayscale JPEG is declared DeviceGray and an Adobe CMYK JPEG DeviceCMYK with the inverting Decode array', async () => {
+    const gray = imageDict(PAGE.grayJpeg);
+    expect(gray, 'a 1-component JPEG is declared gray').toContain('/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode');
+    expect(gray.includes('/Decode'), 'a gray JPEG carries no Decode array').toBe(false);
+    const cmyk = imageDict(PAGE.cmykJpeg);
+    expect(cmyk, 'a 4-component Adobe JPEG is declared CMYK with its samples inverted back')
+      .toContain('/ColorSpace /DeviceCMYK /BitsPerComponent 8 /Decode [1 0 1 0 1 0 1 0] /Filter /DCTDecode');
+    const grayAt = await renderProbe(PAGE.grayJpeg);
+    expect(grayAt(4, 4), 'the gray JPEG\'s white margin renders white').toEqual([255, 255, 255]);
+    const cmykAt = await renderProbe(PAGE.cmykJpeg);
+    expect(cmykAt(118, 34), 'the CMYK JPEG\'s dark background renders through the Adobe inversion').toEqual([8, 0, 0]);
+  });
+
+  afterAll(async () => {
+    if (stackDoc) await stackDoc.clear();
   });
 });
 

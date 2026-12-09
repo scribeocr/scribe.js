@@ -2,10 +2,9 @@ import {
   getPageContentStreams, findFormXObjects, parseHiddenOCMCNames, isFormOCHidden, parseFormMatrix, parseFormBBox,
 } from '../../pdf/parsePdfUtils.js';
 import { parsePageImages, parseImageObject } from '../../pdf/parsePdfImages.js';
-import { _imageInfoToBitmap, _buildPngDataUrl } from '../../pdf/renderPdfPage.js';
-import { createImageXObjectPng } from './writePdfImages.js';
+import { _imageInfoToBitmap } from '../../pdf/renderPdfPage.js';
+import { imageDataToObjects } from './writePdfImages.js';
 import { ca } from '../../canvasAdapter.js';
-import { base64ToBytes } from '../../utils/imageUtils.js';
 import {
   bytesToLatin1, extractDict,
   resolveNumValue, parseDictEntries, matMul, decodeTextCodes, mergeResources,
@@ -2773,32 +2772,11 @@ async function scrubImageXObject({
           if (x1 > x0 && y1 > y0) ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
         }
         const imageData = ctx.getImageData(0, 0, w, h);
-        // imageInfoToBitmap bakes any /SMask into the alpha channel, which the PNG re-encode strips, so a companion /SMask is re-emitted when any transparency survives.
-        // The painted regions are opaque by construction, destroying any text-shaped alpha inside them.
-        let hasAlpha = false;
-        for (let i = 3; i < imageData.data.length; i += 4) {
-          if (imageData.data[i] !== 255) { hasAlpha = true; break; }
-        }
-        let smaskObjNum = null;
-        if (hasAlpha) {
-          const alphaData = new ImageData(w, h);
-          for (let i = 0; i < imageData.data.length; i += 4) {
-            const a = imageData.data[i + 3];
-            alphaData.data[i] = a; alphaData.data[i + 1] = a; alphaData.data[i + 2] = a; alphaData.data[i + 3] = 255;
-          }
-          const smaskPng = base64ToBytes(await _buildPngDataUrl(alphaData, 'gray'));
-          smaskObjNum = allocObjNum();
-          pushObj({ objNum: smaskObjNum, content: createImageXObjectPng(smaskObjNum, smaskPng.buffer, undefined, humanReadable) });
-        }
-        const pngBytes = base64ToBytes(await _buildPngDataUrl(imageData, 'color'));
-        newObjNum = allocObjNum();
-        let obj = createImageXObjectPng(newObjNum, pngBytes.buffer, undefined, humanReadable);
-        if (smaskObjNum !== null) {
-          const smaskEntry = `/SMask ${smaskObjNum} 0 R\n`;
-          if (typeof obj === 'string') obj = obj.replace('>>\nstream\n', `${smaskEntry}>>\nstream\n`);
-          else obj = { ...obj, header: obj.header.replace('>>\nstream\n', `${smaskEntry}>>\nstream\n`) };
-        }
-        pushObj({ objNum: newObjNum, content: obj });
+        // `_imageInfoToBitmap` bakes any source `/SMask` into the bitmap's alpha channel.
+        // The `#000000` fills above set alpha to 255, so `'smask'` preserves transparency elsewhere without leaking glyph-shaped alpha.
+        const made = await imageDataToObjects(imageData, allocObjNum, { alpha: 'smask', humanReadable });
+        for (const o of made.objects) pushObj(o);
+        newObjNum = made.objNum;
         ca.closeDrawable(bitmap);
       }
     }

@@ -1,3 +1,4 @@
+import { upFilterRows } from '../utils/imageUtils.js';
 import { parsePageImages, parseImageObject, parseIndexedColorSpace } from './parsePdfImages.js';
 import {
   parseSeparationTint, parseTintColorSpace,
@@ -8912,68 +8913,6 @@ const zlibDeflateSync = (typeof process !== 'undefined' && typeof process.versio
   ? process.getBuiltinModule('node:zlib').deflateSync
   : null;
 
-/**
- * Apply PNG Up filter (type 2) to RGBA pixel data while stripping alpha.
- * @param {Uint8ClampedArray|Uint8Array} data - RGBA pixel bytes, length w*h*4
- * @param {number} width
- * @param {number} height
- * @param {boolean} isGray - produce single-channel output from R component
- * @returns {Uint8Array} one filter-type byte (2) per row, followed by width*channels pixel bytes
- */
-function filterUpStripAlpha(data, width, height, isGray) {
-  // Rewriting the running pointers and unrolled inner loop as per-pixel indexing costs about a third of the throughput on page-sized inputs.
-  const channels = isGray ? 1 : 3;
-  const raw = new Uint8Array(height * (1 + width * channels));
-  let d = 0;
-  let s = 0;
-
-  // Row 0: no predecessor — raw stripped pixels.
-  raw[d++] = 2;
-  const row0End = width * 4;
-  if (isGray) {
-    while (s < row0End) { raw[d++] = data[s]; s += 4; }
-  } else {
-    while (s < row0End) {
-      raw[d++] = data[s];
-      raw[d++] = data[s + 1];
-      raw[d++] = data[s + 2];
-      s += 4;
-    }
-  }
-
-  // Rows 1..height-1: subtract the same-channel byte from the previous row.
-  const rowStride = width * 4;
-  for (let y = 1; y < height; y++) {
-    raw[d++] = 2;
-    let a = s - rowStride;
-    const rowEnd = s + rowStride;
-    if (isGray) {
-      while (s < rowEnd) {
-        raw[d++] = (data[s] - data[a]) & 0xFF;
-        s += 4; a += 4;
-      }
-    } else {
-      const evenEnd = s + (width & ~1) * 4;
-      while (s < evenEnd) {
-        raw[d++] = (data[s] - data[a]) & 0xFF;
-        raw[d++] = (data[s + 1] - data[a + 1]) & 0xFF;
-        raw[d++] = (data[s + 2] - data[a + 2]) & 0xFF;
-        raw[d++] = (data[s + 4] - data[a + 4]) & 0xFF;
-        raw[d++] = (data[s + 5] - data[a + 5]) & 0xFF;
-        raw[d++] = (data[s + 6] - data[a + 6]) & 0xFF;
-        s += 8; a += 8;
-      }
-      while (s < rowEnd) {
-        raw[d++] = (data[s] - data[a]) & 0xFF;
-        raw[d++] = (data[s + 1] - data[a + 1]) & 0xFF;
-        raw[d++] = (data[s + 2] - data[a + 2]) & 0xFF;
-        s += 4; a += 4;
-      }
-    }
-  }
-  return raw;
-}
-
 // Level 4 compression is significantly faster than the default level 6,
 // in exchange for a small increase in size (~60% runtime reduction, 6% larger).
 const PNG_DEFLATE_LEVEL = 4;
@@ -9062,7 +9001,7 @@ function assemblePngDataUrl(width, height, isGray, compressedData) {
 async function buildPngDataUrl(imageData, colorMode) {
   const { width, height, data } = imageData;
   const isGray = colorMode === 'gray';
-  const raw = filterUpStripAlpha(data, width, height, isGray);
+  const raw = upFilterRows(data, width, height, isGray ? 'gray' : 'rgb');
   const compressed = await deflateCompressed(raw);
   return assemblePngDataUrl(width, height, isGray, compressed);
 }

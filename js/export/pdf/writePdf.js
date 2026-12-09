@@ -1,9 +1,7 @@
 import { GlobalFonts } from '../../containers/fontContainer.js';
 
 import { createEmbeddedFontType0, createEmbeddedFontType1, createPdfFontRefs } from './writePdfFonts.js';
-import {
-  createDeviceNRGBA, createEmbeddedImages, createImageResourceDict, drawImageCommands,
-} from './writePdfImages.js';
+import { createImageObjects, createImageResourceDict, drawImageCommands } from './writePdfImages.js';
 
 import { ocrPageToPDFStream } from './writePdfText.js';
 import {
@@ -118,25 +116,18 @@ export async function writePdf({
   const regionPlacementsByPage = new Map();
 
   if (fullPageImages || regionImageArr.length > 0) {
-    const objectIDeviceN = objectI;
-    const colorDevObjects = await createDeviceNRGBA(objectI);
-    for (let i = 0; i < colorDevObjects.length; i++) {
-      pdfImageObjStrArr.push(colorDevObjects[i]);
-      objectI++;
+    const allocObjNum = () => objectI++;
+    for (const image of fullPageImages || []) {
+      const { objNum, objects } = await createImageObjects(/** @type {string} */ (image.ensureSrc()), allocObjNum, { alpha: 'flatten', humanReadable });
+      for (const o of objects) pdfImageObjStrArr.push(o.content);
+      imageObjIndices.push(objNum);
     }
-
-    const embedImages = [...(fullPageImages || []), ...regionImageArr.map((r) => r.image)];
-    const imageObjects = createEmbeddedImages(embedImages, objectI, objectIDeviceN, humanReadable);
-    for (let i = 0; i < imageObjects.length; i++) {
-      pdfImageObjStrArr.push(imageObjects[i]);
-    }
-    const fullPageCount = fullPageImages ? fullPageImages.length : 0;
-    for (let i = 0; i < fullPageCount; i++) imageObjIndices.push(objectI + i);
-    regionImageArr.forEach((r, k) => {
+    for (const r of regionImageArr) {
+      const { objNum, objects } = await createImageObjects(/** @type {string} */ (r.image.ensureSrc()), allocObjNum, { alpha: 'smask', humanReadable });
+      for (const o of objects) pdfImageObjStrArr.push(o.content);
       if (!regionPlacementsByPage.has(r.i)) regionPlacementsByPage.set(r.i, []);
-      regionPlacementsByPage.get(r.i)?.push({ objIndex: objectI + fullPageCount + k, bbox: r.bbox, rotation: r.rotation });
-    });
-    objectI += imageObjects.length;
+      regionPlacementsByPage.get(r.i)?.push({ objIndex: objNum, bbox: r.bbox, rotation: r.rotation });
+    }
   }
 
   /** @type {Array<string | import('./writePdfStreams.js').PdfBinaryObject>} */

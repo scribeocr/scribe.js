@@ -98,6 +98,9 @@ export async function paintRedactionsOntoImage(image, rects, pageDims, pageAngle
   const { width, height } = imageUtils.getDims(image);
   const canvas = await ca.createCanvas(width, height);
   const ctx = /** @type {OffscreenCanvasRenderingContext2D} */ (canvas.getContext('2d'));
+  // `_buildPngDataUrl` drops the alpha channel without compositing, leaving unfilled pixels black.
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
   ctx.drawImage(drawable, 0, 0);
   ctx.fillStyle = '#000000';
 
@@ -126,7 +129,7 @@ export async function paintRedactionsOntoImage(image, rects, pageDims, pageAngle
   }
 
   const imageData = ctx.getImageData(0, 0, width, height);
-  const dataUrl = await _buildPngDataUrl(imageData, image.colorMode === 'color' ? 'color' : 'gray');
+  const dataUrl = await _buildPngDataUrl(imageData, image.colorMode === 'gray' || image.colorMode === 'binary' ? 'gray' : 'color');
   return new ImageWrapper(image.n, dataUrl, image.colorMode, image.rotated, image.upscaled);
 }
 
@@ -152,6 +155,9 @@ export async function resolveRegionImage(region, image, pageDims) {
   const outH = Math.max(1, Math.round(srcH));
   const canvas = await ca.createCanvas(outW, outH);
   const ctx = /** @type {OffscreenCanvasRenderingContext2D} */ (canvas.getContext('2d'));
+  // JPEG serialization composites unfilled pixels onto black, so back transparent inputs with white.
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, outW, outH);
   ctx.drawImage(drawable, srcX, srcY, srcW, srcH, 0, 0, outW, outH);
   // `type` for browsers, `mime` for the Node canvas fork: both are needed to get a JPEG (not PNG) Blob.
   const blob = await canvas.convertToBlob({ type: 'image/jpeg', mime: 'image/jpeg', quality: 0.85 });

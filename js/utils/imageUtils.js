@@ -208,3 +208,64 @@ export function getJpegDimensions(base64) {
   }
   throw new Error('Could not find dimensions in the JPEG image.');
 }
+
+/**
+ * Apply the PNG Up filter to RGBA pixel data, keeping only the channels `output` names.
+ * @param {Uint8ClampedArray|Uint8Array} data - RGBA pixel bytes, length width*height*4.
+ * @param {number} width
+ * @param {number} height
+ * @param {'rgb'|'gray'|'alpha'} output - `gray` keeps the red channel, `alpha` the alpha channel.
+ * @returns {Uint8Array} One filter-type byte (2) per row, followed by the row's filtered samples.
+ */
+export function upFilterRows(data, width, height, output) {
+  // Rewriting the running pointers and unrolled inner loop as per-pixel indexing costs about a third of the throughput on page-sized inputs.
+  const channels = output === 'rgb' ? 3 : 1;
+  const single = output === 'alpha' ? 3 : 0;
+  const raw = new Uint8Array(height * (1 + width * channels));
+  let d = 0;
+  let s = 0;
+
+  raw[d++] = 2;
+  const row0End = width * 4;
+  if (channels === 1) {
+    while (s < row0End) { raw[d++] = data[s + single]; s += 4; }
+  } else {
+    while (s < row0End) {
+      raw[d++] = data[s];
+      raw[d++] = data[s + 1];
+      raw[d++] = data[s + 2];
+      s += 4;
+    }
+  }
+
+  const rowStride = width * 4;
+  for (let y = 1; y < height; y++) {
+    raw[d++] = 2;
+    let a = s - rowStride;
+    const rowEnd = s + rowStride;
+    if (channels === 1) {
+      while (s < rowEnd) {
+        raw[d++] = (data[s + single] - data[a + single]) & 0xFF;
+        s += 4; a += 4;
+      }
+    } else {
+      const evenEnd = s + (width & ~1) * 4;
+      while (s < evenEnd) {
+        raw[d++] = (data[s] - data[a]) & 0xFF;
+        raw[d++] = (data[s + 1] - data[a + 1]) & 0xFF;
+        raw[d++] = (data[s + 2] - data[a + 2]) & 0xFF;
+        raw[d++] = (data[s + 4] - data[a + 4]) & 0xFF;
+        raw[d++] = (data[s + 5] - data[a + 5]) & 0xFF;
+        raw[d++] = (data[s + 6] - data[a + 6]) & 0xFF;
+        s += 8; a += 8;
+      }
+      while (s < rowEnd) {
+        raw[d++] = (data[s] - data[a]) & 0xFF;
+        raw[d++] = (data[s + 1] - data[a + 1]) & 0xFF;
+        raw[d++] = (data[s + 2] - data[a + 2]) & 0xFF;
+        s += 4; a += 4;
+      }
+    }
+  }
+  return raw;
+}

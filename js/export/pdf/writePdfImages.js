@@ -1,5 +1,6 @@
-import { imageUtils } from '../../objects/imageObjects.js';
-import { base64ToBytes, getPngIHDRInfo } from '../../utils/imageUtils.js';
+import { ca } from '../../canvasAdapter.js';
+import { deflateBytes } from './writePdfStreams.js';
+import { base64ToBytes, getPngIHDRInfo, upFilterRows } from '../../utils/imageUtils.js';
 import { hex } from './writePdfFonts.js';
 
 /**
@@ -8,227 +9,170 @@ import { hex } from './writePdfFonts.js';
 const formatNum = (x) => String(Math.round(x * 1e6) / 1e6);
 
 /**
- * Extracts the concatenated data from all IDAT chunks of a PNG file.
- * @param {Uint8Array} pngBytes - The raw bytes of the PNG file.
- * @returns {Uint8Array} The concatenated zlib-compressed image data.
+ * @typedef {{ objNum: number, content: string | import('./writePdfStreams.js').PdfBinaryObject }} ImageObject
  */
-function extractPngIdatData(pngBytes) {
-  // PNG signature
+
+/**
+ * The concatenated IDAT payload of a PNG, and whether the file carries a tRNS chunk.
+ * @param {Uint8Array} pngBytes
+ * @returns {{ idat: Uint8Array, hasTrns: boolean }}
+ */
+function readPngChunks(pngBytes) {
   const signature = [137, 80, 78, 71, 13, 10, 26, 10];
   for (let i = 0; i < 8; i++) {
-    if (pngBytes[i] !== signature[i]) {
-      throw new Error('Invalid PNG file signature');
-    }
+    if (pngBytes[i] !== signature[i]) throw new Error('Invalid PNG file signature');
   }
-
   let offset = 8;
   const idatChunks = [];
-
+  let hasTrns = false;
   while (offset < pngBytes.length) {
-    // Read chunk length directly from bytes (big-endian)
-    const length = (pngBytes[offset] << 24)
-                   | (pngBytes[offset + 1] << 16)
-                   | (pngBytes[offset + 2] << 8)
-                   | pngBytes[offset + 3];
+    const length = ((pngBytes[offset] << 24) | (pngBytes[offset + 1] << 16) | (pngBytes[offset + 2] << 8) | pngBytes[offset + 3]) >>> 0;
     offset += 4;
-
-    const type = String.fromCharCode(
-      pngBytes[offset],
-      pngBytes[offset + 1],
-      pngBytes[offset + 2],
-      pngBytes[offset + 3],
-    );
+    const type = String.fromCharCode(pngBytes[offset], pngBytes[offset + 1], pngBytes[offset + 2], pngBytes[offset + 3]);
     offset += 4;
-
-    if (type === 'IDAT') {
-      idatChunks.push(pngBytes.subarray(offset, offset + length));
-    } else if (type === 'IEND') {
-      break;
-    }
-
-    offset += length + 4; // Skip data and CRC
+    if (type === 'IDAT') idatChunks.push(pngBytes.subarray(offset, offset + length));
+    else if (type === 'tRNS') hasTrns = true;
+    else if (type === 'IEND') break;
+    offset += length + 4;
   }
-
-  if (idatChunks.length === 0) {
-    throw new Error('No IDAT chunks found in PNG file');
-  }
-
-  const totalLength = idatChunks.reduce((acc, chunk) => acc + chunk.length, 0);
-  const concatenated = new Uint8Array(totalLength);
-  let currentOffset = 0;
+  if (idatChunks.length === 0) throw new Error('No IDAT chunks found in PNG file');
+  const idat = new Uint8Array(idatChunks.reduce((acc, chunk) => acc + chunk.length, 0));
+  let pos = 0;
   for (const chunk of idatChunks) {
-    concatenated.set(chunk, currentOffset);
-    currentOffset += chunk.length;
+    idat.set(chunk, pos);
+    pos += chunk.length;
   }
-
-  return concatenated;
+  return { idat, hasTrns };
 }
 
 /**
- * Creates PDF XObject for a .jpeg image. Binary (raw DCTDecode) by default.
- * Binary (raw DCTDecode) by default `humanReadable` wraps the stream in ASCIIHexDecode for diffable ASCII output.
- * @param {number} objIndex - PDF object index
- * @param {ArrayBufferLike} imageData - Raw image data
- * @param {number} width - Image width
- * @param {number} height - Image height
- * @param {boolean} humanReadable
- * @returns {string | import('./writePdfStreams.js').PdfBinaryObject} PDF XObject
+ * The frame header of a JPEG, and whether an Adobe APP14 segment precedes it.
+ * @param {Uint8Array} bytes
+ * @returns {?{ width: number, height: number, components: number, adobe: boolean }}
  */
-export const createImageXObjectJpeg = (objIndex, imageData, width, height, humanReadable) => {
-  const imageBytes = new Uint8Array(imageData);
-  let dict = `${String(objIndex)} 0 obj\n`;
-  dict += '<</Type /XObject\n';
-  dict += '/Subtype /Image\n';
-  dict += `/Width ${String(width)}\n`;
-  dict += `/Height ${String(height)}\n`;
-  dict += '/ColorSpace /DeviceRGB\n';
-  dict += '/BitsPerComponent 8\n';
-
-  if (humanReadable) {
-    const imageHexStr = hex(imageBytes.buffer);
-    return `${dict}/Filter [ /ASCIIHexDecode /DCTDecode ]\n/Length ${String(imageHexStr.length)}\n>>\nstream\n${imageHexStr}\nendstream\nendobj\n\n`;
+function parseJpegHeader(bytes) {
+  let adobe = false;
+  let i = 2;
+  while (i + 9 < bytes.length) {
+    if (bytes[i] !== 0xFF) { i++; continue; }
+    const marker = bytes[i + 1];
+    if (marker === 0xFF) { i++; continue; }
+    // Standalone markers carry no length.
+    if (marker === 0xD8 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { i += 2; continue; }
+    if (marker === 0xDA || marker === 0xD9) return null;
+    const length = (bytes[i + 2] << 8) | bytes[i + 3];
+    if (marker === 0xEE && bytes[i + 4] === 0x41 && bytes[i + 5] === 0x64 && bytes[i + 6] === 0x6F && bytes[i + 7] === 0x62 && bytes[i + 8] === 0x65) adobe = true;
+    if (marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC) {
+      return {
+        height: (bytes[i + 5] << 8) | bytes[i + 6], width: (bytes[i + 7] << 8) | bytes[i + 8], components: bytes[i + 9], adobe,
+      };
+    }
+    i += 2 + length;
   }
-  return {
-    header: `${dict}/Filter /DCTDecode\n/Length ${String(imageBytes.length)}\n>>\nstream\n`,
-    streamData: imageBytes,
-    trailer: '\nendstream\nendobj\n\n',
-  };
-};
-
-/**
- * Creates a DeviceN color space PDF object for RGBA.
- * This allows for supporting RGBA by simply ignoring the alpha channel in rendering.
- *
- * @param {number} colorSpaceObjIndex - The object index for the color space object.
- */
-export function createDeviceNRGBA(colorSpaceObjIndex) {
-  const tintFuncObjIndex = colorSpaceObjIndex + 1;
-
-  const tintTransformFunction = '{ pop }';
-
-  const colorSpaceObj = `${colorSpaceObjIndex} 0 obj
-[
-  /DeviceN
-  [ /Red /Green /Blue /Alpha ]
-  /DeviceRGB
-  ${tintFuncObjIndex} 0 R
-]
-endobj
-`;
-
-  const tintFuncObj = `${tintFuncObjIndex} 0 obj
-<<
-  /FunctionType 4
-  /Domain [ 0 1 0 1 0 1 0 1 ]
-  /Range [ 0 1 0 1 0 1 ]
-  /Length ${tintTransformFunction.length}
->>
-stream
-${tintTransformFunction}
-endstream
-endobj
-`;
-
-  return [colorSpaceObj, tintFuncObj];
+  return null;
 }
 
 /**
- * Creates PDF XObject for a .png image. Binary (raw FlateDecode IDAT) by default.
- * `humanReadable` adds an ASCIIHexDecode wrapper for diffable output.
- * @param {number} objIndex - PDF object index
- * @param {ArrayBufferLike} imageData - Raw image data
- * @param {number|undefined} objDevN - Object index of associated DeviceN color space for supporting RGBA.
- *    This is necessary to handle PNGs with alpha channels without re-encoding.
- * @param {boolean} humanReadable
- * @returns {string | import('./writePdfStreams.js').PdfBinaryObject} PDF XObject
+ * An image XObject holding `stream`.
+ * @param {number} objNum
+ * @param {string} entries - The dictionary entries after `/Subtype /Image`, each ending in a newline.
+ * @param {Uint8Array} stream
+ * @param {'FlateDecode'|'DCTDecode'} filter
+ * @param {?string} parms - The filter's decode parameters, or null.
+ * @param {boolean} humanReadable - Wraps the stream in ASCIIHexDecode.
+ * @returns {ImageObject}
  */
-export const createImageXObjectPng = (objIndex, imageData, objDevN, humanReadable) => {
-  const imageBytes = new Uint8Array(imageData);
-  const imageDataOutput = extractPngIdatData(imageBytes);
-  const idhr = getPngIHDRInfo(imageBytes);
-
-  const predictor = 15;
-  let colors = 3;
-  let colorSpace = '/DeviceRGB';
-
-  // Determine color space and number of color components based on PNG color type
-  // Missing palette support (colorType 3)
-  if (idhr.colorType === 0) {
-    colors = 1;
-    colorSpace = '/DeviceGray';
-  } else if (idhr.colorType === 2) {
-    colors = 3;
-    colorSpace = '/DeviceRGB';
-  } else if (idhr.colorType === 4) {
-    colors = 2;
-    colorSpace = '/DeviceGray';
-  } else if (idhr.colorType === 6) {
-    colors = 4;
-    if (!objDevN) {
-      console.warn('PNG has alpha channel but no DeviceN color space provided. PNG will not be rendered correctly.');
-    } else {
-      colorSpace = `${objDevN} 0 R`;
-    }
-  } else {
-    console.warn(`Unsupported PNG color type: ${idhr.colorType}, defaulting to RGB`);
-  }
-
-  const parms = `<</Predictor ${predictor} /Colors ${colors} /Columns ${String(idhr.width)} >>`;
-  let dict = `${String(objIndex)} 0 obj\n`;
-  dict += '<</Type /XObject\n';
-  dict += '/Subtype /Image\n';
-  dict += `/Width ${String(idhr.width)}\n`;
-  dict += `/Height ${String(idhr.height)}\n`;
-  dict += `/ColorSpace ${colorSpace}\n`;
-  dict += `/BitsPerComponent ${idhr.bitDepth}\n`;
-
+function imageObject(objNum, entries, stream, filter, parms, humanReadable) {
+  const dict = `${objNum} 0 obj\n<</Type /XObject\n/Subtype /Image\n${entries}`;
   if (humanReadable) {
-    // Two filters: the ASCIIHex wrapper (no params) then FlateDecode (predictor).
-    const imageHexStr = hex(imageDataOutput.buffer);
-    let objStr = dict;
-    objStr += `/DecodeParms [ null ${parms} ]\n`;
-    objStr += '/Filter [ /ASCIIHexDecode /FlateDecode ]\n';
-    objStr += `/Length ${String(imageHexStr.length)}\n`;
-    objStr += '>>\nstream\n';
-    objStr += `${imageHexStr}\nendstream\nendobj\n\n`;
-    return objStr;
+    const hexStr = hex(stream.slice().buffer);
+    const decodeParms = parms ? `/DecodeParms [ null ${parms} ]\n` : '';
+    return { objNum, content: `${dict}${decodeParms}/Filter [ /ASCIIHexDecode /${filter} ]\n/Length ${hexStr.length}\n>>\nstream\n${hexStr}\nendstream\nendobj\n\n` };
   }
   return {
-    header: `${dict}/DecodeParms ${parms}\n/Filter /FlateDecode\n/Length ${String(imageDataOutput.length)}\n>>\nstream\n`,
-    streamData: imageDataOutput,
-    trailer: '\nendstream\nendobj\n\n',
+    objNum,
+    content: {
+      header: `${dict}${parms ? `/DecodeParms ${parms}\n` : ''}/Filter /${filter}\n/Length ${stream.length}\n>>\nstream\n`,
+      streamData: stream,
+      trailer: '\nendstream\nendobj\n\n',
+    },
   };
-};
+}
 
 /**
- * Creates PDF objects for multiple images
- * @param {ImageWrapper[]} images - Array of image data
- * @param {number} firstObjIndex - Starting object index
- * @param {number} [objDevN] - Object index of associated DeviceN color space for supporting RGBA.
- *    This is necessary to handle PNGs with alpha channels without re-encoding.
- * @param {boolean} [humanReadable=false] - If true, wrap image streams in ASCIIHexDecode for diffable ASCII output.
- *    Default emits raw binary streams.
- * @returns {Array<string | import('./writePdfStreams.js').PdfBinaryObject>}
+ * Build PDF image XObjects from RGBA pixels as 8-bit gray or RGB samples.
+ * @param {{ width: number, height: number, data: Uint8ClampedArray|Uint8Array }} imageData
+ * @param {() => number} allocObjNum
+ * @param {object} options
+ * @param {'flatten'|'smask'} options.alpha - `'smask'` emits a soft mask when `alpha < 255` exists, while `'flatten'` expects pre-composited pixels.
+ * @param {boolean} [options.gray=false] - Write the red channel alone as `/DeviceGray`.
+ * @param {boolean} options.humanReadable
+ * @returns {Promise<{ objNum: number, objects: ImageObject[] }>} Image XObjects in `allocObjNum` allocation order.
  */
-export function createEmbeddedImages(images, firstObjIndex, objDevN, humanReadable = false) {
-  /** @type {Array<string | import('./writePdfStreams.js').PdfBinaryObject>} */
-  const imageObjArr = [];
-
-  images.forEach((image, index) => {
-    const objIndex = firstObjIndex + index;
-    const dims = imageUtils.getDims(image);
-    // Materialize `src` in case this is a viewer-rendered bitmap-backed wrapper (no-op otherwise).
-    const imageBytes = base64ToBytes(image.ensureSrc());
-    let objParts;
-    if (image.format === 'jpeg') {
-      objParts = createImageXObjectJpeg(objIndex, imageBytes.buffer, dims.width, dims.height, humanReadable);
-    } else {
-      objParts = createImageXObjectPng(objIndex, imageBytes.buffer, objDevN, humanReadable);
+export async function imageDataToObjects(imageData, allocObjNum, { alpha, gray = false, humanReadable }) {
+  const { width, height, data } = imageData;
+  const objects = [];
+  let smaskEntry = '';
+  if (alpha === 'smask') {
+    let opaque = true;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] !== 255) { opaque = false; break; }
     }
-    imageObjArr.push(objParts);
-  });
+    if (!opaque) {
+      // Allocate before the main image so `objects` stays in `allocObjNum` order for sequential xref writers.
+      const smaskObjNum = allocObjNum();
+      const mask = await deflateBytes(upFilterRows(data, width, height, 'alpha'));
+      objects.push(imageObject(smaskObjNum, `/Width ${width}\n/Height ${height}\n/ColorSpace /DeviceGray\n/BitsPerComponent 8\n`, mask, 'FlateDecode', `<</Predictor 15 /Colors 1 /BitsPerComponent 8 /Columns ${width} >>`, humanReadable));
+      smaskEntry = `/SMask ${smaskObjNum} 0 R\n`;
+    }
+  }
+  const objNum = allocObjNum();
+  const samples = await deflateBytes(upFilterRows(data, width, height, gray ? 'gray' : 'rgb'));
+  objects.push(imageObject(objNum, `/Width ${width}\n/Height ${height}\n/ColorSpace /${gray ? 'DeviceGray' : 'DeviceRGB'}\n/BitsPerComponent 8\n${smaskEntry}`, samples, 'FlateDecode', `<</Predictor 15 /Colors ${gray ? 1 : 3} /BitsPerComponent 8 /Columns ${width} >>`, humanReadable));
+  return { objNum, objects };
+}
 
-  return imageObjArr;
+/**
+ * Build PDF image XObjects for a PNG or JPEG data URL.
+ * @param {string} dataUrl
+ * @param {() => number} allocObjNum
+ * @param {object} options
+ * @param {'flatten'|'smask'} options.alpha - `'flatten'` composites transparent PNGs onto white, while `'smask'` preserves transparency under a soft mask.
+ * @param {boolean} options.humanReadable
+ * @returns {Promise<{ objNum: number, objects: ImageObject[] }>} Image XObjects in `allocObjNum` allocation order.
+ */
+export async function createImageObjects(dataUrl, allocObjNum, { alpha, humanReadable }) {
+  const bytes = base64ToBytes(dataUrl);
+  if (bytes[0] === 0xFF && bytes[1] === 0xD8) {
+    const frame = parseJpegHeader(bytes);
+    if (!frame) throw new Error('The JPEG has no frame header.');
+    const colorSpace = { 1: 'DeviceGray', 3: 'DeviceRGB', 4: 'DeviceCMYK' }[frame.components];
+    if (!colorSpace) throw new Error(`Unsupported JPEG component count: ${frame.components}`);
+    // Adobe writes CMYK samples inverted, which the Decode array undoes.
+    const decode = frame.components === 4 && frame.adobe ? '/Decode [1 0 1 0 1 0 1 0]\n' : '';
+    const objNum = allocObjNum();
+    return { objNum, objects: [imageObject(objNum, `/Width ${frame.width}\n/Height ${frame.height}\n/ColorSpace /${colorSpace}\n/BitsPerComponent 8\n${decode}`, bytes, 'DCTDecode', null, humanReadable)] };
+  }
+  const ihdr = getPngIHDRInfo(bytes);
+  const { idat, hasTrns } = readPngChunks(bytes);
+  if ((ihdr.colorType === 0 || ihdr.colorType === 2) && ihdr.interlaceMethod === 0 && !hasTrns) {
+    const colors = ihdr.colorType === 2 ? 3 : 1;
+    const objNum = allocObjNum();
+    // The predictor's own BitsPerComponent defaults to 8, so any other depth must be repeated in the parameters.
+    return { objNum, objects: [imageObject(objNum, `/Width ${ihdr.width}\n/Height ${ihdr.height}\n/ColorSpace /${colors === 3 ? 'DeviceRGB' : 'DeviceGray'}\n/BitsPerComponent ${ihdr.bitDepth}\n`, idat, 'FlateDecode', `<</Predictor 15 /Colors ${colors} /BitsPerComponent ${ihdr.bitDepth} /Columns ${ihdr.width} >>`, humanReadable)] };
+  }
+  const bitmap = await ca.getImageBitmap(dataUrl);
+  const canvas = await ca.createCanvas(ihdr.width, ihdr.height);
+  const ctx = canvas.getContext('2d');
+  if (alpha === 'flatten') {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, ihdr.width, ihdr.height);
+  }
+  ctx.drawImage(bitmap, 0, 0);
+  const imageData = ctx.getImageData(0, 0, ihdr.width, ihdr.height);
+  ca.closeDrawable(bitmap);
+  ca.closeDrawable(canvas);
+  return imageDataToObjects(imageData, allocObjNum, { alpha, gray: ihdr.colorType === 0 || ihdr.colorType === 4, humanReadable });
 }
 
 /**
