@@ -2193,12 +2193,13 @@ class ScribePDFViewer {
   }
 
   /**
-   * The display name of the active group's current tab.
+   * Display name of the focused document tab.
+   * Falls back to the lane's active tab when the right group is empty or shows a side view.
    * @returns {?string}
    */
   _shownName() {
     const g = this._rightGroup;
-    if (this._activeGroup === 1 && g) return g.active ? g.active.name : null;
+    if (this._activeGroup === 1 && g?.active && !g.active.view) return g.active.name;
     if (this._activeTab >= 0) return this._tabs[this._activeTab]?.name ?? null;
     return null;
   }
@@ -2979,7 +2980,7 @@ class ScribePDFViewer {
     try {
       const bytes = await srcDoc.exportData('pdf', { displayMode: 'invis', addOverlay: true, pageArr });
       const doc = await openDocumentFromFile(new Blob([bytes], { type: 'application/pdf' }), { pdfWorkerN: 1 });
-      const baseName = this._shownName() || 'Document';
+      const baseName = (this._activeTab >= 0 ? this._tabs[this._activeTab]?.name : null) || 'Document';
       const name = `${baseName.replace(/\.pdf$/i, '')} (extract).pdf`;
       this._tabs.push(this._newTab(doc, name));
       await this._activateTab(this._tabs.length - 1);
@@ -2997,7 +2998,8 @@ class ScribePDFViewer {
   async splitAtBookmarks() {
     const srcDoc = this.scribe.doc;
     if (!srcDoc) return;
-    const leadTitle = `${(this._shownName() || 'Document').replace(/\.pdf$/i, '')} (front matter)`;
+    const laneName = this._activeTab >= 0 ? this._tabs[this._activeTab]?.name : null;
+    const leadTitle = `${(laneName || 'Document').replace(/\.pdf$/i, '')} (front matter)`;
     const segments = outlineSplitSegments(srcDoc.outline || [], srcDoc.pageMetrics.length, leadTitle);
     if (segments.length < 2) return;
     // Build every piece before touching the tab list, so a mid-split failure leaves no partial tabs behind.
@@ -5748,7 +5750,6 @@ class ScribePDFViewer {
       if (i !== 2) return;
       b.style.display = this._phoneUi ? 'none' : '';
       b.disabled = !canBeside;
-      b.title = canBeside ? '' : 'Side by side works from the left half';
     });
   }
 
@@ -7115,7 +7116,10 @@ class ScribePDFViewer {
     }
     const sideTag = this._modeTrackSideTag;
     sideTag.remove();
-    const onLeft = !!active && !!this._rightGroup && this._activeGroup === 1 && !(this._compareTool && active === this._compareTool.toolbarElem);
+    // Picking a mode from the list switches to the lane's document even from View or Compare Versions.
+    const g = this._rightGroup;
+    const otherFocused = this._activeGroup === 1 && !!g?.active && !g.active.view;
+    const tagLeft = otherFocused && !!active && !(this._compareTool && active === this._compareTool.toolbarElem);
     // Measure every candidate as the lone value, out of flow so a tight bar cannot squeeze the sample.
     const candidates = [view, ...btns];
     wrap.style.width = '';
@@ -7131,7 +7135,7 @@ class ScribePDFViewer {
       b.style.display = 'none';
     }
     for (const b of candidates) b.style.display = '';
-    if (this._rightGroup) {
+    if (g) {
       row1.insertBefore(sideTag, chev);
       width += Math.ceil(sideTag.getBoundingClientRect().width) + 4;
       sideTag.remove();
@@ -7151,8 +7155,8 @@ class ScribePDFViewer {
       rowDiv.appendChild(el);
       more.appendChild(rowDiv);
     };
-    if (onLeft && active) active.after(sideTag);
-    if (onLeft) {
+    if (tagLeft && active) active.after(sideTag);
+    if (otherFocused) {
       const note = document.createElement('div');
       note.className = 'scribe-mode-track-note';
       note.textContent = 'Modes act on the left document';
@@ -9215,10 +9219,13 @@ class ScribePDFViewer {
   }
 
   /**
-   * The active tab's display name, for use as the download filename (the exporter adds the extension).
+   * Source filename for naming downloads of the lane's document.
+   * Keeps the tab's existing extension when present, which `doc.download` replaces for the target format.
+   * @returns {string}
    */
   _baseName() {
-    return this._shownName()
+    // Every export reads the lane's document, even while the right group is active.
+    return (this._activeTab >= 0 ? this._tabs[this._activeTab]?.name : null)
       || this.doc?.inputData?.defaultDownloadFileName
       || 'document';
   }
