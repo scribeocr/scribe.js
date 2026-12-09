@@ -619,12 +619,16 @@ export function createThumbnailPanel(scribe, {
     // A remount reuses this picture until the fresh render lands, so a rebuild never flashes a blank cell.
     if (entry.url && entry.pm) carriedUrls.set(entry.pm, entry.url);
     entry.thumbElem.remove();
-    mounted.delete(n);
+    if (mounted.get(n) === entry) mounted.delete(n);
   }
 
-  /** Unmount every row. */
+  /** Unmount every row, tracked or not. */
   function clearMounted() {
     for (const [n, entry] of mounted) unmountRow(n, entry);
+    const stray = scrollElem.querySelectorAll('.scribe-thumb');
+    if (stray.length === 0) return;
+    console.warn(`Thumbnail rail: removed ${stray.length} untracked row(s).`);
+    for (const el of stray) el.remove();
   }
 
   /**
@@ -1733,6 +1737,8 @@ export function createThumbnailPanel(scribe, {
     if (!scribe._pageEditable()) { scribe._awaitPageEditable().then((ok) => { if (ok && !destroyed) onDelete(n); }); return; }
     cancelCut();
     const playSlide = beginStructureSlide();
+    const gone = mounted.get(n);
+    if (gone) unmountRow(n, gone);
     const snapshot = [...mounted];
     const belowActive = n < activePage ? 1 : 0;
     mounted.clear();
@@ -1741,7 +1747,6 @@ export function createThumbnailPanel(scribe, {
     if (activePage >= 0) activePage = Math.max(0, Math.min(activePage - belowActive, pageCount - 1));
     remapSelection((s) => (s === n ? -1 : (s > n ? s - 1 : s)));
     for (const [oi, entry] of snapshot) {
-      if (oi === n) { unmountRow(oi, entry); continue; }
       const ni = oi > n ? oi - 1 : oi;
       restyleRow(entry, ni);
       mounted.set(ni, entry);
@@ -2310,7 +2315,10 @@ export function createThumbnailPanel(scribe, {
     if (toDelete.length >= pageCount) toDelete = toDelete.slice(0, pageCount - 1);
     if (toDelete.length === 0) return;
     const playSlide = animate ? beginStructureSlide() : null;
-    const delSet = new Set(toDelete);
+    for (const d of toDelete) {
+      const gone = mounted.get(d);
+      if (gone) unmountRow(d, gone);
+    }
     const belowActive = toDelete.filter((d) => d < activePage).length;
     const snapshot = [...mounted];
     mounted.clear();
@@ -2329,7 +2337,6 @@ export function createThumbnailPanel(scribe, {
     if (activePage >= 0) activePage = Math.max(0, Math.min(activePage - belowActive, pageCount - 1));
 
     for (const [oi, entry] of snapshot) {
-      if (delSet.has(oi)) { unmountRow(oi, entry); continue; }
       const ni = oi - toDelete.filter((d) => d < oi).length;
       restyleRow(entry, ni);
       mounted.set(ni, entry);
