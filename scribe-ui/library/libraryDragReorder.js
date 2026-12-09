@@ -86,13 +86,14 @@ const FLICK_MS = 60;
  * @param {(dirPath: string, mini: boolean) => HTMLElement} deps.foldFor - A folder's fold at card or list size.
  * @param {(dirPath: string, moves: LibraryMove[], fromDir: string) => void} deps.finishLanding
  * @param {(img: HTMLImageElement, relPath: string) => void} deps.thumbFor - Point an image at a document's thumbnail.
+ * @param {(relPath: string) => void} deps.selectOnly
  * @param {(phase: 'move'|'drop'|'cancel', clientX: number, clientY: number, carried: string[], ghost?: ?HTMLElement) => boolean} [deps.foreignDrop] - A target outside the document library.
  *   The drop phase passes the ghost so the target can animate its thumbnail into place before the ghost is removed.
  *   Answers whether the pointer is over such a target, and on a `drop` whether that target took the carried document.
  */
 export function createDragReorder({
   viewer, surface, body, selectedPaths, getManifest, saveManifestSoon, render, openCardMenu, dragAllowed, reorderAllowed,
-  previewFolder, unpreviewFolder, markOwnFolder, startLanding, moveItems, foldFor, finishLanding, thumbFor, foreignDrop,
+  previewFolder, unpreviewFolder, markOwnFolder, startLanding, moveItems, foldFor, finishLanding, thumbFor, selectOnly, foreignDrop,
 }) {
   /** @type {?CardDrag} */
   let drag = null;
@@ -147,13 +148,17 @@ export function createDragReorder({
     if (elem.isConnected) unpreviewFolder(elem, elem.dataset.dirTarget ?? '');
   };
 
-  const endOwnLinger = () => {
-    if (!ownLinger) return;
+  /**
+   * Clear any lingering own-folder feedback, optionally limited to `elem`.
+   * @param {HTMLElement} [elem]
+   */
+  const endOwnLinger = (elem) => {
+    if (!ownLinger || (elem && ownLinger.elem !== elem)) return;
     window.clearTimeout(ownLinger.timer);
-    const { elem } = ownLinger;
+    const lingering = ownLinger.elem;
     ownLinger = null;
-    elem.classList.remove('landed');
-    unmarkOwn(elem);
+    lingering.classList.remove('landed');
+    unmarkOwn(lingering);
   };
 
   /**
@@ -446,6 +451,8 @@ export function createDragReorder({
       .map((el) => /** @type {HTMLElement} */(el).dataset.relPath ?? '');
     d.carried = group ? siblings.filter((p) => selectedPaths.has(p) && (p.endsWith('/') || !!manifest?.docs[p])) : [d.relPath];
     if (!d.carried.includes(d.relPath)) d.carried = [d.relPath];
+    endOwnLinger();
+    if (d.carried.length < 2) selectOnly(d.relPath);
     d.isRow = d.cardElem.classList.contains('scribe-library-row');
     d.isDir = d.relPath.endsWith('/');
     const docs = d.carried.filter((p) => !p.endsWith('/'));
@@ -540,7 +547,6 @@ export function createDragReorder({
       if (d.ownElem) unmarkOwn(d.ownElem);
       d.ownElem = ownElem;
       if (ownElem) {
-        endOwnLinger();
         ownElem.classList.add('own');
         markOwnFolder(ownElem);
       }
@@ -863,41 +869,50 @@ export function createDragReorder({
     const manifest = getManifest();
     const isFolder = target.classList.contains('folder');
     const docs = d.carried.filter((p) => !p.endsWith('/'));
-    if (isFolder) {
-      const entries = docs.map((p) => manifest?.docs[p]).filter((e) => !!e);
-      startLanding(destDir, /** @type {import('./libraryStore.js').LibraryDocEntry[]} */(entries));
-    }
-    /** @type {Map<string, string>} */
-    const hashByPath = new Map(docs.map((p) => [p, manifest?.docs[p]?.hash ?? '']));
-    const spotOf = landingSpots(target, hashByPath);
-    /** @type {Promise<void>} */
-    let flight;
-    if (d.chip) {
-      flight = flickInto(d, target);
-    } else if (d.isRow || d.isDir) {
-      const spot = spotOf(d.relPath);
-      flight = glideRowGhost(d, spot.to, true, FOLDER_FLY_MS);
-    } else {
-      const pages = ghostPages(d);
-      d.ghost?.remove();
-      flight = reducedMotion() ? Promise.resolve() : flyCopies(pages.map((page) => {
-        const spot = spotOf(page.relPath);
-        return {
-          img: page.img, from: page.from, to: spot.to, rot: page.rot, opacity: page.opacity, fade: spot.fade, fit: 'cover',
-        };
-      }), FOLDER_FLY_MS);
-    }
     const pressed = d.isDir ? d.relPath.slice(0, -1) : d.relPath;
     const cut = pressed.lastIndexOf('/');
     const fromDir = cut < 0 ? '' : pressed.slice(0, cut);
-    const { moves, failed } = await moveItems(d.carried, destDir);
-    // Path bar drops show an inline undo row in the list, so undo state must be recorded before re-rendering.
-    if (!isFolder) finishLanding(destDir, moves, fromDir);
-    renderWithSlide();
-    for (const p of failed) elemOf(p, d)?.classList.remove('dragging');
-    await flight;
-    if (isFolder) finishLanding(destDir, moves, fromDir);
-    else target.classList.remove('drop');
+    try {
+      if (isFolder) {
+        const entries = docs.map((p) => manifest?.docs[p]).filter((e) => !!e);
+        startLanding(destDir, /** @type {import('./libraryStore.js').LibraryDocEntry[]} */(entries));
+      }
+      /** @type {Map<string, string>} */
+      const hashByPath = new Map(docs.map((p) => [p, manifest?.docs[p]?.hash ?? '']));
+      const spotOf = landingSpots(target, hashByPath);
+      /** @type {Promise<void>} */
+      let flight;
+      if (d.chip) {
+        flight = flickInto(d, target);
+      } else if (d.isRow || d.isDir) {
+        const spot = spotOf(d.relPath);
+        flight = glideRowGhost(d, spot.to, true, FOLDER_FLY_MS);
+      } else {
+        const pages = ghostPages(d);
+        d.ghost?.remove();
+        flight = reducedMotion() ? Promise.resolve() : flyCopies(pages.map((page) => {
+          const spot = spotOf(page.relPath);
+          return {
+            img: page.img, from: page.from, to: spot.to, rot: page.rot, opacity: page.opacity, fade: spot.fade, fit: 'cover',
+          };
+        }), FOLDER_FLY_MS);
+      }
+      const { moves, failed } = await moveItems(d.carried, destDir);
+      // Path bar drops show an inline undo row in the list, so undo state must be recorded before re-rendering.
+      if (!isFolder) finishLanding(destDir, moves, fromDir);
+      renderWithSlide();
+      for (const p of failed) elemOf(p, d)?.classList.remove('dragging');
+      await flight;
+      if (isFolder) finishLanding(destDir, moves, fromDir);
+      else target.classList.remove('drop');
+    } catch (err) {
+      // finishLanding also clears startLanding's in-flight state so later renders do not re-add .drop.
+      if (isFolder) finishLanding(destDir, [], fromDir);
+      else target.classList.remove('drop');
+      for (const p of d.carried) elemOf(p, d)?.classList.remove('dragging');
+      d.ghost?.remove();
+      throw err;
+    }
   };
 
   /**
@@ -1046,6 +1061,8 @@ export function createDragReorder({
    * @param {HTMLElement} card
    */
   const beginCardDrag = (e, relPath, card) => {
+    // Before the guards, so a modifier or right-button press on the lingering folder ends its linger too.
+    endOwnLinger(card);
     if (drag || !dragAllowed()) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     // A sloppy modifier-click must land as a selection click, never arm a reorder drag.

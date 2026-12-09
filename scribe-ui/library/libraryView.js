@@ -711,7 +711,7 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-row.cf .fthumb .fi { width: 26px; height: 26px; }
 .scribe-pdf-viewer .scribe-library-card.folder.drop { background: color-mix(in srgb, var(--scribe-accent) 14%, var(--scribe-surface)); border-color: var(--scribe-accent); box-shadow: inset 0 0 0 1px var(--scribe-accent); }
 .scribe-pdf-viewer .scribe-library-row.folder.drop { background: color-mix(in srgb, var(--scribe-accent) 14%, var(--scribe-surface)); box-shadow: inset 0 0 0 2px var(--scribe-accent); }
-.scribe-pdf-viewer .scribe-library-card.folder.own { background: color-mix(in srgb, var(--scribe-ink) 3%, var(--scribe-surface)); border-color: color-mix(in srgb, var(--scribe-ink) 38%, transparent); }
+.scribe-pdf-viewer .scribe-library-card.folder.own { background: color-mix(in srgb, var(--scribe-ink) 3%, var(--scribe-surface)); border-color: color-mix(in srgb, var(--scribe-ink) 38%, transparent); box-shadow: none; }
 .scribe-pdf-viewer .scribe-library-row.folder.own { background: color-mix(in srgb, var(--scribe-ink) 3%, var(--scribe-surface)); box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--scribe-ink) 38%, transparent); }
 .scribe-pdf-viewer .scribe-library-card.folder .fstrip { position: relative; }
 .scribe-pdf-viewer .scribe-library-card.folder .fstrip::before { content: ''; position: absolute; left: calc(50% - 75px); top: 11px; width: 150px; height: 68px; box-sizing: border-box; border: 1.5px dashed var(--scribe-accent); border-radius: 4px; background: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-canvas)); opacity: 0; pointer-events: none; }
@@ -3579,7 +3579,11 @@ export function createLibraryInstance(viewer, opts) {
       dirGrid.className = 'scribe-library-grid folders';
       dirGrid.dataset.band = 'folders-grid';
       addBand(dirGrid, withVacated(shownDirs), (d) => (d === VACATED ? VACATED : `${d}/`), (d) => (d === VACATED ? '' : `${d}/`), (d) => (d === VACATED ? buildVacatedCard() : buildFolderCard(d)), (node, d) => {
-        if (d !== VACATED) updateFolderCard(node, d);
+        if (d === VACATED) return;
+        // A started drag defers renders, so it is safe to clear stale .drop classes here.
+        // updateFolderCard also runs from post-drop timers while a later drag may be hovering the folder.
+        node.classList.toggle('drop', landings.has(d));
+        updateFolderCard(node, d);
       });
       body.appendChild(dirGrid);
       if (shown.length) {
@@ -6746,8 +6750,10 @@ export function createLibraryInstance(viewer, opts) {
     }, buildListItem, (node, item) => {
       if (item[0] === 'head') node.textContent = item[1][1];
       else if (item[0] === 'group') /** @type {HTMLElement} */ (node.querySelector('.t')).textContent = `${item[1].label} · ${item[1].docs.length}`;
-      else if (item[0] === 'dir') updateFolderRow(node, item[1]);
-      else if (item[0] === 'doc') updateRow(node, item[1][0], manifest?.docs[item[1][0]] ?? item[1][1]);
+      else if (item[0] === 'dir') {
+        node.classList.toggle('drop', landings.has(item[1]));
+        updateFolderRow(node, item[1]);
+      } else if (item[0] === 'doc') updateRow(node, item[1][0], manifest?.docs[item[1][0]] ?? item[1][1]);
     }, (item) => item[0] === 'head' || item[0] === 'group');
     host.appendChild(rows);
     host.addEventListener('scroll', placeBandsSoon, { passive: true });
@@ -9055,12 +9061,18 @@ export function createLibraryInstance(viewer, opts) {
       const entry = manifest?.docs[relPath];
       if (entry) setThumbSrc(img, entry);
     },
+    selectOnly: (relPath) => {
+      selectedPaths.clear();
+      selectedPaths.add(relPath);
+      selAnchor = relPath;
+      syncSelectionUI();
+    },
     foreignDrop: (phase, x, y, carried, ghost) => {
       if (carried.length !== 1 || carried[0].endsWith('/') || !viewer._cardDragTarget) return false;
       const relPath = carried[0];
       const entry = manifest?.docs[relPath];
       // Matched as `openEntry` matches, so the target is offered for the tab the drop would act on.
-      /** @param {Object} tb */
+      /** @param {ViewerTab} tb */
       const isTab = (tb) => ownsTab(tb) && (tb.libraryRelPath === relPath || (!!entry?.hash && tb.libraryHash === entry.hash));
       const open = viewer._tabs.find(isTab);
       const t = viewer._cardDragTarget(phase, x, y, titleOf(relPath), open ?? null);
