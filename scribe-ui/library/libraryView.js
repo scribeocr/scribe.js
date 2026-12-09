@@ -91,7 +91,9 @@ const COLUMN_STORAGE_KEY = 'scribe-library-column';
 /** The folder column's width beside open documents, in px, and the bounds its edge can drag it to. */
 const COLUMN_DEFAULT_W = 260;
 const COLUMN_MIN_W = 200;
-const COLUMN_MAX_W = 480;
+const COLUMN_MAX_W = 680;
+/** The folder column may take at most this share of the viewer's width. */
+const COLUMN_MAX_SHARE = 0.55;
 const VIEW_STORAGE_KEY = 'scribe-library-view';
 const OTHERS_STORAGE_KEY = 'scribe-library-others';
 const COLS_STORAGE_KEY = 'scribe-library-cols';
@@ -181,9 +183,11 @@ const RESUME_STORAGE_KEY = 'scribe-library-resume';
  * List-view columns, left to right, per view mode.
  */
 const LIST_COLUMNS = {
-  list: [{ min: 180 }, { min: 56 }, { min: 56 }, { min: 56 }, { min: 56 }],
-  compact: [{ min: 200 }, { min: 56 }, { min: 56 }, { min: 56 }, { min: 56 }, { min: 56 }],
+  list: [{ min: 180 }, { min: 70 }, { min: 70 }, { min: 104 }, { min: 112 }],
+  compact: [{ min: 180 }, { min: 70 }, { min: 70 }, { min: 104 }, { min: 112 }, { min: 76 }],
 };
+/** Name's minimum width in the folder column's Compact view. */
+const COLUMN_COMPACT_NAME_MIN = 150;
 
 /**
  * How far past its box a row's title may run and still be shown whole.
@@ -192,9 +196,12 @@ const LIST_COLUMNS = {
 const SNUG_OVERFLOW_PX = 8;
 
 /**
- * Column indexes in the order the layout drops them when there is no room left, least useful first.
+ * Column indexes in the order they are dropped when space runs out, by form and view.
  */
-const COL_DROP_ORDER = { list: [1, 2, 4, 3], compact: [1, 2, 5, 4, 3] };
+const COL_DROP_ORDER = {
+  full: { list: [1, 2, 4, 3], compact: [1, 2, 5, 4, 3] },
+  column: { list: [4, 3, 2, 1], compact: [4, 3, 5, 2, 1] },
+};
 
 const SORT_DEFAULT_DIR = {
   name: 1, added: -1, opened: -1, pages: 1, size: -1, custom: 1,
@@ -214,12 +221,20 @@ const listDateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day:
  * A byte count as display text.
  * @param {number} n
  */
-const fmtBytes = (n) => (
+const fmtBytes = (n) => {
+  /** @param {string} s */
+  const trim = (s) => (s.includes('.') ? s.replace(/0+$/, '').replace(/\.$/, '') : s);
   // 1000-byte units match what Finder shows for the same file.
-  n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB`
-    : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB`
-      : `${n ? Math.max(1, Math.round(n / 1000)) : 0} KB`
-);
+  if (n < 999500) return `${n ? Math.max(1, Math.round(n / 1000)) : 0} KB`;
+  if (n < 999500000) {
+    const mb = n / 1e6;
+    return `${mb < 99.95 ? trim(mb.toFixed(1)) : Math.round(mb)} MB`;
+  }
+  const gb = n / 1e9;
+  return `${gb < 9.995 ? trim(gb.toFixed(2)) : gb < 99.95 ? trim(gb.toFixed(1)) : Math.round(gb)} GB`;
+};
+/** Formats page counts and folder tallies with the locale's thousands grouping. */
+const countFormat = new Intl.NumberFormat();
 
 let instanceCounter = 0;
 
@@ -279,6 +294,7 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-menu-sep { ${MENU_SEP_CSS} }
 .scribe-pdf-viewer .scribe-library-new-menu .scribe-library-menu-item svg { visibility: visible; color: var(--scribe-ink-2); }
 .scribe-pdf-viewer .scribe-library-title-menu { left: 0; right: auto; }
+.scribe-pdf-viewer .scribe-library-cols-menu { right: auto; z-index: 100; width: max-content; }
 .scribe-pdf-viewer .scribe-library-seg { display: inline-flex; height: 28px; box-sizing: border-box; border: 1px solid var(--scribe-line-strong); border-radius: 7px; overflow: hidden; background: var(--scribe-sunken); }
 .scribe-pdf-viewer .scribe-library-seg button { width: 32px; border: none; background: none; color: var(--scribe-ink-3); padding: 5px 0; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
 .scribe-pdf-viewer .scribe-library-seg button svg { width: 16px; height: 16px; }
@@ -436,13 +452,13 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-body.list-mode { padding: 0; }
 .scribe-pdf-viewer .scribe-library-lhead { position: sticky; top: 0; z-index: 2; display: grid; grid-template-columns: var(--scribe-library-cols, minmax(240px, 1fr) 70px 80px 110px 110px 120px); min-width: min-content; align-items: stretch; height: 30px; padding: 0 8px; border-bottom: 1px solid var(--scribe-line); background: var(--scribe-surface); color: var(--scribe-ink-2); font-size: 12px; font-weight: 600; user-select: none; }
 .scribe-pdf-viewer .scribe-library-lhead.cols-cf { grid-template-columns: var(--scribe-library-cols, minmax(260px, 1fr) 90px 80px 130px 130px); }
-.scribe-pdf-viewer .scribe-library-lhead > * { position: relative; display: flex; align-items: center; gap: 4px; min-width: 0; padding: 0 10px; white-space: nowrap; }
+.scribe-pdf-viewer .scribe-library-lhead > * { position: relative; display: flex; align-items: center; gap: 4px; min-width: 0; padding: 0 6px; white-space: nowrap; }
+.scribe-pdf-viewer .scribe-library-lhead > :first-child, .scribe-pdf-viewer .scribe-library-row > :first-child { padding: 0 10px; }
 .scribe-pdf-viewer .scribe-library-lhead > [data-sort-key] { cursor: pointer; }
 .scribe-pdf-viewer .scribe-library-lhead > [data-sort-key]:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
 .scribe-pdf-viewer .scribe-library-lhead > [data-sort-key]:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
 .scribe-pdf-viewer .scribe-library-lhead .lbl { overflow: hidden; text-overflow: ellipsis; }
 .scribe-pdf-viewer .scribe-library-lhead .ar { font-size: 10px; flex-shrink: 0; }
-.scribe-pdf-viewer .scribe-library-lhead .ar.ghost { visibility: hidden; }
 .scribe-pdf-viewer .scribe-library-lhead > .on { color: var(--scribe-ink); }
 .scribe-pdf-viewer .scribe-library-hres { position: absolute; top: 0; right: -4px; width: 9px; height: 100%; z-index: 3; cursor: col-resize; touch-action: none; }
 .scribe-pdf-viewer .scribe-library-hres::before { content: ''; position: absolute; left: 4px; top: 0; bottom: 0; width: 1px; background: var(--scribe-line); }
@@ -453,7 +469,7 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer.scribe-coarse .scribe-library-hres { display: none; }
 /* The scroll margin is the sticky column header's height, so a row scrolled into view is not hidden behind it. */
 .scribe-pdf-viewer .scribe-library-row { display: grid; grid-template-columns: var(--scribe-library-cols, minmax(240px, 1fr) 70px 80px 110px 110px 120px); min-width: min-content; align-items: center; height: 34px; padding: 0 8px; cursor: pointer; border-bottom: 1px solid color-mix(in srgb, var(--scribe-line) 55%, transparent); font-size: 13px; user-select: none; touch-action: pan-y; scroll-margin-top: 31px; }
-.scribe-pdf-viewer .scribe-library-row > * { min-width: 0; padding: 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scribe-pdf-viewer .scribe-library-row > * { min-width: 0; padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-row:hover:where(.scribe-library-surface:not(.card-drag) *) { background: var(--scribe-hover); }
 .scribe-pdf-viewer .scribe-library-row.selected { background: var(--scribe-active); box-shadow: inset 2px 0 0 var(--scribe-accent); }
 .scribe-pdf-viewer .scribe-library-row.showing:not(.selected) { background: var(--scribe-plate); }
@@ -475,8 +491,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-row .num { font-variant-numeric: tabular-nums; color: var(--scribe-ink-2); }
 .scribe-pdf-viewer .scribe-library-row .dt { font-variant-numeric: tabular-nums; color: var(--scribe-ink-2); font-size: 12.5px; }
 .scribe-pdf-viewer .scribe-library-row .none { color: var(--scribe-ink-3); }
-.scribe-pdf-viewer .scribe-library-lhead > :nth-child(2), .scribe-pdf-viewer .scribe-library-lhead > :nth-child(3) { justify-content: flex-end; }
-.scribe-pdf-viewer .scribe-library-row > :nth-child(2), .scribe-pdf-viewer .scribe-library-row > :nth-child(3) { text-align: right; }
 .scribe-pdf-viewer .scribe-library-empty { text-align: center; opacity: 0.7; padding: 60px 20px; }
 .scribe-pdf-viewer .scribe-library-empty.miss { opacity: 1; padding: 48px 8px 0; display: grid; justify-items: center; gap: 12px; }
 .scribe-pdf-viewer .scribe-library-empty.miss > .t { opacity: 0.7; }
@@ -519,8 +533,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-cols-drop-3 .scribe-library-lhead > :nth-child(4), .scribe-pdf-viewer .scribe-library-cols-drop-3 .scribe-library-row > :nth-child(4) { display: none; }
 .scribe-pdf-viewer .scribe-library-cols-drop-4 .scribe-library-lhead > :nth-child(5), .scribe-pdf-viewer .scribe-library-cols-drop-4 .scribe-library-row > :nth-child(5) { display: none; }
 .scribe-pdf-viewer .scribe-library-cols-drop-5 .scribe-library-lhead > :nth-child(6), .scribe-pdf-viewer .scribe-library-cols-drop-5 .scribe-library-row > :nth-child(6) { display: none; }
-/* Dividers move width between columns, which is meaningless once the layout is dropping them to fit. */
-.scribe-pdf-viewer .scribe-library-cols-dropped .scribe-library-hres { display: none; }
 .scribe-pdf-viewer .scribe-library-rlist { width: 100%; height: 100%; box-sizing: border-box; overflow-y: auto; overflow-x: hidden; background: var(--scribe-surface); outline: none; }
 .scribe-pdf-viewer .scribe-library-rlist::-webkit-scrollbar { width: 6px; }
 .scribe-pdf-viewer .scribe-library-rlist::-webkit-scrollbar-track { background: transparent; }
@@ -638,7 +650,7 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-menu-item.plain { padding-left: 12px; }
 .scribe-pdf-viewer .scribe-library-filter-menu .scribe-library-menu-item:not(.plain) { padding-left: 4px; gap: 4px; }
 .scribe-pdf-viewer .scribe-library-menu-item .grow { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.scribe-pdf-viewer .scribe-library-menu-item .count { margin-left: auto; padding-left: 12px; color: var(--scribe-ink-3); font-variant-numeric: tabular-nums; }
+.scribe-pdf-viewer .scribe-library-menu-item .count, .scribe-pdf-viewer .scribe-library-menu-item .note { margin-left: auto; padding-left: 12px; color: var(--scribe-ink-3); font-variant-numeric: tabular-nums; }
 .scribe-pdf-viewer .scribe-library-menu-item svg.next, .scribe-pdf-viewer .scribe-library-menu-item.back > svg { width: 12px; height: 12px; color: var(--scribe-ink-3); visibility: visible; }
 .scribe-pdf-viewer .scribe-library-menu-item svg.next { margin-left: auto; transform: rotate(-90deg); }
 .scribe-pdf-viewer .scribe-library-menu-item .count + svg.next { margin-left: 6px; }
@@ -689,8 +701,10 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-card.folder .meta .att.bad, .scribe-pdf-viewer .scribe-library-row.folder .att.bad { color: var(--scribe-danger); }
 .scribe-pdf-viewer .scribe-library-row.folder .roll { color: var(--scribe-ink-3); font-variant-numeric: tabular-nums; font-size: 12.5px; }
 .scribe-pdf-viewer .scribe-library-row.folder .roll.pg { font-size: 13px; }
-/* The folder name outranks its tally, so the tally gives up all of its width before the name gives up any. */
-.scribe-pdf-viewer .scribe-library-row.folder .cnt { display: inline-flex; align-items: baseline; gap: 5px; color: var(--scribe-ink-3); font-size: 12.5px; flex: 1 1 0; min-width: 0; overflow: hidden; white-space: nowrap; }
+/* A zero flex basis makes the tally yield its whole width before the name yields any. */
+.scribe-pdf-viewer .scribe-library-row.folder .cnt { display: block; color: var(--scribe-ink-3); font-size: 12.5px; flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scribe-pdf-viewer .scribe-library-row.folder .cnt > * + * { margin-left: 5px; }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-row.folder:not(.cf) .cnt { display: none; }
 .scribe-pdf-viewer .scribe-library-row .fi { width: 18px; height: 18px; color: var(--scribe-ink-2); flex-shrink: 0; }
 /* 42px is a page thumbnail's width with its border, so names start on one edge whatever fills the slot. */
 .scribe-pdf-viewer .scribe-library-row.cf .fthumb { width: 42px; height: 52px; display: flex; align-items: center; justify-content: center; color: var(--scribe-ink-2); flex-shrink: 0; }
@@ -1242,28 +1256,45 @@ export function createLibraryInstance(viewer, opts) {
       showOthers = window.localStorage.getItem(OTHERS_STORAGE_KEY) === '1';
     } catch { /* localStorage unavailable. */ }
   }
-  /** @type {{list: ?number[], compact: ?number[]}} List column widths in px, null until the first list render sizes them. */
-  const colWidths = { list: null, compact: null };
-  /** Whether the user has resized a column in each mode, which a seeded width alone does not set. */
-  const colSized = { list: false, compact: false };
+  /**
+   * User-chosen list column widths in px, keyed by column index, per form and view.
+   * A `room` key holds the available width when column 0 was sized.
+   * @type {Record<string, Record<string, number>>}
+   */
+  const colChosen = {
+    list: {}, compact: {}, 'column-list': {}, 'column-compact': {},
+  };
+  /** @type {{list: Set<number>, compact: Set<number>}} Columns hidden through the header menu, by index, per view. */
+  const colUserHidden = { list: new Set(), compact: new Set() };
   if (persistPrefs) {
     try {
       const stored = JSON.parse(window.localStorage.getItem(COLS_STORAGE_KEY) || '{}');
-      for (const mode of ['list', 'compact']) {
-        const w = stored[mode];
-        if (Array.isArray(w) && w.length === LIST_COLUMNS[mode].length && w.every((n) => Number.isFinite(n) && n > 0)) {
-          colWidths[mode] = w.map((n) => Math.round(n));
-          colSized[mode] = true;
-        }
+      for (const key of Object.keys(colChosen)) {
+        const entry = stored[key];
+        if (!entry || Array.isArray(entry) || typeof entry !== 'object') continue;
+        for (const [k, v] of Object.entries(entry)) if (Number.isFinite(v) && v > 0) colChosen[key][k] = Math.round(v);
+      }
+      for (const view of /** @type {Array<'list' | 'compact'>} */ (['list', 'compact'])) {
+        const hidden = stored.hidden?.[view];
+        if (!Array.isArray(hidden)) continue;
+        for (const j of hidden) if (Number.isInteger(j) && j > 0 && j < LIST_COLUMNS[view].length) colUserHidden[view].add(j);
       }
     } catch { /* localStorage unavailable, or the stored value is not JSON. */ }
   }
+  /** The key under which the current form and view keep their chosen column widths. */
+  const colKey = () => (form === 'column' ? `column-${viewMode}` : viewMode);
+  const saveCols = () => {
+    if (!persistPrefs) return;
+    try {
+      const hidden = { list: [...colUserHidden.list], compact: [...colUserHidden.compact] };
+      window.localStorage.setItem(COLS_STORAGE_KEY, JSON.stringify({ ...colChosen, hidden }));
+    } catch { /* localStorage unavailable. */ }
+  };
   let colDragActive = false;
   let colRenderPending = false;
   let colSuppressClickUntil = 0;
   /** @type {?ResizeObserver} Repaints the list columns when the panel around them changes width. */
   let colsObserver = null;
-  let colSettleTimer = 0;
   let colProjectRaf = 0;
   let filterText = '';
   /** Directory shown while browsing, relative to the document library root; '' is the root itself. */
@@ -1906,6 +1937,10 @@ export function createLibraryInstance(viewer, opts) {
       window.localStorage.setItem(COLUMN_STORAGE_KEY, String(columnW));
     } catch { /* localStorage unavailable. */ }
   };
+  /** The widest the folder column may be in this viewer. */
+  const columnMax = () => Math.max(COLUMN_MIN_W, Math.min(COLUMN_MAX_W, Math.round(viewer.pdfViewerElem.clientWidth * COLUMN_MAX_SHARE)));
+  /** The folder column's width on screen. */
+  const columnShown = () => Math.min(columnW, columnMax());
   /** Whether an open document calls for the column. */
   const columnForm = () => isLibrary && !viewer._phoneUi && (viewer._tabs.length > 0 || restoringDocs);
   /** Whether the column can show. */
@@ -1965,7 +2000,8 @@ export function createLibraryInstance(viewer, opts) {
     if (e.button !== 0) return;
     e.preventDefault();
     const startX = e.clientX;
-    const startW = columnW;
+    const startW = columnShown();
+    const chosenW = columnW;
     let closing = false;
     colSash.classList.add('drag');
     viewer.pdfViewerElem.classList.add('scribe-group-drag');
@@ -1973,7 +2009,7 @@ export function createLibraryInstance(viewer, opts) {
       const want = startW + ev.clientX - startX;
       // Without a toolbar there is no toggle to reopen a thrown-closed column.
       closing = !!colToggle && want < COLUMN_MIN_W - 60;
-      columnW = Math.max(COLUMN_MIN_W, Math.min(COLUMN_MAX_W, want));
+      columnW = Math.max(COLUMN_MIN_W, Math.min(columnMax(), want));
       surface.classList.toggle('closing', closing);
       layoutColumn();
     };
@@ -1985,7 +2021,7 @@ export function createLibraryInstance(viewer, opts) {
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
       if (closing) {
-        columnW = startW;
+        columnW = chosenW;
         columnOpen = false;
         applyForm();
         return;
@@ -2180,7 +2216,7 @@ export function createLibraryInstance(viewer, opts) {
     const column = visible && form === 'column';
     surface.style.top = `${column ? (viewer._phoneUi ? 0 : viewer.toolbarHeight) : viewer._topBarsHeight()}px`;
     surface.style.bottom = `${viewer._bottomBarsHeight()}px`;
-    surface.style.width = column ? `${columnW}px` : '';
+    surface.style.width = column ? `${columnShown()}px` : '';
     surface.style.right = column ? 'auto' : '';
     if (visible && !colHead.hidden) fitColBar();
     if (column) fitFolds();
@@ -3186,8 +3222,6 @@ export function createLibraryInstance(viewer, opts) {
     // A rebuild would tear down a mounted rename editor mid-typing.
     // Every editor exit ends in a render, so nothing is lost by skipping this one.
     if (renameEditing) return;
-    // A settle pending from the outgoing list would commit its layout onto whatever mode renders next.
-    window.clearTimeout(colSettleTimer);
     const revealSelection = !!(renderOpts && renderOpts.revealSelection);
     const reveal = () => {
       if (!revealSelection) return;
@@ -3346,6 +3380,7 @@ export function createLibraryInstance(viewer, opts) {
     bands = [];
     // The teardown below destroys any card the open menu is anchored to.
     closeCardMenu();
+    colsDropdown.close();
     // The retained results view snapshots its scroll state before the detach below, so a reattach can restore it.
     results.snapshot();
     body.textContent = '';
@@ -4190,6 +4225,93 @@ export function createLibraryInstance(viewer, opts) {
     }
   };
 
+  const colsMenu = document.createElement('div');
+  colsMenu.className = 'scribe-library-menu scribe-library-cols-menu';
+  colsMenu.setAttribute('role', 'menu');
+  colsMenu.setAttribute('aria-label', 'Columns');
+  colsMenu.style.display = 'none';
+  surface.appendChild(colsMenu);
+  /** @type {?{x: number, y: number}} The point the column menu opens at. */
+  let colsMenuPoint = null;
+  /** Move focus to a visible header control if no visible one is focused. */
+  const focusHeader = () => {
+    const head = body.querySelector('.scribe-library-lhead');
+    const active = document.activeElement;
+    if (!head || (active instanceof HTMLElement && head.contains(active) && active.offsetParent !== null)) return;
+    const next = [...head.querySelectorAll('[tabindex="0"]')].find((el) => el instanceof HTMLElement && el.offsetParent !== null);
+    if (next instanceof HTMLElement) next.focus();
+  };
+  const colsDropdown = createDropdown({
+    show: () => {
+      if (viewMode === 'grid') return null;
+      const view = viewMode;
+      const labels = ['Name', 'Pages', 'Size', 'Added', 'Last opened'];
+      if (view === 'compact') labels.push('Status');
+      const host = body.querySelector('.scribe-library-rlist');
+      const entry = colChosen[colKey()];
+      colsMenu.replaceChildren();
+      /**
+       * Add one row to the column menu.
+       * @param {string} label
+       * @param {{on?: boolean, role: string, disabled?: boolean, note?: string}} how
+       * @param {() => void} act
+       */
+      const row = (label, how, act) => {
+        const it = document.createElement('div');
+        it.className = `scribe-library-menu-item${how.on ? ' on' : ''}`;
+        it.setAttribute('role', how.role);
+        if (how.role === 'menuitemcheckbox') it.setAttribute('aria-checked', String(!!how.on));
+        it.innerHTML = MENU_CHECK_SVG;
+        it.appendChild(document.createTextNode(label));
+        if (how.note) {
+          const note = document.createElement('span');
+          note.className = 'note';
+          note.textContent = how.note;
+          it.appendChild(note);
+        }
+        if (how.disabled) {
+          it.classList.add('disabled');
+          it.setAttribute('aria-disabled', 'true');
+        } else {
+          it.addEventListener('click', () => {
+            const byKeys = colsMenu.contains(document.activeElement);
+            colsDropdown.close();
+            act();
+            saveCols();
+            listColsRefit?.();
+            if (byKeys) focusHeader();
+          });
+        }
+        colsMenu.appendChild(it);
+      };
+      row(labels[0], { on: true, role: 'menuitemcheckbox', disabled: true }, () => {});
+      for (let j = 1; j < labels.length; j++) {
+        const on = !colUserHidden[view].has(j);
+        const note = on && host?.classList.contains(`scribe-library-cols-drop-${j}`) ? 'no room' : undefined;
+        row(labels[j], { on, role: 'menuitemcheckbox', note }, () => {
+          if (on) colUserHidden[view].add(j);
+          else colUserHidden[view].delete(j);
+        });
+      }
+      const sep = document.createElement('div');
+      sep.className = 'scribe-library-menu-sep';
+      colsMenu.appendChild(sep);
+      row('Reset column widths', { role: 'menuitem', disabled: !Object.keys(entry).length }, () => {
+        for (const k of Object.keys(entry)) delete entry[k];
+      });
+      colsMenu.style.display = '';
+      const bounds = surface.getBoundingClientRect();
+      const point = colsMenuPoint ?? { x: bounds.left + 4, y: bounds.top + 4 };
+      colsMenu.style.left = `${Math.max(4, Math.min(point.x - bounds.left, bounds.width - colsMenu.offsetWidth - 4))}px`;
+      colsMenu.style.top = `${Math.max(4, Math.min(point.y - bounds.top, bounds.height - colsMenu.offsetHeight - 4))}px`;
+      return colsMenu;
+    },
+    hide: () => {
+      colsMenu.style.display = 'none';
+    },
+    rows: '.scribe-library-menu-item',
+  });
+
   /**
    * Show a file of the root folder in the system's file manager.
    * @param {string} relPath
@@ -4988,7 +5110,10 @@ export function createLibraryInstance(viewer, opts) {
       stack.appendChild(line);
       nm.appendChild(stack);
     } else {
-      nm.appendChild(title);
+      const icon = document.createElement('span');
+      icon.className = 'fi';
+      icon.innerHTML = FOLDER_SVG;
+      nm.append(icon, title);
       const line = document.createElement('span');
       line.className = 'cnt live';
       fillUndoLine(line, slot.text);
@@ -5065,19 +5190,19 @@ export function createLibraryInstance(viewer, opts) {
       return;
     }
     const parts = [];
-    if (stats.docs) parts.push(`${stats.docs} document${stats.docs === 1 ? '' : 's'}`);
-    if (stats.subdirs) parts.push(`${stats.subdirs} folder${stats.subdirs === 1 ? '' : 's'}`);
+    if (stats.docs) parts.push(`${countFormat.format(stats.docs)} document${stats.docs === 1 ? '' : 's'}`);
+    if (stats.subdirs) parts.push(`${countFormat.format(stats.subdirs)} folder${stats.subdirs === 1 ? '' : 's'}`);
     if (withSize && stats.bytes) parts.push(fmtBytes(stats.bytes));
     const base = document.createElement('span');
     base.textContent = parts.length ? parts.join(' · ') : 'Empty';
     host.appendChild(base);
     const danger = [];
-    if (stats.failed) danger.push(`${stats.failed} failed`);
-    if (stats.missing) danger.push(`${stats.missing} missing`);
+    if (stats.failed) danger.push(`${countFormat.format(stats.failed)} failed`);
+    if (stats.missing) danger.push(`${countFormat.format(stats.missing)} missing`);
     const soft = [];
-    if (stats.queued) soft.push(`${stats.queued} queued`);
-    if (stats.changed) soft.push(`${stats.changed} changed`);
-    if (stats.noText) soft.push(`${stats.noText} without text`);
+    if (stats.queued) soft.push(`${countFormat.format(stats.queued)} queued`);
+    if (stats.changed) soft.push(`${countFormat.format(stats.changed)} changed`);
+    if (stats.noText) soft.push(`${countFormat.format(stats.noText)} without text`);
     for (const [text, bad] of [[danger.join(' · '), true], [soft.join(' · '), false]]) {
       if (!text) continue;
       const sep = document.createElement('span');
@@ -5454,7 +5579,7 @@ export function createLibraryInstance(viewer, opts) {
       : '—');
     const cells = /** @type {HTMLElement[]} */ ([...row.children]);
     cells[1].className = entry.pageCount ? 'num' : 'none';
-    cells[1].textContent = entry.pageCount ? String(entry.pageCount) : '—';
+    cells[1].textContent = entry.pageCount ? countFormat.format(entry.pageCount) : '—';
     cells[2].className = entry.size ? 'num' : 'none';
     cells[2].textContent = entry.size ? fmtBytes(entry.size) : '—';
     cells[3].className = entry.added > 0 ? 'dt' : 'none';
@@ -5543,7 +5668,7 @@ export function createLibraryInstance(viewer, opts) {
       : '—');
     const cells = /** @type {HTMLElement[]} */ ([...row.children]);
     cells[1].className = stats.pages ? 'roll pg' : 'none';
-    cells[1].textContent = stats.pages ? String(stats.pages) : '—';
+    cells[1].textContent = stats.pages ? countFormat.format(stats.pages) : '—';
     cells[2].className = stats.bytes ? 'roll' : 'none';
     cells[2].textContent = stats.bytes ? fmtBytes(stats.bytes) : '—';
     cells[3].className = stats.added > 0 ? 'roll' : 'none';
@@ -5584,7 +5709,10 @@ export function createLibraryInstance(viewer, opts) {
       nm.appendChild(stack);
       itemParts.set(row, { strip: slot, meta });
     } else {
-      nm.appendChild(title);
+      const icon = document.createElement('span');
+      icon.className = 'fi';
+      icon.innerHTML = FOLDER_SVG;
+      nm.append(icon, title);
       const cnt = document.createElement('span');
       cnt.className = 'cnt';
       nm.appendChild(cnt);
@@ -6355,27 +6483,13 @@ export function createLibraryInstance(viewer, opts) {
     const rows = document.createElement('div');
     rows.dataset.band = 'rows';
     const cols = LIST_COLUMNS[viewMode];
-    // A mode the user has not resized is fitted afresh to its content on every rebuild.
-    if (!colSized[viewMode]) colWidths[viewMode] = null;
-    // Only a mode the user has resized is written, so the other keeps re-fitting Name to the window on later visits.
-    const saveCols = () => {
-      if (!persistPrefs) return;
-      try {
-        const sized = {};
-        for (const mode of ['list', 'compact']) if (colSized[mode]) sized[mode] = colWidths[mode];
-        window.localStorage.setItem(COLS_STORAGE_KEY, JSON.stringify(sized));
-      } catch { /* localStorage unavailable. */ }
-    };
+    const mins = cols.map((c, j) => (j === 0 && !comfortable && form === 'column' ? COLUMN_COMPACT_NAME_MIN : c.min));
     // Measure the scrolling host, never the header, which reports its own overflow once it carries wide tracks.
     const availCols = () => host.clientWidth - 16;
-    /** @type {?number[]} The widths currently on screen. */
-    let colLaid = null;
     /** @type {?number[]} Content widths per column. */
     let colFits = null;
     /** @type {Set<number>} */
     let colHidden = new Set();
-    /** Width the middle row's name needs. */
-    let colNameTypical = 0;
     /** @type {WeakSet<Element>} Mounted rows already measured and snug-marked for the current column widths. */
     let colRows = new WeakSet();
     /**
@@ -6394,172 +6508,127 @@ export function createLibraryInstance(viewer, opts) {
         t.classList.toggle('snug', over > 0 && over <= SNUG_OVERFLOW_PX);
       }
     };
+    /**
+     * Apply column track widths and divider visibility to the list DOM.
+     * @param {number[]} eff
+     */
     const applyCols = (eff) => {
-      colLaid = eff;
       host.style.setProperty('--scribe-library-cols', eff.filter((n, j) => !colHidden.has(j)).map((n) => `${n}px`).join(' '));
-      for (let j = 1; j < cols.length; j++) host.classList.toggle(`scribe-library-cols-drop-${j}`, colHidden.has(j));
-      host.classList.toggle('scribe-library-cols-dropped', colHidden.size > 0);
-      [...head.children].forEach((cell, j) => cell.querySelector('.scribe-library-hres')?.setAttribute('aria-valuenow', String(eff[j])));
+      let last = 0;
+      for (let j = 1; j < cols.length; j++) {
+        host.classList.toggle(`scribe-library-cols-drop-${j}`, colHidden.has(j));
+        if (!colHidden.has(j)) last = j;
+      }
+      [...head.children].forEach((cell, j) => {
+        const handle = /** @type {?HTMLElement} */ (cell.querySelector('.scribe-library-hres'));
+        if (!handle) return;
+        handle.hidden = j === last;
+        handle.setAttribute('aria-valuenow', String(eff[j]));
+      });
       colRows = new WeakSet();
       markSnug(rows.querySelectorAll(':scope > .scribe-library-row'));
-    };
-    /**
-     * Lay the stored widths out across the visible width.
-     * Any squeeze is display-only, so a width the reader chose returns once there is room.
-     * @param {number} avail
-     * @param {number} slackIdx - Column that gives and takes the difference first.
-     * @returns {?number[]} The widths as laid out.
-     */
-    const paintCols = (avail, slackIdx) => {
-      const stored = colWidths[viewMode];
-      if (!stored || avail <= 0) {
-        host.style.removeProperty('--scribe-library-cols');
-        colLaid = null;
-        return null;
-      }
-      const eff = stored.map((n, j) => Math.max(cols[j].min, Math.round(n)));
-      let diff = avail - eff.reduce((sum, n) => sum + n, 0);
-      const take = Math.max(cols[slackIdx].min - eff[slackIdx], diff);
-      eff[slackIdx] += take;
-      diff -= take;
-      for (let j = eff.length - 1; j >= 0 && diff < 0; j--) {
-        if (j !== slackIdx) {
-          const give = Math.max(cols[j].min - eff[j], diff);
-          eff[j] += give;
-          diff -= give;
-        }
-      }
-      applyCols(eff);
-      return eff;
     };
     // Each row is its own grid, so every mounted row has to be measured.
     const measureFits = () => {
       // A cell left hidden by the previous pass measures zero, so every column has to be on screen before reading.
       colHidden = new Set();
       for (let j = 1; j < cols.length; j++) host.classList.remove(`scribe-library-cols-drop-${j}`);
-      host.classList.remove('scribe-library-cols-dropped');
       host.style.setProperty('--scribe-library-cols', cols.map(() => 'max-content').join(' '));
       const fit = cols.map(() => 0);
-      const measure = (rowEl) => [...rowEl.children].forEach((cell, j) => {
-        fit[j] = Math.max(fit[j], cell.getBoundingClientRect().width);
+      // Reserve room for a sort arrow on unsorted sortable headers so moving the arrow does not shift column widths.
+      const probe = document.createElement('span');
+      probe.className = 'ar';
+      probe.textContent = '▲';
+      head.children[0].appendChild(probe);
+      const arrowW = probe.getBoundingClientRect().width + 4;
+      probe.remove();
+      [...head.children].forEach((cell, j) => {
+        fit[j] = cell.getBoundingClientRect().width + (cell.hasAttribute('data-sort-key') && !cell.querySelector('.ar') ? arrowW : 0);
       });
-      measure(head);
-      const nameWidths = [];
       for (const row of rows.querySelectorAll(':scope > .scribe-library-row')) {
-        measure(row);
-        nameWidths.push(row.children[0].getBoundingClientRect().width);
+        [...row.children].forEach((cell, j) => {
+          fit[j] = Math.max(fit[j], cell.getBoundingClientRect().width);
+        });
       }
-      // The widest name is one outlier away from being useless as a threshold, so the middle one stands in for the rows.
-      nameWidths.sort((a, b) => a - b);
-      colNameTypical = nameWidths.length ? Math.ceil(nameWidths[Math.floor(nameWidths.length / 2)]) : 0;
       return fit.map(Math.ceil);
     };
     /**
-     * Fit the stored widths to the visible width outside a drag.
+     * Fit the list columns to the available width.
      * @param {number} avail
-     * @returns {?number[]} The widths as laid out.
+     * @param {{i: number, w: number}} [pin] - Column index and target width to pin.
+     * @returns {number} Clamped width for `pin`, or 0 when unpinned.
      */
-    const projectCols = (avail) => {
-      const stored = colWidths[viewMode];
-      if (!stored || avail <= 0) {
+    const fitCols = (avail, pin) => {
+      if (avail <= 0) {
         host.style.removeProperty('--scribe-library-cols');
-        colLaid = null;
-        return null;
+        return 0;
       }
-      colHidden = new Set();
-      const eff = stored.map((n, j) => Math.max(cols[j].min, Math.round(n)));
-      let diff = avail - eff.reduce((sum, n) => sum + n, 0);
-      if (diff !== 0 && !colFits) colFits = measureFits();
-      const fits = colFits;
-      if (diff > 0 && fits) {
-        for (let j = eff.length - 1; j >= 1 && diff > 0; j--) {
-          const give = Math.min(diff, Math.max(0, fits[j] - eff[j]));
-          eff[j] += give;
-          diff -= give;
+      const fits = colFits ?? measureFits();
+      colFits = fits;
+      const chosen = colChosen[colKey()];
+      colHidden = new Set(colUserHidden[viewMode]);
+      // Hiding for width goes by the minimums, not the fits, so the visible set does not change as rows mount and their fits grow.
+      let room = avail;
+      for (let j = 1; j < cols.length; j++) if (!colHidden.has(j)) room -= mins[j];
+      for (const j of COL_DROP_ORDER[form === 'column' ? 'column' : 'full'][viewMode]) {
+        if (room >= mins[0]) break;
+        if (colHidden.has(j)) continue;
+        colHidden.add(j);
+        room += mins[j];
+      }
+      const want = cols.map((c, j) => (chosen[j] === undefined ? Math.max(mins[j], fits[j]) : Math.max(mins[j], chosen[j])));
+      let natural = avail;
+      for (let j = 1; j < cols.length; j++) if (!colHidden.has(j)) natural -= want[j];
+      natural = Math.max(mins[0], natural);
+      if (chosen[0] === undefined) want[0] = natural;
+      else {
+        // Shrink a user-sized Name when the container narrows so settle(0) does not squeeze the other columns first.
+        const lost = Math.max(0, (chosen.room ?? avail) - avail);
+        want[0] = Math.max(Math.min(want[0], natural), want[0] - lost, mins[0]);
+      }
+      const eff = want.map((n, j) => (colHidden.has(j) ? 0 : n));
+      let last = 0;
+      for (let j = 1; j < cols.length; j++) if (!colHidden.has(j)) last = j;
+      /**
+       * Fit `eff` so the visible tracks sum to `avail`.
+       * @param {number} from - Column index after which columns may be squeezed before `Name` absorbs any remaining shortfall.
+       */
+      const settle = (from) => {
+        let diff = avail - eff.reduce((sum, n) => sum + n, 0);
+        for (let j = cols.length - 1; j > from && diff < 0; j--) {
+          if (colHidden.has(j)) continue;
+          const give = Math.min(-diff, eff[j] - mins[j]);
+          eff[j] -= give;
+          diff += give;
         }
+        eff[diff < 0 ? 0 : last] += diff;
+      };
+      settle(0);
+      if (!pin) {
+        applyCols(eff);
+        return 0;
       }
-      if (diff > 0) {
-        eff[0] += diff;
-      } else if (diff < 0) {
-        let need = -diff;
-        // A column showing a two-digit page count holds far more whitespace than a title that is already clipped, so spend whitespace before anything truncates.
-        const air = eff.map((n, j) => (fits ? Math.max(0, n - Math.max(cols[j].min, fits[j])) : 0));
-        const airTotal = air.reduce((sum, n) => sum + n, 0);
-        if (airTotal > 0) {
-          const spend = Math.min(need, airTotal);
-          let acc = 0;
-          let spent = 0;
-          for (let j = 0; j < eff.length; j++) {
-            acc += air[j];
-            const give = Math.min(air[j], Math.round((acc * spend) / airTotal) - spent);
-            eff[j] -= give;
-            spent += give;
-          }
-          need -= spent;
-        }
-        for (const j of (form === 'column' ? [4, 3, 2, 1] : COL_DROP_ORDER[viewMode])) {
-          if (need <= 0) break;
-          colHidden.add(j);
-          need -= eff[j];
-          eff[j] = 0;
-        }
-        eff[0] = Math.max(cols[0].min, eff[0] - need);
-      }
-      // A page count is worth less than the name text it displaces even when it fits, so it also goes once half the names are cut off.
-      if (fits && form !== 'column' && !colHidden.has(1) && eff[0] < colNameTypical) {
-        colHidden.add(1);
-        eff[0] += eff[1];
-        eff[1] = 0;
-      }
+      // The columns left of the divider keep their on-screen widths, which a squeezed table holds below what they asked for.
+      let cap = avail;
+      for (let j = 0; j < cols.length; j++) if (j !== pin.i && !colHidden.has(j)) cap -= j < pin.i ? eff[j] : mins[j];
+      const w = Math.max(mins[pin.i], Math.min(Math.round(pin.w), cap));
+      eff[pin.i] = w;
+      for (let j = pin.i + 1; j < cols.length; j++) eff[j] = colHidden.has(j) ? 0 : want[j];
+      settle(pin.i);
       applyCols(eff);
-      return eff;
-    };
-    // A squeeze must not rewrite what the reader chose, so only growth settles into the stored widths.
-    const settleColsIfGrown = () => {
-      const stored = colWidths[viewMode];
-      if (!stored || !colSized[viewMode] || !colLaid || colDragActive || colHidden.size) return;
-      if (colLaid.reduce((sum, n) => sum + n, 0) >= stored.reduce((sum, n) => sum + n, 0)) {
-        colWidths[viewMode] = colLaid.slice();
-        saveCols();
-      }
+      return w;
     };
     /**
-     * Resize column `i` to `px`.
+     * Record a column's width and lay the columns out again.
      * @param {number} i
-     * @param {number} px
-     * @param {number} avail
+     * @param {number} w
      */
-    const resizeCol = (i, px, avail) => {
-      const stored = colWidths[viewMode];
-      if (!stored) return;
-      colSized[viewMode] = true;
-      let leftSum = 0;
-      for (let j = 0; j < i; j++) leftSum += stored[j];
-      let rightMin = 0;
-      for (let j = i + 1; j < stored.length; j++) rightMin += cols[j].min;
-      // Capping at the room the right-hand minimums leave is what keeps the last boundary inside the view.
-      stored[i] = Math.max(cols[i].min, Math.min(avail - leftSum - rightMin, Math.round(px)));
-      // Only this column is stored mid-gesture, so the squeeze the others take is undone if the drag comes back.
-      paintCols(avail, stored.length - 1);
-    };
-    // Settling on the laid-out widths leaves the total already fitted, so a later re-render cannot shift the table.
-    const commitCols = (avail) => {
-      const w = colWidths[viewMode];
-      if (!w) return;
-      const eff = paintCols(avail, w.length - 1);
-      if (eff) colWidths[viewMode] = eff;
-    };
-    /** Fit the columns to the host's width, seeding the widths first when none are chosen yet. */
-    const fitCols = () => {
-      const avail = availCols();
-      // A list built while the surface was hidden has no width, so its widths are seeded by the first fit after the surface shows.
-      if (avail > 0 && !colWidths[viewMode]) {
-        if (!colFits) colFits = measureFits();
-        const fits = colFits;
-        const rest = cols.slice(1).map((c, j) => Math.max(c.min, fits[j + 1]));
-        colWidths[viewMode] = [Math.max(cols[0].min, Math.round(avail - rest.reduce((sum, n) => sum + n, 0))), ...rest];
-      }
-      projectCols(avail);
+    const releaseCol = (i, w) => {
+      const chosen = colChosen[colKey()];
+      chosen[i] = w;
+      if (i === 0) chosen.room = availCols();
+      saveCols();
+      fitCols(availCols());
     };
     const headCols = [['name', 'Name'], ['pages', 'Pages'], ['size', 'Size'], ['added', 'Added'], ['opened', 'Last opened']];
     if (!comfortable) headCols.push([null, 'Status']);
@@ -6573,43 +6642,37 @@ export function createLibraryInstance(viewer, opts) {
         cell.tabIndex = 0;
         cell.setAttribute('role', 'button');
         cell.dataset.sortKey = key;
-        // Each column is fitted to its widest cell, the header among them, so an arrow only the sorted column carries would move the tracks on every sort.
-        const ar = document.createElement('span');
-        const on = sortMode === key;
-        ar.className = on ? 'ar' : 'ar ghost';
-        ar.textContent = on && sortDir === -1 ? '▼' : '▲';
-        if (on) cell.className = 'on';
-        cell.appendChild(ar);
+        if (sortMode === key) {
+          const ar = document.createElement('span');
+          ar.className = 'ar';
+          ar.textContent = sortDir === -1 ? '▼' : '▲';
+          cell.className = 'on';
+          cell.appendChild(ar);
+        }
       }
 
-      // The last column is the one that flexes to the right edge, so there is no boundary of its own to drag.
-      if (i === headCols.length - 1) {
-        head.appendChild(cell);
-        return;
-      }
       const handle = document.createElement('span');
       handle.className = 'scribe-library-hres';
       handle.tabIndex = 0;
       handle.setAttribute('role', 'separator');
       handle.setAttribute('aria-orientation', 'vertical');
       handle.setAttribute('aria-label', `Resize the ${label} column`);
-      handle.setAttribute('aria-valuemin', String(cols[i].min));
-      /** @param {number} px */
-      const setW = (px) => resizeCol(i, px, availCols());
+      handle.setAttribute('aria-valuemin', String(mins[i]));
       handle.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0 || !colWidths[viewMode]) return;
+        if (e.button !== 0) return;
         e.preventDefault();
-        // The screen can sit below the stored widths, so a drag re-anchors them to what the reader sees.
-        if (colLaid) colWidths[viewMode] = colLaid.slice();
         const startX = e.clientX;
         const startW = cell.getBoundingClientRect().width;
         const avail = availCols();
+        let pinW = 0;
+        let moved = false;
         colDragActive = true;
         handle.classList.add('drag');
         host.classList.add('scribe-library-cols-drag');
         const onMove = (ev) => {
           colSuppressClickUntil = Date.now() + 350;
-          resizeCol(i, startW + ev.clientX - startX, avail);
+          moved = true;
+          pinW = fitCols(avail, { i, w: startW + ev.clientX - startX });
         };
         const onUp = () => {
           colDragActive = false;
@@ -6618,8 +6681,7 @@ export function createLibraryInstance(viewer, opts) {
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
           window.removeEventListener('pointercancel', onUp);
-          commitCols(avail);
-          saveCols();
+          if (moved) releaseCol(i, pinW);
           if (colRenderPending) {
             colRenderPending = false;
             render();
@@ -6630,30 +6692,16 @@ export function createLibraryInstance(viewer, opts) {
         window.addEventListener('pointercancel', onUp);
       });
       handle.addEventListener('dblclick', () => {
-        if (!colWidths[viewMode]) return;
-        if (colLaid) colWidths[viewMode] = colLaid.slice();
-        const w = colWidths[viewMode];
-        // Each row is its own grid, so all of them have to be read.
-        const probe = w.map((n, j) => (j === i ? 'max-content' : `${n}px`));
-        host.style.setProperty('--scribe-library-cols', probe.join(' '));
-        let fit = cell.getBoundingClientRect().width;
-        for (const row of rows.querySelectorAll(':scope > .scribe-library-row')) {
-          const rc = row.children[i];
-          if (rc) fit = Math.max(fit, rc.getBoundingClientRect().width);
-        }
-        setW(Math.ceil(fit));
-        commitCols(availCols());
-        saveCols();
+        // Scrolling mounts new rows without updating colFits[0], so colFits can be stale here.
+        const fits = measureFits();
+        colFits = fits;
+        releaseCol(i, fitCols(availCols(), { i, w: fits[i] }));
       });
       handle.addEventListener('keydown', (e) => {
         if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
         e.preventDefault();
-        if (!colWidths[viewMode]) return;
-        if (colLaid) colWidths[viewMode] = colLaid.slice();
-        const w = colWidths[viewMode];
-        setW(w[i] + (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 4 : 16));
-        commitCols(availCols());
-        saveCols();
+        const w = cell.getBoundingClientRect().width + (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 4 : 16);
+        releaseCol(i, fitCols(availCols(), { i, w }));
       });
       cell.appendChild(handle);
       head.appendChild(cell);
@@ -6676,6 +6724,19 @@ export function createLibraryInstance(viewer, opts) {
     head.addEventListener('click', onHeaderActivate);
     head.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') onHeaderActivate(e);
+      else if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
+        e.preventDefault();
+        const control = e.target instanceof HTMLElement && e.target.tabIndex >= 0 ? e.target : head;
+        const r = control.getBoundingClientRect();
+        colsMenuPoint = { x: r.left, y: r.bottom };
+        colsDropdown.open(control, 'first');
+      }
+    });
+    head.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      colsMenuPoint = { x: e.clientX, y: e.clientY };
+      const control = e.target instanceof HTMLElement ? e.target.closest('[tabindex="0"]') : null;
+      colsDropdown.open(control instanceof HTMLElement ? control : head);
     });
     host.appendChild(head);
     addBand(rows, listItems(shownDirs, shown, shownOthers), listItemKey, (item) => {
@@ -6692,39 +6753,29 @@ export function createLibraryInstance(viewer, opts) {
     host.addEventListener('scroll', placeBandsSoon, { passive: true });
     // Mount visible rows now so fitCols has rows to measure before render() finishes.
     placeBands();
-    fitCols();
-    settleColsIfGrown();
+    fitCols(availCols());
     listColsRefit = () => {
       // An in-place row sync can change a column's content under the retained header, so the cached fits go stale.
       colFits = null;
-      fitCols();
-      settleColsIfGrown();
+      fitCols(availCols());
     };
     listRowsDrawn = () => {
       const fresh = [...rows.querySelectorAll(':scope > .scribe-library-row')].filter((row) => !colRows.has(row));
       if (!fresh.length) return;
-      const stored = colWidths[viewMode];
-      const grow = cols.map(() => 0);
-      if (stored && colLaid && !colSized[viewMode] && !colDragActive) {
+      let grew = false;
+      if (colFits && !colDragActive) {
         for (const row of fresh) {
           for (let j = 1; j < cols.length; j++) {
             const cell = row.children[j];
-            if (cell && !colHidden.has(j)) grow[j] = Math.max(grow[j], cell.scrollWidth - cell.clientWidth);
+            if (!cell || colHidden.has(j) || cell.scrollWidth <= cell.clientWidth || cell.scrollWidth <= colFits[j]) continue;
+            // One more pixel covers the fraction scrollWidth rounds away.
+            colFits[j] = cell.scrollWidth + 1;
+            grew = true;
           }
         }
       }
-      if (!stored || !grow.some((n) => n > 0)) {
-        markSnug(fresh);
-        return;
-      }
-      grow.forEach((n, j) => {
-        if (n <= 0) return;
-        // One more pixel covers the fraction scrollWidth rounds away.
-        stored[j] += n + 1;
-        stored[0] = Math.max(cols[0].min, stored[0] - n - 1);
-      });
-      colFits = null;
-      projectCols(availCols());
+      if (grew) fitCols(availCols());
+      else markSnug(fresh);
     };
     // The sash and the window resize without a render, so width changes reach the columns through this observer.
     colsObserver?.disconnect();
@@ -6733,10 +6784,8 @@ export function createLibraryInstance(viewer, opts) {
       // Painting inside the observer callback re-triggers it in the same delivery, which the browser reports as a resize-loop error.
       cancelAnimationFrame(colProjectRaf);
       colProjectRaf = requestAnimationFrame(() => {
-        if (!colDragActive) fitCols();
+        if (!colDragActive) fitCols(availCols());
       });
-      window.clearTimeout(colSettleTimer);
-      colSettleTimer = window.setTimeout(settleColsIfGrown, 250);
     });
     colsObserver.observe(host);
     return host;
@@ -10653,7 +10702,7 @@ export function createLibraryInstance(viewer, opts) {
     libraryOwner: opts.libraryOwner ?? null,
     visible: () => visible,
     covering: () => visible && form === 'full',
-    columnWidth: () => (visible && form === 'column' && columnOpen ? columnW : 0),
+    columnWidth: () => (visible && form === 'column' && columnOpen ? columnShown() : 0),
     containsNode: (/** @type {Node} */ node) => surface.contains(node),
     fileDropTarget: (/** @type {DragEvent} */ e) => {
       if (readOnly || !store) return null;
@@ -10830,7 +10879,6 @@ export function createLibraryInstance(viewer, opts) {
       fieldObserver.disconnect();
       barObserver.disconnect();
       colsObserver?.disconnect();
-      window.clearTimeout(colSettleTimer);
       cancelAnimationFrame(colProjectRaf);
       window.clearInterval(autosaveTimer);
       window.clearInterval(warmTimer);
@@ -10839,6 +10887,7 @@ export function createLibraryInstance(viewer, opts) {
       document.removeEventListener('keydown', onNavShortcut, true);
       pathBarObserver.disconnect();
       titleDropdown.destroy();
+      colsDropdown.destroy();
       document.removeEventListener('wheel', noteInteraction, { capture: true });
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
