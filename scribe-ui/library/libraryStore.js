@@ -1,4 +1,4 @@
-import { SAVED_PREAMBLE, savedHeadLength } from '../../js/containers/savedDoc.js';
+import { SAVED_PREAMBLE, readSavedHead, savedHeadLength } from '../../js/containers/savedDoc.js';
 import {
   DETAILS_FILE, DocDetails, canonicalKey, emptyDetails, importRecords, mergeDetails, parseDetails, serializeDetails,
 } from '../../js/docDetails.js';
@@ -14,6 +14,11 @@ const MANIFEST_VERSION = 1;
 const MANIFEST_FILE = 'index.json';
 /** Name of the file in which a data directory records its root folder. */
 const FOLDER_FILE = 'folder.json';
+/**
+ * Filename pattern for a stored origin PDF holding pages added to a document from another source.
+ * Captures the document hash and the sidecar's origin key.
+ */
+const ORIGIN_FILE = /^([0-9a-f]{16})\.([0-9a-f]{16})\.pdf$/;
 
 /** @param {ArrayBuffer} buf @returns {Promise<string>} First 16 hex chars of SHA-256. */
 export const hashBytes = async (buf) => {
@@ -366,6 +371,8 @@ const shellBridge = () => /** @type {{electronAPI?: ShellBridge}} */ (/** @type 
  * @property {(name: string, data: Blob|ArrayBuffer|Uint8Array) => Promise<void>} write
  * @property {(name: string) => Promise<void>} remove - Rejects when the file exists and cannot be removed.
  * @property {() => Promise<Array<{name: string, size: number}>>} list
+ * @property {(name: string) => Promise<boolean>} has - Whether the file exists and is non-empty.
+ * @property {() => Promise<Array<string>>} names
  */
 
 /**
@@ -385,6 +392,12 @@ export const handleDocs = (dir) => ({
       const file = await handle.getFile().catch(nullIfAbsent);
       if (file) out.push({ name, size: file.size });
     }
+    return out;
+  },
+  has: async (name) => !!(await readFileIn(dir, name)),
+  names: async () => {
+    const out = [];
+    for await (const [name, handle] of dir.entries()) if (handle.kind === 'file') out.push(name);
     return out;
   },
 });
@@ -431,6 +444,8 @@ const shellDocs = (files, id) => {
       (await known()).delete(name);
     },
     list: () => files.list(id),
+    has: async (name) => (await known()).has(name),
+    names: async () => [...await known()],
   };
 };
 
@@ -1103,12 +1118,90 @@ export class LibraryStore {
   }
 
   /**
-   * Write a document's incremental `.work` sidecar file.
+   * Cached origin PDF keys referenced by each document's active `.work` sidecar, keyed by document hash.
+   * @type {Map<string, Set<string>>}
+   */
+  #originKeys = new Map();
+
+  /**
+   * Promise chain serializing sidecar, backup, and origin PDF mutations.
+   * @type {Promise<unknown>}
+   */
+  #sidecarTurn = Promise.resolve();
+
+  /**
+   * Run a sidecar, backup, or origin PDF mutation after earlier queued mutations finish.
+   * Concurrent sidecar and backup cleanups could each spare an origin PDF still referenced by the file the other is deleting.
+   * @template T
+   * @param {() => Promise<T>} change
+   * @returns {Promise<T>}
+   */
+  #inSidecarTurn(change) {
+    const turn = this.#sidecarTurn.then(change);
+    this.#sidecarTurn = turn.catch(() => {});
+    return turn;
+  }
+
+  /**
+   * Read the origin PDF keys referenced by a saved sidecar or backup file.
+   * @param {string} name
+   * @returns {Promise<?Set<string>>} Null when the file is absent or empty.
+   * @throws When the saved-file header is invalid or uses an unsupported format version.
+   */
+  async #originKeysIn(name) {
+    for (const dir of [this.docsDir, this.otherDocsDir]) {
+      const head = dir ? await dir.read(name, true) : null;
+      if (!head) continue;
+      /** @type {Array<{key: string}>} */
+      const origins = (await readSavedHead(head, true)).blocks.session?.origins ?? [];
+      return new Set(origins.map((origin) => origin.key));
+    }
+    return null;
+  }
+
+  /**
+   * Delete stored origin PDFs for `hash` in `keys` that are not referenced by `name`.
+   * Does nothing when `name` exists but cannot be parsed.
+   * @param {string} hash
+   * @param {Iterable<string>} keys
+   * @param {string} name - Remaining sidecar or backup filename that may still reference the origin PDFs.
+   */
+  async #dropOrigins(hash, keys, name) {
+    let named;
+    try {
+      named = await this.#originKeysIn(name);
+    } catch {
+      return;
+    }
+    for (const key of keys) {
+      if (named?.has(key)) continue;
+      for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await dir.remove(`${hash}.${key}.pdf`).catch(() => {});
+    }
+  }
+
+  /**
+   * Write a document's incremental `.work` sidecar and any new origin PDFs it references.
    * @param {string} hash
    * @param {ArrayBuffer|Uint8Array|Blob} data
+   * @param {Array<{key: string, bytes: () => Promise<?(Uint8Array|Blob)>}>} [origins] - Origin PDFs referenced by `data`, loaded lazily only when not already stored.
+   *   When `bytes()` resolves to null, writing that PDF file is skipped while `key` remains tracked.
    */
-  async writeSidecar(hash, data) {
-    await (await this.docsDirForWrite()).write(`${hash}.work`, data);
+  async writeSidecar(hash, data, origins = []) {
+    await this.#inSidecarTurn(async () => {
+      const dir = await this.docsDirForWrite();
+      const before = this.#originKeys.get(hash) ?? await this.#originKeysIn(`${hash}.work`).catch(() => null) ?? new Set();
+      // Finish writing new origin PDFs before writing the sidecar so an interrupted save cannot leave the sidecar referencing an unwritten PDF.
+      // Any unreferenced origin PDF left by an interrupted save is later deleted by sweepOrigins.
+      for (const origin of origins) {
+        if (await this.hasOrigin(hash, origin.key)) continue;
+        const pdf = await origin.bytes();
+        if (pdf) await dir.write(`${hash}.${origin.key}.pdf`, pdf);
+      }
+      await dir.write(`${hash}.work`, data);
+      const now = new Set(origins.map((origin) => origin.key));
+      this.#originKeys.set(hash, now);
+      await this.#dropOrigins(hash, [...before].filter((key) => !now.has(key)), `${hash}.work.bak`);
+    });
     if (!this.notesBeside && !this.persistAsked) {
       this.persistAsked = true;
       navigator.storage.persist?.().catch(() => {});
@@ -1135,9 +1228,42 @@ export class LibraryStore {
     return file ? file.arrayBuffer() : null;
   }
 
-  /** @param {string} hash */
+  /**
+   * Whether origin PDF `key` is stored for document `hash`.
+   * @param {string} hash
+   * @param {string} key
+   * @returns {Promise<boolean>}
+   */
+  async hasOrigin(hash, key) {
+    const name = `${hash}.${key}.pdf`;
+    return !!(await this.docsDir?.has(name)) || !!(await this.otherDocsDir?.has(name));
+  }
+
+  /**
+   * Read a document's stored origin PDF for `key` as a Blob, or null when none exists.
+   * @param {string} hash
+   * @param {string} key
+   * @returns {Promise<?Blob>}
+   */
+  async originBlob(hash, key) {
+    for (const dir of [this.docsDir, this.otherDocsDir]) {
+      const file = dir ? await dir.read(`${hash}.${key}.pdf`) : null;
+      if (file) return file;
+    }
+    return null;
+  }
+
+  /**
+   * Delete a document's sidecar and any origin PDFs it references that the backup does not.
+   * @param {string} hash
+   */
   async deleteSidecar(hash) {
-    for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await dir.remove(`${hash}.work`).catch(() => {});
+    await this.#inSidecarTurn(async () => {
+      const named = await this.#originKeysIn(`${hash}.work`).catch(() => null);
+      for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await dir.remove(`${hash}.work`).catch(() => {});
+      this.#originKeys.delete(hash);
+      await this.#dropOrigins(hash, named ?? [], `${hash}.work.bak`);
+    });
   }
 
   /**
@@ -1145,10 +1271,12 @@ export class LibraryStore {
    * @returns {Promise<boolean>}
    */
   async backupSidecar(hash) {
-    const file = await this.sidecarBlob(hash);
-    if (!file) return false;
-    await (await this.docsDirForWrite()).write(`${hash}.work.bak`, file);
-    return true;
+    return this.#inSidecarTurn(async () => {
+      const file = await this.sidecarBlob(hash);
+      if (!file) return false;
+      await (await this.docsDirForWrite()).write(`${hash}.work.bak`, file);
+      return true;
+    });
   }
 
   /**
@@ -1157,17 +1285,50 @@ export class LibraryStore {
    * @returns {Promise<boolean>} Whether a backup existed.
    */
   async restoreSidecarBackup(hash) {
-    const dir = await this.docsDirForWrite();
-    const file = await dir.read(`${hash}.work.bak`);
-    if (!file) return false;
-    await dir.write(`${hash}.work`, file);
-    await dir.remove(`${hash}.work.bak`).catch(() => {});
-    return true;
+    return this.#inSidecarTurn(async () => {
+      const dir = await this.docsDirForWrite();
+      const file = await dir.read(`${hash}.work.bak`);
+      if (!file) return false;
+      const replaced = await this.#originKeysIn(`${hash}.work`).catch(() => null);
+      await dir.write(`${hash}.work`, file);
+      await dir.remove(`${hash}.work.bak`).catch(() => {});
+      this.#originKeys.delete(hash);
+      await this.#dropOrigins(hash, replaced ?? [], `${hash}.work`);
+      return true;
+    });
   }
 
-  /** @param {string} hash */
+  /**
+   * Delete a document's sidecar backup and any origin PDFs it references that the sidecar does not.
+   * @param {string} hash
+   */
   async deleteSidecarBackup(hash) {
-    for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await dir.remove(`${hash}.work.bak`).catch(() => {});
+    await this.#inSidecarTurn(async () => {
+      const named = await this.#originKeysIn(`${hash}.work.bak`).catch(() => null);
+      for (const dir of [this.docsDir, this.otherDocsDir]) if (dir) await dir.remove(`${hash}.work.bak`).catch(() => {});
+      await this.#dropOrigins(hash, named ?? [], `${hash}.work`);
+    });
+  }
+
+  /** Delete every stored origin PDF not referenced by its document's sidecar or sidecar backup. */
+  async sweepOrigins() {
+    await this.#inSidecarTurn(async () => {
+      /** @type {Map<string, ?Set<string>>} Origin keys referenced by each document's sidecar and backup, or null when either cannot be read. */
+      const named = new Map();
+      for (const dir of [this.docsDir, this.otherDocsDir]) {
+        for (const name of dir ? await dir.names() : []) {
+          const origin = ORIGIN_FILE.exec(name);
+          if (!origin) continue;
+          const [, hash, key] = origin;
+          if (!named.has(hash)) {
+            named.set(hash, await Promise.all([this.#originKeysIn(`${hash}.work`), this.#originKeysIn(`${hash}.work.bak`)])
+              .then(([work, backup]) => new Set([...work ?? [], ...backup ?? []]), () => null));
+          }
+          const keys = named.get(hash);
+          if (keys && !keys.has(key)) await /** @type {DocsDir} */ (dir).remove(name).catch(() => {});
+        }
+      }
+    });
   }
 
   /**
@@ -1573,17 +1734,28 @@ export class LibraryStore {
   }
 
   /**
-   * Copy or move saved work for `hashes` from `from` into this root folder.
+   * Copy or move sidecars and their referenced origin PDFs for `hashes` from `from` into this root folder.
    * @param {DocsDir} from
-   * @param {string[]} hashes - Document hashes to transfer from `from`.
-   * @param {boolean} move - Whether to delete each transferred file from `from`.
+   * @param {string[]} hashes
+   * @param {boolean} move
    */
   async takeSavedWork(from, hashes, move) {
+    const names = move ? await from.names() : [];
     for (const hash of hashes) {
       const file = await from.read(`${hash}.work`);
       if (!file) continue;
-      await this.writeSidecar(hash, file);
-      if (move) await from.remove(`${hash}.work`).catch(() => {});
+      /** @type {Array<{key: string}>} */
+      let origins = [];
+      try {
+        origins = (await readSavedHead(file, true)).blocks.session?.origins ?? [];
+      } catch { /* A sidecar this build cannot read is taken as it is. */ }
+      await this.writeSidecar(hash, file, origins.map(({ key }) => ({ key, bytes: () => from.read(`${hash}.${key}.pdf`) })));
+      if (!move) continue;
+      // `.work.bak` is an undo backup from a finished session and is not transferred.
+      // Delete it and all origin PDFs for `hash` so `from` does not stay listed as having saved work.
+      for (const name of names) {
+        if (name === `${hash}.work` || name === `${hash}.work.bak` || ORIGIN_FILE.exec(name)?.[1] === hash) await from.remove(name).catch(() => {});
+      }
     }
   }
 
@@ -1667,14 +1839,14 @@ export class LibraryStore {
   }
 
   /**
-   * Hashes with a sidecar or a sidecar backup in either docs directory.
+   * Document hashes with a sidecar, sidecar backup, or stored origin PDF in either docs directory.
    * @returns {Promise<Set<string>>}
    */
   async savedWorkHashes() {
     const out = new Set();
     for (const dir of [this.docsDir, this.otherDocsDir]) {
       for (const file of dir ? await dir.list() : []) {
-        const m = /^([0-9a-f]{16})\.work(?:\.bak)?$/.exec(file.name);
+        const m = /^([0-9a-f]{16})\.work(?:\.bak)?$/.exec(file.name) ?? ORIGIN_FILE.exec(file.name);
         if (m) out.add(m[1]);
       }
     }
@@ -1843,9 +2015,11 @@ export class LibraryStore {
 
   /**
    * Delete the thumbnails and page previews no manifest entry references, evict previews past the budget, and record the total.
+   * Also delete stored origin PDFs not referenced by a sidecar or sidecar backup.
    * @param {LibraryManifest} manifest
    */
   async trimCaches(manifest) {
+    await this.sweepOrigins().catch(() => {});
     const entries = Object.values(manifest.docs);
     const inUse = new Set(entries.map((e) => e.hash));
     const settled = !entries.some((e) => e.status === 'pending');

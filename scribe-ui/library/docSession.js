@@ -230,7 +230,7 @@ export class DocSessions {
     const doc = await scribeLib.openDocument({ pdfFiles: [file] }, records ? {
       pdfWorkerN: 1,
       saved: {
-        records, work, pageDims: dims ? dims.map(([width, height]) => [width, height]) : undefined, text, onError,
+        records, work, pageDims: dims ? dims.map(([width, height]) => [width, height]) : undefined, text, onError, origin: (key) => store.originBlob(ref.hash, key),
       },
     } : {
       pdfWorkerN: 1, usePDFText: { native: { main: false, supp: false }, ocr: { main: false, supp: false } },

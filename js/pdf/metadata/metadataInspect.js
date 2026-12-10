@@ -251,6 +251,7 @@ export function getMetadata(pdfBytes) {
 /**
  * Doc-level metadata report.
  * Reads the primary source plus any foreign sources from cross-document page copy (attached as `additionalSources`).
+ * A foreign source whose bytes have not been read yet is listed there with a null `report`.
  * Returns null for a document with no PDF source.
  * @param {import('../../containers/scribeDoc.js').ScribeDoc} doc
  * @returns {?object}
@@ -264,8 +265,9 @@ export function getMetadataImpl(doc) {
   if (images.sources && images.sources.size > 1) {
     const extra = [];
     for (const [id, src] of images.sources) {
-      if (id === images.primarySourceId || !src?.pdfData) continue;
-      extra.push({ sourceId: id, report: getMetadata(toU8(src.pdfData)) });
+      if (id === images.primarySourceId || !src) continue;
+      if (src.pdfData) extra.push({ sourceId: id, report: getMetadata(toU8(src.pdfData)) });
+      else if (src.loadBytes) extra.push({ sourceId: id, report: null });
     }
     if (extra.length) report.additionalSources = extra;
   }

@@ -15,7 +15,7 @@ import { filedAs, titleOf } from './libraryStore.js';
 /**
  * Open a document from the document library.
  * @param {{readFile: (relPath: string) => Promise<File>, recordsBlob: (hash: string) => Promise<?Blob>, sidecarBlob: (hash: string) => Promise<?Blob>,
- *   writeRecords: (hash: string, blob: Blob) => Promise<void>}} store
+ *   originBlob: (hash: string, key: string) => Promise<?Blob>, writeRecords: (hash: string, blob: Blob) => Promise<void>}} store
  * @param {string} relPath
  * @param {import('./libraryStore.js').LibraryDocEntry} entry
  * @param {{deferText?: boolean, skipFontOpt?: boolean, pdfWorkerN?: number, sessions?: ?import('./docSession.js').DocSessions}} [opts]
@@ -45,7 +45,10 @@ export const openLibraryDoc = async (store, relPath, entry, {
   }
   if (!doc) {
     doc = await scribeLib.openDocument({ pdfFiles: [file] }, {
-      pdfWorkerN, saved: { records: /** @type {Blob} */ (records), work, pageDims: entry.pageDims?.map(([width, height]) => [width, height]) },
+      pdfWorkerN,
+      saved: {
+        records: /** @type {Blob} */ (records), work, pageDims: entry.pageDims?.map(([width, height]) => [width, height]), origin: (key) => store.originBlob(/** @type {string} */ (entry.hash), key),
+      },
     });
     if (!deferText) await doc.textReady;
   }
@@ -83,6 +86,8 @@ export function createDocLoads({ sessions, engine, getStore }) {
     const pageCount = entry.pageDims.length;
     (async () => {
       for (let n = Math.max(0, pageN - 2); n <= Math.min(pageCount - 1, pageN + 2); n++) {
+        // The store does not cache rasters for pages from other sources, so rendering here would load the origin PDF and start its worker for nothing.
+        if (entry.pageSources?.[n] === -1) continue;
         await userLoadIdle();
         await sessions.raster(ref, n, true);
       }
@@ -133,7 +138,7 @@ export function createDocLoads({ sessions, engine, getStore }) {
     const edited = () => !!(/** @type {typeof doc & {_libraryEdited?: boolean}} */ (doc))._libraryEdited;
     return {
       doc,
-      initialPage: Math.min(pageN, doc.pageMetrics.length - 1),
+      initialPage: Math.max(0, Math.min(pageN, doc.pageMetrics.length - 1)),
       name: titleOf(relPath),
       raster: (n) => (edited() ? null : sessions.pageImage(hash, n, ref, filedAs(doc, n))),
       rendered: (n, bitmap) => { if (!edited()) sessions.storeFromBitmap(ref, n, bitmap, filedAs(doc, n)).catch(() => {}); },

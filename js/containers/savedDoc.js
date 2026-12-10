@@ -1,7 +1,12 @@
 import { inflateRecord } from './pageStore.js';
 
 export const SAVED_MAGIC = 0x57524353;
-export const SAVED_VERSION = 1;
+/**
+ * The newest saved-file version this build reads and writes.
+ * Version 2 extends version 1 by recording pages from other files in the session block.
+ * It is written only when a saved file includes pages from other files.
+ */
+export const SAVED_VERSION = 2;
 export const SAVED_PREAMBLE = 16;
 
 /**
@@ -55,7 +60,8 @@ export const savedHeadLength = (pre) => SAVED_PREAMBLE + pre.getUint32(8, true) 
 export async function readSavedHead(file, blocksOnly = false) {
   const pre = new DataView(await file.slice(0, SAVED_PREAMBLE).arrayBuffer());
   if (pre.byteLength < SAVED_PREAMBLE || pre.getUint32(0, true) !== SAVED_MAGIC) throw new Error('The saved file is not one this version of the application wrote.');
-  if (pre.getUint32(4, true) !== SAVED_VERSION) throw new Error(`The saved file is of version ${pre.getUint32(4, true)}, and this version of the application reads version ${SAVED_VERSION}.`);
+  const version = pre.getUint32(4, true);
+  if (version < 1 || version > SAVED_VERSION) throw new Error(`The saved file is of version ${version}, and this version of the application reads versions 1 to ${SAVED_VERSION}.`);
   const blocksLength = pre.getUint32(8, true);
   const decoder = new TextDecoder();
   const blocks = JSON.parse(decoder.decode(await file.slice(SAVED_PREAMBLE, SAVED_PREAMBLE + blocksLength).arrayBuffer()));
@@ -111,11 +117,16 @@ export async function openSavedDoc(records, work = null) {
      * @type {?Array<?number>}
      */
     const sources = top.blocks.session?.pageSourceIndices ?? base.blocks.session?.pageSourceIndices ?? null;
+    /**
+     * Per-page origin entry for pages from other files, or null for the document's own pages.
+     * @type {?Array<?[number, number, number]>}
+     */
+    const origins = top.blocks.session?.pageOrigins ?? null;
     slots = topTable.pages.map((row, n) => {
       if (typeof row === 'number') return baseSlots[row];
       const saved = own[n];
       // When a standalone work file predates ingest, point pages that match the new base records file at baseSlots so the next save stores them by index.
-      const same = saved && topTable.layer === baseTable.layer ? baseSlots[sources?.[n] ?? n] : null;
+      const same = saved && topTable.layer === baseTable.layer && !origins?.[n] ? baseSlots[sources?.[n] ?? n] : null;
       return same && same.row.every((field, k) => field === saved.row[k]) ? same : saved;
     });
   }

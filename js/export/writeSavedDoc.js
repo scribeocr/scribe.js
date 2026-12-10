@@ -1,4 +1,4 @@
-import { scribeEnvelope, scribeSegmentHeader } from './export.js';
+import { savedOriginsOf, scribeEnvelope, scribeSegmentHeader } from './export.js';
 import { deflateRecord } from '../containers/pageStore.js';
 import { SAVED_MAGIC, SAVED_PREAMBLE, SAVED_VERSION } from '../containers/savedDoc.js';
 import { crc32 } from '../utils/byteStream.js';
@@ -7,7 +7,10 @@ import { crc32 } from '../utils/byteStream.js';
  * Serialize a document's metadata blocks and active-layer page records into the document-library binary format.
  * Writes an incremental work file against the base records file when `doc` was opened from saved files, or a full base records file otherwise.
  * @param {import('../containers/scribeDoc.js').ScribeDoc} doc
- * @returns {Promise<{parts: Array<Uint8Array>, textChanged: boolean}>} File byte chunks, with `textChanged` true when page records, page order, or layer differ from the prior saved state.
+ * @returns {Promise<{parts: Array<Uint8Array>, textChanged: boolean, origins: Array<{key: string, bytes: () => Promise<?Uint8Array>}>}>}
+ *   File byte chunks, with `textChanged` true when page records, page order, or layer differ from the prior saved state.
+ *   `origins` lists external-source PDFs for the caller to store under each entry's `key`.
+ *   `bytes()` lazily produces each origin PDF's bytes, resolving to `null` if a previously stored PDF is missing.
  */
 export async function writeSavedDoc(doc) {
   const { active } = doc.pageStore;
@@ -15,7 +18,8 @@ export async function writeSavedDoc(doc) {
   let layer = active;
   if (active !== null && active !== 'pdf') layer = 'User Upload';
   const pageCount = active === null ? 0 : doc.pageStore.slotCount(active);
-  const envelope = scribeEnvelope(doc, true, active);
+  const taken = await savedOriginsOf(doc);
+  const envelope = scribeEnvelope(doc, true, active, taken);
   const header = { ...scribeSegmentHeader(envelope, pageCount), tableLinks: doc.tableLinkSuggestions };
   const prior = doc._saved;
   const saved = prior && prior.layer === layer ? prior : null;
@@ -92,7 +96,8 @@ export async function writeSavedDoc(doc) {
   const preamble = new Uint8Array(SAVED_PREAMBLE);
   const view = new DataView(preamble.buffer);
   view.setUint32(0, SAVED_MAGIC, true);
-  view.setUint32(4, SAVED_VERSION, true);
+  // Version-1 readers ignore `pageOrigins` and read foreign `pageSourceIndices` entries against the document's own source PDF, so external origins require `SAVED_VERSION`.
+  view.setUint32(4, taken.origins.length ? SAVED_VERSION : 1, true);
   view.setUint32(8, blocksBytes.length, true);
   view.setUint32(12, tableBytes.length, true);
 
@@ -100,5 +105,9 @@ export async function writeSavedDoc(doc) {
   doc._saved = {
     layer, keys, keyOf: saved ? saved.keyOf : new Map(), baseBlocks, basePages: prior ? prior.basePages : -1,
   };
-  return { parts: [preamble, blocksBytes, tableBytes, ...records, ...rest], textChanged };
+  return {
+    parts: [preamble, blocksBytes, tableBytes, ...records, ...rest],
+    textChanged,
+    origins: taken.origins.map(({ key, bytes }) => ({ key, bytes })),
+  };
 }

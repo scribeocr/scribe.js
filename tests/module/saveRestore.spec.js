@@ -420,6 +420,11 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
    * @type {Record<string, any>}
    */
   const fromSaved = {};
+  /**
+   * Results recorded from the filing once it holds pages of two other files.
+   * @type {{whileMissing?: Record<string, unknown>, [key: string]: unknown}}
+   */
+  const outside = {};
 
   beforeAll(async () => {
     const filing = await scribe.openDocument([filingPath]);
@@ -533,7 +538,124 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     fromOcr.resolveCitation('3');
     fromOcr.resolveDocAddress('scribe-doc://0123456789abcdef/2?cite=3');
     fromSaved.lookupChangesText = (await writeSavedDoc(fromOcr)).textChanged;
+
+    const tables = await scribe.openDocument([`${ASSETS_PATH}/border_patrol_tables.pdf`]);
+    const article = await scribe.openDocument([`${ASSETS_PATH}/academic_article_1.pdf`]);
+    const drawing = async (/** @type {typeof filing} */ shown, /** @type {number} */ n) => (await shown.renderPageImage(n, { dpi: 36 })).dataUrl;
+    const asDrawn = { tables2: await drawing(tables, 2), tables3: await drawing(tables, 3), article: await drawing(article, 0) };
+    filing.insertPages([...tables.copyPages([1, 2, 3]), ...article.copyPages([0])], 1);
+    await tables.close();
+    await article.close();
+
+    const sizes = (/** @type {typeof filing} */ shown) => shown.pageMetrics.map((pm) => `${pm.dims.width}x${pm.dims.height}`);
+    const firstWords = (/** @type {typeof filing} */ shown) => shown.pageMetrics.map((_, n) => shown.getPage(n)?.lines[0]?.words[0]?.text ?? null);
+    /** @type {Map<string, Blob>} The origin files a store would hold, by key. */
+    const originFiles = new Map();
+    const keep = async (/** @type {Awaited<ReturnType<typeof writeSavedDoc>>} */ saved) => {
+      for (const origin of saved.origins) if (!originFiles.has(origin.key)) originFiles.set(origin.key, new Blob([await origin.bytes()]));
+    };
+    /** @type {Set<string>} Keys of the origin files that are missing from the store for now. */
+    const gone = new Set();
+    const openSaved = (/** @type {Awaited<ReturnType<typeof writeSavedDoc>>} */ saved, text = true) => scribe.openDocument({ pdfFiles: [filingPath] }, {
+      saved: {
+        records, work: new Blob(saved.parts), text, origin: async (/** @type {string} */ key) => (gone.has(key) ? null : originFiles.get(key) ?? null),
+      },
+    });
+    const overlay = { displayMode: /** @type {'invis'} */ ('invis'), addOverlay: true };
+
+    const withOutside = await writeSavedDoc(filing);
+    await keep(withOutside);
+    const first = await openSaved(withOutside);
+    await first.textReady;
+    const unchanged = await writeSavedDoc(first);
+    outside.unchangedSave = [unchanged.textChanged, unchanged.origins.map((origin) => origin.key)];
+    outside.atOpen = { sizes: sizes(first), firstWords: firstWords(first) };
+
+    const second = await openSaved(withOutside);
+    await second.textReady;
+    gone.add('233f277cbd4564cc');
+    outside.whileMissing = {
+      tablesPage: await second.renderPageImage(1, { dpi: 36 }).then((drawn) => `drawn, ok ${drawn.ok}`, (err) => err.message),
+      ownPage: (await second.renderPageImage(0, { dpi: 36 })).ok,
+      exported: await second.exportData('pdf', overlay).then(() => 'exported', (err) => err.message),
+    };
+    second.deletePages([1]);
+    const savedWhileMissing = await writeSavedDoc(second);
+    outside.whileMissing.keys = savedWhileMissing.origins.map((origin) => origin.key);
+    gone.clear();
+    outside.returned = await drawing(second, 1) === asDrawn.tables2;
+    const afterMissing = await openSaved(savedWhileMissing, false);
+    outside.reopenedAfterMissing = { sizes: sizes(afterMissing), sameDrawing: await drawing(afterMissing, 2) === asDrawn.tables3 };
+    await afterMissing.close();
+
+    const afterDelete = await writeSavedDoc(second);
+    await keep(afterDelete);
+    outside.afterDelete = afterDelete.origins.map((origin) => origin.key);
+    second.insertPages(first.copyPages([4]), second.pageMetrics.length);
+    const withLent = await writeSavedDoc(second);
+    const lentBytes = new Uint8Array(await /** @type {{bytes: () => Promise<ArrayBuffer>}} */ (withLent.origins.find((origin) => origin.key === '9b01388d38fd7142')).bytes());
+    const articleBytes = new Uint8Array(await /** @type {Blob} */ (originFiles.get('9b01388d38fd7142')).arrayBuffer());
+    outside.lent = {
+      keys: withLent.origins.map((origin) => origin.key),
+      sameBytes: lentBytes.length === articleBytes.length && lentBytes.every((byte, i) => byte === articleBytes[i]),
+    };
+
+    const segmented = /** @type {ArrayBuffer} */ (await second.exportData('scribe', sessionOptions));
+    const single = /** @type {string} */ (await second.exportData('scribe', { scribeSession: true, compressScribe: false }));
+    outside.defaultFileHasSession = 'session' in JSON.parse(/** @type {string} */ (await second.exportData('scribe', { compressScribe: false, includeOcrScribe: false })));
+    await second.close();
+    const besideSegmented = await scribe.openDocument({ pdfFiles: [filingPath], scribeFiles: [segmented] });
+    outside.segmentedSession = { sizes: sizes(besideSegmented), firstWords: firstWords(besideSegmented), sameDrawing: await drawing(besideSegmented, 2) === asDrawn.tables3 };
+    await besideSegmented.close();
+    const besideSingle = await scribe.openDocument({ pdfFiles: [filingPath], scribeFiles: [new TextEncoder().encode(single).buffer] });
+    outside.singleSession = { sizes: sizes(besideSingle), firstWords: firstWords(besideSingle) };
+    await besideSingle.close();
+    const sessionAlone = await scribe.openDocument({ scribeFiles: [new TextEncoder().encode(single).buffer] });
+    outside.sessionAlone = sizes(sessionAlone);
+    await sessionAlone.close();
+
+    outside.drawnAtOpen = await drawing(first, 4) === asDrawn.article;
+    const exportedPdf = /** @type {ArrayBuffer} */ (await first.exportData('pdf', overlay));
+    const exported = await scribe.openDocument({ pdfFiles: [exportedPdf] });
+    outside.exportedSizes = sizes(exported);
+    await exported.close();
+    first.deletePages([1, 2, 3, 4]);
+    const ownAgain = await writeSavedDoc(first);
+    await first.close();
+    const ownPagesOnly = await openSaved(ownAgain, false);
+    outside.ownAgain = { keys: ownAgain.origins.map((origin) => origin.key), sizes: sizes(ownPagesOnly) };
+    await ownPagesOnly.close();
+    const versionOf = async (/** @type {Awaited<ReturnType<typeof writeSavedDoc>>} */ saved) => new DataView(await new Blob(saved.parts).slice(4, 8).arrayBuffer()).getUint32(0, true);
+    outside.versions = [await versionOf(withOutside), await versionOf(ownAgain)];
+
+    const refusal = (/** @type {() => void} */ paste) => {
+      try {
+        paste();
+        return 'pasted';
+      } catch (err) {
+        return /** @type {Error} */ (err).message;
+      }
+    };
+    outside.kinds = {
+      imageIntoPdf: refusal(() => filing.insertPages(pages.copyPages([0]), 0)),
+      pdfIntoImage: refusal(() => pages.insertPages(filing.copyPages([0]), 0)),
+      pageCounts: [filing.pageMetrics.length, pages.pageMetrics.length],
+    };
+
     await fromOcr.close();
+
+    filing.deletePages(filing.pageMetrics.map((_, n) => n));
+    const emptiedFile = /** @type {ArrayBuffer} */ (await filing.exportData('scribe', sessionOptions));
+    const emptiedWork = new Blob((await writeSavedDoc(filing)).parts);
+    const emptiedSession = await scribe.openDocument({ pdfFiles: [filingPath], scribeFiles: [emptiedFile] });
+    fromSaved.emptiedSessionPages = emptiedSession.pageMetrics.length;
+    await emptiedSession.close();
+    fromSaved.emptiedSavedPages = await scribe.openDocument({ pdfFiles: [filingPath] }, { saved: { records, work: emptiedWork } }).then(async (emptied) => {
+      await emptied.textReady;
+      const pageCount = emptied.pageMetrics.length;
+      await emptied.close();
+      return pageCount;
+    }, (err) => err.message);
 
     await filing.close();
     await image.close();
@@ -575,8 +697,75 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     expect(fromSaved.lookupChangesText, 'a citation lookup and an address lookup were reported as changed text at the next save').toBe(false);
   });
 
+  test('A document saved with every page deleted reopens with no pages', () => {
+    expect(fromSaved.emptiedSessionPages, 'a session saved with no pages brought the PDF\'s pages back when reopened beside it').toBe(0);
+    expect(fromSaved.emptiedSavedPages, 'a document saved with no pages failed to open from its saved files, or its pages came back').toBe(0);
+  });
+
   test('An export waiting on a document that is closed while its text is read is rejected', () => {
     expect(fromSaved.closedExport, 'an export must not be written from a document closed before its text arrived').toBe('The document could not be loaded, so it was not exported.');
+  });
+
+  test('Pages taken from other files are the same pages when the document is opened from its saved files', () => {
+    expect(outside.atOpen, 'a document saved with pages of two other files reopened with other page sizes or other text').toEqual({
+      sizes: ['2550x3300', '3300x2550', '3300x2550', '3300x2550', '2025x3000', '2550x3300', '2550x3300', '2550x3300', '2550x3300'],
+      firstWords: ['MOCKWORD', 'SECTOR', 'SECTOR', 'Apprehension/Seizure', 'WHISTLEBLOWERS', 'UNITED', '-3-', '-4-', '-5-'],
+    });
+    expect(outside.drawnAtOpen, 'the article page of the reopened document is not drawn as the article\'s page').toBe(true);
+    expect(outside.unchangedSave, 'a save of the reopened document, with nothing edited, reported changed text or named other origin files')
+      .toEqual([false, ['233f277cbd4564cc', '9b01388d38fd7142']]);
+  });
+
+  test('A document reopened from its saved files exports the pages of other files at their own sizes', () => {
+    expect(outside.exportedSizes, 'the PDF exported from the reopened document does not hold each page at the size of the file it came from')
+      .toEqual(['2550x3300', '3300x2550', '3300x2550', '3300x2550', '2025x3000', '2550x3300', '2550x3300', '2550x3300', '3300x2550']);
+  });
+
+  test('A page whose saved file is missing is left blank and refused in plain words, and comes back with the file', () => {
+    expect(outside.whileMissing, 'a page whose origin file is missing was drawn from some other page, stopped the document\'s own pages, was exported, or lost its origin at a save').toEqual({
+      tablesPage: 'The saved copy of the file this page came from is missing.',
+      ownPage: true,
+      exported: 'The saved copy of a file this document takes pages from is missing, so it was not exported.',
+      keys: ['233f277cbd4564cc', '9b01388d38fd7142'],
+    });
+    expect(outside.returned, 'a page of a file that was missing is not drawn as its own page once the file is back').toBe(true);
+    expect(outside.reopenedAfterMissing, 'a save made while an origin file was missing did not keep that file\'s remaining pages at their places in it').toEqual({
+      sizes: ['2550x3300', '3300x2550', '3300x2550', '2025x3000', '2550x3300', '2550x3300', '2550x3300', '2550x3300'],
+      sameDrawing: true,
+    });
+  });
+
+  test('A save keeps only the pages of another file that the document still has, and takes the pages lent by a document that never drew them', () => {
+    expect(outside.afterDelete, 'a save after one of three pages of another file was deleted still stores all three, or lost the other origin')
+      .toEqual(['0fe26bd2f3ee730e', '9b01388d38fd7142']);
+    expect(outside.lent, 'a page copied from a reopened document that had not read its origin was saved without the origin\'s bytes, or as a second copy of an origin already held')
+      .toEqual({ keys: ['0fe26bd2f3ee730e', '9b01388d38fd7142'], sameBytes: true });
+    expect(outside.ownAgain, 'a document saved after every page of another file was deleted still names an origin, or did not reopen as its own pages').toEqual({
+      keys: [],
+      sizes: ['2550x3300', '2550x3300', '2550x3300', '2550x3300', '2550x3300'],
+    });
+    expect(outside.versions, 'a saved file with pages of other files is not marked as the form that names them, or one without is no longer the form that earlier builds read')
+      .toEqual([2, 1]);
+  });
+
+  test('A session file keeps the pages taken from other files, and a default .scribe file gains nothing', () => {
+    const pagesSaved = {
+      sizes: ['2550x3300', '3300x2550', '3300x2550', '2025x3000', '2550x3300', '2550x3300', '2550x3300', '2550x3300', '2025x3000'],
+      firstWords: ['MOCKWORD', 'SECTOR', 'Apprehension/Seizure', 'WHISTLEBLOWERS', 'UNITED', '-3-', '-4-', '-5-', 'WHISTLEBLOWERS'],
+    };
+    expect(outside.segmentedSession, 'a segmented session file reopened beside the PDF without the pages of other files as they were saved').toEqual({ ...pagesSaved, sameDrawing: true });
+    expect(outside.singleSession, 'a single-JSON session file reopened beside the PDF without the pages of other files as they were saved').toEqual(pagesSaved);
+    expect(outside.sessionAlone, 'a session file opened with no PDF beside it gave a page the size of another page')
+      .toEqual(['612x792', '3300x2550', '3300x2550', '2025x3000', '2550x3300', '2550x3300', '2550x3300', '2550x3300', '2025x3000']);
+    expect(outside.defaultFileHasSession, 'a default .scribe export must hold no session block, with or without pages of other files').toBe(false);
+  });
+
+  test('A page whose picture the document cannot draw is refused at the paste', () => {
+    expect(outside.kinds, 'an image page went into a PDF document, or a PDF page into a document made of images, where neither can be drawn').toEqual({
+      imageIntoPdf: 'Pages copied from an image cannot be pasted into a PDF. Insert the image file instead.',
+      pdfIntoImage: 'A PDF\'s pages cannot be added to a document made of images.',
+      pageCounts: [9, 3],
+    });
   });
 
   for (const state of states) {

@@ -150,17 +150,18 @@ class ThumbTouch {
  * @property {Set<number>} selected - The batch selection (mutated in place by the core).
  * @property {Map<number, ThumbRow>} mounted - The currently mounted rows (mutated in place).
  * @property {number} PAD - Panel top padding in px.
+ * @property {number} topInset - Space in px reserved above the first row (live).
  * @property {number[]} offsets - Cumulative row tops (live).
  * @property {number[]} heights - Full row heights (live).
- * @property {number[]} lefts - Per-cell left offsets (live); grid x, or PAD in the rail.
+ * @property {number[]} lefts - Per-cell left offsets in px (live), equal to `PAD` in single-column mode.
  * @property {number} pageCount - Page count of the current document (live).
  * @property {number} THUMB_W - Thumbnail image (cell) width in px.
- * @property {number} gridCols - Columns in the current layout (live); 1 is the rail, more is the grid.
- * @property {number[]} rowStrides - Per-row vertical stride in px (live, grid mode), indexed by row; empty in the rail.
+ * @property {number} gridCols - Column count in the panel (live), 1 in rail mode or more in grid mode.
+ * @property {number[]} rowStrides - Per-row vertical stride in px (live), indexed by grid row and empty in rail mode.
  * @property {(y: number) => number} rowAt - Largest page index whose row top is at or above content-y `y` (live geometry).
  * @property {number} GRID_GAP - Gap in px between grid cells.
- * @property {number} activePage - The single page shown in the main viewer; reorder re-keys it on a move.
- * @property {?ThumbDrag} drag - The in-flight drag, or null. Owned here; read by the core's `updateWindow`.
+ * @property {number} activePage - The single page shown in the main viewer, re-keyed on a move.
+ * @property {?ThumbDrag} drag - The in-flight drag, or null.
  * @property {boolean} suppressClick - Set so the click ending a drag does not also select.
  * @property {() => void} computeGeometry
  * @property {(entry: ThumbRow, n: number) => void} restyleRow
@@ -170,12 +171,12 @@ class ThumbTouch {
  * @property {() => void} closeContextMenu
  * @property {(clientX: number, clientY: number, n: number) => void} openContextMenu - Open the per-page menu (touch release-in-place).
  * @property {() => void} cancelCut
- * @property {?('browse'|'edit')} roomMode - Phone Pages-room interaction mode: 'browse' is read-only, 'edit' carries the mutations.
- *   Null outside the room, which keeps the hold-to-lift/sweep/release-menu gestures.
+ * @property {?('browse'|'edit')} roomMode - Phone Pages-room interaction mode, or null outside the room.
+ *   'browse' is read-only and 'edit' enables page edits.
  * @property {boolean} pageEditMode - Whether the desktop Edit Pages mode is on.
- * @property {() => boolean} pageEditArmed - Whether page mutations are armed (Edit Pages mode on, in the room, or an ungated host).
- *   An unarmed rail turns the mouse drag into a scroll and disables the touch lift.
- * @property {() => boolean} gridInMotion - Whether the grid scrolled within the last settle window; a press on a moving grid catches the scroll instead of acting.
+ * @property {() => boolean} pageEditArmed - Whether dragging reorders pages.
+ *   When false, dragging scrolls the rail and touch lift is disabled.
+ * @property {() => boolean} gridInMotion - Whether the grid scrolled within the last settle window.
  * @property {(n: number) => void} peekShow - Show (or scrub to) the hold-to-peek page preview.
  * @property {() => void} peekHide
  * @property {(n: number) => void} peekWarm - Start the preview's crisp render during a still press, ahead of the preview popping.
@@ -498,6 +499,7 @@ export function installPageReorder(ctx) {
    * @param {number} g @returns {number}
    */
   function insertLineTop(g) {
+    if (ctx.pageCount === 0) return ctx.topInset;
     const last = ctx.pageCount - 1;
     if (g < ctx.pageCount) return ctx.offsets[g];
     return ctx.gridCols <= 1 ? ctx.offsets[last] + ctx.heights[last] : ctx.offsets[last];
@@ -1187,6 +1189,8 @@ export function installPageReorder(ctx) {
     if (ctx.roomMode === 'edit' && ctx.gridInMotion()) return;
     e.preventDefault();
     e.stopPropagation();
+    // preventDefault() suppresses default focus transfer, so focus the rail explicitly for keyboard shortcuts.
+    ctx.panelElem.focus({ preventScroll: true });
     ctx.togglePageSelect(n);
     touch = new ThumbTouch(e, n, 'edit', ctx.scrollElem.scrollTop);
     touch.painting = true;

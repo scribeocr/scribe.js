@@ -1,6 +1,7 @@
 import scribe from '../../scribe.js';
 import { fillShapeFlags } from '../../js/containers/pageStore.js';
 import { ScribeViewer } from '../viewer.js';
+import { viewerClaimsKeystroke, getActiveViewer, setActiveViewer } from '../js/viewerRuntime.js';
 // Both engines are imported so `ScribeViewer.customSelection` can toggle between them at runtime.
 // Import only one for a slimmer build.
 import '../js/selection/customSelectionEngine.js';
@@ -35,7 +36,7 @@ import {
 } from '../js/editTextStyle.js';
 import { createCommentsPanel, COMMENT_SVG } from '../js/controls/commentsPanel.js';
 import {
-  createHighlightTool, createDropZone, openDocumentFromFile, filesNamedForPdf, createRedactTool, createEditTextTool,
+  createHighlightTool, createDropZone, openDocumentFromFile, pdfFromImages, filesNamedForPdf, createRedactTool, createEditTextTool,
   createGraphicsEditTool, createFillSignTool, createEditPagesTool, createRecognizeTextTool, createExtractTablesTool, createInspectDocumentTool,
   createProofreadTextTool, createCompareVersionsTool, docProofreadable, DOCUMENT_IMPORT_SOURCES,
 } from '../js/controls/tools.js';
@@ -252,6 +253,8 @@ const SIDEBAR_TABS_HEIGHT = 36;
 const AUTO_FIT_MAX_SCALE = 1.25;
 /** The widest raster, in device pixels, the automatic fit zooms to. */
 const AUTO_FIT_MAX_RASTER_PX = 3500;
+/** Default drop hint shown when an open document has no pages. */
+const EMPTY_DOC_HINT = 'or drop PDFs or images here';
 
 /** Height of the mode bar (the strip carrying the active tool mode's identity, description, and controls), in px, matching its CSS. */
 const MODE_BANNER_HEIGHT = 40;
@@ -600,6 +603,69 @@ function attachSheetDrag(sheet, handle, {
     }
   }, true);
 }
+
+/**
+ * Common fields of an item in `_tabs`.
+ * @typedef {Object} ViewerTabFields
+ * @property {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
+ * @property {string} name
+ * @property {number} lastPage - 0-based page index the tab was left on.
+ * @property {number} lastUse - Monotonic use counter from the tab's last activation.
+ * @property {boolean} asleep - Worker pools are suspended while main-thread state is kept.
+ * @property {boolean} waking - Worker pools are respawning during activation.
+ * @property {?{kind: 'danger'|'warn', lead: string, text: string}} notice - Dismissible load message shown in a banner when the tab is active.
+ * @property {0|1} group - 0 for the left lane, 1 for the right group.
+ * @property {boolean} preview - Replaced by the next preview tab opened in the same group.
+ * @property {boolean} [anchored] - Pinned tab that redirects document library and citation opens to the other split group when that group has no pinned tab.
+ * @property {boolean} [fitWidth] - Fit page width when first shown in the right group.
+ * @property {?string} [openAddress] - Document address to jump to when first shown in the right group.
+ * @property {boolean} [placedByAddress] - Whether activation already scrolled to `openAddress`.
+ * @property {string} [icon] - SVG markup shown before a Side by side item's name.
+ * @property {string} [sub] - Left-lane document name shown after a Side by side item's name.
+ * @property {boolean} [unsaved] - Whether the tab's mode session had unsaved edits when the tab strip last rendered.
+ * @property {?string} [mode] - Active or suspended tool-mode key.
+ * @property {?import('../js/controls/modes.js').ModeSession} [session]
+ * @property {?import('../../js/containers/scribeDoc.js').ScribeDoc} [modePair] - Second document compared against `doc` in Compare Versions.
+ * @property {number} [libraryOwner] - Instance id of the document library or portfolio that owns the tab.
+ * @property {string} [libraryRelPath] - Path relative to the owning store's root.
+ * @property {string} [libraryHash] - Content hash in the owning store.
+ * @property {boolean} [libraryDirty] - Whether the tab has edits not yet written to its sidecar.
+ * @property {?Promise<void>} [librarySaving] - In-flight sidecar save.
+ * @property {boolean} [libraryRecognized] - Whether recognition results are waiting to be written to the sidecar.
+ * @property {string} [librarySaveFailed] - Error message from a failed sidecar save, cleared once a save succeeds.
+ * @property {number} [draftOwner] - Instance id of the document library where this new PDF will be saved, cleared once saved.
+ * @property {string} [draftDir] - Destination subfolder path for this new PDF, or `''` for the document library root.
+ */
+
+/**
+ * A Side by side item in the right group.
+ * @typedef {ViewerTabFields & {view: SideView}} SideViewTab
+ */
+
+/**
+ * A tab in either editor group, showing an open document or a Side by side view of one.
+ * @typedef {(ViewerTabFields & {view?: undefined}) | SideViewTab} ViewerTab
+ */
+
+/**
+ * A second view of a document shown as a Side by side item in the right group.
+ * @typedef {Object} SideView
+ * @property {string} label - Item name in the tab strip.
+ * @property {string} icon - Mode icon SVG markup.
+ * @property {(viewer: ScribeViewer) => (void|Promise<void>)} configure - Applies the view to the right group's viewer once the document is shown.
+ * @property {(viewer: ScribeViewer) => void} release - Tears down the view when the right group's viewer leaves it.
+ * @property {(reason?: 'user'|'app') => void} [onClose] - Called when the item closes (`'user'` or `'app'`), or with no argument if it cannot open.
+ * @property {(doc: import('../../js/containers/scribeDoc.js').ScribeDoc) => boolean} [retarget] - Whether the view still applies when the left lane switches to `doc`.
+ * @property {boolean} [proofText] - Marks Proofread Text's Text only view.
+ * @property {boolean} [pane] - Mounts a custom element over the right group's viewer in `configure`, removes it in `release`, and manages its own scrolling.
+ * @property {(n: number) => void} [goToPage] - Scrolls a `pane` view to 0-based page `n` from the group sidebar's thumbnails.
+ * @property {import('../../js/containers/scribeDoc.js').ScribeDoc} [doc] - View-owned document displayed and disposed of in place of the left lane's document.
+ */
+
+/**
+ * Active Side by side state in the right group.
+ * @typedef {{tab: SideViewTab, link: ?(() => void), replaced: ?SideViewSlot}} SideViewSlot
+ */
 
 class ScribePDFViewer {
   static _coreErrorsWired = false;
@@ -1087,6 +1153,7 @@ class ScribePDFViewer {
         onPageOpen: async (n) => { await this.scribe.displayPage(n, true, false); this._closePagesRoom(); },
         onExtract: (pageIndices) => this.newDocumentFromPages(pageIndices),
         onInsertFromFile: (index) => this._pickFilesToInsert(index),
+        onPasteRefused: (reason) => this._showToast(reason),
         // The panel's width (or hiding it) changed, so re-inset the document into the area beside it.
         onResize: (_width, phase) => {
           if (!this.scribe.scrollContainer) return;
@@ -1196,12 +1263,6 @@ class ScribePDFViewer {
       open.openControls.style.display = 'none';
       print.printControls.style.display = 'none';
       appMenu.menuWrap.append(open.openControls, print.printControls);
-      // The Edit Text line editor types into a hidden input but keeps its own history, which `_doUndo` steps.
-      const fieldOwnsUndo = () => {
-        if (this.scribe._editTextLineEditor?.isOpen()) return false;
-        const el = document.activeElement;
-        return el instanceof HTMLElement && (el.isContentEditable || /^(INPUT|TEXTAREA)$/.test(el.tagName));
-      };
       /**
        * The app's command handlers by id, shared between the in-window app menu and a desktop shell's native menus.
        * The document commands refuse while a surface covers the document, since a shell's menu state lags a surface change by a message and a grayed in-window row still fires.
@@ -1212,8 +1273,8 @@ class ScribePDFViewer {
         print: () => { if (!this._frontSurface()) print.printElem.click(); },
         'rotate-left': () => { const v = this._activeViewer(); if (!this._frontSurface()) v.rotatePage(v.state.cp.n, -90); },
         'rotate-right': () => { const v = this._activeViewer(); if (!this._frontSurface()) v.rotatePage(v.state.cp.n, 90); },
-        undo: () => { if (fieldOwnsUndo()) document.execCommand('undo'); else if (!this._frontSurface()) this._doUndo(false); },
-        redo: () => { if (fieldOwnsUndo()) document.execCommand('redo'); else if (!this._frontSurface()) this._doUndo(true); },
+        undo: () => { if (this._fieldOwnsUndo()) document.execCommand('undo'); else if (!this._frontSurface()) this._doUndo(false); },
+        redo: () => { if (this._fieldOwnsUndo()) document.execCommand('redo'); else if (!this._frontSurface()) this._doUndo(true); },
         find: () => {
           const front = this._frontSurface();
           if (front) front.focusSearch(); else this._searchBar?.openSearch();
@@ -1370,7 +1431,7 @@ class ScribePDFViewer {
       this.pageCountElem = pageNav.pageCountElem;
       // A two-page range is not a typeable value, so focus swaps in the plain cursor page and blur restores the range.
       this.pageNumElem.addEventListener('focus', () => {
-        if (this.doc) this.pageNumElem.value = (this.scribe.state.cp.n + 1).toString();
+        if (this.doc) this.pageNumElem.value = (this.doc.pageMetrics.length === 0 ? 0 : this.scribe.state.cp.n + 1).toString();
         this.pageNumElem.select();
       });
       this.pageNumElem.addEventListener('blur', () => this._syncPageNumDisplay());
@@ -1403,6 +1464,14 @@ class ScribePDFViewer {
       this.dropZone = dropZone;
       this.openFileInputElem = openFileInputElem;
     }
+
+    /**
+     * Placeholder shown in the page area when the open document has no pages.
+     * @type {?HTMLDivElement}
+     */
+    this._emptyDocZone = null;
+    /** Whether the document-gated controls were last set for a document with no pages. */
+    this._gatedNoPages = false;
 
     if (this._thumbnailPanel) {
       const panel = this._thumbnailPanel.panelElem;
@@ -1518,6 +1587,25 @@ class ScribePDFViewer {
     document.addEventListener('keydown', onGroupKey);
     this._teardownCallbacks.push(() => document.removeEventListener('keydown', onGroupKey));
 
+    // Fallback undo/redo shortcut when focus is on the thumbnail rail, its pill, or another viewer control outside the document.
+    // The runtime, Edit Text, and Edit Graphics listeners run first and call preventDefault(), so this listener does not undo a second time.
+    const onUndoKey = (/** @type {KeyboardEvent} */ e) => {
+      const key = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+      if (e.defaultPrevented || !(e.ctrlKey || e.metaKey) || e.altKey || (key !== 'z' && key !== 'y')) return;
+      if (!viewerClaimsKeystroke(this.scribe, e, this.pdfViewerElem)
+        && !(this._rightGroup && viewerClaimsKeystroke(this._rightGroup.viewer, e, this.pdfViewerElem))) return;
+      const t = e.target;
+      if (t instanceof Node && this._libraryInstances.some((inst) => inst.containsNode?.(t))) return;
+      if (this._fieldOwnsUndo() || this._frontSurface()) return;
+      const sv = this._activeViewer();
+      const history = sv.doc?.docHistory;
+      if (!(sv.opt.enablePageEditing || (history && (history.canUndo || history.canRedo)))) return;
+      e.preventDefault();
+      this._doUndo(key === 'y' || e.shiftKey);
+    };
+    document.addEventListener('keydown', onUndoKey);
+    this._teardownCallbacks.push(() => document.removeEventListener('keydown', onUndoKey));
+
     // Ctrl/Cmd+P prints (scoped by keyboardScope), replacing the browser's print-the-page default.
     if (this._print) {
       this._teardownCallbacks.push(this._print.installPrintShortcut());
@@ -1577,7 +1665,7 @@ class ScribePDFViewer {
        *   | {kind: 'open', target: {kind: 'split'|'body', group: 0|1, rect: {left: number, top: number, width: number, height: number}, text?: string}}}
        */
       const fileDropAt = (event) => {
-        if (this.dropZone && event.target instanceof Node && this.dropZone.contains(event.target)) return { kind: 'dropZone', target: null };
+        if (event.target instanceof Node && (this.dropZone?.contains(event.target) || this._emptyDocZone?.contains(event.target))) return { kind: 'dropZone', target: null };
         for (const inst of this._libraryInstances) {
           const copy = inst.fileDropTarget(event);
           if (copy) {
@@ -1706,6 +1794,7 @@ class ScribePDFViewer {
       this._tierPageMoved(this.scribe.doc, this.scribe.state.cp.n);
       // Every op that changes the page count (paste, insert, delete, move, undo/redo) ends in displayPage, so the count refreshes here.
       this._syncPageBox();
+      if ((!!this.doc && this.doc.pageMetrics.length === 0 && !this._frontSurface()) !== this._gatedNoPages) this._syncDocGatedControls();
       this._syncDockPageNumWidth();
       if (this._updateScrollbars) this._updateScrollbars();
       if (this._thumbnailPanel) this._thumbnailPanel.setActive(this.scribe.state.cp.n);
@@ -2069,7 +2158,11 @@ class ScribePDFViewer {
         });
       }
       this._modes.register('fillSign', { tool: this._fillSignTool, kind: 'edit' });
-      if (this._editPagesTool) this._modes.register('editPages', { tool: this._editPagesTool, kind: 'edit', saves: true });
+      if (this._editPagesTool) {
+        this._modes.register('editPages', {
+          tool: this._editPagesTool, kind: 'edit', saves: true, emptyOk: true,
+        });
+      }
       if (this._recognizeTool) this._modes.register('recognize', { tool: this._recognizeTool, kind: 'stay' });
       if (this._proofreadTool) this._modes.register('proofread', { tool: this._proofreadTool, kind: 'stay', waits: true });
       if (this._extractTablesTool) this._modes.register('extractTables', { tool: this._extractTablesTool, kind: 'stay' });
@@ -2966,24 +3059,23 @@ class ScribePDFViewer {
   }
 
   /**
-   * Open a new document (tab) built from `pageIndices` of the active document.
-   * The pages are exported to PDF (original page content plus the edited text as an invisible layer), then re-imported.
-   * The round-trip yields a self-contained document that shares none of the source's fonts or image scheduler.
+   * Open a new document (tab) built from `pageIndices` of a group's document, in that group.
    * @param {Array<number>} pageIndices - 0-based page indices to extract.
+   * @param {0|1} [group=0] - The editor group whose document the pages come from.
    * @returns {Promise<void>}
    */
-  async newDocumentFromPages(pageIndices) {
-    const srcDoc = this.scribe.doc;
+  async newDocumentFromPages(pageIndices, group = 0) {
+    const g = group === 1 ? this._rightGroup : null;
+    const srcDoc = g ? g.viewer.doc : this.scribe.doc;
     if (!srcDoc) return;
     const pageArr = [...new Set(pageIndices)].filter((n) => n >= 0 && n < srcDoc.pageMetrics.length).sort((a, b) => a - b);
     if (pageArr.length === 0) return;
     try {
       const bytes = await srcDoc.exportData('pdf', { displayMode: 'invis', addOverlay: true, pageArr });
       const doc = await openDocumentFromFile(new Blob([bytes], { type: 'application/pdf' }), { pdfWorkerN: 1 });
-      const baseName = (this._activeTab >= 0 ? this._tabs[this._activeTab]?.name : null) || 'Document';
+      const baseName = (g ? g.active?.name : (this._activeTab >= 0 ? this._tabs[this._activeTab]?.name : null)) || 'Document';
       const name = `${baseName.replace(/\.pdf$/i, '')} (extract).pdf`;
-      this._tabs.push(this._newTab(doc, name));
-      await this._activateTab(this._tabs.length - 1);
+      await this._openDocAsTab(doc, name, { group });
     } catch (err) {
       console.error('Failed to create a document from the selected pages:', err);
     }
@@ -3022,10 +3114,11 @@ class ScribePDFViewer {
   }
 
   /**
-   * Open a file picker and insert the chosen PDF/image pages into the active document at `index`.
-   * @param {number} index - Insertion index in the active document (0..pageCount).
+   * Open a file picker and insert the chosen PDF/image pages into a group's document at `index`.
+   * @param {number} index - Insertion index in the document (0..pageCount).
+   * @param {0|1} [group=0] - The editor group whose document takes the pages.
    */
-  _pickFilesToInsert(index) {
+  _pickFilesToInsert(index, group = 0) {
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = '.pdf,image/*';
@@ -3034,22 +3127,26 @@ class ScribePDFViewer {
     input.addEventListener('change', async () => {
       const picked = input.files;
       input.remove();
-      if (picked && picked.length) await this.insertPagesFromFiles(picked, index);
+      if (picked && picked.length) await this.insertPagesFromFiles(picked, index, group);
     });
     document.body.appendChild(input);
     input.click();
   }
 
   /**
-   * Insert the pages of one or more files (PDFs and/or images) into the active document at `index`, in place.
+   * Insert the pages of one or more files (PDFs and/or images) into a group's document at `index`, in place.
    * @param {FileList|Array<File>} files
-   * @param {number} index - Insertion index in the active document (0..pageCount).
+   * @param {number} index - Insertion index in the document (0..pageCount).
+   * @param {0|1} [group=0] - The editor group whose document takes the pages.
    * @returns {Promise<void>}
    */
-  async insertPagesFromFiles(files, index) {
+  async insertPagesFromFiles(files, index, group = 0) {
     const list = Array.from(files || []);
-    if (list.length === 0 || !(await this.scribe._awaitPageEditable())) return;
-    const targetDoc = this.scribe.doc;
+    if (list.length === 0) return;
+    const g = group === 1 ? this._rightGroup : null;
+    const viewer = g ? g.viewer : this.scribe;
+    if (!(await viewer._awaitPageEditable())) return;
+    const targetDoc = viewer.doc;
     const isPdf = (f) => /\.pdf$/i.test(f.name || '') || f.type === 'application/pdf';
     const pdfs = list.filter(isPdf);
     const images = list.filter((f) => !isPdf(f));
@@ -3059,18 +3156,24 @@ class ScribePDFViewer {
     const temps = [];
     try {
       for (const pdf of pdfs) temps.push(await openDocumentFromFile(pdf, { pdfWorkerN: 1 }));
-      if (images.length > 0) temps.push(await scribe.openDocument(images));
-      let landingCp = this.scribe.state.cp.n;
+      if (images.length > 0) temps.push(targetDoc.images.inputModes.image ? await scribe.openDocument(images) : await openDocumentFromFile(await pdfFromImages(images), { pdfWorkerN: 1 }));
+      let landingCp = viewer.state.cp.n;
       for (const temp of temps) {
         const bundles = temp.copyPages(temp.pageMetrics.map((_, i) => i));
         if (bundles.length === 0) continue;
+        const refusal = targetDoc.insertRefusal(bundles);
+        if (refusal) {
+          this._showToast(refusal);
+          continue;
+        }
         // Inserting must not yank the reader to the new pages: keep the page they were viewing (it shifts down if the block lands at or before it).
         // Mirrors delete/reorder, which also keep the current page.
-        const range = this.scribe.pastePages(bundles, at, { keepCurrentPage: true });
+        const range = viewer.pastePages(bundles, at, { keepCurrentPage: true });
         if (range) landingCp = range.cp;
         at += bundles.length;
       }
-      if (at > at0 && this._thumbnailPanel) this._thumbnailPanel.insertPagesAt(at0, at - at0, landingCp);
+      const rail = g ? g.side.thumbnails : this._thumbnailPanel;
+      if (at > at0 && rail) rail.insertPagesAt(at0, at - at0, landingCp);
     } catch (err) {
       console.error('Failed to insert pages from file:', err);
       this._showToast('Couldn’t insert the file — it couldn’t be loaded.');
@@ -3361,15 +3464,32 @@ class ScribePDFViewer {
       if (e.key !== 'Escape') return;
       e.stopPropagation();
       clearCitation(viewer);
+      // stopPropagation() keeps Escape from reaching the rail's own listener, so cancel any pending cut here.
+      side.thumbnails?.cancelCut();
     });
     viewer.displayPageCallback = () => {
       if (this._activeGroup === 1) this._syncPageBox();
       this._tierPageMoved(viewer.doc, viewer.state.cp.n);
+      side.thumbnails?.setActive(viewer.state.cp.n);
     };
     const side = this._buildGroupSidebar(viewer, body);
     this._rightGroup = {
       bars, el, sash, strip, body, empty, notice, noticeText, viewer, active: null, side,
     };
+    viewer.onEditCallback = () => {
+      if (side.thumbnails) {
+        side.thumbnails.cancelCut();
+        side.thumbnails.rebuild(Math.max(0, Math.min(viewer.state.cp.n, (viewer.doc ? viewer.doc.pageMetrics.length : 1) - 1)));
+      }
+      this._syncUndoState();
+    };
+    viewer.onPageEditCallback = (kind) => {
+      if (kind === 'rotate' && side.thumbnails) side.thumbnails.refit();
+      if (side.bookmarks) side.bookmarks.rebuild();
+      if (side.comments) side.comments.rebuild();
+      this._syncUndoState();
+    };
+    viewer._onDestructiveAction = this.scribe._onDestructiveAction;
     if (side.bookmarks) {
       viewer._addBookmark = (pageIndex) => {
         if (side.active !== 'bookmarks') this._requestGroupSidebar('bookmarks');
@@ -3639,11 +3759,15 @@ class ScribePDFViewer {
     };
     if (!this._thumbnailPanel) return side;
     side.thumbnails = createThumbnailPanel(viewer, {
+      overlayHost: body,
       onSelect: (n) => {
         const item = this._rightGroup?.active;
         if (item?.view?.pane && item.view.goToPage) item.view.goToPage(n);
         else viewer.displayPage(n, true, false);
       },
+      onExtract: (pageIndices) => this.newDocumentFromPages(pageIndices, 1),
+      onInsertFromFile: (index) => this._pickFilesToInsert(index, 1),
+      onPasteRefused: (reason) => this._showToast(reason),
       onResize: (_width, phase) => {
         if (phase === 'start') {
           this._sidebarDragActive = true;
@@ -3829,6 +3953,10 @@ class ScribePDFViewer {
       this._rebindTools();
       this._searchBar?.rebind(this._activeViewer()).catch(() => {});
       this._syncUndoState();
+      // A key pressed with nothing focused goes to the runtime's active viewer.
+      // Clicking a rail or menu outside both viewers does not update it, so without this the key would go to the previous group.
+      const keyViewer = getActiveViewer();
+      if (keyViewer && (keyViewer === this.scribe || keyViewer === g?.viewer)) setActiveViewer(this._activeViewer());
     }
     this._syncFrontSurface();
     this._syncPageBox();
@@ -3860,24 +3988,6 @@ class ScribePDFViewer {
       b.teardown();
       b.teardown = b.tool.installBehaviors(viewer);
     }
-  }
-
-  /**
-   * @returns {?ReturnType<typeof createThumbnailPanel>}
-   */
-  _activeThumbnails() {
-    const g = this._rightGroup;
-    return this._activeGroup === 1 && g ? g.side.thumbnails : this._thumbnailPanel;
-  }
-
-  /**
-   * @param {'thumbnails'|'bookmarks'|'comments'} key
-   */
-  _showActiveSidebar(key) {
-    const g = this._rightGroup;
-    if (this._activeGroup === 1 && g) {
-      if (g.side.active !== key) this._requestGroupSidebar(key);
-    } else if (this._activeSidebar !== key) this._requestSidebar(key);
   }
 
   /**
@@ -3929,7 +4039,7 @@ class ScribePDFViewer {
     // A pane view shows the lane's document at the lane's place, so the box reads the lane.
     if (this._activeGroup === 1 && g && !g.active?.view?.pane) {
       const doc = g.active ? g.viewer.doc : null;
-      if (document.activeElement !== this.pageNumElem) this.pageNumElem.value = doc ? String(g.viewer.state.cp.n + 1) : '';
+      if (document.activeElement !== this.pageNumElem) this.pageNumElem.value = doc ? String(doc.pageMetrics.length === 0 ? 0 : g.viewer.state.cp.n + 1) : '';
       this.pageCountElem.textContent = doc ? String(doc.inputData.pageCount) : '';
       return;
     }
@@ -4309,7 +4419,7 @@ class ScribePDFViewer {
         if (lib.showTab) rows.push({ sep: true }, { label: 'Show in Folder', onPick: () => lib.showTab?.(tab) });
         const fileManagerRow = lib.fileManagerRow?.(tab);
         if (fileManagerRow) rows.push(fileManagerRow);
-      } else if (lib.copyTabIntoFolder) {
+      } else if (lib.copyTabIntoFolder && tab.draftOwner == null) {
         rows.push({ sep: true }, { label: `Copy into ${lib.folderName?.() || 'Folder'}`, onPick: () => lib.copyTabIntoFolder?.(tab, null) });
       }
     }
@@ -6388,6 +6498,16 @@ class ScribePDFViewer {
   }
 
   /**
+   * Whether the focused element is a text field with an undo of its own.
+   * @returns {boolean}
+   */
+  _fieldOwnsUndo() {
+    if (this.scribe._editTextLineEditor?.isOpen()) return false;
+    const el = document.activeElement;
+    return el instanceof HTMLElement && (el.isContentEditable || /^(INPUT|TEXTAREA)$/.test(el.tagName));
+  }
+
+  /**
    * Undo or redo one step from the UI controls.
    * @param {boolean} redo
    */
@@ -6421,8 +6541,9 @@ class ScribePDFViewer {
     if (this._fsUndoBtn) this._fsUndoBtn.classList.toggle('disabled', !canUndo);
     const record = this._modes.activeRecord();
     const dirty = this._modes.dirty(record);
-    if (this._dockModeParts?.save) this._dockModeParts.save.disabled = !dirty;
-    if (this._modeBannerParts?.save) this._modeBannerParts.save.disabled = !dirty;
+    const savable = dirty && !(record?.draftOwner != null && record.doc.pageMetrics.length === 0);
+    if (this._dockModeParts?.save) this._dockModeParts.save.disabled = !savable;
+    if (this._modeBannerParts?.save) this._modeBannerParts.save.disabled = !savable;
     if (record && this._tabs.includes(record) && !!record.unsaved !== dirty) this._renderTabs();
     // Every edit and selection change passes through here, so the proofreading count follows them.
     this._syncProofreadRow();
@@ -6745,6 +6866,11 @@ class ScribePDFViewer {
     this._laneBox = {
       left: colW + inset, top, width: areaW - groupW, height: areaH,
     };
+    if (this._emptyDocZone) {
+      Object.assign(this._emptyDocZone.style, {
+        left: `${colW + inset}px`, top: `${top + topInset}px`, width: `${areaW - groupW}px`, height: `${areaH - topInset}px`,
+      });
+    }
     if (group) {
       const left = colW + inset + areaW - groupW;
       const band = this._tabStripVisible ? TAB_STRIP_HEIGHT + 1 : 0;
@@ -8363,7 +8489,7 @@ class ScribePDFViewer {
       this._roomCountElem.textContent = this._roomEditing ? 'editing' : (count ? `${count} pages` : '');
     }
     if (this._roomEditBtn) {
-      const canEdit = !!(this.scribe.opt && this.scribe.opt.enablePageEditing) && count > 1;
+      const canEdit = !!(this.scribe.opt && this.scribe.opt.enablePageEditing) && count > 0;
       this._roomEditBtn.style.display = (this._roomEditing || canEdit) ? '' : 'none';
       const doc = this.scribe.doc;
       this._roomEditBtn.disabled = this._roomEditing
@@ -8546,11 +8672,28 @@ class ScribePDFViewer {
   }
 
   /**
-   * Write a tab's sidecar now, as Save does, past the hold the checkpoint keeps while a session is dirty.
-   * @param {Object} tab
+   * Persist a mode session's edits by writing the tab's sidecar or saving a new PDF into the document library.
+   * @param {import('../js/controls/modes.js').ModeTabRecord} tab
+   * @returns {Promise<boolean>} False if saving a new PDF into the document library failed.
    */
   async _flushSession(tab) {
     await Promise.all(this._libraryInstances.map((inst) => inst.saveTabIfDirty(tab, { lift: true })));
+    return tab.draftOwner == null;
+  }
+
+  /**
+   * Return whether saving `tab`'s session writes to the document library.
+   * @param {import('../js/controls/modes.js').ModeTabRecord} tab
+   * @returns {boolean} True for document-library tabs and new-PDF drafts with at least one page.
+   */
+  _savesIntoFolder(tab) {
+    if (tab.draftOwner != null) return tab.doc.pageMetrics.length > 0;
+    return this._libraryInstances.some((inst) => inst.ownsTab?.(tab));
+  }
+
+  /** Close every new PDF whose Edit Pages session ended without a save. */
+  _closeEndedDrafts() {
+    for (const tab of this._tabs.filter((t) => t.draftOwner != null && !t.mode)) this._closeTab(this._tabs.indexOf(tab), { force: true });
   }
 
   /**
@@ -8567,32 +8710,33 @@ class ScribePDFViewer {
 
   /**
    * Apply a close's answer to several sessions.
-   * @param {Array<Object>} tabs
+   * @param {Array<import('../js/controls/modes.js').ModeTabRecord>} tabs
    * @param {'save'|'discard'} answer
    * @returns {Promise<boolean>} Whether every session ended, so the close may go on.
    */
   async _settleClose(tabs, answer) {
     for (const t of tabs) {
-      const inFolder = this._libraryInstances.some((inst) => inst.ownsTab?.(t));
-      if (!(await this._modes.settleTab(t, answer === 'save' && !inFolder ? 'discard' : answer))) return false;
+      if (!(await this._modes.settleTab(t, answer === 'save' && !this._savesIntoFolder(t) ? 'discard' : answer))) return false;
     }
     return true;
   }
 
   /**
-   * Prompt for what to do with unsaved session edits before leaving a mode, closing tabs, or running a bulk library operation.
-   * @param {Array<Object>} tabs - The lane tabs whose sessions are dirty.
-   * @param {'leave'|'close'} kind - Whether the documents stay open afterwards.
+   * Prompt for what to do with unsaved session edits before leaving a mode, closing tabs, or running a bulk document-library operation.
+   * @param {Array<import('../js/controls/modes.js').ModeTabRecord>} allTabs - The lane tabs whose sessions are dirty.
+   * @param {'leave'|'close'} kind - Whether the documents stay open afterward.
    * @returns {Promise<'save'|'discard'|'cancel'>} Chosen action (`'save'` keeps in-memory edits when the tab has no backing store).
    */
-  _askSession(tabs, kind) {
-    if (!tabs.length) return Promise.resolve('save');
+  _askSession(allTabs, kind) {
+    if (!allTabs.length) return Promise.resolve('save');
+    const tabs = allTabs.filter((t) => t.draftOwner == null || t.doc.pageMetrics.length > 0);
+    if (!tabs.length) return Promise.resolve('discard');
     if (this._askScrim) return Promise.resolve('cancel');
     return new Promise((resolve) => {
-      const inFolder = (/** @type {Object} */ t) => this._libraryInstances.some((inst) => inst.ownsTab?.(t));
+      const inFolder = (/** @type {import('../js/controls/modes.js').ModeTabRecord} */ t) => this._savesIntoFolder(t);
       const allInFolder = tabs.every(inFolder);
-      const label = (/** @type {Object} */ t) => this._modes.labelOf(t.mode);
-      const edits = (/** @type {Object} */ t) => { const n = this._modes.editsOf(t); return `${n} edit${n === 1 ? '' : 's'}`; };
+      const label = (/** @type {import('../js/controls/modes.js').ModeTabRecord} */ t) => this._modes.labelOf(t.mode);
+      const edits = (/** @type {import('../js/controls/modes.js').ModeTabRecord} */ t) => { const n = this._modes.editsOf(t); return `${n} edit${n === 1 ? '' : 's'}`; };
       const el = (/** @type {string} */ tag, /** @type {string} */ cls, /** @type {string} */ text = '') => {
         const e = document.createElement(tag);
         if (cls) e.className = cls;
@@ -8610,7 +8754,7 @@ class ScribePDFViewer {
       const body = el('div', '');
       const note = el('div', 'scribe-ask-note');
       const foot = el('div', 'scribe-ask-foot');
-      /** @param {Object} t */
+      /** @param {import('../js/controls/modes.js').ModeTabRecord} t */
       const identity = (t) => {
         const row = el('div', 'scribe-ask-id');
         const url = this._libraryInstances.find((inst) => inst.ownsTab?.(t))?.coverUrlFor?.(t.libraryHash);
@@ -8645,8 +8789,10 @@ class ScribePDFViewer {
             { act: 'discard', text: 'Close and discard', cls: '' },
           ];
         } else if (allInFolder) {
-          ttl.textContent = 'Save your changes?';
-          body.append(identity(t), el('div', '', 'Save keeps the edits in your folder. Discard returns the document to its saved copy.'));
+          ttl.textContent = t.draftOwner != null ? 'Save this new PDF?' : 'Save your changes?';
+          body.append(identity(t), el('div', '', t.draftOwner != null
+            ? 'Save writes it into your folder. Discard closes it without saving.'
+            : 'Save keeps the edits in your folder. Discard returns the document to its saved copy.'));
           note.textContent = kind === 'close' ? 'Cancel keeps the document open.' : 'Cancel keeps editing.';
           buttons = [
             { act: 'discard', text: 'Discard', cls: 'quiet' },
@@ -8760,8 +8906,9 @@ class ScribePDFViewer {
     const { doc } = this;
     const activeDoc = this._activeViewer().doc;
     const front = !!this._frontSurface();
-    // An empty viewer still holds a document object, so a document counts as open only when it has pages.
-    const disabled = !doc || doc.pageMetrics.length === 0 || front;
+    const closed = !doc || front;
+    const noPages = !closed && doc.pageMetrics.length === 0;
+    const disabled = closed || noPages;
     const activeDisabled = !activeDoc || activeDoc.pageMetrics.length === 0 || front;
     const running = this._modes.activeBtn();
     /**
@@ -8776,17 +8923,14 @@ class ScribePDFViewer {
       el.tabIndex = off ? -1 : 0;
     };
     const g = this._rightGroup;
-    dim(this._sidebarToggleElem, this._activeGroup === 1 && g ? !g.active : activeDisabled);
+    dim(this._sidebarToggleElem, this._activeGroup === 1 && g ? !g.active : closed);
     dim(this._searchBar?.searchElem ?? null, activeDisabled);
     for (const el of [
       this._twoPageBtn,
-      this._thumbnailPanel?.toggleElem,
       this._bookmarksPanel?.toggleElem,
       this._commentsPanel?.toggleElem,
       this._sheetPanelsBtn,
-      this._dockEditBtn,
       this._fillSignTool?.toolbarElem,
-      this._editPagesTool?.toolbarElem,
       this._recognizeTool?.toolbarElem,
       this._extractTablesTool?.toolbarElem,
       this._inspectTool?.toolbarElem,
@@ -8794,11 +8938,21 @@ class ScribePDFViewer {
       this._printMenuRow,
       this._exportItem,
       this._exportAsItem,
-      this._saveSessionItem,
       this._coverToggleItem,
+    ]) dim(el ?? null, disabled && el !== running);
+    for (const el of [
+      this._thumbnailPanel?.toggleElem,
+      this._dockEditBtn,
+      this._editPagesTool?.toolbarElem,
+      this._saveSessionItem,
       this._modeTrackViewBtn,
       this._modeTrackChev,
-    ]) dim(el ?? null, disabled && el !== running);
+    ]) dim(el ?? null, closed && el !== running);
+    for (const el of [this._printMenuRow, this._exportItem]) {
+      if (!el) continue;
+      if (noPages) el.dataset.why = 'No pages';
+      else delete el.dataset.why;
+    }
 
     dim(this._fieldsToggleItem, disabled || !docHasFormFields(doc));
 
@@ -8841,6 +8995,26 @@ class ScribePDFViewer {
       }
       dim(graphicsBtn, !hasGraphics && graphicsBtn !== running);
     }
+    this._gatedNoPages = noPages;
+    // Built on first need, since a host can turn page editing on after the viewer is built.
+    if (noPages && !this._emptyDocZone && this.scribe.opt.enablePageEditing) {
+      const zone = createDropZone({
+        width: 0,
+        height: 0,
+        top: 0,
+        onFiles: (files) => this.insertPagesFromFiles(files, 0),
+        title: 'This document has no pages',
+        titleTouch: 'This document has no pages',
+        buttonLabel: 'Add pages',
+        hint: EMPTY_DOC_HINT,
+        loadingLabel: 'Adding…',
+      });
+      zone.openFileInputElem.accept = '.pdf,image/*';
+      this.pdfViewerElem.appendChild(zone.dropZone);
+      this._emptyDocZone = zone.dropZone;
+      this._relayout();
+    }
+    if (this._emptyDocZone) this._emptyDocZone.style.display = noPages ? '' : 'none';
     this._syncModeBanner();
     this._notifyMenuState();
   }
@@ -9066,7 +9240,7 @@ class ScribePDFViewer {
        * @param {string} label - What the failure toast calls the file.
        */
       const exportAs = (format, label) => async () => {
-        if (this._frontSurface() || !this.doc || this.doc.pageMetrics.length === 0) return;
+        if (this._frontSurface() || !this.doc || (this.doc.pageMetrics.length === 0 && format !== 'scribe')) return;
         if (format !== 'scribe' && this._exportTool && !this._phoneUi && !this._exportTool.toolbarElem.classList.contains('disabled')) {
           this._exportTool.open(format);
           this._flashModeTrack();
@@ -9422,7 +9596,7 @@ class ScribePDFViewer {
     if (!this.doc) { this.pageNumElem.value = ''; return; }
     const s = this.scribe;
     const cp = s.state.cp.n;
-    let text = (cp + 1).toString();
+    let text = this.doc.pageMetrics.length === 0 ? '0' : (cp + 1).toString();
     if (s.state.pagesPerRow === 2) {
       const row = s.rowOfPage(cp);
       const pages = row === null ? [] : s.rowPages(row);

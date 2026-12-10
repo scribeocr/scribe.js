@@ -34,6 +34,12 @@ export class PortfolioStore {
     this.sidecars = new Map();
     /** @type {Map<string, ArrayBuffer>} */
     this.sidecarBackups = new Map();
+    /** @type {Map<string, Uint8Array|Blob>} Origin PDFs holding pages inserted from other sources, keyed by `${hash}.${key}`. */
+    this.origins = new Map();
+    /** @type {Map<string, Array<string>>} Origin keys referenced by each member's sidecar, keyed by member hash. */
+    this.sidecarOrigins = new Map();
+    /** @type {Map<string, Array<string>>} Origin keys referenced by each member's sidecar backup, keyed by member hash. */
+    this.backupOrigins = new Map();
     /** @type {Map<string, Blob>} */
     this.recordFiles = new Map();
     /** @type {Map<string, Blob>} */
@@ -85,6 +91,9 @@ export class PortfolioStore {
     this.bytes.clear();
     this.sidecars.clear();
     this.sidecarBackups.clear();
+    this.origins.clear();
+    this.sidecarOrigins.clear();
+    this.backupOrigins.clear();
     this.recordFiles.clear();
     this.thumbs.clear();
     this.rasters.clear();
@@ -155,9 +164,31 @@ export class PortfolioStore {
     return new File([buf], m.relPath, { type: m.file.mimeType || 'application/octet-stream', lastModified: mtimeOf(m.file) });
   }
 
-  /** @param {string} hash @param {ArrayBuffer|Blob} data */
-  async writeSidecar(hash, data) {
+  /**
+   * Delete origin PDFs for `hash` that are not referenced by the member's sidecar or sidecar backup.
+   * @param {string} hash
+   */
+  #dropUnnamedOrigins(hash) {
+    const named = new Set([...this.sidecarOrigins.get(hash) ?? [], ...this.backupOrigins.get(hash) ?? []]);
+    for (const name of [...this.origins.keys()]) {
+      if (name.startsWith(`${hash}.`) && !named.has(name.slice(hash.length + 1))) this.origins.delete(name);
+    }
+  }
+
+  /**
+   * @param {string} hash
+   * @param {ArrayBuffer|Blob} data
+   * @param {Array<{key: string, bytes: () => Promise<?(Uint8Array|Blob)>}>} [origins] - Origin PDFs referenced by the sidecar.
+   */
+  async writeSidecar(hash, data, origins = []) {
+    for (const origin of origins) {
+      if (this.origins.has(`${hash}.${origin.key}`)) continue;
+      const pdf = await origin.bytes();
+      if (pdf) this.origins.set(`${hash}.${origin.key}`, pdf);
+    }
     this.sidecars.set(hash, data instanceof Blob ? await data.arrayBuffer() : data);
+    this.sidecarOrigins.set(hash, origins.map((origin) => origin.key));
+    this.#dropUnnamedOrigins(hash);
   }
 
   /** @param {string} hash @returns {Promise<?ArrayBuffer>} */
@@ -171,9 +202,22 @@ export class PortfolioStore {
     return data ? new Blob([data]) : null;
   }
 
+  /** @param {string} hash @param {string} key @returns {Promise<boolean>} */
+  async hasOrigin(hash, key) {
+    return this.origins.has(`${hash}.${key}`);
+  }
+
+  /** @param {string} hash @param {string} key @returns {Promise<?Blob>} */
+  async originBlob(hash, key) {
+    const pdf = this.origins.get(`${hash}.${key}`);
+    return pdf ? new Blob([pdf]) : null;
+  }
+
   /** @param {string} hash */
   async deleteSidecar(hash) {
     this.sidecars.delete(hash);
+    this.sidecarOrigins.delete(hash);
+    this.#dropUnnamedOrigins(hash);
   }
 
   /** @param {string} hash @returns {Promise<boolean>} Whether there was a sidecar to back up. */
@@ -181,6 +225,7 @@ export class PortfolioStore {
     const data = this.sidecars.get(hash);
     if (!data) return false;
     this.sidecarBackups.set(hash, data);
+    this.backupOrigins.set(hash, this.sidecarOrigins.get(hash) ?? []);
     return true;
   }
 
@@ -189,13 +234,18 @@ export class PortfolioStore {
     const data = this.sidecarBackups.get(hash);
     if (!data) return false;
     this.sidecars.set(hash, data);
+    this.sidecarOrigins.set(hash, this.backupOrigins.get(hash) ?? []);
     this.sidecarBackups.delete(hash);
+    this.backupOrigins.delete(hash);
+    this.#dropUnnamedOrigins(hash);
     return true;
   }
 
   /** @param {string} hash */
   async deleteSidecarBackup(hash) {
     this.sidecarBackups.delete(hash);
+    this.backupOrigins.delete(hash);
+    this.#dropUnnamedOrigins(hash);
   }
 
   /** @param {string} hash @param {Blob} blob */

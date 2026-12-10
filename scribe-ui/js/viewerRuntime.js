@@ -331,6 +331,23 @@ export function findViewerForTarget(target) {
   return null;
 }
 
+/**
+ * Return whether a document-level keystroke belongs to `viewer`.
+ * `rootElem` defaults to `viewer.elem` and can be widened to an outer container that includes the viewer's surrounding controls.
+ * @param {?import('../viewer.js').ScribeViewer} viewer
+ * @param {KeyboardEvent} event
+ * @param {?Element} [rootElem]
+ * @returns {boolean}
+ */
+export function viewerClaimsKeystroke(viewer, event, rootElem = viewer?.elem ?? null) {
+  if (!viewer || viewer.opt.keyboardScope === 'off') return false;
+  const target = event.target instanceof Node ? event.target : null;
+  if (target && rootElem && rootElem.contains(target)) return true;
+  if (viewer.opt.keyboardScope === 'global') return (_activeViewer || _defaultViewer) === viewer;
+  if (target && target !== document.body && target !== document.documentElement) return false;
+  return _activeViewer === viewer;
+}
+
 // Document-level event listeners.
 // These fire at the document level (not per-viewer) because the canvas may be obscured by HTML
 // overlay text. We dispatch each event to the viewer whose element contains the target.
@@ -440,18 +457,12 @@ document.addEventListener('keydown', (event) => {
   const targetViewer = findViewerForTarget(event.target);
   if (targetViewer) {
     // The keystroke originates inside a viewer: that viewer owns it (unless shortcuts are off).
-    if (targetViewer.opt.keyboardScope !== 'off') handleKeyboardEvent(targetViewer, event);
+    if (viewerClaimsKeystroke(targetViewer, event)) handleKeyboardEvent(targetViewer, event);
     return;
   }
   // The keystroke originates outside every viewer. A focused host control such as an input or button must never be hijacked,
   // so only the bare document body (meaning nothing in particular is focused) may route to a viewer.
   if (event.target !== document.body && event.target !== document.documentElement) return;
   const v = _activeViewer || _defaultViewer;
-  if (!v) return;
-  // `'global'`: claim body-level keystrokes whenever this is the active or only viewer (full-screen app).
-  // `'focused'`: only the actively-interacted viewer claims them, e.g. arrow-key word navigation right after clicking the canvas.
-  // `_activeViewer` is cleared on mousedown elsewhere.
-  if (v.opt.keyboardScope === 'global' || (v.opt.keyboardScope === 'focused' && v === _activeViewer)) {
-    handleKeyboardEvent(v, event);
-  }
+  if (viewerClaimsKeystroke(v, event)) handleKeyboardEvent(v, event);
 });

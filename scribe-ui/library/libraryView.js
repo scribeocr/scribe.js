@@ -9,7 +9,7 @@ import { createDropdown } from '../js/controls/dropdown.js';
 import { createFinderBar } from './libraryFinderBar.js';
 import { findText, goToMatch } from '../js/viewerSearch.js';
 import { CM_COPY_SVG } from '../js/viewerCanvasInteraction.js';
-import { filesNamedForPdf } from '../js/controls/tools.js';
+import { filesNamedForPdf, openDocumentFromFile, pdfFromImages } from '../js/controls/tools.js';
 import {
   LibraryStore, folderNameProblem, handleDocs, sameEntry, titleOf,
   hashBytes, previewId, previewKeysOf,
@@ -24,11 +24,17 @@ import { makeIconButton } from '../js/controls/toolbar.js';
 import { barIcon, slotIcon } from '../js/controls/icons.js';
 import { createDocLoads, openLibraryDoc } from './libraryDocLoads.js';
 import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
+import { writePdf } from '../../js/export/pdf/writePdf.js';
+import { mergePdfs } from '../../js/export/pdf/mergePdfs.js';
+import { PageMetrics } from '../../js/objects/pageMetricsObjects.js';
 import { createResultsView } from './libraryResultsView.js';
 import { FOLDER_FLY_MS, createDragReorder } from './libraryDragReorder.js';
 import { flyCopies } from '../js/controls/pageReorder.js';
 import { createDetailsSection } from './libraryDetailsSection.js';
 import { fieldValueProblem, formatName, isBlankValue } from '../../js/docDetails.js';
+
+/** @typedef {import('../basic-viewer/pdf-viewer.js').ViewerTab} ViewerTab */
+/** @typedef {import('../basic-viewer/pdf-viewer.js').ViewerTabFields} ViewerTabFields */
 
 // eslint-disable-next-line max-len
 const FOLDER_TAB_SVG = '<svg viewBox="0 0 16 16" fill="currentColor" style="pointer-events:none;display:block;width:100%;height:100%;" aria-hidden="true"><path d="M1 4a1 1 0 0 1 1-1h3.59a1 1 0 0 1 .7.29L8 5h6a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"/></svg>';
@@ -61,7 +67,8 @@ const PORTFOLIO_TAB_SVG = '<svg viewBox="0 0 16 16" fill="currentColor" style="p
 const MENU_REVEAL_SVG = slotIcon('window16');
 const MENU_FOLDER_SVG = slotIcon('folderOpen16');
 const MENU_FOLDER_PLUS_SVG = slotIcon('folderPlus16');
-const MENU_IMAGE_SVG = slotIcon('image16');
+const MENU_PAGE_SVG = slotIcon('page16');
+const MENU_PAGES_SVG = slotIcon('pages16');
 const MENU_IMPORT_SVG = slotIcon('import16');
 const MENU_REFRESH_SVG = slotIcon('refresh16');
 const MENU_STORAGE_SVG = slotIcon('drawers16');
@@ -1642,9 +1649,15 @@ export function createLibraryInstance(viewer, opts) {
   const newPdfItem = document.createElement('div');
   newPdfItem.className = 'scribe-library-menu-item';
   newPdfItem.setAttribute('role', 'menuitem');
-  newPdfItem.innerHTML = MENU_IMAGE_SVG;
-  newPdfItem.appendChild(document.createTextNode('New PDF from images…'));
+  newPdfItem.innerHTML = MENU_PAGE_SVG;
+  newPdfItem.appendChild(document.createTextNode('New PDF'));
   newMenu.appendChild(newPdfItem);
+  const newPdfFromFilesItem = document.createElement('div');
+  newPdfFromFilesItem.className = 'scribe-library-menu-item';
+  newPdfFromFilesItem.setAttribute('role', 'menuitem');
+  newPdfFromFilesItem.innerHTML = MENU_PAGES_SVG;
+  newPdfFromFilesItem.appendChild(document.createTextNode('New PDF from files…'));
+  newMenu.appendChild(newPdfFromFilesItem);
   const newMenuSep = document.createElement('div');
   newMenuSep.className = 'scribe-library-menu-sep';
   newMenu.appendChild(newMenuSep);
@@ -1744,11 +1757,11 @@ export function createLibraryInstance(viewer, opts) {
   fileInput.accept = 'application/pdf,.pdf';
   fileInput.style.display = 'none';
 
-  const imageInput = document.createElement('input');
-  imageInput.type = 'file';
-  imageInput.multiple = true;
-  imageInput.accept = 'image/png,image/jpeg,.png,.jpg,.jpeg';
-  imageInput.style.display = 'none';
+  const newPdfInput = document.createElement('input');
+  newPdfInput.type = 'file';
+  newPdfInput.multiple = true;
+  newPdfInput.accept = 'application/pdf,.pdf,image/png,image/jpeg,.png,.jpg,.jpeg';
+  newPdfInput.style.display = 'none';
 
   const jobElem = document.createElement('span');
   jobElem.className = 'scribe-library-job';
@@ -1857,7 +1870,7 @@ export function createLibraryInstance(viewer, opts) {
     fmtBytes,
     showToast: (message) => viewer._showToast(message),
   });
-  surface.append(fileInput, imageInput, searchInsideBtn, body, detailsSection.elem, pathBar);
+  surface.append(fileInput, newPdfInput, searchInsideBtn, body, detailsSection.elem, pathBar);
   viewer.pdfViewerElem.appendChild(surface);
   const finderBar = barControls && viewer.toolbarElem ? createFinderBar({
     bar: viewer.toolbarElem,
@@ -2496,8 +2509,8 @@ export function createLibraryInstance(viewer, opts) {
     else delete entry.pageSources;
     if (keys.pageEdits) entry.pageEdits = keys.pageEdits;
     else delete entry.pageEdits;
-    // The session keeps its pictures by page position, so a save that moved or edited pages has made them stale.
-    if (JSON.stringify([entry.pageCount, entry.pageSources ?? null, entry.pageEdits ?? null]) !== before) sessions.resetPages(hash, retired);
+    // previewKeysOf records pages from other files only as -1 in pageSources, so changes to them can leave before unchanged.
+    if (JSON.stringify([entry.pageCount, entry.pageSources ?? null, entry.pageEdits ?? null]) !== before || keys.pageSources?.includes(-1)) sessions.resetPages(hash, retired);
     saveManifestSoon();
     try {
       const pictured = await coverOf(doc);
@@ -2522,6 +2535,54 @@ export function createLibraryInstance(viewer, opts) {
    * @param {{lift?: boolean}} [options] - `lift` writes a session's unsaved edits, which a checkpoint otherwise leaves in memory until the session's Save.
    */
   const saveTabIfDirty = async (tab, { lift = false } = {}) => {
+    if (tab && tab.draftOwner === instanceId) {
+      const draftDoc = tab.doc;
+      if (!lift || !store || !ingest || !manifest || draftDoc.pageMetrics.length === 0) return;
+      if (!(await store.ensureWritable())) {
+        viewer._showToast(`Couldn't save “${tab.name}” — editing ${store.root.name} wasn't allowed.`);
+        return;
+      }
+      let relPath;
+      try {
+        const data = await draftDoc.exportData('pdf', { displayMode: 'invis', addOverlay: true });
+        relPath = await store.importSourceFile(tab.name, new Blob([data], { type: 'application/pdf' }), tab.draftDir ?? '');
+      } catch (err) {
+        viewer._showToast(`Couldn't save “${tab.name}” — ${err instanceof Error ? err.message : 'the file could not be written'}.`);
+        return;
+      }
+      const written = await store.readFile(relPath);
+      await ingest.enqueue(relPath, { size: written.size, mtime: written.lastModified });
+      selectedPaths.clear();
+      selectedPaths.add(relPath);
+      selAnchor = relPath;
+      render({ revealSelection: true });
+      ingest.start();
+      // Clear draft status before reopening so a failed openLibraryDoc cannot make a later Save import a duplicate file.
+      delete tab.draftOwner;
+      delete tab.draftDir;
+      const hash = await hashBytes(await written.arrayBuffer());
+      const entry = manifest.docs[relPath];
+      if (!entry.hash) entry.hash = hash;
+      // Reopen the tab from the written file so later sidecar saves reference page numbers in the saved PDF.
+      /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
+      let doc;
+      try {
+        doc = await openLibraryDoc(store, relPath, { ...entry, hash }, { deferText: true, sessions });
+      } catch (err) {
+        viewer._showToast(`Saved “${titleOf(relPath)}”, but it could not be opened in place of the new PDF — ${err instanceof Error ? err.message : 'the file could not be loaded'}.`);
+        return;
+      }
+      tab.name = titleOf(relPath);
+      tab.libraryOwner = instanceId;
+      tab.libraryRelPath = relPath;
+      tab.libraryHash = hash;
+      entry.lastOpened = Date.now();
+      saveManifestSoon();
+      await viewer._replaceTabDoc(tab, { doc, initialPage: viewer.doc === draftDoc ? viewer.scribe.state.cp.n : undefined, name: tab.name });
+      wrapMutators(doc, tab);
+      /** @type {{findMatches?: ?ReturnType<typeof loads.findThroughIndex>}} */ (/** @type {unknown} */ (doc)).findMatches = loads.findThroughIndex(hash, doc);
+      return;
+    }
     // A tab another instance opened (the document library's, or another portfolio's) checkpoints through that instance.
     if (!ownsTab(tab)) return;
     if (!tab || !tab.libraryHash || !store) return;
@@ -2568,7 +2629,7 @@ export function createLibraryInstance(viewer, opts) {
         const indexed = saved.textChanged && records
           ? engine.addDoc(tab.libraryHash, records, sidecar).catch(() => { })
           : null;
-        await store.writeSidecar(tab.libraryHash, sidecar);
+        await store.writeSidecar(tab.libraryHash, sidecar, saved.origins);
         sessions.dropPixels(tab.libraryHash);
         tab.libraryRecognized = false;
         if (tab.librarySaveFailed && viewer._banner?.querySelector('.scribe-banner-text')?.textContent === tab.librarySaveFailed) viewer._hideBanner();
@@ -2844,7 +2905,8 @@ export function createLibraryInstance(viewer, opts) {
     if (folded.new && !readOnly) {
       section('New');
       item('New folder', { icon: MENU_FOLDER_PLUS_SVG }, () => newFolderItem.click());
-      item('New PDF from images…', { icon: MENU_IMAGE_SVG }, () => newPdfItem.click());
+      if (!viewer._phoneUi) item('New PDF', { icon: MENU_PAGE_SVG }, () => newPdfItem.click());
+      item('New PDF from files…', { icon: MENU_PAGES_SVG }, () => newPdfFromFilesItem.click());
       item('Add PDFs…', { icon: MENU_IMPORT_SVG }, () => addPdfsItem.click());
     }
     // The folder actions carry their own Refresh Folder, so the column's menu does not say it twice.
@@ -6427,21 +6489,24 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
-   * Open the blank-area menu at the cursor, offering to create a folder in the browsed directory.
+   * Open the blank-area context menu for creating a subfolder or PDF.
    * @param {number} clientX
    * @param {number} clientY
    */
   const openSurfaceMenu = (clientX, clientY) => {
     closeCardMenu();
     menuElem.replaceChildren();
-    const item = document.createElement('div');
-    item.className = 'scribe-thumb-menu-item';
-    item.textContent = 'New folder';
-    item.addEventListener('click', () => {
-      closeCardMenu();
-      createNewFolder();
-    });
-    menuElem.appendChild(item);
+    for (const [label, source] of /** @type {Array<[string, HTMLElement]>} */ ([['New folder', newFolderItem], ['New PDF', newPdfItem], ['New PDF from files…', newPdfFromFilesItem]])) {
+      if (source === newPdfItem && viewer._phoneUi) continue;
+      const item = document.createElement('div');
+      item.className = 'scribe-thumb-menu-item';
+      item.textContent = label;
+      item.addEventListener('click', () => {
+        closeCardMenu();
+        source.click();
+      });
+      menuElem.appendChild(item);
+    }
     menuElem.style.display = '';
     const hostRect = surface.getBoundingClientRect();
     const left = Math.min(clientX - hostRect.left, hostRect.width - menuElem.offsetWidth - 4);
@@ -6832,6 +6897,35 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
+   * Update a tab's notice for inserted pages whose origin PDFs are missing from the store.
+   * @param {ViewerTab} tab
+   */
+  const noteMissingOrigins = async (tab) => {
+    const s = store;
+    const { doc } = tab;
+    if (!s || !tab.libraryHash) return;
+    const lead = 'Inserted pages missing';
+    let blank = 0;
+    for (const [id, origin] of doc._savedOrigins) {
+      if (await s.hasOrigin(tab.libraryHash, origin.key)) continue;
+      blank += doc.pageMetrics.filter((pm) => pm.sourceId === id).length;
+    }
+    if (tab.doc !== doc) return;
+    if (blank) {
+      tab.notice = {
+        kind: 'danger',
+        lead,
+        text: `The saved copy of ${blank === 1 ? 'a page' : `${blank} pages`} inserted from another file is gone, so ${blank === 1 ? 'that page is' : 'those pages are'} blank.`,
+      };
+    } else if (tab.notice?.lead === lead) {
+      tab.notice = null;
+    } else {
+      return;
+    }
+    viewer._syncTabNotice();
+  };
+
+  /**
    * The documents with an open in flight, by hash or path, each with the promise of its open.
    * A click storm during a slow load cannot stack duplicate imports.
    * @type {Map<string, Promise<void>>}
@@ -6946,6 +7040,7 @@ export function createLibraryInstance(viewer, opts) {
           openAddress: target.openAddress ?? null,
         });
         wrapMutators(pooled, tab);
+        noteMissingOrigins(tab).catch(() => {});
         /** @type {{findMatches?: ?ReturnType<typeof loads.findThroughIndex>}} */ (/** @type {unknown} */ (pooled)).findMatches = loads.findThroughIndex(entry.hash, pooled);
         loads.persistRasterWindow(relPath, entry, target.pageN ?? 0);
         if (!target.background) await markHits(viewer._viewerShowing(pooled));
@@ -6975,6 +7070,7 @@ export function createLibraryInstance(viewer, opts) {
         });
         wrapMutators(tab.doc, tab);
         sessions.lendTab(entry.hash, tab.doc);
+        noteMissingOrigins(tab).catch(() => {});
         if (!target.background && target.query) await markHits(viewer._viewerShowing(tab.doc));
         return;
       }
@@ -7026,6 +7122,7 @@ export function createLibraryInstance(viewer, opts) {
         program: !!target.program,
       });
       wrapMutators(doc, tab);
+      noteMissingOrigins(tab).catch(() => {});
       /** @type {{findMatches?: ?ReturnType<typeof loads.findThroughIndex>}} */ (/** @type {unknown} */ (doc)).findMatches = loads.findThroughIndex(hash, doc);
       if (!target.background) await markHits(viewer._viewerShowing(doc));
     } finally {
@@ -7607,6 +7704,7 @@ export function createLibraryInstance(viewer, opts) {
       await viewer._replaceTabDoc(tab, seed);
       wrapMutators(doc, tab);
       sessions.lendTab(hash, doc);
+      noteMissingOrigins(tab).catch(() => {});
     }
   };
 
@@ -8223,6 +8321,8 @@ export function createLibraryInstance(viewer, opts) {
         await s.deleteSidecar(hash);
         await s.deleteSidecarBackup(hash);
       }
+      // Neither call above removes orphaned origin PDFs that no sidecar ever referenced.
+      await s.sweepOrigins();
       if (revertUndo && hashes.has(revertUndo.hash)) revertUndo = null;
       let affected = 0;
       for (const [relPath, entry] of Object.entries(queue.manifest.docs)) {
@@ -9635,34 +9735,41 @@ export function createLibraryInstance(viewer, opts) {
   let creatingPdf = false;
 
   /**
-   * Author a PDF from image files, write it into the browsed folder, and open it as a tab.
-   * @param {File[]} files - Non-images are dropped. The rest become pages in name order.
+   * Combine PDF and image files into a new PDF in the store and open it as a tab.
+   * @param {File[]} files - Input files, filtered to PDFs, PNGs, and JPEGs and ordered by filename.
    */
-  const createPdfFromImages = async (files) => {
+  const createPdfFromFiles = async (files) => {
     if (!store || !ingest || creatingPdf) return;
     if (!(await store.ensureWritable())) {
       viewer._showToast(`Couldn't add a PDF — editing ${store.root.name} wasn't allowed.`);
       return;
     }
-    // Match the importer's name sort so the derived file name is page 1's image.
-    const images = files.filter((f) => isImageName(f.name))
+    // Match the filename comparator in scribeLib.openDocument, which pdfFromImages calls, so the name derived from picked[0] matches page 1.
+    const picked = files.filter((f) => isImageName(f.name) || (f.name || '').toLowerCase().endsWith('.pdf'))
       .sort((a, b) => ((a.name > b.name) ? 1 : ((b.name > a.name) ? -1 : 0)));
-    if (!images.length) return;
+    if (!picked.length) return;
     creatingPdf = true;
     try {
       let data;
       try {
-        const scratch = await scribeLib.openDocument(images);
-        try {
-          data = await scratch.exportData('pdf');
-        } finally {
-          await scratch.close();
+        /** @type {ArrayBuffer[]} */
+        const parts = [];
+        for (let i = 0; i < picked.length;) {
+          let end = i + 1;
+          if (isImageName(picked[i].name)) {
+            while (end < picked.length && isImageName(picked[end].name)) end += 1;
+            parts.push(await pdfFromImages(picked.slice(i, end)));
+          } else {
+            parts.push(await picked[i].arrayBuffer());
+          }
+          i = end;
         }
+        data = parts.length === 1 ? parts[0] : await mergePdfs(parts);
       } catch (err) {
-        viewer._showToast(`Couldn't create a PDF from ${images.length === 1 ? 'the image' : `${images.length} images`} — ${err instanceof Error ? err.message : 'the images could not be read'}.`);
+        viewer._showToast(`Couldn't create a PDF from ${picked.length === 1 ? 'the file' : `${picked.length} files`} — ${err instanceof Error ? err.message : 'the files could not be read'}.`);
         return;
       }
-      const baseName = images[0].name.replace(/\.[^.]+$/, '');
+      const baseName = picked[0].name.replace(/\.[^.]+$/, '');
       let relPath;
       try {
         relPath = await store.importSourceFile(`${baseName}.pdf`, new Blob([data], { type: 'application/pdf' }), currentDir);
@@ -9680,6 +9787,29 @@ export function createLibraryInstance(viewer, opts) {
       await openEntry(relPath, manifest.docs[relPath]);
     } finally {
       creatingPdf = false;
+    }
+  };
+
+  /**
+   * Open a new PDF with no pages as a tab in Edit Pages mode.
+   */
+  const createDraft = async () => {
+    // The phone UI edits pages in its Pages room, while draft saving requires desktop Edit Pages mode.
+    // viewer._modes.pick('editPages') does not check _phoneUi and opens the hidden thumbnail sidebar, leaving the page area inset after the mode ends.
+    if (readOnly || !store || !ingest || viewer._phoneUi) return;
+    const dir = currentDir;
+    await scribeLib.init({ font: true });
+    const doc = await openDocumentFromFile(await writePdf({ pageMetricsArr: [new PageMetrics({ width: 612, height: 792 })], ocrArr: [] }), { pdfWorkerN: 1 });
+    doc.deletePages([0]);
+    doc.docHistory.clear();
+    doc.history.clear();
+    const tab = /** @type {ViewerTab} */ (await viewer._openDocAsTab(doc, 'Untitled.pdf'));
+    // Set draftOwner only after Edit Pages mode starts, because draft tabs without an active Edit Pages session are closed.
+    if (await viewer._modes.pick('editPages')) {
+      tab.draftOwner = instanceId;
+      tab.draftDir = dir;
+    } else {
+      viewer._closeTab(viewer._tabs.indexOf(tab), { force: true });
     }
   };
 
@@ -9725,7 +9855,9 @@ export function createLibraryInstance(viewer, opts) {
    * @param {?number} toIndex - Insertion index in the tab list once the tab is taken out of it, or null for after the folder's last open document.
    */
   const copyTabIntoFolder = async (tab, toIndex) => {
-    if (!store || !ingest || !manifest || !tab || ownsTab(tab)) return;
+    // On a draft tab, tab.doc.images.pdfData is still the blank page from createDraft.
+    // Drafts are written to the store when saved in Edit Pages mode.
+    if (!store || !ingest || !manifest || !tab || ownsTab(tab) || tab.draftOwner != null) return;
     const folderName = store.root.name;
     if (!(await store.ensureWritable())) {
       viewer._showToast(`Couldn't copy “${tab.name}” into ${folderName} — editing the folder wasn't allowed.`);
@@ -9862,7 +9994,7 @@ export function createLibraryInstance(viewer, opts) {
    */
   const closeFolder = async () => {
     if (!store) return true;
-    const unsaved = viewer._modes.dirtyTabs().filter(ownsTab);
+    const unsaved = viewer._modes.dirtyTabs().filter((t) => ownsTab(t) || t.draftOwner === instanceId);
     if (unsaved.length) {
       const answer = await viewer._askSession(unsaved, 'close');
       if (answer === 'cancel') return false;
@@ -9870,7 +10002,7 @@ export function createLibraryInstance(viewer, opts) {
       if (!store) return false;
     }
     closeMovePicker();
-    const folderTabs = viewer._tabs.filter((t) => ownsTab(t) && (t.libraryHash || t.libraryRelPath));
+    const folderTabs = viewer._tabs.filter((t) => (ownsTab(t) && (t.libraryHash || t.libraryRelPath)) || t.draftOwner === instanceId);
     for (const tab of folderTabs) await saveTabIfDirty(tab);
     ingest?.close();
     resetRunState();
@@ -10358,6 +10490,7 @@ export function createLibraryInstance(viewer, opts) {
         newWrap.appendChild(newMenu);
         Object.assign(newMenu.style, { left: '', top: '', right: '' });
       }
+      newPdfItem.style.display = viewer._phoneUi ? 'none' : '';
       newMenu.style.display = '';
       return newMenu;
     },
@@ -10371,10 +10504,14 @@ export function createLibraryInstance(viewer, opts) {
     newDropdown.close();
     createNewFolder();
   });
-  // Write permission is asked for before the picker opens, since the picker's dialog ends the gesture a prompt needs.
-  newPdfItem.addEventListener('click', async () => {
+  newPdfItem.addEventListener('click', () => {
     newDropdown.close();
-    if (store && await store.ensureWritable()) imageInput.click();
+    createDraft();
+  });
+  // Write permission is asked for before the picker opens, since the picker's dialog ends the gesture a prompt needs.
+  newPdfFromFilesItem.addEventListener('click', async () => {
+    newDropdown.close();
+    if (store && await store.ensureWritable()) newPdfInput.click();
   });
   addPdfsItem.addEventListener('click', async () => {
     newDropdown.close();
@@ -10384,9 +10521,9 @@ export function createLibraryInstance(viewer, opts) {
     if (fileInput.files?.length) startIngestFiles([...fileInput.files]);
     fileInput.value = '';
   });
-  imageInput.addEventListener('change', () => {
-    if (imageInput.files?.length) createPdfFromImages([...imageInput.files]);
-    imageInput.value = '';
+  newPdfInput.addEventListener('change', () => {
+    if (newPdfInput.files?.length) createPdfFromFiles([...newPdfInput.files]);
+    newPdfInput.value = '';
   });
 
   refreshBtn.addEventListener('click', async () => {
@@ -10475,7 +10612,7 @@ export function createLibraryInstance(viewer, opts) {
     const outside = await openDroppedFromFolder(files);
     // The whole drop goes along, so an OCR file dropped beside its PDF is copied in with it.
     if (outside.some((f) => (f.name || '').toLowerCase().endsWith('.pdf'))) await startIngestFiles(outside);
-    if (images.length) await createPdfFromImages(images);
+    if (images.length) await createPdfFromFiles(images);
   };
 
   // Word-text and comment edits commit through editable elements rather than ScribeDoc methods, so any input event marks the active library tab dirty.

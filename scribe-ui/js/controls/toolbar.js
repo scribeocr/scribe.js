@@ -300,7 +300,7 @@ let printing = false;
  */
 async function printDocument(scribe, { pageArr = null } = {}) {
   const doc = scribe?.doc;
-  if (!doc || printing) return false;
+  if (!doc || doc.pageMetrics.length === 0 || printing) return false;
   printing = true;
   try {
     // Match the editor's Export defaults: keep the original page content and append edits as an invisible layer,
@@ -1998,6 +1998,8 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-app-menu-item.disabled { color: var(--scribe-ink-3); cursor: default; }
     .${r} .scribe-app-menu-item.disabled:hover { background: none; }
     .${r} .scribe-app-menu-accel { margin-left: auto; padding-left: 26px; font-size: 12px; color: var(--scribe-ink-3); }
+    .${r} .scribe-app-menu-item[data-why]::after { content: attr(data-why); margin-left: auto; padding-left: 26px; font-size: 12px; color: var(--scribe-ink-3); }
+    .${r} .scribe-app-menu-item[data-why] .scribe-app-menu-accel { display: none; }
     .${r} .scribe-app-menu-subwrap { position: relative; }
     .${r} .scribe-app-menu-subchev { margin-left: auto; padding-left: 26px; font-size: 14px; line-height: 1; color: var(--scribe-ink-3); }
     .${r} .scribe-app-menu-sub { display: none; left: calc(100% - 6px); top: -5px; min-width: 190px; }
@@ -4295,6 +4297,15 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-thumb-menu-item.disabled {
       color: var(--scribe-ink-3);
       pointer-events: none;
+    }
+
+    .${r} .scribe-thumb-menu-note {
+      max-width: 240px;
+      padding: 3px 12px 7px;
+      font-size: 11.5px;
+      line-height: 1.35;
+      color: var(--scribe-ink-3);
+      white-space: normal;
     }
 
     .${r} .scribe-thumb-menu-header {

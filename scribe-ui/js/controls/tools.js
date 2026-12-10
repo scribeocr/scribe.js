@@ -2891,10 +2891,17 @@ export function createRedactTool(initialViewer, rootElem, { onMark } = {}) {
  * @param {number} cfg.height - Zone height in px.
  * @param {number} cfg.top - Zone top offset in px (below the toolbar).
  * @param {(files: File[]) => (void | Promise<void>)} cfg.onFiles - Called with all chosen/dropped files.
+ * @param {string} [cfg.title] - The zone's heading.
+ * @param {string} [cfg.titleTouch] - The heading on a touch screen.
+ * @param {string} [cfg.buttonLabel]
+ * @param {string} [cfg.hint] - The line under the button.
+ * @param {string} [cfg.loadingLabel] - The line beside the spinner while `onFiles` runs.
  * @returns {{ dropZone: HTMLDivElement, openFileInputElem: HTMLInputElement }}
  */
 export function createDropZone({
   width, height, top, onFiles,
+  title: titleText = 'Drop a PDF to get started', titleTouch = 'Open a PDF to get started', buttonLabel = 'Choose file',
+  hint: hintText = 'or drag a file anywhere', loadingLabel = 'Opening…',
 }) {
   const dropZone = document.createElement('div');
   dropZone.className = 'scribe-drop-zone';
@@ -2912,8 +2919,13 @@ export function createDropZone({
   // The root's coarse-pointer class swaps in the touch wording: dragging a file is not a touch gesture.
   const title = document.createElement('div');
   title.className = 'scribe-drop-title';
-  title.innerHTML = '<span class="scribe-drop-title-full">Drop a PDF to get started</span>'
-    + '<span class="scribe-drop-title-touch">Open a PDF to get started</span>';
+  const titleFull = document.createElement('span');
+  titleFull.className = 'scribe-drop-title-full';
+  titleFull.textContent = titleText;
+  const titleTouchElem = document.createElement('span');
+  titleTouchElem.className = 'scribe-drop-title-touch';
+  titleTouchElem.textContent = titleTouch;
+  title.append(titleFull, titleTouchElem);
 
   // Hidden native input wrapped by the styled label, so clicking "Choose file" opens the picker.
   const openFileInputElem = document.createElement('input');
@@ -2924,12 +2936,14 @@ export function createDropZone({
   const button = document.createElement('label');
   button.className = 'scribe-drop-btn';
   button.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">'
-    + '<path d="M3 7h6l2 2h10v9a2 2 0 0 1-2 2H3z"/></svg><span>Choose file</span>';
-  button.appendChild(openFileInputElem);
+    + '<path d="M3 7h6l2 2h10v9a2 2 0 0 1-2 2H3z"/></svg>';
+  const buttonText = document.createElement('span');
+  buttonText.textContent = buttonLabel;
+  button.append(buttonText, openFileInputElem);
 
   const hint = document.createElement('div');
   hint.className = 'scribe-drop-hint';
-  hint.textContent = 'or drag a file anywhere';
+  hint.textContent = hintText;
 
   const content = document.createElement('div');
   content.className = 'scribe-drop-content';
@@ -2938,7 +2952,8 @@ export function createDropZone({
   // Swapped in for `content` (via the `loading` class) while the dropped file opens, so the wait reads as progress.
   const loading = document.createElement('div');
   loading.className = 'scribe-drop-loading';
-  loading.innerHTML = '<div class="scribe-drop-spinner"></div><div class="scribe-drop-loading-text">Opening…</div>';
+  loading.innerHTML = '<div class="scribe-drop-spinner"></div><div class="scribe-drop-loading-text"></div>';
+  /** @type {HTMLElement} */ (loading.lastElementChild).textContent = loadingLabel;
 
   const region = document.createElement('div');
   region.className = 'scribe-drop-region';
@@ -3016,6 +3031,21 @@ export function filesNamedForPdf(pdfName, names) {
   }
   ranked.sort((a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : 1));
   return { ocrFiles: ranked.map(([, name]) => name), scribeFiles };
+}
+
+/**
+ * Build a PDF from image files.
+ * Creates one page per image in filename order.
+ * @param {File[]} images
+ * @returns {Promise<ArrayBuffer>}
+ */
+export async function pdfFromImages(images) {
+  const scratch = await scribeLib.openDocument(images);
+  try {
+    return /** @type {ArrayBuffer} */ (await scratch.exportData('pdf'));
+  } finally {
+    await scratch.close();
+  }
 }
 
 /**
@@ -5362,8 +5392,6 @@ export function createFillSignTool(app) {
 
 /**
  * The "Edit Pages" mode tool.
- * While the mode is active the thumbnail rail arms its page mutations: drag to reorder, select to rotate or delete.
- * Out of the mode the rail is navigation-only, so a click goes to the page and a drag scrolls.
  * @param {import('../../basic-viewer/pdf-viewer.js').ScribePDFViewer} app
  * @returns {{ toolbarElem: HTMLElement, isActive: () => boolean, isOn: () => boolean, setOn: (on: boolean) => void, close: () => void }}
  */
@@ -5374,17 +5402,17 @@ export function createEditPagesTool(app) {
   toolbarLabelElem.className = 'cr-btn-label';
   toolbarLabelElem.textContent = 'Edit Pages';
   toolbarElem.appendChild(toolbarLabelElem);
-  // The rail gates its mutations on this mode only once the control exists, so hosts without it keep the always-armed rail.
+  // The rail gates its drag on this mode only once the control exists, so hosts without it keep the always-armed rail.
   app.scribe._editPagesGate = true;
   let active = false;
   const setActive = (next) => {
     if (active === next) return;
     active = next;
     toolbarElem.classList.toggle('active', active);
-    // Dress and widen before any auto-open.
-    // The open animation reads the panel width when it starts, so this order slides the rail in at the mode's final width.
-    app._activeThumbnails()?.setPageEditMode(active);
-    if (active) app._showActiveSidebar('thumbnails');
+    // The mode runs in the lane, so its rail is the one armed and disarmed, whichever group is active when the mode ends.
+    // Set page-edit mode before auto-opening the sidebar, because the open animation reads the panel width when it starts.
+    app._thumbnailPanel?.setPageEditMode(active);
+    if (active && app._activeSidebar !== 'thumbnails') app._requestSidebar('thumbnails');
   };
   return {
     toolbarElem, isActive: () => active, isOn: () => active, setOn: setActive, close: () => setActive(false),

@@ -601,7 +601,9 @@ ipcMain.on('focus-folder-window', (_event, /** @type {string} */ id) => {
 ipcMain.on('new-window', () => createWindow({ fresh: true }));
 
 const FOLDER_ID = /^[0-9a-f]{16}$/;
-const SAVED_FILE = /^[0-9a-f]{16}\.work(?:\.bak)?$/;
+/** Filename pattern `<docHash>.<originKey>.pdf` for a saved-work PDF holding pages from another source. */
+const ORIGIN_FILE = /^[0-9a-f]{16}\.[0-9a-f]{16}\.pdf$/;
+const SAVED_FILE = /^[0-9a-f]{16}\.(?:work(?:\.bak)?|[0-9a-f]{16}\.pdf)$/;
 const DETAILS_FILE = 'details.json';
 
 // Kept outside Electron's userData directory so clearing or resetting the Chromium profile does not delete saved work.
@@ -656,8 +658,7 @@ const folderRecords = async () => {
   for (const id of await fs.promises.readdir(savedWorkRoot).catch(() => [])) {
     if (!FOLDER_ID.test(id)) continue;
     const files = await savedWorkFiles(path.join(savedWorkRoot, id));
-    // Files removed from outside the app leave a directory holding its record and nothing else.
-    if (!files.length) continue;
+    if (files.every((file) => ORIGIN_FILE.test(file.name))) continue;
     let record = null;
     try {
       record = JSON.parse(await fs.promises.readFile(path.join(savedWorkRoot, id, 'folder.json'), 'utf8'));
@@ -1010,7 +1011,7 @@ if (!gotTheLock) {
     // A webRequest hook cannot replace this either, since it never decorates worker-script responses, which must carry COEP themselves to spawn.
     protocol.handle(APP_SCHEME, async (request) => {
       const { pathname } = new URL(request.url);
-      const saved = /^\/_saved-work\/([0-9a-f]{16})\/([0-9a-f]{16}\.work(?:\.bak)?|details\.json)$/.exec(pathname);
+      const saved = /^\/_saved-work\/([0-9a-f]{16})\/([0-9a-f]{16}\.(?:work(?:\.bak)?|[0-9a-f]{16}\.pdf)|details\.json)$/.exec(pathname);
       if (saved) {
         const file = path.join(savedWorkRoot, saved[1], saved[2]);
         const stat = await fs.promises.stat(file).catch(() => null);

@@ -18,7 +18,7 @@ import { PageMetrics } from '../objects/pageMetricsObjects.js';
 import { reassignOutlineIds } from '../objects/outlineObjects.js';
 import { checkCharWarn, convertOCR } from '../recognizeConvert.js';
 import { assignPageLineNums } from './assignPageLineNums.js';
-import { importImageFileToBase64 } from '../utils/imageUtils.js';
+import { base64ToBytes, importImageFileToBase64 } from '../utils/imageUtils.js';
 import {
   readOcrFile, clearObjectProperties, objectAssignDefined, readTextFile,
 } from '../utils/miscUtils.js';
@@ -331,6 +331,11 @@ async function readScribeFile(scribeFile) {
       const applyRecord = (line) => {
         if (!line) return;
         const rec = JSON.parse(line);
+        if (rec.origin !== undefined) {
+          const origin = assembled.session?.origins?.[rec.origin];
+          if (origin) origin.pdf = rec.pdf;
+          return;
+        }
         if (rec.ocr) {
           updateOcrFormat([rec.ocr]);
           addCircularRefsOcr([rec.ocr]);
@@ -397,7 +402,8 @@ async function readScribeFile(scribeFile) {
  * @param {'whole'|'docBlocks'|'pageRecords'} [part='whole']
  * @param {?{layer: ?string, pages: Array<?import('../containers/savedDoc.js').SavedPage>}} [records] - Pre-encoded saved-file pages to load into `layer`.
  *   `layer` is `null` when the document has no text.
- * @returns {Promise<{rotations: ?Array<number>, sourceIndices: ?Array<?number>, outline: ?Array<import('../objects/outlineObjects.js').OutlineNode>, angles: ?Array<?number>}>}
+ * @returns {Promise<{rotations: ?Array<number>, sourceIndices: ?Array<?number>, origins: ?ScribeSessionData['origins'], pageOrigins: ?ScribeSessionData['pageOrigins'],
+ *   outline: ?Array<import('../objects/outlineObjects.js').OutlineNode>, angles: ?Array<?number>}>}
  *   `angles` holds per-page deskew angles from `.scribe` page records, or `null` when `part` is `'docBlocks'` or `records` is provided.
  */
 async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized }, part = 'whole', records = null) {
@@ -579,6 +585,8 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
   return {
     rotations: savedRotations,
     sourceIndices: savedSourceIndices,
+    origins: scribeRestoreObj.session?.origins ?? null,
+    pageOrigins: scribeRestoreObj.session?.pageOrigins ?? null,
     outline: 'outline' in scribeRestoreObj ? (scribeRestoreObj.outline || []) : null,
     angles: savedAngles,
   };
@@ -729,6 +737,10 @@ export async function importFiles(doc, files, options = {}) {
   let restoredRotations = null;
   /** @type {Array<?number>|null} */
   let restoredSourceIndices = null;
+  /** @type {?ScribeSessionData['origins']} */
+  let restoredOrigins = null;
+  /** @type {?ScribeSessionData['pageOrigins']} */
+  let restoredPageOrigins = null;
   /** @type {Array<import('../objects/outlineObjects.js').OutlineNode>|null} */
   let restoredOutline = null;
   /** @type {?Array<?number>} */
@@ -744,6 +756,8 @@ export async function importFiles(doc, files, options = {}) {
       : await restoreSession(doc, await readScribeFile(scribeFiles[0]));
     restoredRotations = restoreRes.rotations;
     restoredSourceIndices = restoreRes.sourceIndices;
+    restoredOrigins = restoreRes.origins;
+    restoredPageOrigins = restoreRes.pageOrigins;
     restoredOutline = restoreRes.outline;
     restoredAngles = restoreRes.angles;
   }
@@ -950,8 +964,12 @@ export async function importFiles(doc, files, options = {}) {
   }
 
   doc.inputData.pageCount = pageCountImage ?? pageCountOcr;
+  // An all-null array means the source page order was unchanged.
+  // An empty array means the saved document has no pages.
+  const savedOrder = restoredSourceIndices && (restoredSourceIndices.length === 0 || restoredSourceIndices.some((s) => s != null))
+    ? restoredSourceIndices.map((s, i) => s ?? i) : null;
   // A session whose pages were deleted or moved has its own page count, not the source file's.
-  if (restoredSourceIndices?.some((s) => s != null)) doc.inputData.pageCount = restoredSourceIndices.length;
+  if (savedOrder) doc.inputData.pageCount = savedOrder.length;
 
   // OCR imported from external files (.hocr/.xml/Textract/etc.) becomes the active layer for every page,
   // so mark each page OCR-applied for the export flatten gate (a category-flagged page flattens iff OCR was applied to it).
@@ -1025,24 +1043,52 @@ export async function importFiles(doc, files, options = {}) {
   // The PDF/image loading creates new PageMetrics with correct dimensions but angle=null.
   if (scribeFiles[0] || saved) {
     // The source load builds its per-page arrays in source order, so a session whose pages were deleted or moved is put back in its own order.
-    if (restoredSourceIndices?.some((s) => s != null)) {
-      const order = restoredSourceIndices.map((s, i) => s ?? i);
+    if (savedOrder) {
       const sourceMetrics = doc.pageMetrics.slice();
       const sourceDims = doc.images.pdfDims300.slice();
       const sourceImages = doc.images.nativeSrc.slice();
-      if (order.every((s) => s >= 0 && s < sourceMetrics.length)) {
+      const origins = restoredOrigins ?? [];
+      const loadOrigin = options.saved?.origin;
+      // When no PDF or image source is open, `doc.pageMetrics` is already indexed by restored page `i`.
+      const sourceOpen = doc.inputData.pdfMode || doc.inputData.imageMode;
+      if (savedOrder.every((s, i) => {
+        const from = restoredPageOrigins?.[i];
+        if (!from) return s >= 0 && (sourceOpen ? s : i) < sourceMetrics.length;
+        const origin = origins[from[0]];
+        return !!origin && (typeof origin.pdf === 'string' || !!loadOrigin) && s >= 0 && s < origin.dims300.length;
+      })) {
         doc.pageMetrics.length = 0;
         if (sourceDims.length) doc.images.pdfDims300.length = 0;
         if (sourceImages.length) doc.images.nativeSrc.length = 0;
-        order.forEach((s, i) => {
-          doc.pageMetrics[i] = new PageMetrics(sourceMetrics[s].dims);
+        /** @type {Array<import('../containers/imageContainer.js').RenderSource>} Render source for each referenced entry in `origins`, indexed by origin index. */
+        const originSources = [];
+        savedOrder.forEach((s, i) => {
+          const from = restoredPageOrigins?.[i];
+          if (from) {
+            const origin = origins[from[0]];
+            if (!originSources[from[0]]) {
+              const held = typeof origin.pdf === 'string' ? base64ToBytes(origin.pdf) : null;
+              const src = doc.images.addSavedSource(origin.dims300.length, held ? async () => held : async () => {
+                const file = await /** @type {NonNullable<SavedOpen['origin']>} */ (loadOrigin)(origin.key);
+                return file ? file.arrayBuffer() : null;
+              });
+              doc._savedOrigins.set(src.id, { key: origin.key, pages: origin.dims300.map((_, p) => p), dims300: origin.dims300 });
+              originSources[from[0]] = src;
+            }
+            doc.pageMetrics[i] = new PageMetrics({ width: from[1], height: from[2] });
+            doc.pageMetrics[i].sourcePageN = s;
+            doc.pageMetrics[i].sourceId = originSources[from[0]].id;
+            if (sourceDims.length) doc.images.pdfDims300[i] = { width: origin.dims300[s][0], height: origin.dims300[s][1] };
+            return;
+          }
+          doc.pageMetrics[i] = new PageMetrics(sourceMetrics[sourceOpen ? s : i].dims);
           doc.pageMetrics[i].sourcePageN = s;
           if (sourceDims.length) doc.images.pdfDims300[i] = sourceDims[s];
           if (sourceImages.length) doc.images.nativeSrc[i] = sourceImages[s];
         });
-        doc.inputData.pageCount = order.length;
-        doc.images.pageCount = order.length;
-        doc.images.loadCount = order.length;
+        doc.inputData.pageCount = savedOrder.length;
+        doc.images.pageCount = savedOrder.length;
+        doc.images.loadCount = savedOrder.length;
       } else {
         doc.warningHandler({ message: 'The session refers to pages the source file does not have, so the source page order is kept.' });
       }
@@ -1229,6 +1275,9 @@ export async function importFiles(doc, files, options = {}) {
  * @property {Blob} records - Base records file written at initial ingest.
  * @property {?Blob} [work] - Incremental work file holding edits saved since ingest.
  * @property {Array<[number, number]>} [pageDims] - Saved per-page `[width, height]` overrides for documents whose page dimensions came from an OCR file.
+ * @property {(key: string) => Promise<?Blob>} [origin] - Loads an external-source PDF stored under `key`, resolving to `null` if missing.
+ *   Required when reopening saved files that reference external sources.
+ *   Called lazily when an external page is first rendered, exported, or saved again.
  * @property {boolean} [text=true] - When false, opens the PDF render-only without loading saved page text.
  * @property {(err: unknown) => void} [onError] - Called if background saved-text loading fails, overriding `doc.errorHandler`.
  */

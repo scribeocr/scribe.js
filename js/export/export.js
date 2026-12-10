@@ -10,6 +10,7 @@ import { textAnnotIconBox } from './pdf/writePdfAnnots.js';
 import { overlayPdfText } from './pdf/writePdfOverlay.js';
 import { subsetPdf } from './pdf/subsetPdf.js';
 import { mergePdfs } from './pdf/mergePdfs.js';
+import { fileIdHex } from './pdf/pdfObjectGraph.js';
 import { replaceType3FontsWithCorrected } from './pdf/replaceType3Fonts.js';
 import { defaultScrubOpts } from '../pdf/metadata/scrubMetadata.js';
 import { remapOutline, pageArrIndexMap } from '../objects/outlineObjects.js';
@@ -268,6 +269,8 @@ export function scribeSegmentHeader(envelope, pageCount) {
       ? {
         v: envelope.session.v,
         pageSourceIndices: envelope.session.pageSourceIndices,
+        origins: envelope.session.origins?.map(({ key, dims300 }) => ({ key, dims300 })),
+        pageOrigins: envelope.session.pageOrigins,
         contentEdits: envelope.session.contentEdits,
         fillText: envelope.session.fillText,
         stampSources: envelope.session.stampSources,
@@ -308,6 +311,10 @@ function* scribeSegmentChunks(ocrPages, serializeOpts, envelope) {
     }
     yield '\n';
     yield JSON.stringify(rec);
+  }
+  for (const [k, origin] of (envelope.session?.origins || []).entries()) {
+    yield '\n';
+    yield JSON.stringify({ origin: k, pdf: origin.pdf });
   }
 }
 
@@ -365,12 +372,100 @@ function lazyArray(length, has, read) {
 }
 
 /**
+ * Stored PDF record for pages added from another source.
+ * @typedef {Object} SavedOrigin
+ * @property {string} key - First 16 hex characters of the SHA-256 of the stored PDF.
+ * @property {Array<[number, number]>} dims300 - `[width, height]` at 300 DPI for each page in the stored PDF.
+ * @property {() => Promise<?Uint8Array>} bytes - Reads the stored PDF bytes, or resolves to null if unavailable.
+ */
+
+/**
+ * Build the subsetted origin PDF records and per-page source mappings needed to save `doc`.
+ * @param {ScribeDoc} doc
+ * @returns {Promise<{origins: Array<SavedOrigin>, pageOrigins: ?Array<?[number, number, number]>, pageSourceIndices: Array<?number>}>}
+ *   `pageOrigins` lists `[originIndex, width, height]` for each non-primary page and null for other pages, or is null when `origins` is empty.
+ *   `pageSourceIndices` gives each page's source index in the primary PDF or in its `SavedOrigin` PDF.
+ */
+export async function savedOriginsOf(doc) {
+  const pageMetrics = doc.pageMetrics || [];
+  const pageSourceIndices = pageMetrics.map((pm) => pm?.sourcePageN ?? null);
+  /** @type {Map<number, Array<number>>} Document page indices grouped by non-primary render source ID. */
+  const pagesOf = new Map();
+  pageMetrics.forEach((pm, n) => {
+    if (!pm || pm.sourceId == null || pm.sourceId === doc.images.primarySourceId || !doc.images.sources.has(pm.sourceId)) return;
+    const pages = pagesOf.get(pm.sourceId);
+    if (pages) pages.push(n);
+    else pagesOf.set(pm.sourceId, [n]);
+  });
+  /** @type {Array<SavedOrigin>} */
+  const origins = [];
+  /** @type {Array<?[number, number, number]>} */
+  const pageOrigins = pageMetrics.map(() => null);
+  for (const [id, pages] of pagesOf) {
+    const src = /** @type {import('../containers/imageContainer.js').RenderSource} */ (doc.images.sources.get(id));
+    const used = [...new Set(pages.map((n) => pageMetrics[n].sourcePageN ?? n))].sort((a, b) => a - b);
+    /**
+     * Return a PDF containing source pages `kept`, or null if the source bytes are unavailable.
+     * @param {Array<number>} kept
+     */
+    const pdfOf = async (kept) => {
+      const data = await src.bytes();
+      if (!data) return null;
+      const held = kept.length === src.sourcePageCount ? data : await subsetPdf(data, kept);
+      let pdf = held instanceof Uint8Array ? held : new Uint8Array(held);
+      // crypto.subtle.digest and Blob reject SharedArrayBuffer views, which src.bytes() can return when subsetPdf is skipped.
+      if (typeof SharedArrayBuffer !== 'undefined' && pdf.buffer instanceof SharedArrayBuffer) pdf = pdf.slice();
+      return pdf;
+    };
+    let record = doc._savedOrigins.get(id);
+    /** @type {?Uint8Array} */
+    let stored = null;
+    if (!record || record.pages.length !== used.length || record.pages.some((p, i) => p !== used[i])) {
+      const prior = record;
+      stored = await pdfOf(used);
+      if (stored) {
+        record = {
+          key: (await fileIdHex(stored)).slice(0, 16).toLowerCase(),
+          pages: used,
+          dims300: used.map((p) => {
+            const at = prior ? prior.pages.indexOf(p) : -1;
+            if (prior && at >= 0) return prior.dims300[at];
+            const dims = doc.images.pdfDims300[/** @type {number} */ (pages.find((n) => (pageMetrics[n].sourcePageN ?? n) === p))];
+            return [dims.width, dims.height];
+          }),
+        };
+        doc._savedOrigins.set(id, record);
+      } else if (!prior || used.some((p) => !prior.pages.includes(p))) {
+        throw new Error('The saved copy of a file this document takes pages from is missing, so its pages could not be saved.');
+      }
+      // If `prior` already covers `used`, keep `prior` as-is so deleting pages does not fail save when the origin PDF is missing.
+    }
+    const { key, pages: storedPages, dims300 } = record;
+    let k = origins.findIndex((origin) => origin.key === key);
+    if (k < 0) {
+      k = origins.length;
+      origins.push({
+        key,
+        dims300,
+        bytes: async () => stored ?? pdfOf(storedPages),
+      });
+    }
+    for (const n of pages) {
+      pageOrigins[n] = [k, pageMetrics[n].dims.width, pageMetrics[n].dims.height];
+      pageSourceIndices[n] = storedPages.indexOf(pageMetrics[n].sourcePageN ?? n);
+    }
+  }
+  return { origins, pageOrigins: origins.length ? pageOrigins : null, pageSourceIndices };
+}
+
+/**
  * Build every top-level field of a `.scribe` file except `ocr`.
  * @param {ScribeDoc} doc
  * @param {boolean} session - Include the app-only `session` block.
  * @param {?string} layerName - Text layer whose hOCR source records are included in `session`.
+ * @param {?Awaited<ReturnType<typeof savedOriginsOf>>} [taken] - Precomputed origin records and page mappings to include in `session`.
  */
-export function scribeEnvelope(doc, session, layerName) {
+export function scribeEnvelope(doc, session, layerName, taken = null) {
   /** @param {Array<import('../objects/outlineObjects.js').OutlineNode>} nodes @returns {Array<Object>} */
   const outlineWithoutIds = (nodes) => nodes.map((n) => ({
     title: n.title, dest: n.dest, action: n.action, open: n.open, children: outlineWithoutIds(n.children),
@@ -405,8 +500,12 @@ export function scribeEnvelope(doc, session, layerName) {
       }),
       hocrSource: hocrHead || (layerName && doc.hocrSource.pages.some((recs) => recs?.[layerName])) ? { head: hocrHead, pages: hocrPages } : undefined,
       fillText: collectFillTextRefs(doc),
-      pageSourceIndices: (doc.pageMetrics || []).map((pm) => pm?.sourcePageN ?? null),
+      pageSourceIndices: taken ? taken.pageSourceIndices : (doc.pageMetrics || []).map((pm) => pm?.sourcePageN ?? null),
     };
+    if (taken?.pageOrigins) {
+      envelope.session.origins = taken.origins.map(({ key, dims300 }) => ({ key, dims300 }));
+      envelope.session.pageOrigins = taken.pageOrigins;
+    }
     if (doc.sessionMarks.editedAt != null) envelope.session.editedAt = doc.sessionMarks.editedAt;
     if (doc.sessionMarks.recognizedAt != null) envelope.session.recognizedAt = doc.sessionMarks.recognizedAt;
     if (doc.truth.pages.some((p) => p)) envelope.session.truth = doc.truth.pages.map((p) => p ?? null);
@@ -625,6 +724,7 @@ async function* exportChunks(doc, format, options) {
     pageArr = [];
     for (let i = minPage; i <= maxPage; i++) pageArr.push(i);
   }
+  if (format === 'pdf' && pageArr.length === 0) throw new Error('There are no pages to export, so no PDF was written.');
 
   // Export a specific named OCR layer when requested (e.g. a single engine's output), else the active one.
   const layerOption = options.layer ?? options.ocrName;
@@ -756,6 +856,12 @@ async function* exportChunks(doc, format, options) {
       const rotateText = !rotateBackground;
 
       if (insertInputPDF) {
+        // Restored render sources hold no bytes until a page is rendered, so load them before exporting.
+        // Checking before the overlay `try` block reports a missing file directly instead of under the overlay error heading.
+        for (const id of new Set(pageArr.map((p) => doc.pageMetrics[p]?.sourceId ?? doc.images.primarySourceId))) {
+          const src = id == null ? null : doc.images.sources.get(id);
+          if (src && !(await src.bytes())) throw new Error('The saved copy of a file this document takes pages from is missing, so it was not exported.');
+        }
         /** @type {ArrayBuffer} */
         let overlaid;
         try {
@@ -1095,7 +1201,15 @@ async function* exportChunks(doc, format, options) {
       doc,
     });
   } else if (format === 'scribe') {
-    const envelope = scribeEnvelope(doc, scribeSession, ocrLayerName);
+    const taken = scribeSession ? await savedOriginsOf(doc) : null;
+    const envelope = scribeEnvelope(doc, scribeSession, ocrLayerName, taken);
+    for (const [k, origin] of (taken?.origins || []).entries()) {
+      const pdf = await origin.bytes();
+      if (!pdf) throw new Error('The saved copy of a file this document takes pages from is missing, so the session was not exported.');
+      let binary = '';
+      for (let i = 0; i < pdf.length; i += 32768) binary += String.fromCharCode.apply(null, pdf.subarray(i, i + 32768));
+      /** @type {NonNullable<ScribeSessionData['origins']>} */ (/** @type {ScribeSessionData} */ (envelope.session).origins)[k].pdf = btoa(binary);
+    }
     const serializeOpts = { includeText: includeExtraTextScribe, includeCharBoxes: includeCharBoxesScribe };
     const ocrOut = includeOcrScribe ? ocrDownload : [];
     if (!compressScribe) {

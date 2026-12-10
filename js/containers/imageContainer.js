@@ -164,9 +164,20 @@ export class RenderSource {
   /**
    * Original PDF bytes.
    * It can alias the worker pool's shared memory, so it must never be written to.
+   * Null for a source restored from saved work until `bytes` first reads them.
    * @type {?(ArrayBuffer | Uint8Array)}
    */
   pdfData = null;
+
+  /**
+   * Reads the PDF bytes of a source restored from saved work.
+   * Resolves to null when the host no longer has them.
+   * @type {?() => Promise<?(ArrayBuffer | Uint8Array)>}
+   */
+  loadBytes = null;
+
+  /** @type {?Promise<?(ArrayBuffer | Uint8Array)>} */
+  #bytesLoading = null;
 
   /**
    * Page count of `pdfData`.
@@ -212,8 +223,27 @@ export class RenderSource {
   /** @type {?Object} The source document's user-uploaded fonts, carried the same way. Placeholder in v1. */
   uploadedFonts = null;
 
-  /** @param {number} id */
-  constructor(id) { this.id = id; }
+  /**
+   * @param {number} id
+   * @param {?() => Promise<?(ArrayBuffer | Uint8Array)>} [loadBytes] - Reads the PDF bytes of a source restored from saved work.
+   */
+  constructor(id, loadBytes = null) {
+    this.id = id;
+    this.loadBytes = loadBytes;
+    this.#reloadOnWake = loadBytes != null;
+  }
+
+  /**
+   * Get or lazily load this source's PDF bytes.
+   * @returns {Promise<?(ArrayBuffer | Uint8Array)>} Null when the host no longer has them.
+   */
+  bytes = async () => {
+    if (!this.pdfData && this.loadBytes) {
+      this.#bytesLoading ??= this.loadBytes().finally(() => { this.#bytesLoading = null; });
+      this.pdfData = await this.#bytesLoading;
+    }
+    return this.pdfData;
+  };
 
   /**
    * Get or lazily initialize this source's dedicated PDF worker pool (or the in-process equivalent when `opt.inProcess` is set).
@@ -223,15 +253,18 @@ export class RenderSource {
     this.lastUse = performance.now();
     if (this.scheduler) return this.scheduler;
     if (!this.#schedulerReady) {
-      const spawn = initPdfScheduler(this.workerN ?? undefined).then(async (s) => {
-        if (this.#reloadOnWake && this.pdfData) {
-          await s.loadPdfInAllWorkers(pdfBytesForScheduler(this.pdfData, opt.usePdfSharedBuffer, s));
+      const spawn = (async () => {
+        const data = this.#reloadOnWake ? await this.bytes() : null;
+        if (this.#reloadOnWake && !data) throw new Error('The saved copy of the file this page came from is missing.');
+        const s = await initPdfScheduler(this.workerN ?? undefined);
+        if (data) {
+          await s.loadPdfInAllWorkers(pdfBytesForScheduler(data, opt.usePdfSharedBuffer, s));
           this.#reloadOnWake = false;
         }
         this.scheduler = s;
         liveSources.add(this);
         return s;
-      });
+      })();
       // A failed spawn must not poison the source for the session, so the next call retries.
       spawn.catch(() => {
         if (this.#schedulerReady === spawn) this.#schedulerReady = null;
@@ -266,6 +299,8 @@ export class RenderSource {
     if (!s) return;
     this.scheduler = null;
     this.#schedulerReady = null;
+    // A copied page or an undone paste still names this source, and a later paste or redo draws from it again.
+    this.#reloadOnWake = this.pdfData != null;
     await s.terminate();
   };
 
@@ -935,6 +970,21 @@ export class ImageStore {
       this.sources.set(src.id, src);
       this.primarySourceId = src.id;
     }
+    return src;
+  };
+
+  /**
+   * Register a lazy render source for pages from another PDF in a saved document.
+   * @param {number} pageCount - Page count of the stored PDF.
+   * @param {() => Promise<?(ArrayBuffer | Uint8Array)>} loadBytes - Reads the stored PDF, resolving to null when it is missing.
+   * @returns {RenderSource}
+   */
+  addSavedSource = (pageCount, loadBytes) => {
+    const src = new RenderSource(++renderSourceIdCounter, loadBytes);
+    src.refCount = 1;
+    src.workerN = 1;
+    src.sourcePageCount = pageCount;
+    this.sources.set(src.id, src);
     return src;
   };
 

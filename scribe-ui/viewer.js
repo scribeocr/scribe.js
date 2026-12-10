@@ -632,8 +632,8 @@ export class ScribeViewer {
     /** @type {?() => ?{left: number, top: number, right: number, bottom: number}} Client-rect union of the graphics selection, anchoring the touch callout. */
     this._graphicsEditSelectionAnchor = null;
 
-    // Whether an Edit Pages control gates the thumbnail rail's page mutations.
-    // Hosts without one keep a rail that is always armed under `enablePageEditing`.
+    // Whether the host has an Edit Pages control that gates dragging in the thumbnail rail to move pages.
+    // In hosts without that control, dragging to move pages is always armed when `enablePageEditing` is enabled.
     /** @type {boolean} */
     this._editPagesGate = false;
 
@@ -1401,12 +1401,11 @@ export class ScribeViewer {
   }
 
   /**
-   * Delete page `n` from the document and rebuild the view. The last remaining page cannot be deleted.
+   * Delete page `n` from the document and rebuild the view.
    * @param {number} n
    */
   deletePage(n) {
     if (!this.doc || n < 0 || n >= this.doc.pageMetrics.length) return;
-    if (this.doc.pageMetrics.length <= 1) return;
     if (!this._pageEditable()) { this._awaitPageEditable().then((ok) => { if (ok) this.deletePage(n); }); return; }
     this.doc.deletePage(n);
     let cp = this.state.cp.n;
@@ -1438,14 +1437,13 @@ export class ScribeViewer {
   }
 
   /**
-   * Delete several pages at once, then rebuild the view a single time. Never deletes every page.
+   * Delete several pages at once, then rebuild the view a single time.
    * @param {Array<number>} indices
    */
   deletePages(indices) {
     if (!this.doc) return;
     const len = this.doc.pageMetrics.length;
-    let valid = [...new Set(indices)].filter((i) => i >= 0 && i < len).sort((a, b) => a - b);
-    if (valid.length >= len) valid = valid.slice(0, len - 1); // keep at least one page
+    const valid = [...new Set(indices)].filter((i) => i >= 0 && i < len).sort((a, b) => a - b);
     if (valid.length === 0) return;
     if (!this._pageEditable()) { this._awaitPageEditable().then((ok) => { if (ok) this.deletePages(indices); }); return; }
     this.doc.deletePages(valid);
@@ -1483,24 +1481,25 @@ export class ScribeViewer {
   }
 
   /**
-   * Insert page snapshots as a contiguous block at `to`, then rebuild the view once, landing on the first inserted page.
-   * When `removeSourceIndices` is given (a cut), the original source pages are deleted after the insert, with their indices shifted for the pages inserted ahead of them.
+   * Insert page snapshots as a contiguous block at `to`.
    * @param {Array<object>} snapshots - Page snapshots from `doc.copyPages`.
    * @param {number} to - Insertion index.
    * @param {{ removeSourceIndices?: Array<number>, keepCurrentPage?: boolean }} [options]
-   * @returns {?{ start: number, count: number, cp: number }} The inserted range and the page landed on (`cp`), or `null` if nothing was pasted.
-   *   Callers doing an in-place rail splice need `cp` because `state.cp.n` updates asynchronously (the rebuild's `displayPage` is not awaited), so it is stale right after this returns.
-   *   A document that cannot take the edit yet also returns `null`.
-   *   The paste then lands once the document can take it.
+   * @returns {?{ start: number, count: number, cp: number }} The inserted range and the page landed on (`cp`), or `null` if refused, a no-op, or deferred.
+   *   Nothing is pasted when no document is open, page editing is disabled, `snapshots` is empty, or `doc.insertRefusal` returns a refusal reason.
+   *   If page editing is not ready yet, `pastePages` defers the paste until the document becomes editable.
+   *   `state.cp.n` is updated asynchronously and is still stale on return.
    */
   pastePages(snapshots, to, { removeSourceIndices, keepCurrentPage } = {}) {
     if (!this.doc || !this.opt.enablePageEditing) return null;
     if (!Array.isArray(snapshots) || snapshots.length === 0) return null;
+    if (this.doc.insertRefusal(snapshots)) return null;
     if (!this._pageEditable()) {
       this._awaitPageEditable().then((ok) => { if (ok) this.pastePages(snapshots, to, { removeSourceIndices, keepCurrentPage }); });
       return null;
     }
     const count = snapshots.length;
+    const wasEmpty = this.doc.pageMetrics.length === 0;
     const insertAt = Math.max(0, Math.min(to, this.doc.pageMetrics.length));
     // Remember the page in view before the insert shifts indices, so `keepCurrentPage` can stay on the same page.
     const prevCp = this.state.cp.n;
@@ -1524,10 +1523,7 @@ export class ScribeViewer {
       const removedBelow = shifted.filter((i) => i < start).length;
       start = Math.max(0, start - removedBelow);
     }
-    // Land on the freshly inserted block (a paste, which selects what it added), or, for an insert-from-file that should not disturb the reader,
-    // stay on the page they were viewing, which shifts down by `count` only when the block lands at or before it.
-    // Mirrors how `deletePage` keeps the current page rather than jumping.
-    const landing = keepCurrentPage ? (prevCp >= insertAt ? prevCp + count : prevCp) : start;
+    const landing = keepCurrentPage && !wasEmpty ? (prevCp >= insertAt ? prevCp + count : prevCp) : start;
     const cp = Math.max(0, Math.min(landing, this.doc.pageMetrics.length - 1));
     this._rebuildPages(cp);
     if (this.onPageEditCallback) this.onPageEditCallback();

@@ -1,6 +1,8 @@
 // Page-area frame elements shared by the viewer and editor apps: the page-thumbnails rail and the custom overlay scrollbars.
 // Both are positioned over the viewer and driven by the stage.
 import { makeIconButton } from './toolbar.js';
+import { viewerClaimsKeystroke, findViewerForTarget } from '../viewerRuntime.js';
+import { handleKeyboardEvent } from '../viewerShortcuts.js';
 import { installPageReorder, REORDER_SLIDE_MS } from './pageReorder.js';
 import { textMarkupPathData } from '../viewerHighlights.js';
 
@@ -110,17 +112,20 @@ function clearPageClipboard() {
  * @param {import('../../viewer.js').ScribeViewer} scribe
  * @param {object} cfg
  * @param {(n: number) => void} cfg.onSelect - Called with the page index when a thumbnail is clicked.
- * @param {(n: number) => void} [cfg.onPageOpen] - Show page `n` in the viewer, closing any surface that covers it.
+ * @param {(n: number) => void} [cfg.onPageOpen] - Show page `n` in the viewer, closing any view that covers it.
  *   Falls back to `onSelect`.
  * @param {(pageIndices: Array<number>) => void} [cfg.onExtract] - Called with the page indices to open as a new document.
  * @param {(at: number) => void} [cfg.onInsertFromFile] - Called with the gap index at which to insert pages picked from a file.
+ * @param {(reason: string) => void} [cfg.onPasteRefused] - Called with the reason when the document refuses a keyboard paste.
  * @param {(width: number, phase?: 'start'|'move'|'end') => void} [cfg.onResize] - Called with the panel's current visible width in px (0 when hidden).
  *   `phase` is set during a handle drag or width glide and absent otherwise.
  * @param {(scrollTop: number, viewportH: number, own: boolean) => void} [cfg.onScrolled] - Called as the rail scrolls, with its scroll offset and viewport height.
- *   `own` marks a scroll the rail made itself rather than the reader's.
+ *   `own` is true for programmatic scrolls initiated by the panel.
  * @param {(cols: number) => void} [cfg.onGridChange] - Called when the number of columns changes.
+ * @param {HTMLElement} [cfg.overlayHost] - Element the floating batch pill and the context menu mount on and are placed within.
+ *   Defaults to the viewer's outer element, else the panel itself.
  * @returns {{
- *   panelElem: HTMLDivElement, toggleElem: HTMLSpanElement,
+ *   panelElem: HTMLDivElement, toggleElem: HTMLSpanElement, containsNode: (node: Node) => boolean,
  *   rebuild: (activeN?: number) => void, cancelCut: () => void, setActive: (n: number) => void,
  *   setVisible: (v: boolean) => void, setWidth: (px: number) => number,
  *   setCompact: (on: boolean) => void, setRoomMode: (mode: ?('browse'|'edit')) => void,
@@ -135,7 +140,7 @@ function clearPageClipboard() {
  * }}
  */
 export function createThumbnailPanel(scribe, {
-  onSelect, onPageOpen, onExtract, onInsertFromFile, onResize, onScrolled, onGridChange,
+  onSelect, onPageOpen, onExtract, onInsertFromFile, onPasteRefused, onResize, onScrolled, onGridChange, overlayHost,
 }) {
   let desktopCellW = THUMB_W;
   try {
@@ -190,8 +195,9 @@ export function createThumbnailPanel(scribe, {
   batchBar.append(batchCount, batchRotateLeftBtn, batchRotateBtn, batchDeleteBtn);
   // Mount the strip on the viewer root (a sibling of the panel) rather than inside it: the panel clips its overflow,
   // so a child could not sit beside the rail. The root shares the panel's positioning context and the scoped styles.
-  const batchHost = scribe.outerElem || panelElem;
+  const batchHost = overlayHost || scribe.outerElem || panelElem;
   batchHost.appendChild(batchBar);
+  batchBar.addEventListener('click', () => panelElem.focus({ preventScroll: true }));
 
   // Floating selection bar for the phone room's Edit mode: count + Clear, then Rotate + Delete.
   // A child of the panel, unlike the pill: it never needs to overhang the panel bounds, and the panel is its positioning context in the room.
@@ -218,9 +224,7 @@ export function createThumbnailPanel(scribe, {
   roomBarDelete.innerHTML = `${DELETE_SVG}<span>Delete</span>`;
   roomBarDelete.addEventListener('click', () => {
     if (roomMode !== 'edit' || selected.size === 0 || !scribe.doc || roomBar.dataset.busy) return;
-    // Mirror deleteSelection's keep-one clamp, so a surviving page is never shown shrinking.
-    let doom = [...selected].filter((i) => i < pageCount).sort((a, b) => a - b);
-    if (doom.length >= pageCount) doom = doom.slice(0, pageCount - 1);
+    const doom = [...selected].filter((i) => i < pageCount).sort((a, b) => a - b);
     if (doom.length === 0) return;
     roomBar.dataset.busy = '1';
     const doomSet = new Set(doom);
@@ -253,6 +257,13 @@ export function createThumbnailPanel(scribe, {
   menuElem.className = 'scribe-thumb-menu';
   menuElem.style.display = 'none';
   batchHost.appendChild(menuElem);
+
+  /**
+   * Whether `node` is inside the thumbnail panel, its batch-action pill, or its context menu.
+   * @param {Node} node
+   * @returns {boolean}
+   */
+  const containsNode = (node) => panelElem.contains(node) || batchBar.contains(node) || menuElem.contains(node);
 
   const toggleElem = makeIconButton('Page thumbnails', THUMB_SVG);
   toggleElem.classList.add('active');
@@ -335,14 +346,14 @@ export function createThumbnailPanel(scribe, {
   // Phone Pages-room interaction mode: 'browse' is read-only, 'edit' carries the mutations.
   /** @type {?('browse'|'edit')} */
   let roomMode = null;
-  // Desktop Edit Pages mode: the rail's page mutations (reorder, select, delete, menus) arm only while it is on.
   let pageEditMode = false;
-  // Height of the host chrome overlaying the rail's top edge, which the scrollport starts below.
   let topInset = 0;
+  // Whether a drag moves pages.
   // Hosts that never install an Edit Pages control have no gate, so their rail stays armed under `enablePageEditing` alone.
   // The phone room is exempt either way, since its own Edit mode governs there.
   const pageEditArmed = () => !!(scribe.opt && scribe.opt.enablePageEditing)
     && (roomMode !== null || pageEditMode || !scribe._editPagesGate);
+  const pageSelectArmed = () => !!(scribe.opt && scribe.opt.enablePageEditing) && roomMode !== 'browse';
   // Timestamp of the grid's last scroll event.
   // A press on a still-gliding grid catches the scroll and must not act on a page.
   // Scroll events stream every frame while the grid moves, so no event within the settle window means it is at rest.
@@ -361,6 +372,7 @@ export function createThumbnailPanel(scribe, {
     selected,
     mounted,
     PAD,
+    get topInset() { return topInset; },
     get offsets() { return offsets; },
     get heights() { return heights; },
     get lefts() { return lefts; },
@@ -1386,7 +1398,6 @@ export function createThumbnailPanel(scribe, {
 
   /**
    * Enter or leave the desktop Edit Pages mode.
-   * The rail arms its page mutations, gains hover check circles, and widens to two columns for the duration.
    * @param {boolean} on
    */
   function setPageEditMode(on) {
@@ -1394,10 +1405,11 @@ export function createThumbnailPanel(scribe, {
     pageEditMode = on;
     reorder.cancelDrag();
     closeContextMenu();
-    clearSelection();
+    if (!on) clearSelection();
     panelElem.classList.toggle('scribe-thumb-editmode', on);
     syncArmedCursor();
     if (on) {
+      panelElem.focus({ preventScroll: true });
       // A glide still in flight is already committed to its target, so the toggle reasons from that width, not the mid-glide one.
       preEditWidth = widthAnim ? widthAnimTarget : (parseFloat(panelElem.style.width) || 0);
       const target = panelWidthForCols(2, cellW);
@@ -1412,6 +1424,8 @@ export function createThumbnailPanel(scribe, {
       } else {
         pageEditAppliedW = 0;
       }
+      batchAnchorClientY = null;
+      updateBatchToolbar();
     } else if (pageEditAppliedW > 0) {
       // Undo the widen unless the user resized the rail during the mode.
       const cur = widthAnim ? widthAnimTarget : (parseFloat(panelElem.style.width) || 0);
@@ -1522,12 +1536,15 @@ export function createThumbnailPanel(scribe, {
       measureViewport();
       reflow();
       if (t < 1) {
+        positionBatchBar();
         if (onResize) onResize(parseFloat(panelElem.style.width), 'move');
         widthAnim = requestAnimationFrame(step);
       } else {
         widthAnim = 0;
         widthAnimViewportW = 0;
         updateWindow(true);
+        batchAnchorClientY = null;
+        updateBatchToolbar();
         if (onResize) onResize(to, 'end');
       }
     };
@@ -1675,7 +1692,7 @@ export function createThumbnailPanel(scribe, {
     // A touch drag scrolls the rail, and the marquee's pointermove preventDefault would block that.
     if (e.pointerType === 'touch') return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (!pageEditArmed()) return;
+    if (!pageSelectArmed()) return;
     const target = e.target;
     // A press on a thumbnail or its check circle is its own gesture, so the marquee only starts in the panel's empty space.
     if (target instanceof Element && target.closest('.scribe-thumb-box, .scribe-thumb-chk')) return;
@@ -1702,7 +1719,7 @@ export function createThumbnailPanel(scribe, {
   scrollElem.addEventListener('contextmenu', (e) => {
     if (!scribe.doc) return;
     if (e.target instanceof Element && e.target.closest('.scribe-thumb-box')) return;
-    if (pageEditArmed()) {
+    if (pageSelectArmed()) {
       e.preventDefault();
       openGapMenu(e.clientX, e.clientY);
       return;
@@ -1729,11 +1746,10 @@ export function createThumbnailPanel(scribe, {
   /**
    * Delete page `n` from its thumbnail, in place.
    * The deleted row is dropped and the rows below it shift up one index, reusing their images rather than re-rendering.
-   * The last page is kept.
    * @param {number} n
    */
   function onDelete(n) {
-    if (!scribe.doc || scribe.doc.pageMetrics.length <= 1) return;
+    if (!scribe.doc) return;
     if (!scribe._pageEditable()) { scribe._awaitPageEditable().then((ok) => { if (ok && !destroyed) onDelete(n); }); return; }
     cancelCut();
     const playSlide = beginStructureSlide();
@@ -1743,6 +1759,7 @@ export function createThumbnailPanel(scribe, {
     const belowActive = n < activePage ? 1 : 0;
     mounted.clear();
     scribe.deletePage(n);
+    if (roomMode !== 'edit') scribe._onDestructiveAction?.('Deleted 1 page.', () => scribe.undo());
     computeGeometry();
     if (activePage >= 0) activePage = Math.max(0, Math.min(activePage - belowActive, pageCount - 1));
     remapSelection((s) => (s === n ? -1 : (s > n ? s - 1 : s)));
@@ -2154,8 +2171,7 @@ export function createThumbnailPanel(scribe, {
     menuElem.appendChild(document.createElement('hr')).className = 'scribe-thumb-menu-divider';
     addItem(multi ? 'Cut' : 'Cut page', false, () => copySelection(multi ? [...selected] : [n], 'cut'));
     addItem(multi ? 'Copy' : 'Copy page', false, () => copySelection(multi ? [...selected] : [n], 'copy'));
-    if (canPaste()) addItem('Paste after this page', false, () => pasteAt(n + 1));
-    if (onInsertFromFile) addItem('Insert file after this page', false, () => onInsertFromFile(n + 1));
+    appendArrivalItems('Paste after this page', 'Insert file after this page', n + 1);
     menuElem.appendChild(document.createElement('hr')).className = 'scribe-thumb-menu-divider';
     if (onExtract) {
       addItem(multi ? 'New document from selection' : 'New document from page', false,
@@ -2180,20 +2196,11 @@ export function createThumbnailPanel(scribe, {
    * @param {number} clientY
    */
   function openGapMenu(clientX, clientY) {
-    if (!pageEditArmed() || !scribe.doc) return;
+    if (!pageSelectArmed() || !scribe.doc) return;
     clearContextHighlight();
     const gap = dropIndicator.show(clientX, clientY);
     menuElem.replaceChildren();
-    /** @param {string} label @param {() => void} fn */
-    const addItem = (label, fn) => {
-      const item = document.createElement('div');
-      item.className = 'scribe-thumb-menu-item';
-      item.textContent = label;
-      item.addEventListener('click', () => { closeContextMenu(); fn(); });
-      menuElem.appendChild(item);
-    };
-    if (canPaste()) addItem('Paste here', () => pasteAt(gap));
-    if (onInsertFromFile) addItem('Insert file here', () => onInsertFromFile(gap));
+    appendArrivalItems('Paste here', 'Insert file here', gap);
     if (!compact) {
       // Without a positional action, the insertion line would mark a spot nothing acts on.
       if (menuElem.firstChild) menuElem.appendChild(document.createElement('hr')).className = 'scribe-thumb-menu-divider';
@@ -2264,7 +2271,7 @@ export function createThumbnailPanel(scribe, {
    */
   function handleThumbClick(e, n) {
     // The rail and grid both sit beside the visible document, so a plain click navigates to the page (and clears the batch).
-    if (pageEditArmed() && e.shiftKey && (selAnchor >= 0 || activePage >= 0)) {
+    if (pageSelectArmed() && e.shiftKey && (selAnchor >= 0 || activePage >= 0)) {
       // Fall back to the on-screen page so a Shift-click extends a range even before any thumbnail has set an anchor.
       const pivot = selAnchor >= 0 ? selAnchor : activePage;
       const lo = Math.min(pivot, n);
@@ -2274,7 +2281,7 @@ export function createThumbnailPanel(scribe, {
       selAnchor = pivot;
       syncSelectionUI();
       if (onSelect) onSelect(n);
-    } else if (pageEditArmed() && (e.ctrlKey || e.metaKey)) {
+    } else if (pageSelectArmed() && (e.ctrlKey || e.metaKey)) {
       // Seed the batch with the current on-screen page so the first Ctrl-add keeps both pages instead of only the new one.
       const seed = activePage >= 0 ? activePage : selAnchor;
       if (selected.size === 0 && seed >= 0 && seed < pageCount && seed !== n) selected.add(seed);
@@ -2303,16 +2310,14 @@ export function createThumbnailPanel(scribe, {
   }
 
   /**
-   * Delete every selected page in place, keeping at least one page in the document.
-   * @param {boolean} [animate=true] - Slide surviving rows to their new slots and shrink the removed ones out.
-   *    The room bar passes false: it stages its own shrink-then-slide beat.
+   * Delete every selected page in place.
+   * @param {boolean} [animate=true] - Slide surviving rows to their new slots.
    */
   function deleteSelection(animate = true) {
     if (selected.size === 0 || !scribe.doc) return;
     if (!scribe._pageEditable()) { scribe._awaitPageEditable().then((ok) => { if (ok && !destroyed) deleteSelection(animate); }); return; }
     cancelCut();
-    let toDelete = [...selected].filter((i) => i < pageCount).sort((a, b) => a - b);
-    if (toDelete.length >= pageCount) toDelete = toDelete.slice(0, pageCount - 1);
+    const toDelete = [...selected].filter((i) => i < pageCount).sort((a, b) => a - b);
     if (toDelete.length === 0) return;
     const playSlide = animate ? beginStructureSlide() : null;
     for (const d of toDelete) {
@@ -2396,11 +2401,44 @@ export function createThumbnailPanel(scribe, {
   }
 
   /**
+   * Add the paste and insert-file rows for gap `at` to the menu being built.
+   * @param {string} pasteLabel
+   * @param {string} insertLabel
+   * @param {number} at
+   */
+  function appendArrivalItems(pasteLabel, insertLabel, at) {
+    /** @type {Array<[string, ?string, () => void]>} */
+    const rows = [];
+    if (canPaste()) rows.push([pasteLabel, scribe.doc.insertRefusal(pageClipboard.payloads), () => pasteAt(at)]);
+    if (onInsertFromFile) rows.push([insertLabel, null, () => onInsertFromFile(at)]);
+    for (const [label, refusal, fn] of rows) {
+      const item = document.createElement('div');
+      item.className = refusal ? 'scribe-thumb-menu-item disabled' : 'scribe-thumb-menu-item';
+      item.textContent = label;
+      if (refusal) item.ariaDisabled = 'true';
+      else item.addEventListener('click', () => { closeContextMenu(); fn(); });
+      menuElem.appendChild(item);
+    }
+    const why = rows.find(([, refusal]) => refusal)?.[1];
+    if (why) {
+      const note = document.createElement('div');
+      note.className = 'scribe-thumb-menu-note';
+      note.textContent = why;
+      menuElem.appendChild(note);
+    }
+  }
+
+  /**
    * Paste the clipboard's pages as a contiguous block at `insertIndex`.
    * @param {number} insertIndex
    */
   function pasteAt(insertIndex) {
     if (!canPaste()) return;
+    const refusal = scribe.doc.insertRefusal(pageClipboard.payloads);
+    if (refusal) {
+      if (onPasteRefused) onPasteRefused(refusal);
+      return;
+    }
     if (!scribe._pageEditable()) { scribe._awaitPageEditable().then((ok) => { if (ok && !destroyed) pasteAt(insertIndex); }); return; }
     const wasCut = pageClipboard.mode === 'cut';
     const range = scribe.pastePages(
@@ -2517,18 +2555,27 @@ export function createThumbnailPanel(scribe, {
   }
 
   /**
-   * Keyboard handler for the thumbnail rail.
+   * Keyboard handler for keys pressed on the thumbnail rail or its pill.
    * @param {KeyboardEvent} e
    */
   function onPanelKeyDown(e) {
-    if (!visible || pageCount === 0) return;
+    if (!visible) return;
 
-    // Cut/copy/paste pages (editor-only). Cmd on Mac via metaKey.
-    // Handled here while the rail has focus, so it does not collide with the document-level word-text copy handler (which ignores the non-text panel selection anyway).
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && pageEditArmed() && scribe.opt.keyboardScope !== 'off') {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && pageSelectArmed() && scribe.opt.keyboardScope !== 'off') {
       const key = e.key.toLowerCase();
+      if (key === 'a' && !e.shiftKey) {
+        selected.clear();
+        for (let i = 0; i < pageCount; i += 1) selected.add(i);
+        selAnchor = pageCount - 1;
+        syncSelectionUI();
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (key === 'x' || key === 'c') {
-        const targets = selected.size ? [...selected] : (activePage >= 0 ? [activePage] : []);
+        // Clicking a thumbnail focuses the rail without clearing selected document text, so skip the activePage fallback to let text copy run.
+        const textSelected = !!scribe.textSel && !scribe.textSel.isEmpty();
+        const targets = selected.size ? [...selected] : (activePage >= 0 && !textSelected ? [activePage] : []);
         if (targets.length === 0) return;
         copySelection(targets, key === 'x' ? 'cut' : 'copy');
         e.preventDefault();
@@ -2542,15 +2589,9 @@ export function createThumbnailPanel(scribe, {
         return;
       }
     }
-    // Escape cancels a pending cut from this document.
-    if (e.key === 'Escape' && pageClipboard.mode === 'cut' && canPaste()) {
-      clearPageClipboard();
-      cutMarks.clear();
-      syncCutUI();
-      e.preventDefault();
-      return;
-    }
 
+    // Keep this guard below the clipboard block so Ctrl+V can paste into a document with no pages.
+    if (pageCount === 0) return;
     const cur = activePage >= 0 ? activePage : 0;
     const rowStep = gridCols;
     let target;
@@ -2560,10 +2601,17 @@ export function createThumbnailPanel(scribe, {
     else if (e.key === 'ArrowUp') target = Math.max(cur - rowStep, 0);
     else if (e.key === 'Home') target = 0;
     else if (e.key === 'End') target = pageCount - 1;
-    else return;
+    else {
+      // The runtime routes a key to a viewer only from inside the viewer's own element.
+      // The pill sits outside it, as does a rail mounted beside the viewer, so the zoom and page keys pressed there are handed over here.
+      const zoomKey = (e.ctrlKey || e.metaKey) && !e.altKey && /^[-+=×_–]$/.test(e.key);
+      if ((zoomKey || e.key === 'PageUp' || e.key === 'PageDown') && scribe.opt.keyboardScope !== 'off'
+        && !(scribe.elem && e.target instanceof Node && scribe.elem.contains(e.target))) handleKeyboardEvent(scribe, e);
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
-    if (e.shiftKey) {
+    if (e.shiftKey && pageSelectArmed()) {
       if (selAnchor < 0) selAnchor = cur;
       const lo = Math.min(selAnchor, target);
       const hi = Math.max(selAnchor, target);
@@ -2582,18 +2630,19 @@ export function createThumbnailPanel(scribe, {
     if (onSelect) onSelect(target);
   }
   panelElem.addEventListener('keydown', onPanelKeyDown);
+  batchBar.addEventListener('keydown', onPanelKeyDown);
 
   /**
-   * Clear the page selection on a pointerdown outside the panel and its selection UI.
+   * Clear the page selection on a press in a document or on another rail.
    * @param {PointerEvent} e
    */
   function onOutsidePointerDown(e) {
-    if (selected.size === 0) return;
     const t = e.target;
-    if (t instanceof Element && t.closest('.scribe-thumb-scroll, .scribe-thumb-batch, .scribe-thumb-selbar, .scribe-thumb-menu, .scribe-thumb-resize')) return;
-    clearSelection();
+    if (selected.size === 0 || !(t instanceof Element) || containsNode(t)) return;
+    // Ignore presses on the toolbar and other controls outside the document so clicking Edit Pages keeps the current selection.
+    if (findViewerForTarget(t) || t.closest('.scribe-thumb-panel, .scribe-thumb-batch, .scribe-thumb-menu')) clearSelection();
   }
-  batchHost.addEventListener('pointerdown', onOutsidePointerDown);
+  document.addEventListener('pointerdown', onOutsidePointerDown);
 
   // An Edit-mode tap on the scroll area's empty space clears the selection: putting one down must not require aiming at a control.
   // The target is checked at pointerdown because a page press's later events retarget to the scroll element once the reorder system takes pointer capture.
@@ -2619,33 +2668,26 @@ export function createThumbnailPanel(scribe, {
   }, { passive: true });
 
   /**
-   * Batch keyboard actions on the current selection: Delete/Backspace removes the selected pages, Escape clears the selection.
-   * The handler is inert while the panel is hidden.
-   * Delete/Backspace are additionally ignored when nothing is selected or focus is in a text field.
+   * Handle the keys that act on the rail from anywhere in its viewer.
    * @param {KeyboardEvent} e
    */
   function onKeyDown(e) {
-    if (!visible) return;
     const t = /** @type {?HTMLElement} */ (e.target);
+    if (!visible || !t) return;
+    // A key pressed on another rail, or on a control outside this viewer, is left alone, so one press never acts on two rails.
+    const inViewer = t === document.body || t === document.documentElement || !!(scribe.elem && scribe.elem.contains(t));
+    if (!containsNode(t) && !(inViewer && viewerClaimsKeystroke(scribe, e))) return;
     const inEditable = !!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable));
-    // Select every page (Ctrl/Cmd+A) while the rail is the open sidebar, overriding the browser's page-wide select-all.
-    if (!inEditable && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a' && pageEditArmed() && scribe.opt.keyboardScope !== 'off') {
-      e.preventDefault();
-      selected.clear();
-      for (let i = 0; i < pageCount; i += 1) selected.add(i);
-      selAnchor = pageCount - 1;
-      syncSelectionUI();
-      return;
-    }
     if (e.key === 'Escape') {
       // A consumed Escape is preventDefaulted, so the viewer's mode-exit handler leaves the mode on.
-      const acted = menuElem.style.display !== 'none' || selected.size > 0;
+      const acted = menuElem.style.display !== 'none' || selected.size > 0 || (pageClipboard.mode === 'cut' && canPaste());
       closeContextMenu();
+      cancelCut();
       clearSelection();
       if (acted) e.preventDefault();
       return;
     }
-    if (selected.size === 0 || inEditable) return;
+    if (selected.size === 0 || inEditable || !pageSelectArmed()) return;
     if (e.key === 'Delete' || e.key === 'Backspace') {
       e.preventDefault();
       deleteSelection();
@@ -2678,7 +2720,7 @@ export function createThumbnailPanel(scribe, {
     peekHide();
     if (peekCrispUrl) { URL.revokeObjectURL(peekCrispUrl); peekCrispUrl = null; }
     panelElem.removeEventListener('keydown', onPanelKeyDown);
-    batchHost.removeEventListener('pointerdown', onOutsidePointerDown);
+    document.removeEventListener('pointerdown', onOutsidePointerDown);
     document.removeEventListener('keydown', onKeyDown);
     clearMounted();
     dropIndicator.hide();
@@ -2717,6 +2759,7 @@ export function createThumbnailPanel(scribe, {
   return {
     panelElem,
     toggleElem,
+    containsNode,
     rebuild,
     cancelCut,
     setActive,

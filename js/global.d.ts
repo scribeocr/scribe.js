@@ -714,8 +714,25 @@ declare global {
      */
     type ScribeSessionData = {
         v: number;
-        /** Per-page index of the source page each slot shows, null before any page edit. */
+        /**
+         * Per-page index of the source page each slot shows, null before any page edit.
+         * For a page from another file, this is the page index within the corresponding PDF in `origins`.
+         */
         pageSourceIndices?: Array<number | null>;
+        /**
+         * PDFs holding the pages taken from other files.
+         * `key` is the first 16 hex characters of the SHA-256 hash of the PDF bytes.
+         * `dims300` gives `[width, height]` at 300 DPI for each page in the PDF.
+         * `pdf` is the base64-encoded PDF in session files.
+         * In the document library, `pdf` is omitted because the PDF is stored beside the saved file.
+         */
+        origins?: Array<{ key: string; dims300: Array<[number, number]>; pdf?: string }>;
+        /**
+         * Per-page `[originIndex, pageWidth, pageHeight]` tuple for pages from other files, or null for the document's own pages.
+         * `originIndex` indexes into `origins`.
+         * Omitted when the document has no pages from other files.
+         */
+        pageOrigins?: Array<[number, number, number] | null>;
         contentEdits?: ContentEdit[][];
         editedAt?: number | null;
         recognizedAt?: number | null;

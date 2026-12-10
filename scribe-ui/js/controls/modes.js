@@ -4,14 +4,16 @@ import { whenTextArrived } from './tools.js';
 const PHONE_LACKS = new Set(['extractTables', 'export', 'compare', 'proofread']);
 
 /**
+ * Configuration and tool controller for a registered viewer mode.
  * @typedef {Object} ModeEntry
  * @property {{toolbarElem: HTMLElement, setOn: (on: boolean) => void, isOn: () => boolean,
  *   docChanged?: (viewer?: import('../../viewer.js').ScribeViewer) => void, ended?: () => void, restart?: () => void}} tool
  * @property {'edit'|'stay'} kind - A content-editing mode changes what the document prints.
  *   A staying mode reads it.
- * @property {boolean} [waits] - The entry waits for the document's text to arrive.
- * @property {() => Array<?Object>} [waitDocs] - The documents whose text the entry waits for, when not the lane's alone.
- * @property {boolean} [saves] - The bar offers Save and Discard, measured from the depth the session began at.
+ * @property {boolean} [waits] - Whether the mode waits for the document's text to arrive.
+ * @property {() => Array<?Object>} [waitDocs] - Documents whose text to wait for when not just the active document.
+ * @property {boolean} [saves] - Whether the mode bar offers Save and Discard, measured from the session's starting history depth.
+ * @property {boolean} [emptyOk] - Whether the mode can run on a document with no pages.
  */
 
 /**
@@ -20,6 +22,23 @@ const PHONE_LACKS = new Set(['extractTables', 'export', 'compare', 'proofread'])
  * @property {boolean} dirtyAtStart - Whether the tab had unsaved edits when the session began.
  * @property {boolean} editedAtStart - Whether the document counted as edited when the session began.
  * @property {boolean} recognizedAtStart - Whether a recognition run was waiting to be checkpointed when the session began.
+ */
+
+/**
+ * Mode state for an open document tab, or the stand-in record when the viewer runs without tabs.
+ * @typedef {Object} ModeTabRecord
+ * @property {import('../../../js/containers/scribeDoc.js').ScribeDoc} doc
+ * @property {string} name
+ * @property {?string} [mode]
+ * @property {?ModeSession} [session]
+ * @property {?import('../../../js/containers/scribeDoc.js').ScribeDoc} [modePair]
+ * @property {boolean} [preview]
+ * @property {boolean} [unsaved]
+ * @property {number} [libraryOwner]
+ * @property {string} [libraryHash]
+ * @property {boolean} [libraryDirty]
+ * @property {boolean} [libraryRecognized]
+ * @property {number} [draftOwner] - Set on a new PDF not yet saved, which exists only inside its Edit Pages session.
  */
 
 /**
@@ -102,6 +121,8 @@ export function createModeController(app) {
   const sync = () => {
     app._syncModeBanner();
     app._renderTabs();
+    // Defer so _closeEndedDrafts() does not nest inside an in-progress _closeTab and make the outer splice remove another tab.
+    setTimeout(() => app._closeEndedDrafts(), 0);
   };
   /** @param {?Object} tab */
   const setFence = (tab) => { app.scribe.undoFloor = tab?.session ? tab.session.baseline : 0; };
@@ -138,7 +159,7 @@ export function createModeController(app) {
       await ed.commit().catch(() => {});
       if (ed.openDoc() === tab.doc && ed.pending()) return false;
     }
-    await app._flushSession(tab);
+    if (!(await app._flushSession(tab))) return false;
     end(tab);
     sync();
     return true;
@@ -214,7 +235,7 @@ export function createModeController(app) {
     if (app._activeGroup === 1) app._setActiveGroup(0);
     const token = ++picks;
     const { doc } = app;
-    if (!doc || doc.pageMetrics.length === 0) return false;
+    if (!doc || (doc.pageMetrics.length === 0 && !e.emptyOk)) return false;
     if (e.waits) {
       const docs = (e.waitDocs ? e.waitDocs() : [doc]).filter(Boolean);
       const oks = await Promise.all(docs.map((d) => whenTextArrived(d)));

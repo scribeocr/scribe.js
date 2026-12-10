@@ -1132,6 +1132,13 @@ export class ScribeDoc {
     this._saved = null;
 
     /**
+     * Saved PDF metadata for external render sources from the last saved-file load or save, keyed by `RenderSource.id`.
+     * Each entry records the stored PDF's `key`, the `RenderSource` page indices in stored-PDF page order (`pages`), and each page's `[width, height]` at 300 DPI (`dims300`).
+     * @type {Map<number, {key: string, pages: Array<number>, dims300: Array<[number, number]>}>}
+     */
+    this._savedOrigins = new Map();
+
+    /**
      * Whether this document was opened from saved files whose page text is not loaded.
      * True while saved text loads, and remains true if text loading was skipped, the read failed, or `close()` aborted it.
      */
@@ -1287,20 +1294,42 @@ export class ScribeDoc {
   }
 
   /**
+   * Return a refusal message if `snapshots` cannot be inserted into this document, or null if they can.
+   * @param {Array<ReturnType<typeof snapshotPage>>} snapshots - Page snapshots from `copyPages`.
+   * @returns {?string}
+   */
+  insertRefusal(snapshots) {
+    const { pdf, image } = this.images.inputModes;
+    if (!pdf && !image) return null;
+    const undrawable = snapshots.find((b) => (pdf ? !b.renderSource : !b.nativeSrc));
+    if (!undrawable) return null;
+    if (pdf && undrawable.nativeSrc) return 'Pages copied from an image cannot be pasted into a PDF. Insert the image file instead.';
+    return `${undrawable.renderSource ? 'A PDF\'s pages' : 'Pages with no page image'} cannot be added to ${pdf ? 'a PDF' : 'a document made of images'}.`;
+  }
+
+  /**
    * Insert page snapshots as a contiguous block starting at index `to`.
    * Do not insert the same snapshot more than once.
    * @param {Array<ReturnType<typeof snapshotPage>>} snapshots - Page snapshots from `copyPages`.
    * @param {number} to - Insertion index (0..pageMetrics.length).
+   * @throws {Error} When `insertRefusal` gives a reason, with that reason as the message.
    */
   insertPages(snapshots, to) {
     // See `deletePage`: no page-model restructuring while a deferred extraction is in flight.
     if (this._textReadySettle) { console.warn('Page edit ignored: text import is still in progress.'); return; }
     if (!Array.isArray(snapshots) || snapshots.length === 0) return;
+    const refusal = this.insertRefusal(snapshots);
+    if (refusal) throw new Error(refusal);
     this.history.record(() => {
       const prevLen = this.pageMetrics.length;
       const at = Math.max(0, Math.min(to, prevLen));
       const tags = /** @type {Array<?number>} */ (this.pageMetrics.map((_, k) => k));
       tags.splice(at, 0, ...snapshots.map(() => null));
+      const arrivingLayer = snapshots.find((b) => b.active !== null)?.active ?? null;
+      if (this.pageStore.active === null && arrivingLayer !== null) {
+        this.pageStore.add(arrivingLayer, prevLen);
+        this.pageStore.active = arrivingLayer;
+      }
       /** @type {Map<number, PageColumn>} */
       const arriving = new Map();
       snapshots.forEach((b, k) => {
@@ -1551,6 +1580,7 @@ export class ScribeDoc {
     this._textReadySettle = null;
     this.textReady = Promise.resolve(null);
     this._saved = null;
+    this._savedOrigins = new Map();
     this._textMissing = false;
     this._liftsOwed = { fillText: new Map(), formValues: new Map() };
     this.inputData.clear();

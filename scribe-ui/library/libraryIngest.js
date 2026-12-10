@@ -60,11 +60,14 @@ export const PRISTINE_COVER = ':0:0:';
  */
 export const coverOf = async (doc) => {
   const pm = doc.pageMetrics[0];
+  if (!pm) return 'blank';
   const editKey = await pageEditKeyOf(doc, 0);
   const markup = (doc.annotations?.pages?.[0] || []).filter((a) => a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type));
   const markupHash = markup.length ? await hashBytes(new TextEncoder().encode(JSON.stringify(markup)).buffer) : '';
   const ownPage = (pm?.sourceId ?? doc.images.primarySourceId) === doc.images.primarySourceId;
-  return `${ownPage ? '' : pm.sourceId}:${pm?.sourcePageN ?? 0}:${pm?.rotation || 0}:${editKey}${markupHash ? `:m${markupHash}` : ''}`;
+  if (ownPage) return `:${pm?.sourcePageN ?? 0}:${pm?.rotation || 0}:${editKey}${markupHash ? `:m${markupHash}` : ''}`;
+  const origin = doc._savedOrigins.get(/** @type {number} */ (pm.sourceId));
+  return `${origin?.key ?? 'unsaved'}:${origin?.pages.indexOf(pm.sourcePageN ?? 0) ?? 0}:${pm?.rotation || 0}:${editKey}${markupHash ? `:m${markupHash}` : ''}`;
 };
 
 /**
@@ -74,6 +77,14 @@ export const coverOf = async (doc) => {
  */
 export const renderCover = async (doc) => {
   const pm = doc.pageMetrics[0];
+  if (!pm) {
+    // Return a blank white image so deleting all pages overwrites any previous cover on the card.
+    const sheet = new OffscreenCanvas(THUMB_WIDTH, Math.round(THUMB_WIDTH * 11 / 8.5));
+    const sheetCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (sheet.getContext('2d'));
+    sheetCtx.fillStyle = '#fff';
+    sheetCtx.fillRect(0, 0, sheet.width, sheet.height);
+    return sheet.convertToBlob({ type: 'image/jpeg', quality: 0.6 });
+  }
   const rotation = pm?.rotation || 0;
   const sideways = rotation % 180 !== 0;
   const width = sideways ? Math.round(THUMB_WIDTH * (pm.dims.width / pm.dims.height)) : THUMB_WIDTH;
@@ -904,10 +915,16 @@ export class LibraryIngest {
           task.leasing = true;
         }
         await doc.close();
-        doc = await scribeLib.openDocument({ pdfFiles: [new File([buf], relPath.split('/').pop() || relPath)] }, { pdfWorkerN: 1, pinned: true, saved: { records, work: sidecar, text: false } });
+        doc = await scribeLib.openDocument({ pdfFiles: [new File([buf], relPath.split('/').pop() || relPath)] }, {
+          pdfWorkerN: 1,
+          pinned: true,
+          saved: {
+            records, work: sidecar, text: false, origin: (key) => this.store.originBlob(hash, key),
+          },
+        });
         if (task) task.leasing = false;
         // Restore any OCR-file page dimensions, since opening with `saved` sizes pages from the PDF alone.
-        for (const [i, pm] of doc.pageMetrics.entries()) pm.dims = sourceDims[pm.sourcePageN ?? i] ?? pm.dims;
+        for (const [i, pm] of doc.pageMetrics.entries()) if (pm.sourceId == null) pm.dims = sourceDims[pm.sourcePageN ?? i] ?? pm.dims;
         keys = await previewKeysOf(doc);
         // No await sits between this check and addDoc below, so any save starting afterwards queues behind addDoc in the search client.
         if (entry.editedAt !== editedAtRead || this.savesInFlight.has(hash)) {
@@ -1052,8 +1069,9 @@ export class LibraryIngest {
         await live.checkpoint(true);
       } else {
         doc.sessionMarks.recognizedAt = Date.now();
-        const sidecar = new Blob((await writeSavedDoc(doc)).parts);
-        await this.store.writeSidecar(hash, sidecar);
+        const saved = await writeSavedDoc(doc);
+        const sidecar = new Blob(saved.parts);
+        await this.store.writeSidecar(hash, sidecar, saved.origins);
         await this.engine.addDoc(hash, /** @type {Blob} */ (await this.store.recordsBlob(hash)), sidecar);
         entry.recognizedAt = doc.sessionMarks.recognizedAt;
       }
