@@ -417,9 +417,11 @@ export const stripMetadataCLI = async (inputFile, output, options) => {
  *
  * @param {string} pdfFile - Path to PDF file.
  * @param {string} [outputPath] - Output file path.
+ * @param {Object} [options]
+ * @param {boolean} [options.ocrAccuracy] - Also print the estimated accuracy of an existing OCR text layer.
  */
-export const detectPDFTypeCLI = async (pdfFile, outputPath) => {
-  await detectPDFType(pdfFile, outputPath);
+export const detectPDFTypeCLI = async (pdfFile, outputPath, options) => {
+  await detectPDFType(pdfFile, outputPath, !!options?.ocrAccuracy);
   process.exitCode = 0;
 };
 

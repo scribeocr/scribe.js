@@ -4,7 +4,6 @@ import {
 import scribe from '../../scribe.js';
 import { extractPDFTextDirect } from '../../js/pdf/parsePdfDoc.js';
 import { writeHtmlFragment } from '../../js/export/writeHtml.js';
-import { estimateOcrLayerQuality } from '../../js/ocrLayerQuality.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
 import { strayFields } from './_ocrFields.js';
 import { docPages } from './_pages.js';
@@ -114,7 +113,7 @@ describe('Check stext import function language support.', () => {
   });
 
   test('A native-text PDF has no invisible OCR layer to estimate', async () => {
-    const quality = await estimateOcrLayerQuality(doc);
+    const quality = await doc.estimateOcrLayerQuality();
     expect(quality.status, 'a page of visible text with no invisible characters is out of scope').toBe('out-of-scope');
     expect(quality.pages, 'no page carries invisible text over a graphic').toBe(0);
     expect(quality.estimatedAccuracy, 'no estimate is given out of scope').toBe(null);
@@ -1134,7 +1133,7 @@ describe('Check that PDF text types are detected and imported correctly.', () =>
   });
 
   test('The alpha-hidden OCR layer gets one calibrated accuracy estimate from the layer alone', async () => {
-    const quality = await estimateOcrLayerQuality(doc);
+    const quality = await doc.estimateOcrLayerQuality();
     expect(quality.status, 'a scanned page with an invisible OCR layer over its image is scored').toBe('scored');
     expect(quality.pages, 'the estimate covers the one page with invisible text over a graphic').toBe(1);
     expect(quality.words, 'every word of the alpha-hidden layer is kept, since none overlaps a visible word').toBe(279);
@@ -1155,16 +1154,17 @@ describe('Check that PDF text types are detected and imported correctly.', () =>
   });
 
   test('The invisible OCR layer of a two-page scan is estimated whether or not it is the active layer', async () => {
-    const quality = await estimateOcrLayerQuality(doc);
+    const quality = await doc.estimateOcrLayerQuality();
     expect(quality.status, 'the PDF layer is read by name, so a layer that is not active is still scored').toBe('scored');
     expect(quality.pages, 'both pages carry invisible text over a graphic').toBe(2);
     expect(quality.words, 'the kept invisible words of the two pages').toBe(407);
     expect(quality.estimatedAccuracy, 'the expected word accuracy of the layer').toBe(0.9512724132456202);
     expect(quality.adjustedScore, 'the pooled page score less the table slope times the table share').toBe(-2.1495492621090397);
     expect(quality.belowMinAccuracy, 'the default bar of 0.93 lies under the estimate').toBe(false);
-    const strict = await estimateOcrLayerQuality(doc, { minAccuracy: 0.96 });
+    const strict = await doc.estimateOcrLayerQuality({ minAccuracy: 0.96 });
     expect(strict.belowMinAccuracy, 'a bar over the estimate reports the layer as below it').toBe(true);
     expect(strict.estimatedAccuracy, 'the bar changes the verdict and never the estimate').toBe(0.9512724132456202);
+    await expect(doc.estimateOcrLayerQuality({ minAccuracy: 93 }), 'a bar of 93 is not a share from 0 to 1 and must be refused').rejects.toThrow(/from 0 to 1/);
   });
 
   // If angle is set it would not be replaced by the accurate angle
@@ -1183,18 +1183,46 @@ describe('Check that PDF text types are detected and imported correctly.', () =>
   });
 
   test('The estimate stands after a recognition that trusted the layer, and is rebuilt after terminate', async () => {
-    const quality = await estimateOcrLayerQuality(doc);
+    const quality = await doc.estimateOcrLayerQuality();
     expect(quality.status, 'no engine ran, so the PDF layer is still the only text layer and is scored').toBe('scored');
     expect(quality.estimatedAccuracy, 'the estimate reads the PDF layer as imported').toBe(0.9512724132456202);
     await scribe.terminate();
     doc = await scribe.openDocument([`${ASSETS_PATH}/scribe_test_pdf1.pdf`]);
-    const again = await estimateOcrLayerQuality(doc);
+    const again = await doc.estimateOcrLayerQuality();
     expect(again.status, 'the tables released by terminate are built again on the next estimate').toBe('scored');
     expect(again.estimatedAccuracy, 'the rebuilt tables give the same estimate').toBe(0.9512724132456202);
     expect(again.words, 'the rebuilt estimate keeps the same words').toBe(407);
   });
 
+  test('A bar outside 0 to 1 on recognize is refused before any work', async () => {
+    await expect(doc.recognize({ minOcrLayerAccuracy: 93 }), 'a bar of 93 is not a share from 0 to 1 and must be refused').rejects.toThrow(/from 0 to 1/);
+    expect(doc.layers, 'a refused call adds no text layer').toEqual(['pdf']);
+    expect(doc.activeLayer, 'a refused call leaves the document as imported, with no active layer').toBe(null);
+  });
+
+  test('A bar under the layer\'s estimate keeps the imported layer as the text and sends no page to the engine', async () => {
+    await doc.recognize({ minOcrLayerAccuracy: 0.9 });
+    expect(doc.activeLayer, 'the trusted layer becomes the active text').toBe('pdf');
+    expect(doc.layers, 'no engine layer is added when every page is trusted').toEqual(['pdf']);
+    expect(doc.inputData.ocrApplied, 'no page is backed by engine output').toEqual([false, false]);
+    const words = /** @type {string} */ (await doc.exportData('txt')).split(/\s+/).filter(Boolean);
+    expect(words.length, 'the exported text is the layer\'s 407 words').toBe(407);
+    expect((await doc.estimateOcrLayerQuality()).status, 'the layer is still the only text layer, so it is still estimated').toBe('scored');
+  });
+
+  test('A process default for minOcrLayerAccuracy applies to a bare recognize', async () => {
+    scribe.ScribeDoc.defaults.minOcrLayerAccuracy = 0.9;
+    try {
+      await doc.recognize();
+    } finally {
+      scribe.ScribeDoc.defaults.minOcrLayerAccuracy = null;
+    }
+    expect(doc.layers, 'under the process default a bare recognize trusts the layer instead of recognizing every page').toEqual(['pdf']);
+    expect(doc.activeLayer, 'the trusted layer is the active text').toBe('pdf');
+  });
+
   afterAll(async () => {
+    scribe.ScribeDoc.defaults.minOcrLayerAccuracy = null;
     await scribe.terminate();
   });
 });

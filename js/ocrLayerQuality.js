@@ -2015,11 +2015,14 @@ export async function scoreOcrLayerPages(pages) {
  * Returns `'already-recognized'` once any other text layer has been added to the document.
  * @param {ScribeDoc} doc
  * @param {Object} [options]
- * @param {number} [options.minAccuracy=0.93] - Threshold below which `belowMinAccuracy` is true.
+ * @param {number} [options.minAccuracy=0.93] - Threshold below which `belowMinAccuracy` is true, from 0 to 1.
  * @returns {Promise<OcrLayerQuality>}
  */
 export async function estimateOcrLayerQuality(doc, options = {}) {
-  const minAccuracy = options.minAccuracy ?? DEFAULT_MIN_ACCURACY;
+  const minAccuracy = options.minAccuracy === undefined ? DEFAULT_MIN_ACCURACY : options.minAccuracy;
+  if (typeof minAccuracy !== 'number' || !Number.isFinite(minAccuracy) || minAccuracy < 0 || minAccuracy > 1) {
+    throw new Error(`minAccuracy must be a number from 0 to 1, not ${String(minAccuracy)}.`);
+  }
   await doc.textReady;
   if (doc._textMissing) throw new Error('The document could not be loaded, so its OCR layer was not estimated.');
   /** @type {OcrLayerQuality} */
@@ -2044,11 +2047,8 @@ export async function estimateOcrLayerQuality(doc, options = {}) {
   result.pages = inScope.length;
   if (inScope.length === 0) return result;
 
-  // Restoring a `.scribe` session beside its PDF skips PDF text extraction and loads the PDF's own layer under `'User Upload'` with `textSource === 'pdf'`.
   const store = doc.pageStore;
-  const restoredNative = !store.has('pdf') && store.has('User Upload')
-    && store.pageList('User Upload').every((page) => !page || page.lines.length === 0 || page.textSource === 'pdf');
-  const layer = store.has('pdf') ? 'pdf' : (restoredNative ? 'User Upload' : null);
+  const layer = store.pdfTextLayer();
   if (layer === null) {
     result.status = 'no-layer';
     return result;

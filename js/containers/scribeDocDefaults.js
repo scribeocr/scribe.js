@@ -77,6 +77,14 @@ export const scribeDocDefaults = {
    */
   ocrPages: 'all',
 
+  /**
+   * Minimum estimated word accuracy, from 0 to 1, required to keep a PDF's existing OCR text layer.
+   * `null` disables the check.
+   * Used by `recognize` and `extractText` only when `langs` is `['eng']` and `ocrPages` is an automatic mode or left at its `'all'` default.
+   * @type {?number}
+   */
+  minOcrLayerAccuracy: null,
+
   /** @type {('invis'|'ebook'|'eval'|'proof'|'annot')} */
   displayMode: 'invis',
 

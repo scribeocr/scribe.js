@@ -8,6 +8,7 @@ import { ImageWrapper } from './objects/imageObjects.js';
 import { LayoutDataTablePage, LayoutPage, addCircularRefsDataTables } from './objects/layoutObjects.js';
 import ocr, { addCircularRefsOcr, OcrPage } from './objects/ocrObjects.js';
 import { PageMetrics } from './objects/pageMetricsObjects.js';
+import { estimateOcrLayerQuality } from './ocrLayerQuality.js';
 import { selectOcrPages } from './pdf/ocrPageSelection.js';
 import { base64ToBytes } from './utils/imageUtils.js';
 import { clearObjectProperties } from './utils/miscUtils.js';
@@ -1186,40 +1187,45 @@ async function recognizeCustomModel(doc, options, ocrPageMask, nativeLayer) {
 }
 
 /**
- * Recognize all pages in this document.
- * Files for recognition should already be imported using `importFiles` before calling this function.
- * The results of recognition can be exported by calling `exportData` after this function.
+ * Recognize pages in `doc` with the OCR engine.
+ * Files must be imported with `importFiles` before calling this function.
  * @param {ScribeDoc} doc
  * @param {Object} options
- * @param {'speed'|'quality'} [options.mode='quality'] - Recognition mode. `'quality'` runs the default engine set, both engines under the built-in model and the LSTM engine under `vanillaMode`.
- *    `'speed'` runs the LSTM engine alone.
+ * @param {'speed'|'quality'} [options.mode='quality'] - `'quality'` runs both engines under the built-in model, or the LSTM engine under `vanillaMode`.
+ *    `'speed'` runs only the LSTM engine.
  * @param {Array<string>} [options.langs=['eng']] - Language(s) in document.
  * @param {'lstm'|'legacy'|'combined'} [options.modeAdv='combined'] - Alternative method of setting recognition mode.
- * @param {'conf'|'data'|'none'} [options.combineMode='data'] - Method of combining OCR results. Used if OCR data already exists.
- * @param {('all'|'auto'|'autoShallow'|'autoDeep'|'none'|boolean[])} [options.ocrPages] - Which pages to OCR. Defaults to `scribeDocDefaults.ocrPages` (`'all'`).
- *    `'autoShallow'` decides per document: it skips a text-native document and OCRs an image-based one in full,
- *    re-OCRing one that already carries an OCR layer unless `usePDFText.ocr.main` trusts that layer.
- *     `'autoDeep'` (alias `'auto'`) is a strict superset of `'autoShallow'` that also OCRs the pages of an otherwise-skipped document that may hold baked-in text.
- *    `'all'`/`'none'` force every/no page; a boolean array (length === page count) selects pages explicitly.
- *    Image inputs, and any document with uploaded OCR, always OCR every page.
- * @param {typeof scribeDocDefaults.usePDFText} [options.usePDFText] - How to use a PDF's own extracted text, for this call.
- *    Defaults to `scribeDocDefaults.usePDFText`. For a document with an existing OCR layer, `ocr.main: true` trusts that
- *    layer as primary and skips OCR; `ocr.supp: true` merges it into a fresh OCR run; both false re-OCRs and discards it.
- * @param {boolean} [options.vanillaMode=false] - Use the unmodified Tesseract.js model, whose cores carry no merge.
- *    One engine runs, `modeAdv` `'lstm'` (the default under this option) or `'legacy'`.
- *    `'combined'` throws.
- * @param {Object<string, string>} [options.config={}] - Config params to pass to to Tesseract.js.
- * @param {RecognitionModel} [options.model] - Custom recognition model. See docs.
+ * @param {'conf'|'data'|'none'} [options.combineMode='data'] - How to combine new recognition results with existing OCR data.
+ * @param {('all'|'auto'|'autoShallow'|'autoDeep'|'none'|boolean[])} [options.ocrPages] - Which pages to recognize, defaulting to `scribeDocDefaults.ocrPages` (`'all'`).
+ *    `'autoShallow'` skips text-native PDFs and recognizes image-based PDFs, including PDFs with an existing OCR layer unless `usePDFText.ocr.main` is true.
+ *    `'autoDeep'` (alias `'auto'`) also recognizes pages of an otherwise-skipped PDF that may contain baked-in text.
+ *    `'all'` and `'none'` recognize every page or no pages.
+ *    A boolean array of length `pageCount` selects pages explicitly.
+ *    Image inputs and documents with uploaded OCR always recognize every page.
+ * @param {typeof scribeDocDefaults.usePDFText} [options.usePDFText] - How to use a PDF's extracted text for this call, defaulting to `scribeDocDefaults.usePDFText`.
+ *    On a PDF with an existing OCR layer, `ocr.main: true` keeps that layer as primary and skips OCR.
+ *    `ocr.supp: true` merges the existing layer into a fresh OCR run, and setting both to `false` discards it and re-runs OCR.
+ * @param {?number} [options.minOcrLayerAccuracy] - Minimum estimated word accuracy, from 0 to 1, required to keep a PDF's existing OCR layer, overriding `usePDFText.ocr.main`.
+ *    Defaults to `scribeDocDefaults.minOcrLayerAccuracy`, and `null` disables the check.
+ *    Applies only when `langs` is `['eng']` and `ocrPages` is an automatic mode or left at its `'all'` default.
+ *    Omitting `ocrPages` when its default is `'all'` runs recognition under `'autoShallow'`.
+ * @param {boolean} [options.vanillaMode=false] - Use the unmodified Tesseract.js model with a single engine (`modeAdv` `'lstm'` by default, or `'legacy'`).
+ *    `modeAdv` `'combined'` is not supported and throws.
+ * @param {Object<string, string>} [options.config={}] - Configuration parameters passed to Tesseract.js.
+ * @param {RecognitionModel} [options.model] - Custom recognition model.
  * @param {Object} [options.modelOptions={}] - Options passed to the model's `recognizeImage` method.
- * @param {AbortSignal} [options.signal] - Optional abort signal. Once it fires, no further page is scheduled and the call throws an AbortError when the pages already on a worker have landed.
- *    A built-in run then puts the document back exactly as it was before the call, as it also does when a run fails.
- *    The end of a `'quality'` run, font optimization and the compare pass, still completes once every page has landed.
- *    A custom-model run instead keeps the pages that completed, and drains its in-flight requests before throwing.
+ * @param {AbortSignal} [options.signal] - Signal that stops scheduling new pages and throws an `AbortError` once in-flight pages finish.
+ *    A built-in run restores the document to its pre-call state on abort or failure, while a custom-model run keeps completed pages.
+ *    Once every page has finished on a worker, a `'quality'` run completes font optimization and result comparison even if `signal` fires.
  */
 export async function recognize(doc, options = {}) {
   if (!doc.inputData.pdfMode && !doc.inputData.imageMode) throw new Error('No PDF or image data found to recognize.');
   if (options.vanillaMode && options.modeAdv === 'combined') {
     throw new Error("modeAdv 'combined' is not available with vanillaMode: the unmodified Tesseract.js cores carry no merge. Use modeAdv 'lstm' or 'legacy'.");
+  }
+  const minOcrLayerAccuracy = options.minOcrLayerAccuracy === undefined ? scribeDocDefaults.minOcrLayerAccuracy : options.minOcrLayerAccuracy;
+  if (minOcrLayerAccuracy !== null && (typeof minOcrLayerAccuracy !== 'number' || !Number.isFinite(minOcrLayerAccuracy) || minOcrLayerAccuracy < 0 || minOcrLayerAccuracy > 1)) {
+    throw new Error(`minOcrLayerAccuracy must be a number from 0 to 1, or null, not ${String(minOcrLayerAccuracy)}.`);
   }
   const signal = options.signal;
   throwIfAborted(signal);
@@ -1228,9 +1234,10 @@ export async function recognize(doc, options = {}) {
   if (doc._textMissing) throw new Error('The document could not be loaded, so it was not recognized.');
   throwIfAborted(signal);
 
+  const langs = options.langs ? options.langs : ['eng'];
   // Decide which pages require OCR based on document contents and options specified.
-  const ocrPages = options.ocrPages ?? scribeDocDefaults.ocrPages;
-  const usePDFText = options.usePDFText ?? scribeDocDefaults.usePDFText;
+  let ocrPages = options.ocrPages ?? scribeDocDefaults.ocrPages;
+  let usePDFText = options.usePDFText ?? scribeDocDefaults.usePDFText;
   const pageCount = doc.inputData.pageCount;
   const stats = doc.inputData.pageStats;
 
@@ -1238,10 +1245,19 @@ export async function recognize(doc, options = {}) {
   // Page selection and combining therefore treat the layer as native text rather than as user-supplied OCR.
   // A page the engine or a user produced carries another `textSource`, which keeps a saved recognition on the user-OCR path.
   const store = doc.pageStore;
-  const restoredNative = !store.has('pdf') && store.has('User Upload') && doc.inputData.pdfMode
-    && store.pageList('User Upload').every((page) => !page || page.lines.length === 0 || page.textSource === 'pdf');
-  const userOcr = store.has('User Upload') && !restoredNative ? 'User Upload' : null;
-  const nativeText = store.has('pdf') ? 'pdf' : (restoredNative ? 'User Upload' : null);
+  const nativeText = doc.inputData.pdfMode ? store.pdfTextLayer() : (store.has('pdf') ? 'pdf' : null);
+  const userOcr = store.has('User Upload') && nativeText !== 'User Upload' ? 'User Upload' : null;
+
+  if (minOcrLayerAccuracy !== null && langs.length === 1 && langs[0] === 'eng') {
+    if (options.ocrPages === undefined && ocrPages === 'all') ocrPages = 'autoShallow';
+    if (!userOcr && (ocrPages === 'autoShallow' || ocrPages === 'autoDeep' || ocrPages === 'auto')) {
+      const quality = await estimateOcrLayerQuality(doc, { minAccuracy: minOcrLayerAccuracy });
+      const trusted = quality.status === 'scored' ? !quality.belowMinAccuracy
+        : quality.status === 'not-english' || quality.status === 'unsupported-script' ? true
+          : quality.status === 'too-little-text' ? false : null;
+      if (trusted !== null) usePDFText = { ...usePDFText, ocr: { ...usePDFText.ocr, main: trusted } };
+    }
+  }
 
   /** @type {boolean[]} */
   let ocrPageMask;
@@ -1297,7 +1313,6 @@ export async function recognize(doc, options = {}) {
     const vanillaMode = options && options.vanillaMode !== undefined ? options.vanillaMode : false;
     const config = options && options.config ? options.config : {};
 
-    const langs = options && options.langs ? options.langs : ['eng'];
     let oemMode = vanillaMode ? 'lstm' : 'combined';
     if (options && options.modeAdv) {
       oemMode = options.modeAdv;

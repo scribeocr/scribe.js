@@ -16,6 +16,8 @@ const NATIVE_LINES = 119;
 const PDF2 = path.join(ROOT, 'tests/test-assets/E.D.Mich._2_12-cv-13821-AC-DRG_1_0.pdf');
 const PDF2_PAGES = 6;
 const PDF2_LINES_PAGE0 = 39;
+const SCAN_PDF = path.join(ROOT, 'tests/test-assets/scribe_test_pdf1.pdf');
+const SCAN_ESTIMATE = 0.9512724132456202;
 
 const docs = new Map();
 const DENIED = Symbol('denied');
@@ -430,6 +432,14 @@ try {
       + `(hash ${drawnWithout.hash}, ${drawnWithout.dark} dark pixels); the substitute font did not load the same way`);
   }
   console.log(`fonts: the drawings match (hash ${drawn.hash}, ${drawn.dark} dark pixels)`);
+
+  docs.set('scan.pdf', fs.readFileSync(SCAN_PDF));
+  const scan = await openPage('scan.pdf');
+  if (scan.pages !== 2) throw new Error(`estimate OCR layer: expected the 2-page scan to open, got ${scan.pages} pages`);
+  const quality = await runInPage('estimate OCR layer', async () => globalThis.df.pdfViewer.scribe.doc.estimateOcrLayerQuality(), null, 60000);
+  if (quality.status !== 'scored' || quality.estimatedAccuracy !== SCAN_ESTIMATE) throw new Error(`estimate OCR layer: expected scored at ${SCAN_ESTIMATE}, got ${JSON.stringify(quality)}`);
+  const refusedByEstimate = await refused();
+  if (refusedByEstimate.length) throw new Error(`courier: ${refusedByEstimate.length} request(s) from a worker were refused during the estimate, the first ${refusedByEstimate[0]}`);
 
   console.log(`smoke test passed (${browserName}, ${path.relative(ROOT, VIEWER_ROOT) || '.'}${crossOriginRun ? ', cross-origin workers' : ', fetched workers'})`);
 } catch (err) {

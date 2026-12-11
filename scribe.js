@@ -96,26 +96,30 @@ const openDocument = async (files, options) => {
 };
 
 /**
- * Function for extracting text from image and PDF files with a single function call.
- * By default, existing text content is extracted for text-native PDF files; otherwise text is extracted using OCR.
- * To control how text from PDF files is handled, set `ScribeDoc.defaults.usePDFText` (process default) or pass `options.usePDFText` to `extractText` / `importFiles`.
+ * Extract text from image and PDF files in a single call.
+ * Extracts existing text from text-native PDFs by default and runs OCR otherwise.
  * For more control, use `openDocument` and the document's own `recognize`/`exportData` methods.
  * @public
  * @param {Parameters<ScribeDoc['importFiles']>[0]} files
  * @param {Array<string>} [langs=['eng']]
  * @param {Parameters<ScribeDoc['exportData']>[0]} [outputFormat='txt']
  * @param {Object} [options]
- * @param {('all'|'auto'|'autoShallow'|'autoDeep'|'none'|boolean[])} [options.ocrPages='autoShallow'] - Which pages to OCR.
- *    `'autoShallow'` (default) leaves text-native documents alone (OCRing only detected scanned sections, broken-encoding pages, and existing-OCR pages).
- *    `'autoDeep'` (alias `'auto'`) also OCRs lone image pages and image-borne text on native pages.
- *    `'all'`/`'none'` force every/no page
+ * @param {('all'|'auto'|'autoShallow'|'autoDeep'|'none'|boolean[])} [options.ocrPages='autoShallow'] - Which pages to recognize.
+ *    `'autoShallow'` leaves text-native documents alone, recognizing only scanned sections, broken-encoding pages, and existing-OCR pages.
+ *    `'autoDeep'` (alias `'auto'`) also recognizes lone image pages and image-borne text on native pages.
+ *    `'all'` and `'none'` recognize every page or no pages.
  *    A boolean array selects pages explicitly.
- * @param {(typeof import('./js/containers/scribeDocDefaults.js').scribeDocDefaults)['usePDFText']} [options.usePDFText] - How to use a PDF's own extracted text.
- *    For a document with an existing OCR layer, `ocr.main: true` trusts and keeps it (skips OCR); `ocr.supp: true` merges it into a fresh run; both false re-OCRs and discards it.
- * @param {boolean} [options.skipRecPDFTextNative] - Deprecated, prefer `ocrPages`. When explicitly set,
- *    forces a whole-document skip for text-native PDFs.
- * @param {boolean} [options.skipRecPDFTextOCR] - Deprecated, prefer `ocrPages`. When explicitly set,
- *    forces a whole-document skip for image-based PDFs with an existing invisible text layer.
+ * @param {(typeof import('./js/containers/scribeDocDefaults.js').scribeDocDefaults)['usePDFText']} [options.usePDFText] - How to use a PDF's extracted text.
+ *    Defaults to `ScribeDoc.defaults.usePDFText`.
+ *    On a PDF with an existing OCR layer, `ocr.main: true` keeps that layer and skips OCR.
+ *    `ocr.supp: true` merges the existing layer into a fresh OCR run, and setting both to `false` discards it and re-runs OCR.
+ * @param {?number} [options.minOcrLayerAccuracy] - Minimum estimated word accuracy, from 0 to 1, required to keep a PDF's existing OCR layer, overriding `usePDFText.ocr.main`.
+ *    Defaults to `ScribeDoc.defaults.minOcrLayerAccuracy`, and `null` disables the check.
+ *    Applies only when `langs` is `['eng']` and `ocrPages` is an automatic mode.
+ * @param {boolean} [options.skipRecPDFTextNative] - Deprecated in favor of `ocrPages`.
+ *    When explicitly set, skips recognition for the entire document on text-native PDFs.
+ * @param {boolean} [options.skipRecPDFTextOCR] - Deprecated in favor of `ocrPages`.
+ *    When explicitly set, skips recognition for the entire document on image-based PDFs with an invisible text layer.
  */
 const extractText = async (files, langs = ['eng'], outputFormat = 'txt', options = {}) => {
   const ocrPages = options?.ocrPages ?? 'autoShallow';
@@ -126,17 +130,20 @@ const extractText = async (files, langs = ['eng'], outputFormat = 'txt', options
   const skipRecPDFTextNative = options?.skipRecPDFTextNative ?? true;
   const skipRecPDFTextOCR = options?.skipRecPDFTextOCR ?? false;
   const doc = await openDocument(files);
-  if (!doc.inputData.xmlMode[0] && !doc.inputData.imageMode && !doc.inputData.pdfMode) {
+  try {
+    if (!doc.inputData.xmlMode[0] && !doc.inputData.imageMode && !doc.inputData.pdfMode) throw new Error('No relevant files to process.');
+    const skipRecPDF = depSkipSet && doc.inputData.pdfMode
+    && (doc.inputData.pdfType === 'text' && skipRecPDFTextNative || doc.inputData.pdfType === 'ocr' && skipRecPDFTextOCR);
+    const skipRecOCR = doc.inputData.xmlMode[0] && !doc.inputData.imageMode && !doc.inputData.pdfMode;
+    if (!skipRecPDF && !skipRecOCR) {
+      await doc.recognize({
+        langs, ocrPages, usePDFText, minOcrLayerAccuracy: options?.minOcrLayerAccuracy,
+      });
+    }
+    return await doc.exportData(outputFormat);
+  } finally {
     await doc.close();
-    throw new Error('No relevant files to process.');
   }
-  const skipRecPDF = depSkipSet && doc.inputData.pdfMode
-  && (doc.inputData.pdfType === 'text' && skipRecPDFTextNative || doc.inputData.pdfType === 'ocr' && skipRecPDFTextOCR);
-  const skipRecOCR = doc.inputData.xmlMode[0] && !doc.inputData.imageMode && !doc.inputData.pdfMode;
-  if (!skipRecPDF && !skipRecOCR) await doc.recognize({ langs, ocrPages, usePDFText });
-  const output = await doc.exportData(outputFormat);
-  await doc.close();
-  return output;
 };
 
 /** @type {ScribeDoc | null} */

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import scribe from '../../scribe.js';
 import {
-  checkCLI, confCLI, detectPDFTypeCLI, extractCLI, overlayCLI, renderCLI, subsetCLI,
+  checkCLI, confCLI, detectPDFTypeCLI, extractCLI, overlayCLI, recognizeCLI, renderCLI, subsetCLI,
 } from '../../cli/cli.js';
 import {
   detailsFieldsCLI, detailsGetCLI, detailsInitCLI, detailsListCLI, detailsPruneCLI, detailsSetCLI, detailsVerifyCLI,
@@ -119,6 +119,33 @@ describe('Check Node.js commands.', () => {
     expect(consoleOutput, '`type` (with output) must report Form-XObject-borne text as Text native').toContain('Text native');
     const extractedText = fs.readFileSync(outputPath, 'utf8');
     expect(extractedText, 'Form-XObject text must survive extraction via `type --output`').toContain('drawn inside a Form XObject');
+  }, 60000);
+
+  it('Should print the estimated accuracy of an existing OCR layer (`type --ocr-accuracy`).', async () => {
+    await detectPDFTypeCLI(`${ASSETS_PATH}/scribe_test_pdf1.pdf`, undefined, { ocrAccuracy: true });
+    expect(consoleOutput, '`type --ocr-accuracy` must still report the document type').toContain('Image + OCR text');
+    expect(consoleOutput, '`type --ocr-accuracy` must print the layer\'s estimate with the words and pages it rests on').toContain('Estimated OCR layer accuracy: 0.951 (407 words on 2 pages)');
+  }, 30000);
+
+  it('Should keep an OCR layer over the bar and write the searchable PDF from it (`recognize --min-ocr-accuracy`).', async () => {
+    const outDir = `${tmpUnique.get()}/min-ocr-accuracy`;
+    await recognizeCLI([`${ASSETS_PATH}/scribe_test_pdf1.pdf`], {
+      output: outDir, ocrPages: 'autoShallow', minOcrAccuracy: 0.9, workers: 1,
+    });
+    const reopened = await scribe.openDocument([`${outDir}/scribe_test_pdf1.pdf`], { usePDFText: { native: { main: true, supp: true }, ocr: { main: true, supp: true } } });
+    try {
+      const words = /** @type {string} */ (await reopened.exportData('txt')).split(/\s+/).filter(Boolean);
+      expect(words.length, 'the written PDF carries the trusted layer\'s 407 words, not a fresh recognition').toBe(407);
+      expect(words.slice(0, 3), 'the written layer opens with the running head and page number of page 1').toEqual(['henry’s', 'grave.', '115']);
+    } finally {
+      await reopened.close();
+    }
+  }, 120000);
+
+  it('Should refuse a `--min-ocr-accuracy` outside 0 to 1 before recognizing anything.', async () => {
+    await expect(recognizeCLI([`${ASSETS_PATH}/scribe_test_pdf1.pdf`], {
+      output: tmpUnique.get(), ocrPages: 'autoShallow', minOcrAccuracy: 93, workers: 1,
+    }), 'a bar of 93 is not a share from 0 to 1 and must be refused').rejects.toThrow(/from 0 to 1/);
   }, 60000);
 
   describe('overlayCLI on henreys_grave (vis mode) — output PDF contract', () => {

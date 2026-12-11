@@ -42,6 +42,7 @@ import {
   remapOutline, cloneOutline, makeOutlineNode, findOutlineEntry, isOutlineDescendant, reassignOutlineIds,
 } from '../objects/outlineObjects.js';
 import { runOptimization as runOptimizationImpl } from '../fontEval.js';
+import { estimateOcrLayerQuality as estimateOcrLayerQualityImpl } from '../ocrLayerQuality.js';
 import { clonePage, reIdPage } from '../objects/ocrObjects.js';
 import { PageStore, inflateRecord } from './pageStore.js';
 import { decodePageRecord, decodeDetailRecord } from './pageRecord.js';
@@ -1994,6 +1995,15 @@ export class ScribeDoc {
    */
   setType3GlyphMappings(entries, options) {
     return setType3GlyphMappingsImpl(this, entries, options);
+  }
+
+  /**
+   * Estimate the word accuracy of this document's existing OCR text layer, without running recognition.
+   * @param {Parameters<typeof estimateOcrLayerQualityImpl>[1]} [options]
+   * @returns {ReturnType<typeof estimateOcrLayerQualityImpl>}
+   */
+  estimateOcrLayerQuality(options) {
+    return estimateOcrLayerQualityImpl(this, options);
   }
 
   /**

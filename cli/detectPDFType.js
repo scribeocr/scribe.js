@@ -10,13 +10,13 @@ const typeMap = {
 };
 
 /**
- *
+ * Detect a PDF file's content type and print it to the console.
  * @param {string} pdfFile - Path to PDF file.
- * @param {string} [outputPath] - Output file path.
- *    If provided, the text will be extracted and saved to this path.
+ * @param {string} [outputPath] - Optional output path for extracted text.
+ * @param {boolean} [ocrAccuracy=false] - Also print the estimated word accuracy of an existing OCR text layer.
  */
-export const detectPDFType = async (pdfFile, outputPath) => {
-  if (!outputPath) {
+export const detectPDFType = async (pdfFile, outputPath, ocrAccuracy = false) => {
+  if (!outputPath && !ocrAccuracy) {
     const pdfBytes = new Uint8Array(fs.readFileSync(pdfFile));
     const { type } = detectPdfType(pdfBytes);
     console.log('PDF Type:', typeMap[type] || 'Image native');
@@ -27,19 +27,30 @@ export const detectPDFType = async (pdfFile, outputPath) => {
   const doc = await scribe.openDocument([pdfFile]);
   const type = typeMap[doc.inputData.pdfType] || 'Image native';
 
-  const fd = fs.openSync(outputPath, 'w');
-  try {
-    for (const chunk of writeTextChunks({
-      ocrCurrent: doc.pageStore.pageList(),
-      reflowText: false,
-      lineNumbers: false,
-      pageMetrics: doc.pageMetrics,
-    })) fs.writeFileSync(fd, chunk);
-  } finally {
-    fs.closeSync(fd);
+  if (outputPath) {
+    const fd = fs.openSync(outputPath, 'w');
+    try {
+      for (const chunk of writeTextChunks({
+        ocrCurrent: doc.pageStore.pageList(),
+        reflowText: false,
+        lineNumbers: false,
+        pageMetrics: doc.pageMetrics,
+      })) fs.writeFileSync(fd, chunk);
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 
   console.log('PDF Type:', type);
+
+  if (ocrAccuracy) {
+    const quality = await doc.estimateOcrLayerQuality();
+    if (quality.status === 'scored') {
+      console.log(`Estimated OCR layer accuracy: ${/** @type {number} */ (quality.estimatedAccuracy).toFixed(3)} (${quality.words} words on ${quality.pages} pages)`);
+    } else {
+      console.log(`OCR layer accuracy: not estimated (${quality.status})`);
+    }
+  }
 
   await scribe.terminate();
 };

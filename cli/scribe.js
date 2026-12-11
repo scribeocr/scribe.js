@@ -20,6 +20,13 @@ const program = new Command();
 /** @param {string} value @param {string[]} previous */
 const collect = (value, previous) => [...previous, value];
 
+/** @param {string} value */
+const parseShare = (value) => {
+  const share = Number(value);
+  if (value.trim() === '' || !Number.isFinite(share) || share < 0 || share > 1) throw new InvalidArgumentError(`Expected a number from 0 to 1, not '${value}'.`);
+  return share;
+};
+
 const details = program
   .command('details')
   .description('Read and write the details of a document library\'s documents (title, authors, date, type, publication, tags), kept in its details.json and never in the PDFs.');
@@ -135,6 +142,12 @@ program
     'Which pages to OCR. autoShallow: leave text-native docs alone, OCR only detected scanned sections; '
     + 'autoDeep (alias auto): also OCR lone image pages and image-borne text; all/none: every/no page.',
   ).choices(['all', 'auto', 'autoShallow', 'autoDeep', 'none']).default('autoShallow'))
+  .option(
+    '--min-ocr-accuracy <share>',
+    'Keep a PDF\'s existing OCR text layer when its estimated word accuracy, from 0 to 1, reaches this bar, '
+    + 'and recognize the document only when it falls short. English only. Default: off.',
+    parseShare,
+  )
   .argument('<files...>', 'Input PDF file and OCR file(s).  Accepts .hocr and Abbyy .xml (with character-level data enabled).')
   .description('Recognize text in PDF file using internal OCR engine or a cloud model.')
   .action(recognizeCLI);
@@ -180,6 +193,7 @@ program
   .command('type')
   .argument('<pdf_file>', 'Input PDF file.')
   .argument('[output]', 'Output file path to save text.')
+  .option('--ocr-accuracy', 'Also print the estimated word accuracy of an existing OCR text layer. Opens the document, which the default byte scan does not.')
   .description('Detect PDF file type (\'Text native\', \'Image + OCR text\', or \'Image native\').')
   .action(detectPDFTypeCLI);
 

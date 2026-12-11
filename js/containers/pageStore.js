@@ -409,6 +409,16 @@ export class PageStore {
   }
 
   /**
+   * Return the name of the layer holding the PDF's parsed text, or null if none exists.
+   * @returns {?string}
+   */
+  pdfTextLayer() {
+    if (this.has('pdf')) return 'pdf';
+    if (!this.has('User Upload')) return null;
+    return this.pageList('User Upload').every((page) => !page || page.lines.length === 0 || page.textSource === 'pdf') ? 'User Upload' : null;
+  }
+
+  /**
    * Return whether `layer` holds a page at 0-based index `n`.
    * @param {number} n
    * @param {string} layer - Layer name, or `'active'`.

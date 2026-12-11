@@ -16,6 +16,8 @@ const OCR_LINES = 119;
 // Page rasters differ slightly between browsers, so recognition can land a line or two apart.
 // A band rather than an exact count keeps the Firefox run from going flaky.
 const OCR_LINES_TOLERANCE = 10;
+const SCAN_PDF = '/tests/test-assets/scribe_test_pdf1.pdf';
+const SCAN_ESTIMATE = 0.9512724132456202;
 
 // A fallback to the source tree would hide a file missing from dist/.
 const app = express();
@@ -100,6 +102,15 @@ try {
   if (exported.head !== '%PDF-') throw new Error(`export PDF: output does not start with %PDF- (got ${JSON.stringify(exported.head)})`);
   if (exported.pageCount !== 1) throw new Error(`export PDF: expected a 1-page PDF, got page count ${exported.pageCount}`);
   console.log(`export PDF: ${exported.size} bytes, ${exported.pageCount} page`);
+
+  const quality = await runInPage('estimate OCR layer', async (pdfPath) => {
+    const buf = await (await fetch(pdfPath)).arrayBuffer();
+    const doc = await globalThis.df.scribe.openDocument([new File([buf], 'scan.pdf', { type: 'application/pdf' })]);
+    const res = await doc.estimateOcrLayerQuality();
+    await doc.close();
+    return res;
+  }, SCAN_PDF, 60000);
+  if (quality.status !== 'scored' || quality.estimatedAccuracy !== SCAN_ESTIMATE) throw new Error(`estimate OCR layer: expected scored at ${SCAN_ESTIMATE}, got ${JSON.stringify(quality)}`);
   console.log(`smoke test passed (${browserName})`);
 } catch (err) {
   failed = true;

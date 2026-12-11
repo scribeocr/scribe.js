@@ -835,3 +835,90 @@ describe('Check AbortSignal handling on the documentMode path.', () => {
     await scribe.terminate();
   });
 });
+
+describe('The OCR layer quality gate on recognize, with a stub model that counts its calls.', () => {
+  class CountingStubModel {
+    static config = { name: 'Counting Stub', outputFormat: 'hocr' };
+
+    static hocr = '';
+
+    static calls = 0;
+
+    static async recognizeImage() {
+      CountingStubModel.calls++;
+      return { success: true, rawData: CountingStubModel.hocr, format: 'hocr' };
+    }
+  }
+
+  /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
+  let scan;
+  const trust = { native: { main: true, supp: true }, ocr: { main: true, supp: true } };
+
+  const openScan = async () => {
+    if (scan) await scan.close();
+    scan = await scribe.openDocument([`${ASSETS_PATH}/scribe_test_pdf1.pdf`]);
+    CountingStubModel.calls = 0;
+  };
+
+  beforeAll(async () => {
+    CountingStubModel.hocr = await readFileContent(`${ASSETS_PATH}/intel-history-1996-annual-report.p6.tesseract.hocr`);
+  });
+
+  test('A bar outside 0 to 1 is refused before any page is read, and a bar over the estimate sends every page', async () => {
+    await openScan();
+    await expect(scan.recognize({ model: CountingStubModel, minOcrLayerAccuracy: 93 }), 'a bar of 93 is not a share from 0 to 1 and must be refused').rejects.toThrow(/from 0 to 1/);
+    expect(CountingStubModel.calls, 'a refused bar reaches no page').toBe(0);
+    await scan.recognize({ model: CountingStubModel, minOcrLayerAccuracy: 0.96 });
+    expect(CountingStubModel.calls, 'a layer estimated at 0.951 is under a bar of 0.96, so both pages are recognized').toBe(2);
+    expect(scan.inputData.ocrApplied, 'both pages are backed by the model\'s output').toEqual([true, true]);
+  });
+
+  test('English alone with a bar under the estimate keeps the layer and reads no page', async () => {
+    await openScan();
+    await scan.recognize({ model: CountingStubModel, langs: ['eng'], minOcrLayerAccuracy: 0.9 });
+    expect(CountingStubModel.calls, 'a layer estimated at 0.951 clears a bar of 0.9, so no page is read').toBe(0);
+    expect(scan.getPage(0).lines[0].words.slice(0, 2).map((w) => w.text), 'the active text is the imported layer\'s').toEqual(['henry’s', 'grave.']);
+    expect(scan.inputData.ocrApplied, 'no page is backed by model output').toEqual([false, false]);
+  });
+
+  test('Another language beside English bypasses the gate and leaves ocrPages as it was', async () => {
+    await openScan();
+    await scan.recognize({ model: CountingStubModel, langs: ['eng', 'deu'], minOcrLayerAccuracy: 0.9 });
+    expect(CountingStubModel.calls, 'with German listed the bar is ignored and the default ocrPages of all sends both pages').toBe(2);
+  });
+
+  test('A language list without English bypasses the gate', async () => {
+    await openScan();
+    await scan.recognize({ model: CountingStubModel, langs: ['rus'], minOcrLayerAccuracy: 0.9 });
+    expect(CountingStubModel.calls, 'with Russian alone the bar is ignored and both pages are read').toBe(2);
+  });
+
+  test('An explicit ocrPages of all is never gated', async () => {
+    await openScan();
+    await scan.recognize({ model: CountingStubModel, ocrPages: 'all', minOcrLayerAccuracy: 0.9 });
+    expect(CountingStubModel.calls, 'an explicit all sends both pages whatever the bar').toBe(2);
+  });
+
+  test('A verdict under the bar recognizes the layer even when the caller trusts it', async () => {
+    await openScan();
+    await scan.recognize({ model: CountingStubModel, usePDFText: trust, minOcrLayerAccuracy: 0.96 });
+    expect(CountingStubModel.calls, 'the verdict under the bar overrides usePDFText.ocr.main, so both pages are read').toBe(2);
+  });
+
+  test('A per-call null turns a process default off', async () => {
+    await openScan();
+    scribe.ScribeDoc.defaults.minOcrLayerAccuracy = 0.9;
+    try {
+      await scan.recognize({ model: CountingStubModel, minOcrLayerAccuracy: null });
+    } finally {
+      scribe.ScribeDoc.defaults.minOcrLayerAccuracy = null;
+    }
+    expect(CountingStubModel.calls, 'null disables the process default, so the default ocrPages of all sends both pages').toBe(2);
+  });
+
+  afterAll(async () => {
+    scribe.ScribeDoc.defaults.minOcrLayerAccuracy = null;
+    if (scan) await scan.close();
+    await scribe.terminate();
+  });
+});

@@ -24,6 +24,7 @@ scribe.ScribeDoc.defaults.saveDebugImages = debugMode;
  * @param {*} [params.model]
  * @param {Object} [params.modelOptions] - Options forwarded to the model.
  * @param {('all'|'auto'|'autoShallow'|'autoDeep'|'none')} [params.ocrPages] - Which pages to OCR (`recognize` only).
+ * @param {?number} [params.minOcrLayerAccuracy] - Keep an existing OCR layer whose estimated accuracy reaches this bar (`recognize` only).
  */
 async function main(func, params) {
   scribe.opt.workerN = params.workerN || null;
@@ -64,13 +65,17 @@ async function main(func, params) {
     // Only the `recognize` command exposes the per-page OCR policy. `eval`/`check`/`overlay --robust`
     // measure or compare OCR over the whole document, so they OCR every page.
     const ocrPages = func === 'recognize' ? params.ocrPages : 'all';
+    const minOcrLayerAccuracy = func === 'recognize' ? params.minOcrLayerAccuracy : undefined;
     if (usingCloudModel) {
-      await doc.recognize({ model: params.model, modelOptions: params.modelOptions || {}, ocrPages });
+      await doc.recognize({
+        model: params.model, modelOptions: params.modelOptions || {}, ocrPages, minOcrLayerAccuracy,
+      });
     } else {
       await doc.recognize({
         modeAdv: 'combined',
         combineMode,
         ocrPages,
+        minOcrLayerAccuracy,
       });
     }
     if (func === 'recognize') {
@@ -200,6 +205,7 @@ export const overlay = async (files, outputDir, options) => (main('overlay', {
  * @param {*} [options.model]
  * @param {Object} [options.modelOption] - Options collected from --model-option flags.
  * @param {('all'|'auto'|'autoShallow'|'autoDeep'|'none')} [options.ocrPages] - Which pages to OCR.
+ * @param {?number} [options.minOcrAccuracy] - Keep an existing OCR layer whose estimated accuracy reaches this bar.
  */
 export const recognize = async (files, options) => (main('recognize', {
   files,
@@ -210,6 +216,7 @@ export const recognize = async (files, options) => (main('recognize', {
   model: options?.model,
   modelOptions: options?.modelOption,
   ocrPages: options?.ocrPages,
+  minOcrLayerAccuracy: options?.minOcrAccuracy,
 }));
 
 /**
