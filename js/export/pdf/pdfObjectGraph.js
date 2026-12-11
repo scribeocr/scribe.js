@@ -1,74 +1,9 @@
 import { extractRawStreamBytes, findInfoObjNum } from '../../pdf/parsePdfUtils.js';
 import {
-  extractDict, extractDictFromBytes, byteIndexOf, bytesToLatin1, resolveIntValue,
-  parsePdfLiteralString, parsePdfHexString, parseDictEntries, toUtf16BeHex, formatPdfDate, decodeTextStringBytes,
+  extractDict, extractDictFromBytes, byteIndexOf, bytesToLatin1, resolveIntValue, findTopLevelKeyIndex,
+  parseDictEntries, toUtf16BeHex, formatPdfDate,
 } from '../../pdf/pdfPrimitives.js';
 import { md5 } from '../../pdf/pdfCrypto.js';
-
-/**
- * Walk a byte range and decrypt every PDF literal `(...)` and hex `<...>` string,
- * returning a new Uint8Array.
- *
- * @param {Uint8Array} bytes
- * @param {number} objNum
- * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
- */
-export function decryptObjectStrings(bytes, objNum, objCache) {
-  if (!objCache.encryptionKey || objNum === objCache.encryptObjNum) return bytes;
-  /** @type {number[]} */
-  const out = [];
-  let i = 0;
-  const n = bytes.length;
-  while (i < n) {
-    const b = bytes[i];
-    if (b === 0x28) {
-      const parsed = parsePdfLiteralString(bytes, i);
-      const decrypted = objCache.decryptStringBytes(parsed.value, objNum);
-      out.push(0x28);
-      for (let k = 0; k < decrypted.length; k++) {
-        const v = decrypted[k];
-        if (v === 0x28 || v === 0x29 || v === 0x5C) {
-          out.push(0x5C, v);
-        } else if (v === 0x0A) {
-          out.push(0x5C, 0x6E);
-        } else if (v === 0x0D) {
-          out.push(0x5C, 0x72);
-        } else if (v === 0x09) {
-          out.push(0x5C, 0x74);
-        } else if (v === 0x08) {
-          out.push(0x5C, 0x62);
-        } else if (v === 0x0C) {
-          out.push(0x5C, 0x66);
-        } else {
-          out.push(v);
-        }
-      }
-      out.push(0x29);
-      i = parsed.end;
-    } else if (b === 0x3C && bytes[i + 1] === 0x3C) {
-      out.push(0x3C);
-      out.push(0x3C);
-      i += 2;
-    } else if (b === 0x3C) {
-      const parsed = parsePdfHexString(bytes, i);
-      const decrypted = objCache.decryptStringBytes(parsed.value, objNum);
-      out.push(0x3C);
-      for (let k = 0; k < decrypted.length; k++) {
-        const v = decrypted[k];
-        const hi = (v >> 4) & 0xF;
-        const lo = v & 0xF;
-        out.push(hi < 10 ? hi + 0x30 : hi - 10 + 0x41);
-        out.push(lo < 10 ? lo + 0x30 : lo - 10 + 0x41);
-      }
-      out.push(0x3E);
-      i = parsed.end;
-    } else {
-      out.push(b);
-      i++;
-    }
-  }
-  return new Uint8Array(out);
-}
 
 const TRAILER_ID_RE = /\/ID\s*\[\s*<([0-9A-Fa-f\s]*)>\s*<[0-9A-Fa-f\s]*>\s*\]/;
 const TRAILER_INFO_RE = /\/Info\s+(\d{1,10})\s+(\d{1,10})\s+R/;
@@ -178,14 +113,7 @@ export function readSourceInfoBody(pdfBytes, objCache) {
   const start = objText ? objText.indexOf('<<') : -1;
   if (start === -1) return null;
   const dict = extractDict(objText, start);
-  const body = dict ? dict.slice(2, -2) : null;
-  if (!body || !objCache.encryptionKey || objCache.xrefEntries[objNum]?.type !== 1) return body;
-  // A directly stored object's strings are ciphertext under the source's key, and the output is written without one.
-  return parseDictEntries(body).map((e) => {
-    const v = e.valueText.trim();
-    const raw = /^(\(|<(?!<)|\d+\s+\d+\s+R$)/.test(v) ? objCache.decryptDictString(objNum, e.name) : null;
-    return raw == null ? `/${e.name} ${v}` : `/${e.name} <${toUtf16BeHex(decodeTextStringBytes(raw))}>`;
-  }).join(' ');
+  return dict ? dict.slice(2, -2) : null;
 }
 
 // PDF 2.0 names are UTF-8 byte sequences, so a key is encoded before escaping.
@@ -427,6 +355,29 @@ export function buildFullXrefAndTrailer(entries, totalSize, rootRef, xrefOffset,
 }
 
 /**
+ * Set or insert `/Length` in a stream object's header dictionary.
+ * @param {string} header
+ * @param {number} length
+ * @returns {string}
+ */
+export function setStreamLength(header, length) {
+  const open = header.indexOf('<<');
+  if (open === -1) return header;
+  const dict = extractDict(header, open);
+  if (!dict.endsWith('>>')) return header;
+  const body = dict.slice(2, -2);
+  const keyIdx = findTopLevelKeyIndex(body, '/Length');
+  if (keyIdx === -1) {
+    const close = open + dict.length - 2;
+    return `${header.slice(0, close)} /Length ${length}${header.slice(close)}`;
+  }
+  const valueM = /^\s*(?:\d+\s+\d+\s+R(?![0-9A-Za-z])|\d+)/.exec(body.slice(keyIdx + '/Length'.length));
+  const keyAt = open + 2 + keyIdx;
+  const valueEnd = keyAt + '/Length'.length + (valueM ? valueM[0].length : 0);
+  return `${header.slice(0, keyAt)}/Length ${length}${header.slice(valueEnd)}`;
+}
+
+/**
  * Locate a type-1 object's exact byte range in the source PDF.
  * @param {Uint8Array} pdfBytes
  * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
@@ -447,14 +398,19 @@ export function locateObjectByteRange(pdfBytes, objCache, entry) {
   if (streamKw !== -1 && streamKw < firstEndObj) {
     // Stream object: use /Length to skip past stream data.
     const headerText = bytesToLatin1(pdfBytes, offset, streamKw);
-    const streamLength = resolveIntValue(headerText, 'Length', objCache, 0);
+    const streamLength = resolveIntValue(headerText, 'Length', objCache, -1);
     streamStart = streamKw + 6;
     if (pdfBytes[streamStart] === 0x0D && pdfBytes[streamStart + 1] === 0x0A) {
       streamStart += 2;
     } else if (pdfBytes[streamStart] === 0x0A || pdfBytes[streamStart] === 0x0D) {
       streamStart += 1;
     }
-    streamEnd = streamStart + streamLength;
+    if (streamLength >= 0) {
+      streamEnd = streamStart + streamLength;
+    } else {
+      const endstreamIdx = byteIndexOf(pdfBytes, 'endstream', streamStart);
+      streamEnd = endstreamIdx === -1 ? streamStart : endstreamIdx;
+    }
     searchFrom = streamEnd;
   }
 
@@ -483,7 +439,8 @@ export function copyRawObjectBytes(pdfBytes, objCache, entry, objNum = -1) {
   if (!range) return null;
 
   const isEncrypted = !!objCache.encryptionKey && objNum >= 0 && objNum !== objCache.encryptObjNum;
-  const hasStream = range.streamStart < range.streamEnd;
+  // Check `streamStart > start` because an empty stream (`/Length 0`) has `streamEnd === streamStart`.
+  const hasStream = range.streamStart > range.start;
 
   if (isEncrypted && hasStream) {
     const raw = extractRawStreamBytes(
@@ -491,14 +448,12 @@ export function copyRawObjectBytes(pdfBytes, objCache, entry, objNum = -1) {
     );
     if (raw) {
       const { data, dictText } = raw;
-      // The optional `(?:\s+\d+\s+R)?` is required: indirect `/Length N M R` must
-      // be replaced whole, otherwise the leftover `M R` re-parses as a stray ref.
-      const updatedDict = dictText.replace(/\/Length\s+\d+(?:\s+\d+\s+R)?/, `/Length ${data.length}`);
+      const updatedDict = setStreamLength(dictText, data.length);
       // The dict still carries encrypted string values (e.g. CIDSystemInfo /Registry).
       // Decrypt them so readers without the file key can interpret the dict correctly.
       const dictBytes = new Uint8Array(updatedDict.length);
       for (let i = 0; i < updatedDict.length; i++) dictBytes[i] = updatedDict.charCodeAt(i) & 0xFF;
-      const dictDecrypted = decryptObjectStrings(dictBytes, objNum, objCache);
+      const dictDecrypted = objCache.decryptObjectStrings(dictBytes, objNum);
       const trailerStr = '\nendstream\nendobj\n\n';
       const trailerBytes = new Uint8Array(trailerStr.length);
       for (let i = 0; i < trailerStr.length; i++) trailerBytes[i] = trailerStr.charCodeAt(i) & 0xFF;
@@ -516,7 +471,7 @@ export function copyRawObjectBytes(pdfBytes, objCache, entry, objNum = -1) {
     // Gated on `!hasStream`: decryptObjectStrings would scan the binary payload of
     // a stream object for `(...)` and `<...>` markers and corrupt it.
     const sliced = pdfBytes.subarray(range.start, range.end);
-    const decrypted = decryptObjectStrings(sliced, objNum, objCache);
+    const decrypted = objCache.decryptObjectStrings(sliced, objNum);
     const out = new Uint8Array(decrypted.length + 2);
     out.set(decrypted, 0);
     out[decrypted.length] = 0x0A;
@@ -554,7 +509,7 @@ export function copyRawObjectBytes(pdfBytes, objCache, entry, objNum = -1) {
         // Indirect /Length or no /Length in the dict — fall back to the full gap.
         actualLength = endStreamIdx - range.streamStart;
       }
-      const updatedHeader = headerStr.replace(/\/Length\s+\d+(?:\s+\d+\s+R)?/, `/Length ${actualLength}`);
+      const updatedHeader = setStreamLength(headerStr, actualLength);
       const headerBytes = new Uint8Array(updatedHeader.length);
       for (let i = 0; i < updatedHeader.length; i++) headerBytes[i] = updatedHeader.charCodeAt(i) & 0xFF;
       const streamKwBytes = new Uint8Array([0x73, 0x74, 0x72, 0x65, 0x61, 0x6D, 0x0A]); // 'stream\n'

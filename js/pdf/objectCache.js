@@ -61,7 +61,10 @@ export class ObjectCache {
     /** @type {Uint8Array|null} */
     this.encryptionKey = null;
     this.encryptObjNum = 0;
+    /** Cipher mode for PDF streams. */
     this.cipherMode = 'RC4';
+    /** Cipher mode for PDF strings. */
+    this.stringCipherMode = 'RC4';
     /** @type {Set<string>} */
     this.filtersUsed = new Set();
     /** @type {Set<string>} */
@@ -212,7 +215,12 @@ export class ObjectCache {
       if (endObj === -1) return null;
       const objStart = byteIndexOf(bytes, 'obj', offset);
       if (objStart === -1 || objStart >= endObj) return null;
-      return bytesToLatin1(bytes, objStart + 3, objTextEnd(bytes, objStart, endObj)).trim();
+      const textEnd = objTextEnd(bytes, objStart, endObj);
+      if (this.encryptionKey && objNum !== this.encryptObjNum) {
+        const gen = Number(/^\d+\s+(\d+)/.exec(bytesToLatin1(bytes, offset, objStart))?.[1] ?? 0);
+        return bytesToLatin1(this.decryptObjectStrings(bytes.subarray(objStart + 3, textEnd), objNum, gen)).trim();
+      }
+      return bytesToLatin1(bytes, objStart + 3, textEnd).trim();
     }
     if (entry.type === 2) {
       this.decompressObjStm(entry.objStmNum);
@@ -402,24 +410,110 @@ export class ObjectCache {
   }
 
   /**
-   * Decrypt a direct object's string bytes.
+   * Decrypt the raw bytes of a PDF string in an uncompressed object.
    * @param {Uint8Array} encryptedBytes
    * @param {number} objNum
-   * @param {number} [genNum]
+   * @param {number} [genNum] - Resolved from `objNum` when omitted.
    * @returns {Uint8Array}
    */
   decryptStringBytes(encryptedBytes, objNum, genNum) {
-    if (!this.encryptionKey || objNum === this.encryptObjNum) return encryptedBytes;
-    const gen = genNum !== undefined ? genNum : (this.xrefEntries[objNum]?.gen ?? 0);
-    if (this.cipherMode === 'AESV3') {
+    if (!this.encryptionKey || this.stringCipherMode === 'Identity' || objNum === this.encryptObjNum) return encryptedBytes;
+    let gen = genNum !== undefined ? genNum : this.xrefEntries[objNum]?.gen;
+    if (gen === undefined) {
+      // `_repairXref` entries record `offset` without `gen`.
+      const offset = this.xrefEntries[objNum]?.offset;
+      const header = offset === undefined ? null : /^\d+\s+(\d+)\s+obj/.exec(bytesToLatin1(this.pdfBytes, offset, Math.min(offset + 32, this.pdfBytes.length)));
+      gen = header ? Number(header[1]) : 0;
+    }
+    if (this.stringCipherMode === 'AESV3') {
       return aesDecrypt(this.encryptionKey, encryptedBytes);
     }
-    if (this.cipherMode === 'AESV2') {
+    if (this.stringCipherMode === 'AESV2') {
       const objKey = computeObjectKey(this.encryptionKey, objNum, gen, true);
       return aesDecrypt(objKey, encryptedBytes);
     }
     const objKey = computeObjectKey(this.encryptionKey, objNum, gen, false);
     return rc4(objKey, encryptedBytes);
+  }
+
+  /**
+   * Decrypt literal and hex strings in a PDF object's bytes.
+   * @param {Uint8Array} bytes - Object bytes or a stream dictionary header.
+   * @param {number} objNum
+   * @param {number} [genNum]
+   * @returns {Uint8Array}
+   */
+  decryptObjectStrings(bytes, objNum, genNum) {
+    if (!this.encryptionKey || this.stringCipherMode === 'Identity' || objNum === this.encryptObjNum) return bytes;
+    if (/\/Type\s*\/XRef(?![A-Za-z0-9])/.test(bytesToLatin1(bytes))) return bytes;
+    const signature = byteIndexOf(bytes, '/ByteRange') !== -1;
+    /** @type {number[]} */
+    const out = [];
+    let i = 0;
+    const n = bytes.length;
+    /** Dictionary key preceding the next value token. */
+    let lastName = '';
+    while (i < n) {
+      const b = bytes[i];
+      if (b === 0x2F) {
+        let j = i + 1;
+        while (j < n && !isPdfWhitespace(bytes[j]) && !'()<>[]{}/%'.includes(String.fromCharCode(bytes[j]))) j++;
+        lastName = bytesToLatin1(bytes, i + 1, j);
+        for (let k = i; k < j; k++) out.push(bytes[k]);
+        i = j;
+      } else if (b === 0x28) {
+        const parsed = parsePdfLiteralString(bytes, i);
+        const decrypted = this.decryptStringBytes(parsed.value, objNum, genNum);
+        out.push(0x28);
+        for (let k = 0; k < decrypted.length; k++) {
+          const v = decrypted[k];
+          if (v === 0x28 || v === 0x29 || v === 0x5C) {
+            out.push(0x5C, v);
+          } else if (v === 0x0A) {
+            out.push(0x5C, 0x6E);
+          } else if (v === 0x0D) {
+            out.push(0x5C, 0x72);
+          } else if (v === 0x09) {
+            out.push(0x5C, 0x74);
+          } else if (v === 0x08) {
+            out.push(0x5C, 0x62);
+          } else if (v === 0x0C) {
+            out.push(0x5C, 0x66);
+          } else {
+            out.push(v);
+          }
+        }
+        out.push(0x29);
+        i = parsed.end;
+        lastName = '';
+      } else if (b === 0x3C && bytes[i + 1] === 0x3C) {
+        out.push(0x3C);
+        out.push(0x3C);
+        i += 2;
+      } else if (b === 0x3C) {
+        const parsed = parsePdfHexString(bytes, i);
+        if (signature && lastName === 'Contents') {
+          for (let k = i; k < parsed.end; k++) out.push(bytes[k]);
+        } else {
+          const decrypted = this.decryptStringBytes(parsed.value, objNum, genNum);
+          out.push(0x3C);
+          for (let k = 0; k < decrypted.length; k++) {
+            const v = decrypted[k];
+            const hi = (v >> 4) & 0xF;
+            const lo = v & 0xF;
+            out.push(hi < 10 ? hi + 0x30 : hi - 10 + 0x41);
+            out.push(lo < 10 ? lo + 0x30 : lo - 10 + 0x41);
+          }
+          out.push(0x3E);
+        }
+        i = parsed.end;
+        lastName = '';
+      } else {
+        out.push(b);
+        i++;
+      }
+    }
+    return new Uint8Array(out);
   }
 
   /**
@@ -434,72 +528,5 @@ export class ObjectCache {
     // Type-2 (ObjStm) strings are already decrypted with their enclosing stream, so decrypting again corrupts them.
     if (entry && entry.type === 1) return this.decryptStringBytes(bytes, objNum);
     return bytes;
-  }
-
-  /**
-   * Find and decrypt a string entry in a direct object's dictionary.
-   * @param {number} objNum
-   * @param {string} keyName - Key without leading slash.
-   * @returns {string|null}
-   */
-  decryptDictString(objNum, keyName) {
-    if (!this.encryptionKey) return null;
-    const entry = this.xrefEntries[objNum];
-    if (!entry || entry.type !== 1) return null;
-
-    const offset = entry.offset;
-    const bytes = this.pdfBytes;
-
-    let endIdx = offset;
-    while (endIdx < bytes.length - 6) {
-      if (bytes[endIdx] === 0x65 && bytes[endIdx + 1] === 0x6E && bytes[endIdx + 2] === 0x64
-        && bytes[endIdx + 3] === 0x6F && bytes[endIdx + 4] === 0x62 && bytes[endIdx + 5] === 0x6A) break;
-      endIdx++;
-    }
-    if (endIdx >= bytes.length - 6) return null;
-
-    const keyStr = `/${keyName}`;
-    let pos = offset;
-    let found = false;
-    while (pos < endIdx - keyStr.length) {
-      let match = true;
-      for (let k = 0; k < keyStr.length; k++) {
-        if (bytes[pos + k] !== keyStr.charCodeAt(k)) { match = false; break; }
-      }
-      if (match) { found = true; break; }
-      pos++;
-    }
-    if (!found) return null;
-
-    pos += keyStr.length;
-    while (pos < endIdx && (bytes[pos] === 0x20 || bytes[pos] === 0x0A || bytes[pos] === 0x0D || bytes[pos] === 0x09)) pos++;
-    if (pos >= endIdx) return null;
-
-    let rawBytes;
-    let stringObjNum = objNum;
-    if (bytes[pos] === 0x28) {
-      rawBytes = parsePdfLiteralString(bytes, pos).value;
-    } else if (bytes[pos] === 0x3C && pos + 1 < endIdx && bytes[pos + 1] !== 0x3C) {
-      rawBytes = parsePdfHexString(bytes, pos).value;
-    } else if (isAsciiDigit(bytes[pos])) {
-      const refM = /^(\d+)\s+\d+\s+R/.exec(bytesToLatin1(bytes, pos, Math.min(pos + 32, endIdx)));
-      const target = refM && this.xrefEntries[Number(refM[1])];
-      if (!target || target.type !== 1) return null;
-      const objKw = byteIndexOf(bytes, 'obj', target.offset);
-      if (objKw === -1) return null;
-      let sPos = objKw + 3;
-      while (sPos < bytes.length && isPdfWhitespace(bytes[sPos])) sPos++;
-      if (bytes[sPos] === 0x28) rawBytes = parsePdfLiteralString(bytes, sPos).value;
-      else if (bytes[sPos] === 0x3C && bytes[sPos + 1] !== 0x3C) rawBytes = parsePdfHexString(bytes, sPos).value;
-      else return null;
-      stringObjNum = Number(refM[1]);
-    } else {
-      return null;
-    }
-
-    const decrypted = this.decryptStringBytes(rawBytes, stringObjNum);
-    let result = '';
-    for (let i = 0; i < decrypted.length; i++) result += String.fromCharCode(decrypted[i]);
-    return result;
   }
 }

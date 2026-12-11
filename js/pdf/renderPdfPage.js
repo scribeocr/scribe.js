@@ -9,7 +9,7 @@ import {
   findRootObjNum, applyPredictor, getPageContentStreams, isFormOCHidden, parseHiddenOCMCNames, parseFormMatrix,
 } from './parsePdfUtils.js';
 import {
-  extractDict, resolveIntValue, resolveNumValue, resolveArrayValue, resolveNumArray, resolveStringValue, resolveDictValue,
+  extractDict, resolveIntValue, resolveNumValue, resolveArrayValue, resolveNumArray, resolveDictValue,
   matMul, bytesToLatin1, scopeDictKeys,
 } from './pdfPrimitives.js';
 import { parseDrawOps } from './parseDrawOps.js';
@@ -5322,10 +5322,10 @@ export async function renderPdfPageAsImage(
   {
     const rootObjNum = findRootObjNum(objCache.pdfBytes);
     const catalogText = rootObjNum ? objCache.getObjectText(rootObjNum) : null;
-    const acroFormMatch = catalogText ? /\/AcroForm\s+(\d+)\s+\d+\s+R/.exec(catalogText) : null;
-    const acroFormText = acroFormMatch ? objCache.getObjectText(Number(acroFormMatch[1])) : null;
+    const acroFormText = catalogText ? resolveDictValue(catalogText, 'AcroForm', objCache) : null;
     if (acroFormText && /\/NeedAppearances\s+true\b/.test(acroFormText)) needAppearances = true;
   }
+  const widgetByRef = new Map(annotsParsed.widgets.map((w) => [w.objNum, w]));
   /** @type {Map<number, import('./parsePdfAnnots.js').PdfHighlightRaw>} */
   const highlightByRef = new Map(annotsParsed.highlights.map((h) => [h.objNum, h]));
   /** @type {Array<number|AnnotationHighlight>} */
@@ -5435,54 +5435,36 @@ export async function renderPdfPageAsImage(
         }
       }
 
-      // Radio kids put /FT on their /Parent, so fall back to it.
-      let resolvedFieldType = '';
-      const ftSelfMatch = /\/FT\s*\/(\w+)/.exec(annotKeys.keyText('FT'));
-      if (ftSelfMatch) {
-        resolvedFieldType = ftSelfMatch[1];
-      } else {
-        const parentRefMatch = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(annotKeys.keyText('Parent'));
-        const parentText = parentRefMatch ? objCache.getObjectText(Number(parentRefMatch[1])) : null;
-        const ftParentMatch = parentText ? /\/FT\s*\/(\w+)/.exec(scopeDictKeys(parentText).keyText('FT')) : null;
-        if (ftParentMatch) resolvedFieldType = ftParentMatch[1];
-      }
-      // Decode /V up front: both the regenerate decision and the synthesis below consume it.
-      let fieldValue = null;
-      if (resolvedFieldType === 'Tx' || resolvedFieldType === 'Ch') {
-        fieldValue = resolveStringValue(annotKeys.keyText('V'), 'V', objCache);
-        if (fieldValue && fieldValue.charCodeAt(0) === 0xfeff) fieldValue = fieldValue.slice(1);
-      }
+      const widget = widgetByRef.get(annotRef);
+      const resolvedFieldType = widget?.ft ?? '';
+      const fieldValue = widget && (resolvedFieldType === 'Tx' || resolvedFieldType === 'Ch') ? widget.value : null;
 
       // Under /NeedAppearances the embedded /AP is stale, so drop it to force synthesis, but only where the synth can faithfully reproduce the value.
       // Pushbuttons (Ff bit 17) keep theirs, having no value to regenerate.
-      if (needAppearances && apObjNum !== null) {
+      if (needAppearances && apObjNum !== null && widget) {
         if (resolvedFieldType === 'Tx') {
-          const txMultiline = (resolveIntValue(annotKeys.keyText('Ff'), 'Ff', objCache, 0) & 0x1000) !== 0;
           const synthCanRender = fieldValue === null || !/[^\x00-\xff]/.test(fieldValue);
-          if (!txMultiline && synthCanRender) apObjNum = null;
+          if (!(widget.ff & 0x1000) && synthCanRender) apObjNum = null;
         } else if (resolvedFieldType === 'Btn') {
-          if (!(resolveIntValue(annotKeys.keyText('Ff'), 'Ff', objCache, 0) & 0x10000)) apObjNum = null;
+          if (!(widget.ff & 0x10000)) apObjNum = null;
         }
       }
 
       // No usable /AP: synthesize one and route it through the /AP path below, which handles font parsing and the BBox->Rect transform.
-      if (apObjNum === null) {
+      if (apObjNum === null && widget) {
         if (resolvedFieldType === 'Tx' || resolvedFieldType === 'Ch') {
           if (fieldValue && fieldValue.length > 0) {
-            const da = resolveStringValue(annotKeys.keyText('DA'), 'DA', objCache) ?? '/Helvetica 10 Tf 0 g';
+            const da = widget.da ?? '/Helvetica 10 Tf 0 g';
             const tfMatch = /\/[\w+-]+\s+([\d.]+)\s+Tf/.exec(da);
             let fontSize = tfMatch ? Number(tfMatch[1]) : 10;
             // /DA font size 0 means auto-size: pick a size that fits the field height.
             if (!fontSize) fontSize = Math.min(12, Math.max(6, rectH - 4));
             const tfEnd = da.lastIndexOf('Tf');
             const colorOps = tfEnd >= 0 ? da.slice(tfEnd + 2).trim() : '0 g';
-            const quadding = resolveIntValue(annotKeys.keyText('Q'), 'Q', objCache, 0);
-            const synthFf = resolveIntValue(annotKeys.keyText('Ff'), 'Ff', objCache, 0);
-            const multiline = (synthFf & 0x1000) !== 0;
+            const { quadding } = widget;
+            const multiline = (widget.ff & 0x1000) !== 0;
             // Comb (Ff bit 25) with /MaxLen draws one character per cell.
-            // Read like the importer's gate: Tx only, no /Parent walk, matching the Ff read above.
-            const combMaxLen = resolvedFieldType === 'Tx' && !multiline && (synthFf & 0x1000000)
-              ? resolveIntValue(annotKeys.keyText('MaxLen'), 'MaxLen', objCache, 0) : 0;
+            const combMaxLen = resolvedFieldType === 'Tx' && !multiline && (widget.ff & 0x1000000) ? (widget.maxLen ?? 0) : 0;
             const pad = 2;
             const esc = (s) => s.replace(/[\\()]/g, (ch) => `\\${ch}`);
             // Helvetica's average advance is ~0.5em, enough to place/justify single lines and to wrap a multiline note approximately (no per-glyph metrics needed here).
@@ -5541,9 +5523,8 @@ export async function renderPdfPageAsImage(
           }
         } else if (resolvedFieldType === 'Btn') {
           // The /MK /CA caption names a ZapfDingbats glyph whose substitute rendering is unreliable, so a circle path draws the dot without a font.
-          const asMatch = /\/AS\s*\/(\w+)/.exec(annotKeys.keyText('AS'));
-          if (asMatch && asMatch[1] !== 'Off') {
-            const da = resolveStringValue(annotKeys.keyText('DA'), 'DA', objCache) ?? '0 g';
+          if (widget.value != null && widget.value === widget.onState) {
+            const da = widget.da ?? '0 g';
             const tfEnd = da.lastIndexOf('Tf');
             const dotColor = tfEnd >= 0 ? da.slice(tfEnd + 2).trim() : '0 g';
             const cx = rectW / 2;

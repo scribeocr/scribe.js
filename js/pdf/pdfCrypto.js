@@ -979,6 +979,23 @@ export function setupEncryption(objCache) {
     return;
   }
 
+  let cipherMode = V === 5 ? 'AESV3' : 'RC4';
+  let stringCipherMode = cipherMode;
+  if (V === 4 || V === 5) {
+    const cfDict = resolveDictValue(encText, 'CF', objCache);
+    const modeOf = (/** @type {string} */ filterName) => {
+      if (filterName === 'Identity') return 'Identity';
+      const filterDict = cfDict && resolveDictValue(cfDict, filterName, objCache);
+      const cfm = filterDict && resolveNameValue(filterDict, 'CFM', objCache);
+      if (cfm === 'None') return 'Identity';
+      if (cfm === 'AESV2' || cfm === 'AESV3') return cfm;
+      return V === 5 ? 'AESV3' : 'RC4';
+    };
+    cipherMode = modeOf(resolveNameValue(encText, 'StmF', objCache) || 'Identity');
+    stringCipherMode = modeOf(resolveNameValue(encText, 'StrF', objCache) || 'Identity');
+    if (cipherMode === 'Identity' && stringCipherMode === 'Identity') return;
+  }
+
   if (V === 5) {
     const U = parsePdfStringAt(pdfBytes, encOffset, encText, '/U');
     const UE = parsePdfStringAt(pdfBytes, encOffset, encText, '/UE');
@@ -996,7 +1013,8 @@ export function setupEncryption(objCache) {
       return;
     }
     objCache.encryptionKey = fileKey;
-    objCache.cipherMode = 'AESV3';
+    objCache.cipherMode = cipherMode;
+    objCache.stringCipherMode = stringCipherMode;
     return;
   }
 
@@ -1005,16 +1023,6 @@ export function setupEncryption(objCache) {
     keyLength = 16;
   } else if (V === 2) {
     keyLength = resolveIntValue(encText, 'Length', objCache, 40) / 8;
-  }
-
-  let cipherMode = 'RC4';
-  if (V === 4) {
-    const stmfName = resolveNameValue(encText, 'StmF', objCache) || 'Identity';
-    if (stmfName === 'Identity') return; // Streams are not encrypted
-    const cfDict = resolveDictValue(encText, 'CF', objCache);
-    const filterDict = cfDict && resolveDictValue(cfDict, stmfName, objCache);
-    const cfm = filterDict && resolveNameValue(filterDict, 'CFM', objCache);
-    cipherMode = cfm === 'AESV2' ? 'AESV2' : 'RC4';
   }
 
   const encryptMetadata = resolveBoolValue(encText, 'EncryptMetadata', objCache, true);
@@ -1043,6 +1051,7 @@ export function setupEncryption(objCache) {
 
   objCache.encryptionKey = encKey;
   objCache.cipherMode = cipherMode;
+  objCache.stringCipherMode = stringCipherMode;
 }
 
 /**

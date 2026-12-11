@@ -8,7 +8,7 @@ import {
   traceReferencedObjects,
   buildFullXrefAndTrailer,
   locateObjectByteRange,
-  decryptObjectStrings,
+  setStreamLength,
   buildInfoDictBody,
   readSourceInfoBody,
   patchFileId,
@@ -76,11 +76,9 @@ function rewriteIndirectRefs(dictText, objNumMap) {
  * @param {number} [streamLength=-1]
  */
 function decryptObjectSliceToText(sliceBytes, oldObjNum, objCache, streamLength = -1) {
-  const decryptedBytes = decryptObjectStrings(sliceBytes, oldObjNum, objCache);
+  const decryptedBytes = objCache.decryptObjectStrings(sliceBytes, oldObjNum);
   let text = bytesToLatin1(decryptedBytes);
-  if (streamLength >= 0) {
-    text = text.replace(/\/Length\s+\d+(?:\s+\d+\s+R)?/, `/Length ${streamLength}`);
-  }
+  if (streamLength >= 0) text = setStreamLength(text, streamLength);
   return text;
 }
 
@@ -264,7 +262,7 @@ export async function mergePdfs(pdfInputs, options = {}) {
               }
             }
             const fullHeader = bytesToLatin1(src.pdfBytes, range.start, range.streamStart);
-            headerText = fullHeader.replace(/\/Length\s+\d+(?:\s+\d+\s+R)?/, `/Length ${actualLength}`);
+            headerText = setStreamLength(fullHeader, actualLength);
             streamBytes = src.pdfBytes.subarray(range.streamStart, range.streamStart + actualLength);
             trailerText = '\nendstream\nendobj';
           }

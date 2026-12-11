@@ -391,9 +391,8 @@ export function extractRawStreamBytes(pdfBytes, objOffset, encryptionKey, encryp
   const dictText = objText.substring(0, streamKeyword);
 
   let streamLength = resolveIntValue(dictText, 'Length', objCache, -1);
-  if (streamLength < 0) {
-    const indirectLengthMatch = /\/Length\s+(\d+)\s+\d+\s+R/.exec(dictText);
-    if (!indirectLengthMatch) return null;
+  const indirectLengthMatch = streamLength < 0 ? /\/Length\s+(\d+)\s+\d+\s+R/.exec(dictText) : null;
+  if (indirectLengthMatch) {
     const refObjNum = Number(indirectLengthMatch[1]);
     const marker = `${refObjNum} `;
     let scanIdx = 0;
@@ -451,7 +450,7 @@ export function extractRawStreamBytes(pdfBytes, objOffset, encryptionKey, encryp
   }
 
   // The object key depends on the generation number, and linearised or incrementally-updated PDFs do use gen != 0.
-  if (encryptionKey && objNum >= 0 && objNum !== encryptObjNum) {
+  if (encryptionKey && objNum >= 0 && objNum !== encryptObjNum && cipherMode !== 'Identity') {
     const headerMatch = /^\s*\d+\s+(\d+)\s+obj/.exec(objText);
     const genNum = headerMatch ? Number(headerMatch[1]) : 0;
     if (cipherMode === 'AESV3') {

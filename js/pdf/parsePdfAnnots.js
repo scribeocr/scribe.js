@@ -273,21 +273,23 @@ function resolveLinkUri(annotText, objCache) {
 }
 
 /**
+ * Form-field widget annotation parsed from a page's /Annots.
  * @typedef {Object} PdfWidgetRaw
  * @property {number} objNum
  * @property {number} rootRef - Topmost /Parent object number, or the widget itself when parentless.
- * @property {number} valueRef - Object number where write-back places /V.
+ * @property {number} valueRef - Target object number for writing /V.
+ *   Points to the nearest level declaring /T, or the widget itself when no level declares /T.
  * @property {[number, number, number, number]} rect - /Rect in pts, bottom-left origin.
  * @property {?string} ft - /FT, inherited.
  * @property {string} name - Fully-qualified field name, or '(unnamed)' when no level declares /T.
- * @property {?string} value - Decoded /V, with an unchecked /Btn (/Off) normalized to null.
+ * @property {?string} value - Decoded /V, or /AS on a /Btn without /V, with an unchecked /Btn normalized to null.
  * @property {boolean} signed
  * @property {number} ff - Field flags (/Ff), inherited.
  * @property {number} flags - Annotation flags (/F).
  * @property {?number} maxLen - /MaxLen, inherited.
  * @property {number} quadding - /Q text alignment, inherited.
  * @property {?string} da - /DA default-appearance string, inherited.
- * @property {?string} onState - Checkbox/radio on-state name from the widget's own /AP /N states.
+ * @property {?string} onState - Checkbox/radio on-state name.
  * @property {?string[]} options - /Ch option display strings from /Opt, inherited.
  * @property {?number} apRef - Object number of the /AP /N appearance stream for the widget's current state.
  * @property {?Object<string, number>} apStates - State name to stream object number when /AP /N is a per-state dict.
@@ -455,7 +457,8 @@ export function extractPdfAnnotations(objCache, pageObjText) {
           if (vLevelKeys) {
             const vText = vLevelKeys.keyText('V');
             if (ft === 'Btn') {
-              value = resolveNameValue(vText, 'V', objCache);
+              // Apple Preview writes the checked state as a string rather than a name.
+              value = resolveNameValue(vText, 'V', objCache) ?? resolveStringValue(vText, 'V', objCache);
             } else if (ft === 'Sig') {
               signed = resolveDictValue(vText, 'V', objCache) !== null;
             } else {
@@ -470,30 +473,37 @@ export function extractPdfAnnotations(objCache, pageObjText) {
             }
             if (value && value.charCodeAt(0) === 0xfeff) value = value.slice(1);
           }
-          if (ft === 'Btn' && value === 'Off') value = null;
+          if (ft === 'Btn' && (value === 'Off' || value === '')) value = null;
 
-          // A /V written to the widget rather than the leaf /T node leaves the field itself unfilled.
+          // Writing /V on a nameless widget kid leaves the field unset, while writing it on a shared /Parent container above /T sets every sibling field.
           let valueRef = annotRef;
-          const vIdx = chainDicts.findIndex((k) => k.has('V'));
-          if (vIdx >= 0) {
-            valueRef = chainRefs[vIdx];
-          } else {
-            const tIdx = chainDicts.findIndex((k) => k.has('T'));
-            if (tIdx >= 0) valueRef = chainRefs[tIdx];
-          }
+          const tIdx = chainDicts.findIndex((k) => k.has('T'));
+          if (tIdx >= 0) valueRef = chainRefs[tIdx];
 
           let onState = null;
           if (ft === 'Btn' && !(ff & 0x10000)) {
             const apText = resolveDictValue(annotKeys.keyText('AP'), 'AP', objCache);
-            const nText = apText ? resolveDictValue(apText, 'N', objCache) : null;
-            // A /N carrying /BBox is a single appearance stream, so scanning it for state names would pick up its own dict keys.
-            if (nText && !/\/BBox(?![A-Za-z0-9])/.test(nText)) {
-              for (const m of nText.matchAll(/\/([^\s/<>[\]()]+)\s+\d+\s+\d+\s+R/g)) {
+            // When a producer such as Apple Preview replaces /N with a single stream, /D can still hold the per-state dictionary.
+            for (const key of ['N', 'D']) {
+              const stateText = apText ? resolveDictValue(apText, key, objCache) : null;
+              if (!stateText || /\/BBox(?![A-Za-z0-9])/.test(stateText)) continue;
+              for (const m of stateText.matchAll(/\/([^\s/<>[\]()]+)\s+\d+\s+\d+\s+R/g)) {
                 const state = m[1].replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
                 if (state !== 'Off') { onState = state; break; }
               }
+              if (onState != null) break;
             }
             if (onState == null && value != null) onState = value;
+            if (onState == null) {
+              onState = 'Yes';
+              const kids = (ff & 0x8000) && chainDicts[1] ? resolveArrayValue(chainDicts[1].keyText('Kids'), 'Kids', objCache) : null;
+              const kidIdx = kids ? [...kids.matchAll(/(\d+)\s+\d+\s+R/g)].findIndex((m) => Number(m[1]) === annotRef) : -1;
+              if (kidIdx >= 0) onState = String(kidIdx);
+            }
+            if (!vLevelKeys) {
+              const as = resolveNameValue(annotKeys.keyText('AS'), 'AS', objCache);
+              if (as != null && as !== 'Off') value = as;
+            }
           }
 
           let options = null;

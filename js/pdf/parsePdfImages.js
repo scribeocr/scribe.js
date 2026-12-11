@@ -689,7 +689,6 @@ export function parseIndexedColorSpace(rawCsText, objCache, objNum = null) {
           const hex = hexAfterArr[2].replace(/\s+/g, '');
           palette = new Uint8Array(hex.length / 2);
           for (let i = 0; i < palette.length; i++) palette[i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
-          palette = objCache.decryptObjectStringBytes(palette, objNum);
         } else {
           const litAfterArr = /^(\d+)\s*\(/.exec(afterArr);
           const litMatch = litAfterArr ? /\/Indexed[\s\S]*?\d+\s*\(/.exec(rawCsText) : null;
@@ -738,7 +737,6 @@ export function parseIndexedColorSpace(rawCsText, objCache, objNum = null) {
       const hex = hexDirectMatch[3].replace(/\s+/g, '');
       palette = new Uint8Array(hex.length / 2);
       for (let i = 0; i < palette.length; i++) palette[i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
-      palette = objCache.decryptObjectStringBytes(palette, objNum);
     }
   }
 
@@ -751,7 +749,6 @@ export function parseIndexedColorSpace(rawCsText, objCache, objNum = null) {
       const hex = hexRefMatch[3].replace(/\s+/g, '');
       palette = new Uint8Array(hex.length / 2);
       for (let i = 0; i < palette.length; i++) palette[i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
-      palette = objCache.decryptObjectStringBytes(palette, objNum);
       baseObjText = objCache.getObjectText(baseObjNum);
       if (baseObjText) {
         const m = /\/(\w+)/.exec(baseObjText);
@@ -949,7 +946,7 @@ function parseLiteralPalette(csText, regexMatch, objCache, objNum) {
       bytes.push(c);
     }
   }
-  return objCache.decryptObjectStringBytes(new Uint8Array(bytes), objNum);
+  return new Uint8Array(bytes);
 }
 
 /**

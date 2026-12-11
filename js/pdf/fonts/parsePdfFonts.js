@@ -2107,18 +2107,8 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
         const m = refM ? /\(([^)]*)\)/.exec(src) : valueRe.exec(src);
         return m ? m[1] : '';
       };
-      let registry = readCidString(CID_REGISTRY_REF_RE, CID_REGISTRY_RE);
-      let ordering = readCidString(CID_ORDERING_REF_RE, CID_ORDERING_RE);
-
-      if (objCache.encryptionKey && registry !== 'Adobe') {
-        const sysObjNum = cidSysRef ? Number(cidSysRef[1]) : cidFontObjNum;
-        if (sysObjNum) {
-          const decRegistry = objCache.decryptDictString(sysObjNum, 'Registry');
-          const decOrdering = objCache.decryptDictString(sysObjNum, 'Ordering');
-          if (decRegistry) registry = decRegistry;
-          if (decOrdering) ordering = decOrdering;
-        }
-      }
+      const registry = readCidString(CID_REGISTRY_REF_RE, CID_REGISTRY_RE);
+      const ordering = readCidString(CID_ORDERING_REF_RE, CID_ORDERING_RE);
 
       if (registry === 'Adobe' && ordering === 'Identity') {
         const isCIDType2 = type0ProgramIsTrueType || (cidFontText && /\/Subtype\s*\/CIDFontType2/.test(cidFontText));

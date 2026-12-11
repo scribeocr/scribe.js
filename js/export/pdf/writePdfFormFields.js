@@ -1,10 +1,32 @@
 import { extractPdfAnnotations } from '../../pdf/parsePdfAnnots.js';
 import { layoutFieldValue } from '../../pdf/formFieldLayout.js';
 import { applyStandardFontWidths } from '../../pdf/fonts/standardFontMetrics.js';
+import {
+  findTopLevelKeyIndex, resolveDictValue, resolveNumArray, resolveStringValue,
+} from '../../pdf/pdfPrimitives.js';
 
 // Helvetica AFM advances (1000-em units) for centering comb characters in their cells, matching the viewer cover's per-cell text-align: center.
 const helvWidths = new Map();
 const helvDefaultWidth = applyStandardFontWidths('Helvetica', helvWidths) ?? 500;
+const zapfWidths = new Map();
+const zapfDefaultWidth = applyStandardFontWidths('ZapfDingbats', zapfWidths) ?? 750;
+
+/**
+ * Build a serialized form XObject stream for a widget appearance.
+ * @param {number} objNum
+ * @param {number} rectW
+ * @param {number} rectH
+ * @param {string} content
+ * @param {string} fonts - A `/Font<<...>>` resource entry, or '' for a stream that shows no text.
+ * @returns {{objNum: number, content: string}}
+ */
+function appearanceStreamObject(objNum, rectW, rectH, content, fonts) {
+  return {
+    objNum,
+    content: `${objNum} 0 obj\n<</Type/XObject/Subtype/Form/FormType 1/BBox[0 0 ${rectW} ${rectH}]`
+      + `/Resources<<${fonts}/ProcSet[/PDF${fonts ? '/Text' : ''}]>>/Length ${content.length}>>\nstream\n${content}\nendstream\nendobj\n\n`,
+  };
+}
 
 /**
  * Skips one PDF value starting at `j` and returns the index just past it.
@@ -179,14 +201,60 @@ export function buildFormFieldUpdates({
       const as = raw.onState != null ? (rowValue === raw.onState ? rowValue : 'Off') : (rowValue || 'Off');
       vInsert = ` /V /${escName(rowValue || 'Off')}`;
       insert = ` /AS /${escName(as)}`;
+      const onName = raw.onState ?? rowValue;
+      if (onName != null && (raw.apStates?.[onName] == null || raw.apStates?.Off == null)) {
+        let onRef = raw.apStates?.[onName] ?? null;
+        let offRef = raw.apStates?.Off ?? null;
+        if (!raw.apStates && raw.apRef != null) {
+          if (rawValue != null) onRef = raw.apRef;
+          else offRef = raw.apRef;
+        }
+        const rectW = Math.abs(raw.rect[2] - raw.rect[0]);
+        const rectH = Math.abs(raw.rect[3] - raw.rect[1]);
+        const mk = resolveDictValue(srcText, 'MK', objCache);
+        const colorOp = (/** @type {?number[]} */ c, /** @type {boolean} */ fill) => {
+          const op = c ? { 1: 'g', 3: 'rg', 4: 'k' }[c.length] : undefined;
+          return op ? `${c.join(' ')} ${fill ? op : op.toUpperCase()} ` : '';
+        };
+        const bgOp = colorOp(mk ? resolveNumArray(mk, 'BG', objCache, null) : null, true);
+        const bcOp = colorOp(mk ? resolveNumArray(mk, 'BC', objCache, null) : null, false);
+        const box = (bgOp ? `${bgOp}0 0 ${rectW} ${rectH} re f ` : '') + (bcOp ? `${bcOp}1 w 0.5 0.5 ${rectW - 1} ${rectH - 1} re S ` : '');
+        if (offRef == null) {
+          offRef = nextObjNum++;
+          newObjects.push(appearanceStreamObject(offRef, rectW, rectH, box.trim(), ''));
+        }
+        if (onRef == null) {
+          // /MK /CA specifies a ZapfDingbats glyph code, defaulting to 'l' (dot) for radio buttons (/Ff 0x8000) and '4' (check mark) for checkboxes.
+          const ca = mk ? resolveStringValue(mk, 'CA', objCache) : null;
+          const glyph = ca ? ca[0] : (raw.ff & 0x8000 ? 'l' : '4');
+          const size = Math.min(rectW, rectH) * 0.8;
+          const glyphW = size * ((zapfWidths.get(glyph.charCodeAt(0)) ?? zapfDefaultWidth) / 1000);
+          const da = raw.da ?? '';
+          const tfEnd = da.lastIndexOf('Tf');
+          const colorOps = tfEnd >= 0 ? da.slice(tfEnd + 2).trim() : '0 g';
+          const mark = `q ${box}BT /ZaDb ${size.toFixed(2)} Tf ${colorOps} ${((rectW - glyphW) / 2).toFixed(2)} ${((rectH - size * 0.7) / 2).toFixed(2)} Td `
+            + `(${glyph.replace(/[\\()]/g, (ch) => `\\${ch}`)}) Tj ET Q`;
+          onRef = nextObjNum++;
+          newObjects.push(appearanceStreamObject(onRef, rectW, rectH, mark, '/Font<</ZaDb<</Type/Font/Subtype/Type1/BaseFont/ZapfDingbats>>>>'));
+        }
+        let dText = '';
+        const apBody = resolveDictValue(srcText, 'AP', objCache)?.slice(2, -2) ?? '';
+        const dIdx = findTopLevelKeyIndex(apBody, '/D');
+        if (dIdx !== -1) {
+          let j = dIdx + '/D'.length;
+          while (j < apBody.length && /\s/.test(apBody[j])) j++;
+          dText = ` /D ${apBody.slice(j, skipPdfValue(apBody, j))}`;
+        }
+        srcText = stripTopLevelKey(srcText, 'AP');
+        insert += ` /AP <</N <</${escName(onName)} ${onRef} 0 R /Off ${offRef} 0 R>>${dText}>>`;
+      }
     } else if (rowValue == null) {
       const rectW = Math.abs(raw.rect[2] - raw.rect[0]);
       const rectH = Math.abs(raw.rect[3] - raw.rect[1]);
       const apObjNum = nextObjNum++;
-      newObjects.push({
-        objNum: apObjNum,
-        content: `${apObjNum} 0 obj\n<</Type/XObject/Subtype/Form/FormType 1/BBox[0 0 ${rectW} ${rectH}]/Resources<</ProcSet[/PDF]>>/Length 0>>\nstream\n\nendstream\nendobj\n\n`,
-      });
+      newObjects.push(appearanceStreamObject(apObjNum, rectW, rectH, '', ''));
+      // Write an explicit empty /V so the widget does not inherit a value from an ancestor field dictionary.
+      vInsert = ' /V ()';
       insert = ` /AP <</N ${apObjNum} 0 R>>`;
     } else if ([...rowValue].some((c) => c.charCodeAt(0) > 0xff)) {
       // The Helvetica/WinAnsi appearance synthesis cannot encode this value.
@@ -221,12 +289,7 @@ export function buildFormFieldUpdates({
       }
       const stream = `/Tx BMC q 0 0 ${rectW} ${rectH} re W n BT /HsF ${layout.fontSize} Tf ${colorOps} ${textCommands.trim()} ET Q EMC`;
       const apObjNum = nextObjNum++;
-      newObjects.push({
-        objNum: apObjNum,
-        content: `${apObjNum} 0 obj\n<</Type/XObject/Subtype/Form/FormType 1/BBox[0 0 ${rectW} ${rectH}]`
-          + '/Resources<</Font<</HsF<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>>>/ProcSet[/PDF/Text]>>'
-          + `/Length ${stream.length}>>\nstream\n${stream}\nendstream\nendobj\n\n`,
-      });
+      newObjects.push(appearanceStreamObject(apObjNum, rectW, rectH, stream, '/Font<</HsF<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>>>'));
       vInsert = ` /V ${encodePdfTextString(rowValue)}`;
       insert = ` /AP <</N ${apObjNum} 0 R>>`;
     }

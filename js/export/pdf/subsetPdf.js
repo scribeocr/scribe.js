@@ -544,7 +544,12 @@ export async function rebuildPdfSubset({
               if (w.ft === 'Btn') {
                 const asM = /\/AS\s*\/([^\s/<>[\]()]+)/.exec(repl);
                 const state = asM ? asM[1].replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))) : null;
-                apNum = state != null && w.apStates && w.apStates[state] != null ? w.apStates[state] : null;
+                const nM = /\/AP\s*<<\s*\/N\s*<<([^>]*)>>/.exec(repl);
+                const states = nM
+                  ? Object.fromEntries([...nM[1].matchAll(/\/([^\s/<>[\]()]+)\s+(\d+)\s+\d+\s+R/g)]
+                    .map((m) => [m[1].replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))), Number(m[2])]))
+                  : w.apStates;
+                apNum = state != null && states && states[state] != null ? states[state] : null;
               } else {
                 const apM = /\/AP\s*<<\s*\/N\s+(\d+)\s+\d+\s+R\s*>>/.exec(repl);
                 if (apM) {
