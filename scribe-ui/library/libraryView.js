@@ -391,7 +391,8 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-body::-webkit-scrollbar-track { background: transparent; }
 .scribe-pdf-viewer .scribe-library-body::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
 .scribe-pdf-viewer .scribe-library-section-label { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.6; margin: 4px 0 10px; }
-.scribe-pdf-viewer .scribe-library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 190px)); justify-content: center; align-content: start; gap: 14px; margin-bottom: 22px; position: relative; }
+/* placeBands sets a grid's height for all of its rows, drawn or not; max-content rows keep that height from squeezing the drawn rows to fit it. */
+.scribe-pdf-viewer .scribe-library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 190px)); grid-auto-rows: max-content; justify-content: center; align-content: start; gap: 14px; margin-bottom: 22px; position: relative; }
 /* Border-box so placeBands can set both full band height and top spacer padding without adding them together. */
 .scribe-pdf-viewer .scribe-library-grid, .scribe-pdf-viewer .scribe-library-rlist > [data-band="rows"] { box-sizing: border-box; }
 .scribe-pdf-viewer .scribe-library-focus-hold { position: absolute; width: 0; height: 0; outline: none; }
