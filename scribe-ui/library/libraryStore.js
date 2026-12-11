@@ -29,12 +29,6 @@ export const hashBytes = async (buf) => {
 export const RASTER_BUDGET_BYTES = 1.5 * 1024 * 1024 * 1024;
 
 /**
- * Version of the PDF renderer's stored page pictures, which are the page thumbnails and the page rasters.
- * Bump it when a change to PDF rendering changes how either looks, so the ones stored before the change are no longer read.
- */
-export const PAGE_THUMB_VERSION = 2;
-
-/**
  * Identifier under which a stored page preview is listed, combining `sourcePageN` and any edit key.
  * @param {number} sourcePageN
  * @param {string} key
@@ -1424,12 +1418,12 @@ export class LibraryStore {
    * @param {string} [key]
    */
   async writePageRaster(hash, sourcePageN, blob, key = '') {
-    await this.#writePageFile(hash, `${key ? 'e' : 'p'}${PAGE_THUMB_VERSION}-${previewId(sourcePageN, key)}.webp`, blob);
+    await this.#writePageFile(hash, `${key ? 'e' : 'p'}-${previewId(sourcePageN, key)}.webp`, blob);
   }
 
   /** @param {string} hash @param {number} sourcePageN @param {string} [key] @returns {Promise<?Blob>} */
   async readPageRaster(hash, sourcePageN, key = '') {
-    return this.#readPageFile(hash, `${key ? 'e' : 'p'}${PAGE_THUMB_VERSION}-${previewId(sourcePageN, key)}.webp`);
+    return this.#readPageFile(hash, `${key ? 'e' : 'p'}-${previewId(sourcePageN, key)}.webp`);
   }
 
   /**
@@ -1441,7 +1435,7 @@ export class LibraryStore {
   async deletePageRaster(hash, sourcePageN, key) {
     const dir = await /** @type {FileSystemDirectoryHandle} */ (this.pagesDir).getDirectoryHandle(hash).catch(() => null);
     if (!dir) return;
-    const name = `${key ? 'e' : 'p'}${PAGE_THUMB_VERSION}-${previewId(sourcePageN, key)}.webp`;
+    const name = `${key ? 'e' : 'p'}-${previewId(sourcePageN, key)}.webp`;
     const file = await readFileIn(dir, name);
     if (!file) return;
     await deleteFileIn(dir, name);
@@ -1449,12 +1443,12 @@ export class LibraryStore {
   }
 
   /**
-   * Stored page-preview ids for `hash` written by the current renderer version.
+   * Stored page-preview ids for `hash`.
    * @param {string} hash
    * @returns {Promise<Set<string>>}
    */
   async listPageRasters(hash) {
-    return this.#listPageFiles(hash, new RegExp(`^[pe]${PAGE_THUMB_VERSION}-(\\d+(?:-[0-9a-f]+)?)\\.webp$`));
+    return this.#listPageFiles(hash, /^[pe]-(\d+(?:-[0-9a-f]+)?)\.webp$/);
   }
 
   /**
@@ -1464,21 +1458,21 @@ export class LibraryStore {
    */
   async writePageThumb(hash, sourcePageN, blob) {
     // A page thumbnail lives beside the document's page rasters, so the raster budget, the trim and the clearing of previews cover it with them.
-    await this.#writePageFile(hash, `t${PAGE_THUMB_VERSION}-${sourcePageN}.jpg`, blob);
+    await this.#writePageFile(hash, `t-${sourcePageN}.jpg`, blob);
   }
 
   /** @param {string} hash @param {number} sourcePageN @returns {Promise<?Blob>} */
   async readPageThumb(hash, sourcePageN) {
-    return this.#readPageFile(hash, `t${PAGE_THUMB_VERSION}-${sourcePageN}.jpg`);
+    return this.#readPageFile(hash, `t-${sourcePageN}.jpg`);
   }
 
   /**
-   * The source pages of `hash` that have a thumbnail stored by this version of the renderer.
+   * The source pages of `hash` that have a stored thumbnail.
    * @param {string} hash
    * @returns {Promise<Set<number>>}
    */
   async listPageThumbs(hash) {
-    return new Set([...await this.#listPageFiles(hash, new RegExp(`^t${PAGE_THUMB_VERSION}-(\\d+)\\.jpg$`))].map(Number));
+    return new Set([...await this.#listPageFiles(hash, /^t-(\d+)\.jpg$/)].map(Number));
   }
 
   /**
@@ -2072,11 +2066,10 @@ export class LibraryStore {
         if (fileHandle.kind !== 'file') continue;
         const { size } = await fileHandle.getFile();
         bytes += size;
-        // Unversioned `<n>.webp` and position-keyed `r<v>-<n>.webp` files are legacy preview formats.
-        const version = /^[tpe](\d+)-/.exec(name)?.[1];
-        const edit = /^e\d+-(\d+-[0-9a-f]+)\.webp$/.exec(name)?.[1];
-        if ((version !== undefined && Number(version) !== PAGE_THUMB_VERSION) || /^(?:r\d+-)?\d+\.webp$/.test(name)
-          || (edit !== undefined && live !== null && !live.has(edit))) obsolete.push([name, size]);
+        // Matching exact `t-`, `p-`, and `e-` names also sweeps legacy `<n>.webp`, `r<v>-<n>.webp`, and `[tpe]<v>-*` cache files.
+        const edit = /^e-(\d+-[0-9a-f]+)\.webp$/.exec(name)?.[1];
+        const current = edit !== undefined ? live === null || live.has(edit) : /^(?:t-\d+\.jpg|p-\d+\.webp)$/.test(name);
+        if (!current) obsolete.push([name, size]);
       }
       for (const [name, size] of obsolete) {
         try {

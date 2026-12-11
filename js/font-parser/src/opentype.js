@@ -83,13 +83,16 @@ function parseCmapTableFormat4(cmap, p, data, start, offset) {
   const idDeltaParser = new parse.Parser(data, start + offset + 16 + segCount * 4);
   const idRangeOffsetParser = new parse.Parser(data, start + offset + 16 + segCount * 6);
   let glyphIndexOffset = start + offset + 16 + segCount * 8;
+  // A lookup takes the first segment whose end code reaches the character code, so a segment maps only the codes past every earlier end code.
+  // Some producers list a code twice, once with its glyph and once with an empty one, and the later segment must not take it over.
+  let maxEndCount = -1;
   for (let i = 0; i < segCount - 1; i += 1) {
     let glyphIndex;
     const endCount = endCountParser.parseUShort();
     const startCount = startCountParser.parseUShort();
     const idDelta = idDeltaParser.parseShort();
     const idRangeOffset = idRangeOffsetParser.parseUShort();
-    for (let c = startCount; c <= endCount; c += 1) {
+    for (let c = Math.max(startCount, maxEndCount + 1); c <= endCount; c += 1) {
       if (idRangeOffset !== 0) {
         // The idRangeOffset is relative to the current position in the idRangeOffset array.
         // Take the current offset in the idRangeOffset array.
@@ -110,6 +113,7 @@ function parseCmapTableFormat4(cmap, p, data, start, offset) {
 
       cmap.glyphIndexMap[c] = glyphIndex;
     }
+    if (endCount > maxEndCount) maxEndCount = endCount;
   }
 }
 
