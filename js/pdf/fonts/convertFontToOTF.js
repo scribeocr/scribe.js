@@ -1123,10 +1123,10 @@ export function rebuildFontFromGlyphs(arrayBuffer, fontObj, cidToGidMap) {
 
     if (glyphs.length <= 1) return null;
 
-    // Flag + skip fonts with no drawable outlines.
+    // Check contour points even on composites, since a composite of empty glyphs produces an empty glyf table that browsers reject.
     let hasOutline = false;
     for (let i = 1; i < glyphs.length; i++) {
-      if ((glyphs[i].path && glyphs[i].path.commands.length > 0) || glyphs[i].isComposite) {
+      if (glyphs[i].points && glyphs[i].points.length > 0) {
         hasOutline = true;
         break;
       }

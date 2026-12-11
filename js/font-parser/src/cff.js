@@ -589,7 +589,7 @@ function parseCFFCharstring(font, glyph, code) {
             haveWidth = true;
           }
 
-          y += stack.pop();
+          y += stack.pop() || 0;
           newContour(x, y);
           break;
         case 5: // rlineto
@@ -804,8 +804,8 @@ function parseCFFCharstring(font, glyph, code) {
             haveWidth = true;
           }
 
-          y += stack.pop();
-          x += stack.pop();
+          y += stack.pop() || 0;
+          x += stack.pop() || 0;
           newContour(x, y);
           break;
         case 22: // hmoveto
@@ -814,7 +814,7 @@ function parseCFFCharstring(font, glyph, code) {
             haveWidth = true;
           }
 
-          x += stack.pop();
+          x += stack.pop() || 0;
           newContour(x, y);
           break;
         case 23: // vstemhm
@@ -1307,7 +1307,6 @@ function makeStringIndex(strings) {
 }
 
 function makeGlobalSubrIndex() {
-  // Currently we don't use subroutines.
   return new table.Record('Global Subr INDEX', [
     { name: 'subrs', type: 'INDEX', value: [] },
   ]);
@@ -1329,7 +1328,8 @@ function makeCharsets(glyphNames, strings) {
   ]);
 }
 
-// Encode a CFF NUMBER operand directly to bytes in the output array.
+// Encode a Type 2 charstring operand directly to bytes in the output array.
+// A charstring has no 32-bit integer form (byte 29 is callgsubr there), so a value past the 16-bit range is clamped.
 function pushNumber(d, v) {
   if (v >= -107 && v <= 107) {
     d.push(v + 139);
@@ -1339,10 +1339,9 @@ function pushNumber(d, v) {
   } else if (v >= -1131 && v <= -108) {
     v = -v - 108;
     d.push((v >> 8) + 251, v & 0xFF);
-  } else if (v >= -32768 && v <= 32767) {
-    d.push(28, (v >> 8) & 0xFF, v & 0xFF);
   } else {
-    d.push(29, (v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+    v = Math.max(-32768, Math.min(32767, v));
+    d.push(28, (v >> 8) & 0xFF, v & 0xFF);
   }
 }
 
@@ -1351,10 +1350,18 @@ function encodeGlyphToBytes(glyph) {
   const d = [];
   const path = glyph.path;
   pushNumber(d, glyph.advanceWidth);
+  const outlineStart = d.length;
   let x = 0;
   let y = 0;
   for (let i = 0; i < path.commands.length; i += 1) {
     let cmd = path.commands[i];
+    const finite = cmd.type === 'C' || cmd.type === 'Q'
+      ? Number.isFinite(cmd.x1 + cmd.y1 + (cmd.x2 ?? 0) + (cmd.y2 ?? 0) + cmd.x + cmd.y)
+      : cmd.type === 'Z' || Number.isFinite(cmd.x + cmd.y);
+    if (!finite) {
+      d.length = outlineStart;
+      break;
+    }
     if (cmd.type === 'Q') {
       // CFF only supports bézier curves, so convert the quad to a bézier.
       const _13 = 1 / 3;
@@ -1399,15 +1406,52 @@ function encodeGlyphToBytes(glyph) {
   return d;
 }
 
-function makeCharStringsIndex(glyphs) {
+// The sanitizer in Chromium and Firefox rejects a charstring or subroutine longer than this.
+const CHARSTRING_MAX_BYTES = 65535;
+
+function makeCharStringsIndex(glyphs, localSubrs) {
   const t = new table.Record('CharStrings INDEX', [
     { name: 'charStrings', type: 'INDEX', value: [] },
   ]);
 
+  const split = [];
   for (let i = 0; i < glyphs.length; i += 1) {
     const glyph = glyphs.get(i);
     const bytes = encodeGlyphToBytes(glyph);
-    t.charStrings.push({ name: glyph.name, type: 'LITERAL', value: bytes });
+    if (bytes.length <= CHARSTRING_MAX_BYTES) {
+      t.charStrings.push({ name: glyph.name, type: 'LITERAL', value: bytes });
+      continue;
+    }
+    const widthLen = bytes[0] === 28 ? 3 : bytes[0] >= 247 ? 2 : 1;
+    const calls = [];
+    let start = widthLen;
+    let lastOpEnd = widthLen;
+    let p = widthLen;
+    while (p < bytes.length - 1) {
+      const b = bytes[p];
+      p += b === 28 ? 3 : (b >= 247 && b <= 254) ? 2 : 1;
+      if (b > 31 || b === 28) continue;
+      if (p - start + 1 > CHARSTRING_MAX_BYTES) {
+        calls.push(localSubrs.length);
+        localSubrs.push(bytes.slice(start, lastOpEnd).concat(11));
+        start = lastOpEnd;
+      }
+      lastOpEnd = p;
+    }
+    calls.push(localSubrs.length);
+    localSubrs.push(bytes.slice(start, bytes.length - 1).concat(11));
+    split.push({ index: t.charStrings.length, calls });
+    t.charStrings.push({ name: glyph.name, type: 'LITERAL', value: bytes.slice(0, widthLen) });
+  }
+
+  const bias = calcCFFSubroutineBias(localSubrs);
+  for (const { index, calls } of split) {
+    const main = t.charStrings[index].value;
+    for (const call of calls) {
+      pushNumber(main, call - bias);
+      main.push(10);
+    }
+    main.push(14);
   }
 
   return t;
@@ -1469,8 +1513,19 @@ export function makeCFFTable(glyphs, options) {
   t.topDictIndex = makeTopDictIndex(topDict);
   t.globalSubrIndex = makeGlobalSubrIndex();
   t.charsets = makeCharsets(glyphNames, strings);
-  t.charStringsIndex = makeCharStringsIndex(glyphs);
+  const localSubrs = [];
+  t.charStringsIndex = makeCharStringsIndex(glyphs, localSubrs);
+  if (localSubrs.length > 0) {
+    // The Local Subr INDEX follows the Private DICT, whose one entry (a five-byte offset and its operator) is 6 bytes long.
+    privateAttrs.subrs = 6;
+    t.fields.push({ name: 'localSubrIndex', type: 'RECORD' });
+    t.localSubrIndex = new table.Record('Local Subr INDEX', [
+      { name: 'subrs', type: 'INDEX', value: [] },
+    ]);
+    t.localSubrIndex.subrs = localSubrs.map((bytes, i) => ({ name: `subr_${i}`, type: 'LITERAL', value: bytes }));
+  }
   t.privateDict = makePrivateDict(privateAttrs, strings);
+  attrs.private[0] = t.privateDict.sizeOf();
 
   // Needs to come at the end, to encode all custom strings used in the font.
   t.stringIndex = makeStringIndex(strings);

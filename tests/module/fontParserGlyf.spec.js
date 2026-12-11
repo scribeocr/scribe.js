@@ -382,5 +382,11 @@ describe('Full TrueType font roundtrip (parse → toArrayBuffer → reparse)', (
       const maxp = parseMaxpTable(dv, td.maxp.offset);
       expect(maxp.maxComponentElements).toBe(25);
     });
+
+    test('maxp.maxZones matches original (1)', () => {
+      const { dv, td } = parseTableDir(roundtrippedBuffer);
+      const maxp = parseMaxpTable(dv, td.maxp.offset);
+      expect(maxp.maxZones, 'a maxZones the sanitizer accepts is written as it was').toBe(1);
+    });
   });
 });

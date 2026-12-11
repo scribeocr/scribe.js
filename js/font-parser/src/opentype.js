@@ -3442,7 +3442,9 @@ function fontToSfntTable(font) {
   if (isTrueType && font.tables.maxp) {
     const m = font.tables.maxp;
     hintingMetrics = {
-      maxZones: m.maxZones || 1,
+      // TrueType has only two zones (glyph and twilight), so valid maxZones values are 1 or 2.
+      // The font sanitizer in Chromium rejects larger values stored in some embedded subsets.
+      maxZones: m.maxZones > 1 ? 2 : 1,
       maxTwilightPoints: m.maxTwilightPoints || 0,
       maxStorage: m.maxStorage || 0,
       maxFunctionDefs: m.maxFunctionDefs || 0,
@@ -3580,6 +3582,9 @@ function fontToSfntTable(font) {
     const t = tables[i];
     check.argument(t.tableName.length === 4, `Table name${t.tableName} is invalid.`);
     const bytes = t.encode();
+    // Browser font sanitizers reject zero-length tables such as the empty cvt, fpgm, and prep tables in some embedded subsets.
+    // A TrueType font without outlines still needs an empty glyf table alongside its all-zero loca table.
+    if (bytes.length === 0 && t.tableName !== 'glyf') continue;
     encodedTables.push({
       tag: t.tableName,
       bytes,
