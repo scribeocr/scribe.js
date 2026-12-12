@@ -972,10 +972,24 @@ describe('Check that line baselines are imported correctly.', () => {
 });
 
 describe('Check that page angle is calculated correctly.', () => {
-  test('Average text angle is correctly calculated', async () => {
+  test('Angled native text does not set a page angle', async () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/superscript_examples_rotated.pdf`]);
-    expect(Math.round(doc.pageMetrics[0].angle || 0)).toBe(-5);
-    expect(Math.round(doc.pageMetrics[1].angle || 0)).toBe(5);
+    expect(doc.pageMetrics[0].angle, 'native text printed at -5° must leave the page level').toBe(0);
+    expect(doc.pageMetrics[1].angle, 'native text printed at +5° must leave the page level').toBe(0);
+  });
+
+  test('A tilted invisible OCR layer keeps its page angle when trusted as main text', async () => {
+    doc = await scribe.openDocument([`${ASSETS_PATH}/testocr_all_orientations.pdf`, `${ASSETS_PATH}/testocr_all_orientations.abbyy.xml`]);
+    const tilted = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { pageArr: [1, 2] }));
+    scribe.ScribeDoc.defaults.usePDFText.ocr.main = true;
+    try {
+      doc = await scribe.openDocument({ pdfFiles: [tilted] });
+    } finally {
+      scribe.ScribeDoc.defaults.usePDFText.ocr.main = false;
+    }
+    expect(doc.inputData.pdfType, 'the exported pages must read back as scans with an OCR layer').toBe('ocr');
+    expect(doc.pageMetrics[0].angle, 'the invisible layer over the -5° scan must keep the scan\'s angle').toBe(-4.943652863468941);
+    expect(doc.pageMetrics[1].angle, 'the invisible layer over the +5° scan must keep the scan\'s angle').toBe(4.8889058643536645);
   });
 
   test('Different orientations should not impact page angle.', async () => {

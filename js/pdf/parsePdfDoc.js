@@ -4889,9 +4889,10 @@ export function groupCharsIntoPage(
   for (const lineChars of lines) buildPageLine(lineChars);
 
   const finishPage = () => {
+    // Only invisible OCR lines reflect scan skew, so visible lines contribute 0 to the page deskew angle.
     const angleRisePage = pageObj.lines
       .filter((l) => l.orientation === 0)
-      .map((l) => l.baseline[0])
+      .map((l) => (l.words.every((w) => w.style.opacity === 0) ? l.baseline[0] : 0))
       .filter((s) => Math.abs(s) < 0.3);
     const angleRiseMedian = mean50(angleRisePage) || 0;
     pageObj.angle = Math.asin(angleRiseMedian) * (180 / Math.PI);
