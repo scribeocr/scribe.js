@@ -60,18 +60,18 @@ export function ocrAddsNewText(nativePage, ocrPage) {
 }
 
 /**
- * Build the 'Combined' text layer for a partial OCR selection and make it active.
+ * Build the 'Combined' text layer page by page and make it active.
  * Clears `doc.inputData.ocrApplied` in place for pages that use native text.
  * @param {ScribeDoc} doc
  * @param {string} source - Layer name of the OCR output (`'Combined'` or a custom model layer).
  * @param {boolean[]} ocrPageMask
  * @param {boolean} gateApplies
- * @param {boolean} fullOcr
+ * @param {boolean} wholeDocCombine - True when a whole-document run keeps the engine or combined layer directly, skipping per-page assembly.
  * @param {?string} native - Layer name for native PDF text, if any.
  * @param {?string} userOcr - Layer name for user-uploaded OCR, if any.
  */
-function buildCombinedLayer(doc, source, ocrPageMask, gateApplies, fullOcr, native, userOcr) {
-  if (fullOcr || userOcr || !ocrPageMask.some(Boolean)) return;
+function buildCombinedLayer(doc, source, ocrPageMask, gateApplies, wholeDocCombine, native, userOcr) {
+  if (wholeDocCombine || userOcr || !ocrPageMask.some(Boolean)) return;
   const store = doc.pageStore;
   for (let i = 0; i < doc.inputData.pageCount; i++) {
     const hasNative = !!native && store.hasPage(i, native);
@@ -1289,14 +1289,16 @@ export async function recognize(doc, options = {}) {
   };
 
   doc.inputData.ocrApplied = ocrPageMask.slice();
-  const fullOcr = ocrPageMask.every(Boolean);
-  // The keep/discard gate runs only for the `auto*` ocrPages modes (not `all`, `none`, or an explicit mask).
-  const gateApplies = ocrPages === 'autoDeep' || ocrPages === 'auto' || ocrPages === 'autoShallow';
+  // Gated auto runs skip whole-document combine even when every page is selected, because that path keeps existing text as the base and never inserts missing OCR words.
+  // Explicit runs ('all' or a mask) stay ungated so partial masks keep requested OCR and full runs proofread the existing text in place.
+  const autoMode = ocrPages === 'autoDeep' || ocrPages === 'auto' || ocrPages === 'autoShallow';
+  const gateApplies = autoMode && ((doc.inputData.pdfType === 'text' && usePDFText.native.main) || (doc.inputData.pdfType === 'ocr' && usePDFText.ocr.main));
+  const wholeDocCombine = ocrPageMask.every(Boolean) && !gateApplies;
 
   // Custom recognition model path
   if (options.model) {
     await recognizeCustomModel(doc, /** @type {{ model: RecognitionModel }} */ (options), ocrPageMask, nativeText);
-    buildCombinedLayer(doc, /** @type {string} */ (store.active), ocrPageMask, gateApplies, fullOcr, nativeText, userOcr);
+    buildCombinedLayer(doc, /** @type {string} */ (store.active), ocrPageMask, gateApplies, wholeDocCombine, nativeText, userOcr);
     return;
   }
 
@@ -1383,7 +1385,7 @@ export async function recognize(doc, options = {}) {
         doc.warningHandler({ message: `Font optimization failed, so the default fonts are used: ${err?.message || err}` });
       });
 
-      if (existingOCR && (userOcr || fullOcr)) {
+      if (existingOCR && (userOcr || wholeDocCombine)) {
         /** @type {Set<number>} */
         const kept = new Set();
         const takeMerged = (/** @type {number} */ i, /** @type {OcrPage} */ page) => {
@@ -1438,7 +1440,7 @@ export async function recognize(doc, options = {}) {
       }
     }
 
-    buildCombinedLayer(doc, 'Combined', ocrPageMask, gateApplies, fullOcr, nativeText, userOcr);
+    buildCombinedLayer(doc, 'Combined', ocrPageMask, gateApplies, wholeDocCombine, nativeText, userOcr);
   } catch (err) {
     const restore = (arr, saved) => {
       // A page's timing row can land past the end of an array the run found empty, so the length comes back too.

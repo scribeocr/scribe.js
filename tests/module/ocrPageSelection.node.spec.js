@@ -277,6 +277,11 @@ async function readFileContent(filePath) {
 }
 
 describe('autoDeep gate wiring through a custom OCR model', () => {
+  /** @type {ArrayBuffer} */
+  let page6Pdf;
+  /** @type {string} */
+  let page6NativeText;
+
   test('discards a custom model\'s OCR on a text-native page that adds no new text, and exports that page untouched', async () => {
     // intel page 6 is a text-native page carrying a photo. autoDeep selects it, but the photo's OCR adds
     // nothing the native layer lacks. The stub stands in for a cloud model (Textract/Vision/etc.).
@@ -289,6 +294,9 @@ describe('autoDeep gate wiring through a custom OCR model', () => {
 
     const parsBefore6 = intelDoc.getPage(6, { layer: 'pdf' }).pars.length;
     const parsBefore12 = intelDoc.getPage(12, { layer: 'pdf' }).pars.length;
+
+    page6Pdf = /** @type {ArrayBuffer} */ (await intelDoc.exportData('pdf', { pageArr: [6] }));
+    page6NativeText = scribe.utils.ocr.getPageText(intelDoc.getPage(6, { layer: 'pdf' }));
 
     await intelDoc.recognize({ model: StubOcrModel, ocrPages: 'autoDeep' });
 
@@ -346,5 +354,46 @@ describe('autoDeep gate wiring through a custom OCR model', () => {
     expect((nativeTxt.match(/\n/g) || []).length, 'analyzed paragraphs stopped driving a native page\'s reflowed export').toBe(candDoc.getPage(0).pars.length - 1);
     expect(candDoc.getPage(0).pars.map((par) => par.id), 'reflow export rebuilt the analyzed paragraphs on a native page').toEqual(parsNative);
     await candDoc.close();
+  }, 60000);
+
+  test('keeps a custom model\'s OCR on a text-native document whose every page the automatic modes select', async () => {
+    const [head, ...pageDivs] = (await readFileContent(`${ASSETS_PATH}/academic_article_3.tesseract.hocr`)).split(/(?=<div class=['"]ocr_page['"])/);
+    class ArticleModel {
+      /** @type {RecognitionModelConfig} */
+      static config = { name: 'Mock Cloud OCR', outputFormat: 'hocr', documentMode: true };
+
+      static async* recognizeDocument() {
+        for (let n = 0; n < pageDivs.length; n++) yield { pageNum: n, rawData: head + pageDivs[n] };
+      }
+    }
+    const articleDoc = await scribe.openDocument([`${ASSETS_PATH}/academic_article_3.pdf`]);
+    const stats = /** @type {import('../../js/pdf/ocrPageSelection.js').PageStats[]} */ (articleDoc.inputData.pageStats);
+    expect(articleDoc.inputData.pdfType, 'the two-page cut must read as text-native, or the document-level rule and not per-page selection decides it').toBe('text');
+    expect(selectOcrPages(stats, 'text', 'autoShallow'), 'autoShallow must select both pages for the selection to be complete').toEqual([true, true]);
+    expect(selectOcrPages(stats, 'text', 'autoDeep'), 'autoDeep must select both pages for the selection to be complete').toEqual([true, true]);
+
+    for (const ocrPages of /** @type {const} */ (['autoShallow', 'autoDeep'])) {
+      await articleDoc.recognize({ model: ArticleModel, ocrPages });
+      expect(articleDoc.activeLayer, `under ${ocrPages} a complete selection must assemble the 'Combined' layer page by page, as a partial selection does`).toBe('Combined');
+      expect(articleDoc.inputData.ocrApplied, `under ${ocrPages} both readings are kept, since each holds text the 15-word header lacks`).toEqual([true, true]);
+      const words = [0, 1].map((n) => articleDoc.getPage(n).lines.reduce((total, line) => total + line.words.length, 0));
+      expect(words, `under ${ocrPages} each page holds the model's reading of that page, not the 15 header words the whole-document merge left`).toEqual([1107, 430]);
+    }
+    await articleDoc.close();
+  }, 60000);
+
+  test('discards a custom model\'s OCR on a text-native page that adds no new text when that page is the whole selection', async () => {
+    StubOcrModel.hocr = await readFileContent(`${ASSETS_PATH}/intel-history-1996-annual-report.p6.tesseract.hocr`);
+    const pageDoc = await scribe.openDocument({ pdfFiles: [page6Pdf] });
+    const stats = /** @type {import('../../js/pdf/ocrPageSelection.js').PageStats[]} */ (pageDoc.inputData.pageStats);
+    expect(selectOcrPages(stats, pageDoc.inputData.pdfType, 'autoDeep'), 'autoDeep must select the lone page, so the selection is complete').toEqual([true]);
+
+    await pageDoc.recognize({ model: StubOcrModel, ocrPages: 'autoDeep' });
+
+    expect(pageDoc.activeLayer, 'a complete selection must assemble the \'Combined\' layer page by page, as a partial selection does').toBe('Combined');
+    expect(pageDoc.inputData.ocrApplied, 'a discarded reading leaves the page not OCR-applied, so the searchable-PDF export does not flatten it').toEqual([false]);
+    expect(scribe.utils.ocr.getPageText(pageDoc.getPage(0)), 'the page keeps its native text word for word when the reading adds nothing').toBe(page6NativeText);
+    expect(pageDoc.getPage(0, { layer: 'Mock Cloud OCR' }).lines.length, 'the model\'s own layer still holds its 104-line reading of the page').toBe(104);
+    await pageDoc.close();
   }, 60000);
 });
