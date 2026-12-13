@@ -2248,7 +2248,7 @@ describe('Check faux-bold (stroked) native text keeps its weight through edit an
     const appendLine = page.lines[4];
     await editDoc.replaceTextLine(appendLine, `${lineText(appendLine)} APPENDSENT`);
     if (isNode) {
-      const img = await editDoc.images.getNative(0, { rotated: false, upscaled: false });
+      const img = await editDoc.images.getNative(0);
       inkOriginal = await inkInBox(img.src, line.words[13].bbox, page.dims);
       inkRedrawn = await inkInBox(img.src, line.words[18].bbox, page.dims);
       inkPlainTwin = await inkInBox(img.src, italicLine.words[0].bbox, page.dims);
@@ -2687,6 +2687,53 @@ describe('Check invisible text layer orientation on source pages with /Rotate.',
     ctx.drawImage(img, 1166, 2890, 1, 1, 0, 0, 1, 1);
     expect([...ctx.getImageData(0, 0, 1, 1).data.slice(0, 3)], 'a page exported in color after a black-and-white export of it lost its background color')
       .toEqual([255, 246, 210]);
+  });
+
+  test('An export without the overlay deskews a skewed page once and keeps a redaction mark on its word, in color and in black and white', async () => {
+    const marked = doc.addRedactions([{ page: 5, text: 'PublicWorks' }]);
+    expect(marked.marksAdded, 'the redaction target on page 5 is one word').toBe(1);
+    const mark = marked.groups[0].bbox;
+    const { angle, dims } = doc.pageMetrics[5];
+    for (const colorMode of ['color', 'binary']) {
+      const out = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', {
+        displayMode: 'invis', addOverlay: false, colorMode, pageArr: [5],
+      }));
+      const { dataUrl } = await renderPdfPage(new Uint8Array(out), 0);
+      const img = await ca.createImageBitmapFromData(dataUrlToPngBytes(dataUrl));
+      const ctx = ca.makeCanvas(img.width, img.height).getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      const { data } = ctx.getImageData(0, 0, img.width, img.height);
+      const scale = img.width / dims.width;
+      const baseline = (x0, x1) => {
+        const bottoms = [];
+        for (let x = Math.round(x0 * scale); x < Math.round(x1 * scale); x += 2) {
+          let bottom = -1;
+          for (let y = 0; y < Math.round(300 * scale); y++) {
+            const i = (y * img.width + x) * 4;
+            if (data[i] + data[i + 1] + data[i + 2] < 600) bottom = y;
+          }
+          if (bottom >= 0) bottoms.push(bottom);
+        }
+        return bottoms.sort((a, b) => a - b)[Math.floor(bottoms.length / 2)];
+      };
+      const tilt = Math.atan2(baseline(1150, 1360) - baseline(480, 700), (1255 - 590) * scale) * (180 / Math.PI);
+      expect(Math.abs(Math.round(tilt)), `the ${colorMode} export of a skewed page is not level`).toBe(0);
+      const rad = -(angle || 0) * (Math.PI / 180);
+      const cx = ((mark.left + mark.right) / 2) * scale - img.width / 2;
+      const cy = ((mark.top + mark.bottom) / 2) * scale - img.height / 2;
+      const x = Math.round(Math.cos(rad) * cx - Math.sin(rad) * cy + img.width / 2);
+      const y = Math.round(Math.sin(rad) * cx + Math.cos(rad) * cy + img.height / 2);
+      const i = (y * img.width + x) * 4;
+      expect([data[i], data[i + 1], data[i + 2]], `the redaction mark of the ${colorMode} export does not cover its word`).toEqual([0, 0, 0]);
+    }
+  });
+
+  test('An HTML export with images turns a skewed page level and places its lines on the turned page', async () => {
+    const html = /** @type {string} */ (await doc.exportData('html', { includeImages: true, pageArr: [5] }));
+    const image = html.match(/<img class="scribe-image"[^>]*>/)?.[0] || '';
+    expect(Number(image.match(/rotate\(([-\d.]+)deg\)/)?.[1]), 'the page image of a skewed page is not turned level').toBeCloseTo(4.978, 2);
+    const line = html.match(/<div class="scribe-line"[^>]*style="left:([-\d.]+)px;top:([-\d.]+)px;/) || [];
+    expect([Number(line[1]), Number(line[2])].map((v) => Math.round(v * 1000) / 1000), 'the first line of a skewed page is not placed on the page turned level').toEqual([314.809, 3127.682]);
   });
 
   // The icon box is written upright in the page's displayed orientation, so on a /Rotate page it extends from a different corner of the unrotated /Rect.

@@ -98,21 +98,6 @@ function pdfBytesForScheduler(pdfData, usePdfSharedBuffer, scheduler) {
   return bytes;
 }
 
-/**
- * @typedef {Object} ImageProperties
- * @property {boolean} [rotated]
- * @property {boolean} [upscaled]
- * @property {('color'|'binary')} [colorMode]
- * @property {number} n
- */
-
-/**
- * @typedef {Object} ImagePropertiesRequest
- * @property {?boolean} [rotated]
- * @property {?boolean} [upscaled]
- * @property {?('color'|'binary')} [colorMode]
- */
-
 let renderSourceIdCounter = 0;
 
 /** The renderer's decoded-image cache budget for a lease above one worker, the document the reader is moving around in. */
@@ -354,16 +339,11 @@ export class ImageStore {
   /** @type {Array<ImageWrapper|Promise<ImageWrapper>>} */
   binary = [];
 
-  // These arrays store the properties of the images.
-  // While they are redundant with the properties stored in the ImageWrapper objects,
-  // they still need to exist to determine whether the image needs to be re-rendered.
-  // The imagewrappers are stored as promises, and needing to await them would break things without further changes.
-  // See: https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/await#control_flow_effects_of_await
-  /** @type {Array<ImageProperties>} */
-  nativeProps = [];
-
-  /** @type {Array<ImageProperties>} */
-  binaryProps = [];
+  /**
+   * Target deskew angle in degrees for each in-flight black-and-white page promise.
+   * @type {WeakMap<Promise<ImageWrapper | typeof SKIPPED | undefined>, number>}
+   */
+  #binaryAngles = new WeakMap();
 
   /**
    * Small low-resolution JPEG page previews (one Blob promise per page), rendered on demand by `renderThumbnail`.
@@ -886,8 +866,6 @@ export class ImageStore {
   invalidatePageRender = (n) => {
     this.native[n] = undefined;
     this.binary[n] = undefined;
-    this.nativeProps[n] = undefined;
-    this.binaryProps[n] = undefined;
     const pm = this.#pageMetrics[n];
     if (pm) this.#invalidations.set(pm, (this.#invalidations.get(pm) || 0) + 1);
     this.#viewerRasters.delete(n);
@@ -1049,11 +1027,9 @@ export class ImageStore {
    * Render page `n` from its source and return it as an `ImageWrapper`.
    * @param {number} n - Page number
    * @param {boolean} [forViewer=false]
-   * @param {boolean} [wantBitmap=false] - Take the render as a transferable ImageBitmap (viewer display path) rather than a PNG data URL.
-   *   Ignored outside a browser.
    * @returns {Promise<ImageWrapper | typeof SKIPPED>}
    */
-  #renderImage = async (n, forViewer = false, wantBitmap = false) => {
+  #renderImage = async (n, forViewer = false) => {
     if (this.inputModes.image) {
       return this.nativeSrc[n];
     } if (this.inputModes.pdf) {
@@ -1064,17 +1040,12 @@ export class ImageStore {
       const dpi = 300 * (targetWidth / this.pdfDims300[n].width);
       // Display slot `n` may have been reordered. Raster its source page, not its position.
       const sourcePageN = pm.sourcePageN ?? n;
-      // The viewer's display path takes the rendered pixels as a transferable ImageBitmap, skipping the PNG encode/decode round-trip.
-      // Bitmap output needs OffscreenCanvas, so it is browser-only and Node always renders to PNG.
-      const outputFormat = wantBitmap && typeof OffscreenCanvas !== 'undefined' ? 'bitmap' : 'png';
       const result = await pdfScheduler.renderPdfPage({
-        pageIndex: sourcePageN, dpi, outputFormat, edits: this.#editsForPage(n, forViewer),
+        pageIndex: sourcePageN, dpi, outputFormat: 'png', edits: this.#editsForPage(n, forViewer),
       }, forViewer);
       // The render was dropped from the queue (e.g. evicted to keep the viewer lane bounded).
       if (result === SKIPPED) return SKIPPED;
       this.#recordRenderCost(n, result.perf);
-      // A failed render always returns a `dataUrl`, even when a bitmap was requested.
-      if (result.bitmap) return ImageWrapper.fromBitmap(n, result.bitmap, 'color');
       return new ImageWrapper(n, result.dataUrl, 'color');
     }
     throw new Error('Attempted to render image without image input provided.');
@@ -1149,149 +1120,49 @@ export class ImageStore {
   }
 
   /**
+   * Convert a page image to a black-and-white image deskewed by `angle`.
    * @param {ImageWrapper} inputImage
    * @param {number} n - Page number
-   * @param {ImagePropertiesRequest} [props] - Image properties needed.
-   *  Image properties should only be defined if needed, as they can require the image to be re-rendered.
-   * @param {boolean} [saveNativeImage=true] - Whether the native image should be saved.
+   * @param {number} angle - Deskew angle in degrees.
+   * @returns {Promise<ImageWrapper>}
    */
-  transformImage = async (inputImage, n, props, saveNativeImage = true) => {
-    let pageAngle = this.#pageMetrics[n].angle || 0;
-    if (Math.abs(pageAngle) < 0.05) pageAngle = 0;
-
-    // If no preference is specified for rotation, default to true.
-    const rotate = props?.rotated !== false && inputImage.rotated === false;
-    const angleArg = rotate ? pageAngle * (Math.PI / 180) * -1 : 0;
-
-    // If no preference is specified for upscaling, default to false.
-    const upscaleArg = props?.upscaled || false;
-
+  transformImage = async (inputImage, n, angle) => {
     await gs.getGeneralScheduler();
 
     // Materialize `src` in case the input is a viewer-rendered bitmap-backed wrapper (no-op otherwise).
     const inputSrc = inputImage.ensureSrc();
 
-    const resPromise = (async () => {
-      // Wait for non-rotated version before replacing with promise
-      await gs.initTesseract({ anyOk: true });
-      return gs.recognize({
-        image: inputSrc,
-        options: { rotateRadians: angleArg, upscale: upscaleArg },
-        output: {
-          imageBinary: true, imageColor: saveNativeImage, debug: true, text: false, hocr: false, tsv: false, blocks: false,
-        },
-      });
-    })();
+    await gs.initTesseract({ anyOk: true });
+    const res = await gs.recognize({
+      image: inputSrc,
+      options: { rotateRadians: angle * (Math.PI / 180) * -1, upscale: false },
+      output: {
+        imageBinary: true, imageColor: false, debug: true, text: false, hocr: false, tsv: false, blocks: false,
+      },
+    });
 
-    const isRotated = Boolean(angleArg) || inputImage.rotated;
-
-    /** @type {?Promise<ImageWrapper>} */
-    let native = null;
-    if (saveNativeImage) {
-      native = resPromise.then(async (res) => new ImageWrapper(n, /** @type {string} */(/** @type {unknown} */(res.imageColor)), inputImage.colorMode, isRotated, upscaleArg));
-    }
-
-    const binary = resPromise.then(async (res) => new ImageWrapper(n, /** @type {string} */(/** @type {unknown} */(res.imageBinary)), 'binary', isRotated, upscaleArg));
-
-    return { native, binary };
+    return new ImageWrapper(n, /** @type {string} */(/** @type {unknown} */(res.imageBinary)), 'binary', angle, 1);
   };
 
   /**
-   * @param {number} n - Page number
-   * @param {ImagePropertiesRequest} [props] - Image properties needed.
-   *  Image properties should only be defined if needed, as they can require the image to be re-rendered.
-   * @param {boolean} [nativeOnly=true]
+   * Return the cached or newly rendered full-resolution page image for page `n`.
+   * @param {number} n
    * @param {boolean} [forViewer=false] - Whether this render serves the on-screen viewer.
    *    Viewer renders are served ahead of background work, newest-first, and may be dropped (resolving to SKIPPED) when superseded.
+   * @returns {Promise<ImageWrapper | typeof SKIPPED | undefined>}
    */
-  getImages = (n, props, nativeOnly = true, forViewer = false) => {
-    if (!this.inputModes.image && !this.inputModes.pdf) {
-      return { native: undefined, binary: undefined };
-    }
-
-    const significantRotation = Math.abs(this.#pageMetrics[n].angle || 0) > 0.05;
-
-    const nativeMissing = !this.native[n] || !imageUtils.compatible(this.nativeProps[n], props, significantRotation);
-    const newBinary = !nativeOnly && (!this.binary[n] || !imageUtils.compatible(this.binaryProps[n], props, significantRotation));
-    // Recognition releases each page's native raster as it finishes, so a binary read served from cache must not re-render it as a side effect.
-    // A native render is left to native consumers, or to a fresh binary that needs one as its derivation input.
-    const newNative = nativeMissing && (nativeOnly || newBinary);
-
-    if (newNative || newBinary) {
-      const renderRaw = !this.native[n] || imageUtils.requiresUndo(this.nativeProps[n], props);
-      /** @type {ImageProperties} */
-      const propsRaw = {
-        colorMode: 'color', rotated: false, upscaled: false, n,
-      };
-      const renderTransform = newBinary || !imageUtils.compatible(propsRaw, props, significantRotation);
-
-      const propsNew = renderRaw ? propsRaw : JSON.parse(JSON.stringify(this.nativeProps[n]));
-      propsNew.rotated = props?.rotated ?? propsNew.rotated;
-      propsNew.upscaled = props?.upscaled ?? propsNew.upscaled;
-      const propsNewBinary = JSON.parse(JSON.stringify(propsNew));
-      propsNewBinary.colorMode = 'binary';
-
-      const inputNative = this.native[n];
-      if (newNative) this.nativeProps[n] = propsNew;
-      if (newBinary) this.binaryProps[n] = propsNewBinary;
-      const res = (async () => {
-        /** @type {?ImageWrapper} */
-        let img1;
-        if (renderRaw) {
-          // Take the fast ImageBitmap path only when this render feeds the viewer directly with no follow-on transform.
-          img1 = await this.#renderImage(n, forViewer, forViewer && !renderTransform);
-        } else {
-          img1 = await inputNative;
-        }
-        // Render dropped from the queue: propagate the sentinel so callers leave a placeholder.
-        // The cache slot is cleared below so a later request for this page re-renders.
-        if (img1 === SKIPPED) return { native: SKIPPED, binary: SKIPPED };
-        if (renderTransform) {
-          return this.transformImage(img1, n, props, true);
-        }
-        return { native: img1, binary: null };
-      })();
-
-      if (newNative) {
-        const nativeP = res.then((r) => r.native);
+  getNative = async (n, forViewer = false) => {
+    if (!this.inputModes.image && !this.inputModes.pdf) return undefined;
+    for (let i = 0; i < MAX_SKIPPED_RETRY; i++) {
+      if (!this.native[n]) {
+        const nativeP = this.#renderImage(n, forViewer === true);
         this.native[n] = nativeP;
         nativeP.then((img) => {
-          if (img === SKIPPED && this.native[n] === nativeP) {
-            this.native[n] = undefined;
-            this.nativeProps[n] = undefined;
-          }
+          if (img === SKIPPED && this.native[n] === nativeP) this.native[n] = undefined;
         }).catch(() => {});
       }
-      if (newBinary) {
-        const binaryP = res.then((r) => r.binary);
-        this.binary[n] = binaryP;
-        binaryP.then((img) => {
-          if (img === SKIPPED && this.binary[n] === binaryP) {
-            this.binary[n] = undefined;
-            this.binaryProps[n] = undefined;
-          }
-        }).catch(() => {});
-      }
-    }
-
-    return { native: this.native[n], binary: this.binary[n] };
-  };
-
-  /**
-   * @param {number} n
-   * @param {ImagePropertiesRequest} [props]
-   * @param {boolean} [forViewer=false] - Whether this render serves the on-screen viewer.
-   *    Viewer renders are served ahead of background work, newest-first, and may be dropped (resolving to SKIPPED) when superseded.
-   */
-  getNative = async (n, props, forViewer) => {
-    // Viewer callers want SKIPPED so they can leave a placeholder; pass it through.
-    if (forViewer) return this.getImages(n, props, true, true).native;
-    // Background (non-viewer) callers (OCR, export, coordinates, ...) cannot handle SKIPPED.
-    // A reused, then dropped, viewer render clears its own cache slot before we observe SKIPPED,
-    // so re-requesting renders fresh on the undroppable FIFO.
-    for (let i = 0; i < MAX_SKIPPED_RETRY; i++) {
-      const native = await this.getImages(n, props, true, false).native;
-      if (native !== SKIPPED) return native;
+      const native = await this.native[n];
+      if (native !== SKIPPED || forViewer === true) return native;
     }
     throw new Error(`getNative: render for page ${n} repeatedly dropped (SKIPPED).`);
   };
@@ -1485,16 +1356,39 @@ export class ImageStore {
   };
 
   /**
+   * Return the black-and-white image for page `n`, deskewed by `angle`.
    * @param {number} n
-   * @param {ImagePropertiesRequest} [props]
+   * @param {number} [angle] - Deskew angle in degrees, defaulting to the page's recorded angle.
    * @param {boolean} [forViewer=false] - Whether this render serves the on-screen viewer.
    *    Viewer renders are served ahead of background work, newest-first, and may be dropped (resolving to SKIPPED) when superseded.
+   * @returns {Promise<ImageWrapper | typeof SKIPPED | undefined>}
    */
-  getBinary = async (n, props, forViewer) => {
-    if (forViewer) return this.getImages(n, props, false, true).binary;
+  getBinary = async (n, angle, forViewer = false) => {
+    if (!this.inputModes.image && !this.inputModes.pdf) return undefined;
+    const named = typeof angle === 'number';
+    let target = named ? angle : (this.#pageMetrics[n]?.angle || 0);
+    if (Math.abs(target) < 0.05) target = 0;
+    // Explicit angles use a 0.05-degree tolerance so a request for 0 gets unrotated pixels.
+    // Omitted angles allow 0.005 radians (the skew threshold OCR detection ignores) so a cached OCR image is reused even when line slopes record a small angle.
+    const tolerance = named ? 0.05 : 0.005 * (180 / Math.PI);
     for (let i = 0; i < MAX_SKIPPED_RETRY; i++) {
-      const binary = await this.getImages(n, props, false, false).binary;
-      if (binary !== SKIPPED) return binary;
+      let slot = this.binary[n];
+      const heldAngle = !slot ? undefined : typeof slot.then === 'function' ? this.#binaryAngles.get(slot) : slot.angle;
+      if (heldAngle === undefined || Math.abs(heldAngle - target) > tolerance) {
+        const made = (async () => {
+          const native = await this.getNative(n, forViewer === true);
+          if (native === SKIPPED || !native) return native;
+          return this.transformImage(native, n, target);
+        })();
+        this.#binaryAngles.set(made, target);
+        this.binary[n] = made;
+        made.then((img) => {
+          if ((img === SKIPPED || !img) && this.binary[n] === made) this.binary[n] = undefined;
+        }).catch(() => {});
+        slot = made;
+      }
+      const binary = await slot;
+      if (binary !== SKIPPED || forViewer === true) return binary;
     }
     throw new Error(`getBinary: render for page ${n} repeatedly dropped (SKIPPED).`);
   };
@@ -1505,22 +1399,22 @@ export class ImageStore {
    * The primary use case is reducing latency in the UI by rendering images in advance.
    *
    * @param {Object} params
-   * @param {boolean} params.binary - Whether to render binary images.
-   * @param {?Array<number>} [params.pageArr=null] - Array of 0-based page indices to render. Overrides min/max when provided.
+   * @param {boolean} params.binary - Whether to render black-and-white images.
+   * @param {?Array<number>} [params.pageArr=null] - Array of 0-based page indices to render, overriding min/max when provided.
    * @param {number} [params.min=0] - Min page to render (used when pageArr is not provided).
    * @param {number} [params.max=0] - Max page to render (used when pageArr is not provided).
-   * @param {ImagePropertiesRequest} [params.props]
+   * @param {number} [params.angle] - Deskew angle in degrees for black-and-white images, defaulting to each page's recorded angle.
    */
   preRenderRange = async ({
-    binary, pageArr = null, min = 0, max = 0, props,
+    binary, pageArr = null, min = 0, max = 0, angle,
   }) => {
     const pagesArr = pageArr || range(min, max);
     if (binary) {
-      await Promise.all(pagesArr.map((n) => this.getBinary(n, props).then(() => {
+      await Promise.all(pagesArr.map((n) => this.getBinary(n, angle).then(() => {
         this.#doc.progressHandler({ n, type: 'render', info: { } });
       })));
     } else {
-      await Promise.all(pagesArr.map((n) => this.getNative(n, props).then(() => {
+      await Promise.all(pagesArr.map((n) => this.getNative(n).then(() => {
         this.#doc.progressHandler({ n, type: 'render', info: { } });
       })));
     }
@@ -1539,8 +1433,6 @@ export class ImageStore {
     this.pageCount = 0;
     this.pdfDims300.length = 0;
     this.loadCount = 0;
-    this.nativeProps.length = 0;
-    this.binaryProps.length = 0;
     this.renderDrawMs.length = 0;
     this.#editFontCache.clear();
     this.#editFontResolved.clear();

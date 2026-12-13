@@ -760,9 +760,8 @@ export function createExportTool(app) {
    * @param {number} n
    */
   const pageImage = async (doc, n) => {
-    const props = { rotated: scribeDocDefaults.autoRotate, upscaled: false, colorMode: scribeDocDefaults.colorMode };
-    if (props.colorMode === 'binary') return doc.images.getBinary(n, props);
-    if (doc.inputData.pdfMode) return doc.images.getNative(n, props);
+    if (scribeDocDefaults.colorMode === 'binary') return doc.images.getBinary(n, scribeDocDefaults.autoRotate ? undefined : 0);
+    if (doc.inputData.pdfMode) return doc.images.getNative(n);
     return doc.images.nativeSrc[n];
   };
   const pagesWithImages = () => (format().id === 'pdf' ? settings.textLayer !== 'visible' : format().id === 'html' && settings.images);
@@ -815,7 +814,7 @@ export function createExportTool(app) {
         images = [];
         const image = await pageImage(doc, n);
         const marks = applied.rectsByPage.get(n);
-        images[n] = marks ? await paintRedactionsOntoImage(image, marks, doc.pageMetrics[n].dims, doc.pageMetrics[n].angle || 0) : image;
+        images[n] = marks ? await paintRedactionsOntoImage(image, marks, doc.pageMetrics[n].dims) : image;
       }
       if (gen !== renderRun) return;
       if (nearPages && !nearPages.has(n)) continue;

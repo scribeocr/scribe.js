@@ -838,15 +838,18 @@ export function* writeHtmlChunks({
 
       bodyStr += `  <div class="scribe-page" id="page${g}" style="position:absolute;top:${top}px;">\n`;
 
-      const imageObj = images ? images[g] : null;
-      if (imageObj) {
-        bodyStr += `  <img class="scribe-image" src="${imageObj.ensureSrc()}">\n`;
-      }
-
       const { dims } = pageMetricsArr[g];
       const userRotation = pageMetricsArr[g].rotation || 0;
       const disp = userRotation % 180 === 90 ? { width: dims.height, height: dims.width } : dims;
-      const textRotation = autoRotate ? 0 : (pageMetricsArr[g].angle || 0);
+      const pageAngle = pageMetricsArr[g].angle || 0;
+      const textRotation = autoRotate ? 0 : pageAngle;
+
+      const imageObj = images ? images[g] : null;
+      if (imageObj) {
+        const imageRotation = (imageObj.angle || 0) - (autoRotate ? pageAngle : 0);
+        const turn = Math.abs(imageRotation) > 0.05 ? `transform:rotate(${imageRotation}deg);` : '';
+        bodyStr += `  <img class="scribe-image" src="${imageObj.ensureSrc()}" style="width:${dims.width}px;height:${dims.height}px;${turn}">\n`;
+      }
 
       if (removeMargins) {
         top += Math.min((maxBottom - minTop) + 200, disp.height + 10);
@@ -883,9 +886,11 @@ export function* writeHtmlChunks({
 
             const { leftSideBearing } = calcWordMetrics(wordObj, docFonts);
 
-            activeLine.y1 = wordObj.line.bbox.bottom + wordObj.line.baseline[1] - minTop;
+            const angleAdj = autoRotate && Math.abs(pageAngle) > 0.05 ? ocr.calcLineStartAngleAdj(wordObj.line, pageAngle) : { x: 0, y: 0 };
 
-            activeLine.left = wordObj.bbox.left - minLeft;
+            activeLine.y1 = wordObj.line.bbox.bottom + wordObj.line.baseline[1] + angleAdj.y - minTop;
+
+            activeLine.left = wordObj.bbox.left + angleAdj.x - minLeft;
             if (wordObj.visualCoords) activeLine.left -= leftSideBearing * scale;
             activeLine.parId = wordObj.line.par ? wordObj.line.par.id : null;
             activeLine.orientation = wordObj.line.orientation || 0;

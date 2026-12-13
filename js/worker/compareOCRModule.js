@@ -48,7 +48,7 @@ export async function drawWordActual(words, imageBinaryBit, angle) {
   const { baseline } = words[0].line;
 
   const imageRotated = angle !== 0;
-  const angleAdjLine = imageRotated ? ocr.calcLineStartAngleAdj(lineObj) : { x: 0, y: 0 };
+  const angleAdjLine = imageRotated ? ocr.calcLineStartAngleAdj(lineObj, angle) : { x: 0, y: 0 };
 
   const start = linebox.left + angleAdjLine.x + (wordBoxUnion.left - linebox.left) / cosAngle;
 
@@ -514,12 +514,12 @@ export async function compareOCRPageImp({
   /** @type {?ImageBitmap} */
   let binaryImageBit = null;
   let imageUpscaled = false;
-  let imageRotated = false;
+  let imgAngle = 0;
 
   if (binaryImage) {
     binaryImageBit = binaryImage.imageBitmap || await ca.getImageBitmap(binaryImage.src);
-    imageUpscaled = binaryImage.upscaled;
-    imageRotated = binaryImage.rotated;
+    imageUpscaled = binaryImage.scale === 2;
+    imgAngle = binaryImage.angle || 0;
   }
 
   const mode = options?.mode === undefined ? 'stats' : options?.mode;
@@ -544,7 +544,6 @@ export async function compareOCRPageImp({
     pageB = structuredClone(pageB);
   }
 
-  const imgAngle = imageRotated ? (pageMetricsObj.angle || 0) : 0;
   if (imageUpscaled) {
     ocr.scalePage(pageA, 2);
     ocr.scalePage(pageB, 2);
@@ -986,7 +985,7 @@ export async function compareOCRPageImp({
       for (let j = 0; j < line.words.length; j++) {
         const word = line.words[j];
         if (!word.compTruth) {
-          const res = await checkWords([word], binaryImageBit, imageRotated, pageMetricsObj, tessWorker, {
+          const res = await checkWords([word], binaryImageBit, imgAngle, tessWorker, {
             ignorePunct, tessWorker, view: false,
           });
           word.matchTruth = res.match;
@@ -1126,20 +1125,17 @@ export async function compareOCRPageImp({
 /**
  * @param {Array<OcrWord>} wordsA
  * @param {ImageBitmap} binaryImage
- * @param {boolean} imageRotated - Whether provided `binaryImage` has been rotated.
- * @param {PageMetrics} pageMetricsObj
+ * @param {number} angle - The angle `binaryImage` was deskewed by, in degrees.
  * @param {object} [options]
  * @param {boolean} [options.view] - TODO: make this functional or remove
  * @param {boolean} [options.ignorePunct]
  * @param {boolean} [options.ignoreCap]
  */
-export async function checkWords(wordsA, binaryImage, imageRotated, pageMetricsObj, tessWorker, options = {}) {
+export async function checkWords(wordsA, binaryImage, angle, tessWorker, options = {}) {
   const view = options?.view === undefined ? false : options?.view;
   const ignorePunct = options?.ignorePunct === undefined ? false : options?.ignorePunct;
   const ignoreCap = options?.ignoreCap === undefined ? false : options?.ignoreCap;
 
-  // Draw the actual words (from the user-provided image)
-  const angle = imageRotated ? (pageMetricsObj.angle || 0) : 0;
   // const ctxViewArr = view ? [{ canvas: viewCanvas0, ctx: viewCtx0 }, { canvas: viewCanvas1, ctx: viewCtx1 }, { canvas: viewCanvas2, ctx: viewCtx2 }] : undefined;
   const drawn = await drawWordActual(wordsA, binaryImage, angle);
   if (!drawn) return { match: false };
@@ -1194,10 +1190,15 @@ export async function evalPageBase({
 
   const lines = 'lines' in page ? page.lines : [page];
 
-  const imgAngle = binaryImage.rotated ? (pageMetricsObj.angle || 0) : 0;
-  if (binaryImage.upscaled) {
-    for (let i = 0; i < lines.length; i++) {
-      ocr.scaleLine(lines[i], 2);
+  const imgAngle = binaryImage.angle || 0;
+  // Deskew rotation pivots around the parent page center, so scale page.page.dims too when evaluating a single line.
+  if (binaryImage.scale === 2) {
+    if ('lines' in page) {
+      ocr.scalePage(page, 2);
+    } else {
+      ocr.scaleLine(page, 2);
+      page.page.dims.width *= 2;
+      page.page.dims.height *= 2;
     }
   }
 
@@ -1305,29 +1306,34 @@ export async function evalPageFont({
  * @param {ImageWrapper} [args.image]
  * @param {dims} [args.pageDims] - Dimensions of page.
  * @param {?number} [args.angle=0] - Angle of page.
+ * @param {boolean} [args.autoRotate=true] - Deskew the image and draw text level when true, or keep the original page skew and rotate text by `angle` when false.
  * @param {("proof" | "invis" | "ebook" | "eval")} [args.displayMode='proof'] - Display mode.
  * @param {number} [args.confThreshMed=75] - Threshold above which words are medium-confidence (0-100).
  * @param {number} [args.confThreshHigh=85] - Threshold above which words are high-confidence (0-100).
  * @returns {Promise<Blob>}
  *
  * TODO: This function does not belong here, however it is in this file because this is where the canvases live.
- * Think about how to refactor--the canvases within workers probably belong in their own container.
- *
+ * The canvases within workers probably belong in their own container.
  */
 export const renderPageStaticImp = async ({
-  page, image, angle = 0, displayMode = 'proof', confThreshMed = 75, confThreshHigh = 85,
+  page, image, angle = 0, autoRotate = true, displayMode = 'proof', confThreshMed = 75, confThreshHigh = 85,
 }) => {
   const dims = image ? imageUtils.getDims(image) : page.dims;
 
   const canvas = await ca.createCanvas(dims.width, dims.height);
   const ctx = /** @type {OffscreenCanvasRenderingContext2D} */ (/** @type {unknown} */ (canvas.getContext('2d')));
 
+  angle = angle ?? 0;
+  const deskew = Boolean(image) && autoRotate && Math.abs(angle) > 0.05;
+
   if (image) {
     const imageBit = await ca.getImageBitmap(image.src);
-    ctx.drawImage(imageBit, 0, 0);
+    ctx.save();
+    ctx.translate(dims.width / 2, dims.height / 2);
+    ctx.rotate(((image.angle || 0) - (deskew ? angle : 0)) * (Math.PI / 180));
+    ctx.drawImage(imageBit, -dims.width / 2, -dims.height / 2);
+    ctx.restore();
   }
-
-  angle = angle ?? 0;
 
   ctx.textBaseline = 'alphabetic';
 
@@ -1335,17 +1341,15 @@ export const renderPageStaticImp = async ({
   const cosAngle = Math.cos(angle * (Math.PI / 180));
 
   for (const lineObj of page.lines) {
-    const angleAdjLine = image?.rotated ? ocr.calcLineStartAngleAdj(lineObj) : { x: 0, y: 0 };
+    const angleAdjLine = deskew ? ocr.calcLineStartAngleAdj(lineObj, angle) : { x: 0, y: 0 };
 
     const baselineY = lineObj.bbox.bottom + lineObj.baseline[1] + angleAdjLine.y;
     const lineLeftAdj = lineObj.bbox.left + angleAdjLine.x;
 
-    const rotateText = !image?.rotated;
-
-    if (rotateText) {
-      ctx.setTransform(cosAngle, sinAngle, -sinAngle, cosAngle, lineLeftAdj, baselineY);
-    } else {
+    if (deskew) {
       ctx.setTransform(1, 0, 0, 1, lineLeftAdj, baselineY);
+    } else {
+      ctx.setTransform(cosAngle, sinAngle, -sinAngle, cosAngle, lineLeftAdj, baselineY);
     }
 
     for (const wordObj of lineObj.words) {

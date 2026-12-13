@@ -5,15 +5,15 @@ export class ImageWrapper {
    * @param {number} n - Page number
    * @param {?string} imageStr - Base-64 image data URL ("data:image/png..." or "data:image/jpeg..."), or `null` for a bitmap-backed wrapper.
    * @param {string} colorMode - Color mode ("color", "binary", or "native" for an uploaded image).
-   * @param {boolean} rotated - Whether image has been rotated.
-   * @param {boolean} upscaled - Whether image has been upscaled.
+   * @param {number} [angle=0] - Deskew angle baked into the pixels, in degrees (0 for unrotated page images).
+   * @param {number} [scale=1] - Pixel scale factor (1, or 2 for an upscaled image).
    *
    * All properties of this object must be serializable, as ImageWrapper objects are sent between threads.
    * This means that no promises can be used.
    * `imageBitmap` is null on any wrapper that crosses a worker boundary.
    * It is only populated on the browser main thread.
    */
-  constructor(n, imageStr, colorMode, rotated = false, upscaled = false) {
+  constructor(n, imageStr, colorMode, angle = 0, scale = 1) {
     this.n = n;
     /**
      * Base-64 data URL.
@@ -31,25 +31,25 @@ export class ImageWrapper {
       this.format = 'png';
     }
     this._dims = null;
-    this.rotated = rotated;
-    this.upscaled = upscaled;
+    this.angle = angle;
+    this.scale = scale;
     this.colorMode = colorMode;
     /** @type {?ImageBitmap} */
     this.imageBitmap = null;
   }
 
   /**
-   * Build a wrapper backed directly by a rendered `ImageBitmap` (the browser viewer render path).
-   * `src` stays `null` until a non-display consumer (OCR, export) calls `ensureSrc()`, so the PNG encode is deferred off the display path.
+   * Build a wrapper backed directly by a rendered `ImageBitmap`.
+   * `src` stays `null` until a caller invokes `ensureSrc()`, deferring PNG encoding until needed.
    * @param {number} n - Page number
    * @param {ImageBitmap} imageBitmap - Rendered page pixels.
    * @param {string} colorMode - Color mode ("color", "binary", or "native" for an uploaded image).
-   * @param {boolean} [rotated] - Whether image has been rotated.
-   * @param {boolean} [upscaled] - Whether image has been upscaled.
+   * @param {number} [angle=0] - Deskew angle baked into the pixels, in degrees.
+   * @param {number} [scale=1] - Pixel scale factor (1, or 2 for an upscaled image).
    * @returns {ImageWrapper} The bitmap-backed wrapper.
    */
-  static fromBitmap(n, imageBitmap, colorMode, rotated = false, upscaled = false) {
-    const img = new ImageWrapper(n, null, colorMode, rotated, upscaled);
+  static fromBitmap(n, imageBitmap, colorMode, angle = 0, scale = 1) {
+    const img = new ImageWrapper(n, null, colorMode, angle, scale);
     img.imageBitmap = imageBitmap;
     return img;
   }
@@ -91,51 +91,6 @@ const getDims = (img) => {
   return img._dims;
 };
 
-/**
- * Checks whether existing transformations need to be undone by re-rendering raw image.
- * When an existing image has an unwanted tranformation, it is re-rendered from the original source,
- * rather than attempting to unrotate/downscale/etc. the transformed image.
- *
- * @param {(ImageWrapper|import('../containers/imageContainer.js').ImageProperties)} img
- * @param {?import('../containers/imageContainer.js').ImagePropertiesRequest|ImageWrapper} [props]
- * @returns
- */
-const requiresUndo = (img, props) => {
-  if (!props) return false;
-  if (img.rotated && props.rotated === false) return true;
-  if (img.upscaled && props.upscaled === false) return true;
-  return false;
-};
-
-/**
- * Whether the image properties are compatible with the requested properties.
- * @param {ImageWrapper|import('../containers/imageContainer.js').ImageProperties} img
- * @param {?import('../containers/imageContainer.js').ImagePropertiesRequest|ImageWrapper} [props]
- * @param {boolean} [significantRotation] - Whether the page angle is enough to warrant re-rendering.
- */
-const compatible = (img, props, significantRotation) => {
-  if (!props) return true;
-  if (props.rotated === false && img.rotated === true) {
-    // Requests to unrotate an image are always respected, even if the angle is very close to 0.
-    // This is because the intent may be to restore the raw user-uploaded image for an export, which should always be possible.
-    return false;
-  } if (props.rotated === true && img.rotated === false) {
-    // An unrotated image is considered compatible with a rotated request if the angle is very close to 0.
-    if (significantRotation) {
-      return false;
-    }
-  }
-
-  if (props.upscaled === true && img.upscaled === false || props.upscaled === false && img.upscaled === true) return false;
-
-  // The value 'native' is used for images uploaded from the user, and is essentially a default value.
-  // These cannot be considered incompatible with any color mode as the color of user-uploaded images is never edited (binarization aside).
-  if (props.colorMode && props.colorMode !== img.colorMode && img.colorMode !== 'native' && img.colorMode !== 'native') return false;
-  return true;
-};
-
 export const imageUtils = {
   getDims,
-  requiresUndo,
-  compatible,
 };

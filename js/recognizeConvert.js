@@ -305,10 +305,7 @@ async function calcRecognizeRotateArgs(doc, n, areaMode) {
   // Whether the page angle is already known (or needs to be detected)
   const angleKnown = typeof (angle) === 'number';
 
-  const nativeN = await doc.images.getNative(n);
-
-  // Calculate additional rotation to apply to page.  Rotation should not be applied if page has already been rotated.
-  const rotateDegrees = rotate && angle && Math.abs(angle || 0) > 0.05 && !nativeN.rotated ? angle * -1 : 0;
+  const rotateDegrees = rotate && angle && Math.abs(angle || 0) > 0.05 ? angle * -1 : 0;
   const rotateRadians = rotateDegrees * (Math.PI / 180);
 
   let saveBinaryImageArg = false;
@@ -316,11 +313,10 @@ async function calcRecognizeRotateArgs(doc, n, areaMode) {
   // The binary image is not saved when using "recognize area" as these intermediate images are cropped.
   if (!areaMode) {
     const binaryN = await doc.images.binary[n];
-    if (!binaryN || autoRotate && !binaryN.rotated && (!angleKnown || Math.abs(rotateRadians) > angleThresh)) saveBinaryImageArg = true;
+    if (!binaryN || autoRotate && binaryN.angle === 0 && (!angleKnown || Math.abs(rotateRadians) > angleThresh)) saveBinaryImageArg = true;
   }
 
   return {
-    angleThresh,
     angleKnown,
     rotateRadians,
     saveBinaryImageArg,
@@ -351,9 +347,7 @@ export async function recognizePageImp(
   doc, n, legacy, lstm, areaMode, tessOptions = {}, debugVis = false, langs = null, vanillaMode = false, signal = null,
 ) {
   if (!legacy && !lstm) throw new Error('recognizePageImp needs an engine: set legacy or lstm.');
-  const {
-    angleThresh, angleKnown, rotateRadians, saveBinaryImageArg,
-  } = await calcRecognizeRotateArgs(doc, n, areaMode);
+  const { angleKnown, rotateRadians, saveBinaryImageArg } = await calcRecognizeRotateArgs(doc, n, areaMode);
 
   const nativeN = await doc.images.getNative(n);
 
@@ -398,17 +392,8 @@ export async function recognizePageImp(
 
   if (!angleKnown && !areaMode) doc.pageMetrics[n].angle = (res.recognize.rotateRadians || 0) * (180 / Math.PI) * -1;
 
-  // An image is rotated if either the source was rotated or rotation was applied by Tesseract.
-  const isRotated = Boolean(res.recognize.rotateRadians || 0) || nativeN.rotated;
-
-  // Images from Tesseract should not overwrite the existing images in the case where rotateAuto is true,
-  // but no significant rotation was actually detected.
-  const significantRotation = Math.abs(res.recognize.rotateRadians || 0) > angleThresh;
-
-  const upscale = res.recognize.upscale || false;
-  if (saveBinaryImageArg && res.recognize.imageBinary && (significantRotation || !doc.images.binary[n])) {
-    doc.images.binaryProps[n] = { rotated: isRotated, upscaled: upscale, colorMode: 'binary' };
-    doc.images.binary[n] = new ImageWrapper(n, res.recognize.imageBinary, 'binary', isRotated, upscale);
+  if (saveBinaryImageArg && res.recognize.imageBinary) {
+    doc.images.binary[n] = new ImageWrapper(n, res.recognize.imageBinary, 'binary', (res.recognize.rotateRadians || 0) * (180 / Math.PI) * -1, res.recognize.upscale ? 2 : 1);
   }
 
   return res;
@@ -718,10 +703,7 @@ async function recognizeAllPages(
       };
 
       // Releasing here is safe because the compare and font-eval tail read only `binary`.
-      if (doc.inputData.pdfMode) {
-        doc.images.native[x] = undefined;
-        doc.images.nativeProps[x] = undefined;
-      }
+      if (doc.inputData.pdfMode) doc.images.native[x] = undefined;
     }).catch((err) => {
       // A chain never rejects, so the pump's race above cannot throw. A page that stopped on the cancel is not a failure.
       if (!run.failure && !(signal && signal.aborted)) run.failure = err;

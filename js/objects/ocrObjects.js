@@ -553,17 +553,17 @@ const getRegionText = (page, bbox) => {
  * Calculates adjustments to line x and y coordinates needed to auto-rotate the page.
  * This is the rotation applied to the first word in the line (not the entire line bbox).
  * @param {OcrLine} line
+ * @param {number} [angle] - Rotation angle in degrees, defaulting to `line.page.angle`.
  */
-function calcLineStartAngleAdj(line) {
+function calcLineStartAngleAdj(line, angle = line.page.angle) {
   if (!line.words[0]) {
     console.log('No words in line, report as bug.');
     return { x: 0, y: 0 };
   }
 
-  const angle = line.page.angle * -1;
   const dims = line.page.dims;
-  const sinAngle = Math.sin(angle * (Math.PI / 180));
-  const cosAngle = Math.cos(angle * (Math.PI / 180));
+  const sinAngle = Math.sin(-angle * (Math.PI / 180));
+  const cosAngle = Math.cos(-angle * (Math.PI / 180));
 
   // Use the bounding box that is closest to the left bound of the line.
   // Note that we intentionally use real characters here, rather than predicting the baseline using the line bounding box and `baseline`,

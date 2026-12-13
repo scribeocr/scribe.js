@@ -3678,10 +3678,9 @@ export class ScribeViewer {
       height: Math.abs(this.bbox.bottom - this.bbox.top),
     };
 
-    const imageRotated = true;
     const angle = this.doc.pageMetrics[n].angle || 0;
 
-    const imageCoords = scribe.utils.coords.canvasToImage(canvasCoordsPage, imageRotated, scribe.ScribeDoc.defaults.autoRotate, n, this.doc.pageMetrics, angle);
+    const imageCoords = scribe.utils.coords.canvasToImage(canvasCoordsPage, scribe.ScribeDoc.defaults.autoRotate, n, this.doc.pageMetrics, angle);
 
     imageCoords.left = Math.round(imageCoords.left);
     imageCoords.top = Math.round(imageCoords.top);

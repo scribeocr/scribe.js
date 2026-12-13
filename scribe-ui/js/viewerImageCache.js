@@ -14,8 +14,8 @@ export const IOS_WEBKIT = typeof navigator !== 'undefined'
 
 /**
  * @typedef {Object} ImageProperties
- * @property {boolean} [rotated]
- * @property {boolean} [upscaled]
+ * @property {number} [angle] - Deskew angle already applied to the source raster, in degrees.
+ * @property {number} [scale] - 1, or 2 for an upscaled page.
  * @property {('color'|'binary')} [colorMode]
  * @property {number} [rotation]
  * @property {number} [srcW] - Width of the source raster the canvas was drawn from.
@@ -25,13 +25,6 @@ export const IOS_WEBKIT = typeof navigator !== 'undefined'
  * @property {number} [cssW] - CSS width the canvas was styled with.
  * @property {number} [cssH] - CSS height the canvas was styled with.
  * @property {number} n
- */
-
-/**
- * @typedef {Object} ImagePropertiesRequest
- * @property {?boolean} [rotated]
- * @property {?boolean} [upscaled]
- * @property {?('color'|'binary')} [colorMode]
  */
 
 export class BitmapScheduler {
@@ -244,18 +237,14 @@ export class ViewerImageCache {
   }
 
   /**
-   * Compute the display rotation (deskew correction + user rotation) for page `n`, given whether the source raster is already rotated.
+   * Compute the display rotation in degrees for page `n`.
    * @param {number} n
-   * @param {boolean} [rotated]
+   * @param {number} [angle=0] - Deskew angle already applied to the source raster, in degrees.
    */
-  _displayRotation(n, rotated) {
+  _displayRotation(n, angle = 0) {
     const viewer = this._viewer();
-    let rotation = 0;
-    if (scribe.ScribeDoc.defaults.autoRotate && !rotated) {
-      rotation = (viewer.doc.pageMetrics[n].angle || 0) * -1;
-    } else if (!scribe.ScribeDoc.defaults.autoRotate && rotated) {
-      rotation = (viewer.doc.pageMetrics[n].angle || 0);
-    }
+    let rotation = angle;
+    if (scribe.ScribeDoc.defaults.autoRotate) rotation -= viewer.doc.pageMetrics[n].angle || 0;
     rotation += viewer.doc.pageMetrics[n].rotation || 0;
     return rotation;
   }
@@ -385,7 +374,7 @@ export class ViewerImageCache {
             this._fromStored.add(n);
           }
           return /** @type {ImageWrapper} */ (/** @type {unknown} */ ({
-            imageBitmap: bitmap, src: null, rotated: false, upscaled: false, colorMode: 'color', n,
+            imageBitmap: bitmap, src: null, angle: 0, scale: 1, colorMode: 'color', n,
           }));
         });
       } else {
@@ -486,7 +475,7 @@ export class ViewerImageCache {
       // Sampled before `getNative`/`getBinary` below, which populate the slot on a fresh render.
       const wasCached = (binary ? viewer.doc.images.binary : viewer.doc.images.native)[n] !== undefined;
 
-      const bg = binary ? await viewer.doc.images.getBinary(n, undefined, true) : await viewer.doc.images.getNative(n, undefined, true);
+      const bg = binary ? await viewer.doc.images.getBinary(n, undefined, true) : await viewer.doc.images.getNative(n, true);
       if (bg === SKIPPED) return SKIPPED;
       if (DEBUG_RENDER_SCHED && wasCached) {
         // This cache-hit trace pairs with the scheduler's render-dispatch trace: serving a page from cache dispatches no renderPdfPage.
@@ -498,7 +487,7 @@ export class ViewerImageCache {
       image = bmp;
     }
 
-    const rotation = this._displayRotation(n, backgroundImage.rotated);
+    const rotation = this._displayRotation(n, backgroundImage.angle);
     // The source may be a viewer raster, a native image, or a 2x binary upscale, so the box is derived from the bitmap's own dimensions.
     const box = this._pageCanvasBox(n, image.width, image.height, rotation);
 
@@ -535,8 +524,8 @@ export class ViewerImageCache {
     ctx.restore();
 
     const props = {
-      rotated: backgroundImage.rotated,
-      upscaled: backgroundImage.upscaled,
+      angle: backgroundImage.angle,
+      scale: backgroundImage.scale,
       colorMode: /** @type {'color'|'binary'} */ (backgroundImage.colorMode),
       rotation,
       srcW: image.width,
@@ -553,11 +542,10 @@ export class ViewerImageCache {
 
   /**
    * @param {number} n - Page number
-   * @param {ImagePropertiesRequest} [props]
    */
-  async getNativeBitmap(n, props) {
+  async getNativeBitmap(n) {
     const viewer = this._viewer();
-    const nativeN = await viewer.doc.images.getNative(n, props, true);
+    const nativeN = await viewer.doc.images.getNative(n, true);
     if (nativeN === SKIPPED) return SKIPPED;
     if (this._nativeBitmapPromises[n]) await this._nativeBitmapPromises[n];
     if (!nativeN.imageBitmap) {
@@ -571,11 +559,10 @@ export class ViewerImageCache {
 
   /**
    * @param {number} n - Page number
-   * @param {ImagePropertiesRequest} [props]
    */
-  async getBinaryBitmap(n, props) {
+  async getBinaryBitmap(n) {
     const viewer = this._viewer();
-    const binaryN = await viewer.doc.images.getBinary(n, props, true);
+    const binaryN = await viewer.doc.images.getBinary(n, undefined, true);
     if (binaryN === SKIPPED) return SKIPPED;
     if (this._binaryBitmapPromises[n]) await this._binaryBitmapPromises[n];
     if (!binaryN.imageBitmap) {
@@ -603,7 +590,7 @@ export class ViewerImageCache {
           rerender = true;
         } else {
           // The rotation is baked into the raster, so a changed display rotation needs a fresh draw.
-          const rotation = this._displayRotation(n, props.rotated);
+          const rotation = this._displayRotation(n, props.angle);
           if (Math.abs((props.rotation ?? 0) - rotation) > 0.01) rerender = true;
           if (this._usesViewerRaster()) {
             // A reused canvas never reaches `_getViewerSrc`, so an off-width source must be caught here too.

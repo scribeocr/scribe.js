@@ -167,6 +167,7 @@ export async function writePdf({
       confThreshMed,
       imageObjIndices: pageImageObjIndices,
       imageName,
+      imageAngle: hasImage ? images[k % images.length].angle || 0 : 0,
       regionImages,
       // `type == null` is a legacy highlight (UI/consolidated annots omit `type`).
       // Never emit 'redact' as an annotation; its marks are applied destructively at export instead.
@@ -354,8 +355,6 @@ ${xrefOffset}
 
 /**
  * Generates PDF objects for a single page of OCR data.
- * Generally returns an array of 2 strings, the first being the text content object, and the second being the page object.
- * If there is no text content, only the page object is returned.
  * @param {Object} params - Parameters object
  * @param {OcrPage} [params.pageObj]
  * @param {dims} params.inputDims
@@ -364,10 +363,9 @@ ${xrefOffset}
  * @param {number} params.parentIndex
  * @param {number} params.proofOpacity
  * @param {Object<string, PdfFontFamily>} params.pdfFonts
- * @param {('ebook'|'eval'|'proof'|'invis'|'annot')} params.textMode -
+ * @param {('ebook'|'eval'|'proof'|'invis'|'annot')} params.textMode
  * @param {number} params.angle
- * @param {boolean} [params.rotateOrientation=false] - If true, canvas is adjusted to flip width/height to account for image rotation
- *    of 90 or 270 degrees. This argument is currently only used in a dev script and may not be the best approach.
+ * @param {boolean} [params.rotateOrientation=false] - If true, flip page width and height to account for 90 or 270 degree rotation.
  * @param {boolean} [params.rotateText=false]
  * @param {boolean} [params.rotateBackground=false]
  * @param {number} [params.confThreshHigh=85]
@@ -375,6 +373,7 @@ ${xrefOffset}
  * @param {?import('../../font-parser/src/font.js').Font} [params.fontChiSim=null]
  * @param {Array<number>} [params.imageObjIndices=[]] - Array of image object indices
  * @param {?string} [params.imageName=null]
+ * @param {number} [params.imageAngle=0] - Angle the full-page image was already deskewed by, in degrees.
  * @param {Array<{objIndex: number, bbox: bbox, rotation: number}>} [params.regionImages=[]] - Sub-page images drawn at their bboxes under the text content.
  * @param {number} [params.pageRotation=0] - User rotation (multiple of 90) written as the page's /Rotate.
  * @param {Array<Annotation>} [params.pageAnnotations=[]] - Annotations (highlights + FreeText) for this page
@@ -400,6 +399,7 @@ async function ocrPageToPDF({
   confThreshMed = 75,
   imageObjIndices = [],
   imageName = null,
+  imageAngle = 0,
   regionImages = [],
   pageAnnotations = [],
   humanReadable = false,
@@ -448,10 +448,8 @@ async function ocrPageToPDF({
     }
 
     if (hasFullPageImage) {
-      let rotation = 0;
-      if (rotateBackground && Math.abs(angle ?? 0) > 0.05) {
-        rotation = angle;
-      }
+      let rotation = (rotateBackground ? (angle ?? 0) : 0) - imageAngle;
+      if (Math.abs(rotation) <= 0.05) rotation = 0;
 
       let x = 0;
       let y = 0;

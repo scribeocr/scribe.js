@@ -141,8 +141,6 @@ function clearImageCaches(doc) {
   const { images } = doc;
   images.native.length = 0;
   images.binary.length = 0;
-  images.nativeProps.length = 0;
-  images.binaryProps.length = 0;
 }
 
 /**
@@ -153,8 +151,6 @@ function renumberPages(doc) {
   const tag = (arr) => { for (let i = 0; i < arr.length; i++) if (arr[i]) arr[i].n = i; };
   tag(doc.layoutRegions.pages);
   tag(doc.layoutDataTables.pages);
-  tag(doc.images.nativeProps);
-  tag(doc.images.binaryProps);
 }
 
 /**

@@ -168,7 +168,7 @@ export const importImageFilesP = async (files) => {
   const images = [];
   for (let i = 0; i < files2.length; i++) {
     images[i] = await importImageFileToBase64(files2[i]).then(async (imgStr) => {
-      const imgWrapper = new ImageWrapper(i, imgStr, 'native', false, false);
+      const imgWrapper = new ImageWrapper(i, imgStr, 'native');
       return imgWrapper;
     });
   }
@@ -1029,7 +1029,7 @@ export async function importFiles(doc, files, options = {}) {
     doc.images.pageCount = imageFiles.length;
     for (let i = 0; i < imageFiles.length; i++) {
       doc.images.nativeSrc[i] = await importImageFileToBase64(imageFiles[i]).then(async (imgStr) => {
-        const imgWrapper = new ImageWrapper(i, imgStr, 'native', false, false);
+        const imgWrapper = new ImageWrapper(i, imgStr, 'native');
         const imageDims = await imageUtils.getDims(imgWrapper);
         doc.pageMetrics[i] = new PageMetrics(imageDims);
         return imgWrapper;

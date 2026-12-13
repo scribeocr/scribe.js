@@ -47,29 +47,23 @@ function rotateBoundingBox(boundingBox, rotateAngle, n, pageMetrics) {
 }
 
 /**
- * Transform from coordinates in canvas to coordinates in image.
+ * Transform a bounding box from canvas coordinates to deskewed image coordinates.
  *
  * @param {BoundingBox} canvasCoords - Bounding box in canvas coordinates.
- * @param {boolean} imageRotated - Whether target image is rotated.
- * @param {boolean} canvasRotated - Whether source canvas is rotated.
- * @param {number} n - Page number (index 0)
+ * @param {boolean} canvasRotated - Whether the source canvas is already rotated.
+ * @param {number} n - Page number (index 0).
  * @param {Array<PageMetrics>} pageMetrics - Page metrics for the document.
- * @param {number} angle - Angle of rotation.
- * @returns {BoundingBox} Bounding box in image coordinates.
+ * @param {number} [angle=0] - Rotation angle in degrees.
+ * @returns {BoundingBox} Bounding box in deskewed image coordinates.
  */
-function canvasToImage(canvasCoords, imageRotated, canvasRotated, n, pageMetrics, angle = 0) {
-  // If the rendered image has been rotated to match the user-specified rotation setting (or the angle is so small it doesn't matter)
-  // the only difference between coordinate systems is the left margin offset.
-  if (canvasRotated && imageRotated || !canvasRotated && !imageRotated || Math.abs(angle ?? 0) <= 0.05) {
+function canvasToImage(canvasCoords, canvasRotated, n, pageMetrics, angle = 0) {
+  if (canvasRotated || Math.abs(angle ?? 0) <= 0.05) {
     return {
       left: canvasCoords.left, top: canvasCoords.top, width: canvasCoords.width, height: canvasCoords.height,
     };
   }
 
-  // Otherwise, we must also account for rotation applied by the canvas
-  const rotateAngle = canvasRotated && !imageRotated ? angle : angle * -1;
-
-  canvasCoords = rotateBoundingBox(canvasCoords, rotateAngle, n, pageMetrics);
+  canvasCoords = rotateBoundingBox(canvasCoords, angle * -1, n, pageMetrics);
 
   // In addition to any roatation, the adjustment to the left margin (from "Auto-Standardize Left Margin" option) is applied
   return {
@@ -77,44 +71,8 @@ function canvasToImage(canvasCoords, imageRotated, canvasRotated, n, pageMetrics
   };
 }
 
-/**
- * Transform from coordinates in OCR data to coordinates on image.
- *
- * @param {BoundingBox} ocrCoords - Bounding box in OCR coordinates.
- * @param {number} n - Page number (index 0)
- * @param {import('./containers/imageContainer.js').ImageStore} images - Image cache for the document.
- * @param {Array<PageMetrics>} pageMetrics - Page metrics for the document.
- * @param {boolean} binary - Use binary image
- * @returns {Promise<BoundingBox>} Bounding box in image coordinates.
- */
-async function ocrToImage(ocrCoords, n, images, pageMetrics, binary = false) {
-  const imageN = binary ? await images.getBinary(n) : await images.getNative(n);
-
-  // If the image was never rotated or upscaled, then the xml and image coordinates are the same
-  if (!imageN.rotated && !imageN.upscaled) {
-    return (ocrCoords);
-  }
-
-  if (imageN.upscaled) {
-    ocrCoords.left *= 2;
-    ocrCoords.top *= 2;
-    ocrCoords.width *= 2;
-    ocrCoords.height *= 2;
-  }
-
-  if (imageN.rotated) {
-  // Otherwise, we must also account for rotation applied by the canvas
-    const rotateAngle = (pageMetrics[n].angle || 0) * -1;
-
-    rotateBoundingBox(ocrCoords, rotateAngle, n, pageMetrics);
-  }
-
-  return ocrCoords;
-}
-
 const coords = {
   canvasToImage,
-  ocrToImage,
 };
 
 export default coords;

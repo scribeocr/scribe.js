@@ -160,7 +160,7 @@ describe('Check auto-rotate features.', () => {
     const native0 = await doc.images.native[0];
     const upload0 = await doc.images.nativeSrc[0];
     expect(native0, 'recognition replaced the uploaded raster with a deskewed copy').toBe(upload0);
-    expect(native0.rotated, 'page raster is no longer in the upload frame after recognition').toBe(false);
+    expect(native0.angle, 'page raster is no longer in the upload frame after recognition').toBe(0);
 
     // Regression guard: the combined merge once decided which LSTM words belong to a Legacy line from page-frame boxes.
     // On a skewed page those are tall enough to reach the neighboring lines, so every line took words from above and below.
@@ -217,7 +217,7 @@ describe('Check auto-rotate features.', () => {
     const native0 = await doc.images.native[0];
     const upload0 = await doc.images.nativeSrc[0];
     expect(native0, 'recognition replaced the uploaded raster with a deskewed copy').toBe(upload0);
-    expect(native0.rotated, 'page raster is no longer in the upload frame after recognition').toBe(false);
+    expect(native0.angle, 'page raster is no longer in the upload frame after recognition').toBe(0);
   });
 
   afterAll(async () => {

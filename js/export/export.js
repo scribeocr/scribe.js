@@ -91,10 +91,9 @@ import { _buildPngDataUrl } from '../pdf/renderPdfPage.js';
  * @param {ImageWrapper} image
  * @param {Array<bbox>} rects
  * @param {dims} pageDims - Page dimensions in the same frame as `rects`.
- * @param {number} pageAngle - The page's deskew angle in degrees (`pageMetrics.angle`).
  * @returns {Promise<ImageWrapper>}
  */
-export async function paintRedactionsOntoImage(image, rects, pageDims, pageAngle) {
+export async function paintRedactionsOntoImage(image, rects, pageDims) {
   const drawable = image.imageBitmap || await ca.getImageBitmap(image.ensureSrc());
   const { width, height } = imageUtils.getDims(image);
   const canvas = await ca.createCanvas(width, height);
@@ -105,15 +104,12 @@ export async function paintRedactionsOntoImage(image, rects, pageDims, pageAngle
   ctx.drawImage(drawable, 0, 0);
   ctx.fillStyle = '#000000';
 
-  // Mirror the renderer's no-rotation threshold (imageContainer.js `transformImage`).
-  let angle = image.rotated ? (pageAngle || 0) : 0;
-  if (Math.abs(angle) < 0.05) angle = 0;
+  const angle = image.angle || 0;
   const rad = -angle * (Math.PI / 180);
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
   const sx = width / pageDims.width;
   const sy = height / pageDims.height;
-  // On a deskewed raster (image.rotated), map each rect's corners through the same rotate-about-image-center transform the renderer applied (rotateBbox in ocrObjects.js).
   for (const r of rects) {
     const corners = [
       [r.left * sx, r.top * sy], [r.right * sx, r.top * sy],
@@ -139,7 +135,7 @@ export async function paintRedactionsOntoImage(image, rects, pageDims, pageAngle
     }
   }
   const dataUrl = await _buildPngDataUrl(imageData, gray ? 'gray' : 'color');
-  return new ImageWrapper(image.n, dataUrl, image.colorMode, image.rotated, image.upscaled);
+  return new ImageWrapper(image.n, dataUrl, image.colorMode, image.angle, image.scale);
 }
 
 /**
@@ -174,7 +170,7 @@ export async function resolveRegionImage(region, image, pageDims) {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   let binary = '';
   for (let j = 0; j < bytes.length; j += 32768) binary += String.fromCharCode(...bytes.subarray(j, j + 32768));
-  return new ImageWrapper(region.page.n, `data:image/jpeg;base64,${btoa(binary)}`, image.colorMode, image.rotated, image.upscaled);
+  return new ImageWrapper(region.page.n, `data:image/jpeg;base64,${btoa(binary)}`, image.colorMode, image.angle, image.scale);
 }
 
 // Transport granularity only: this batch size does not affect the output bytes.
@@ -1026,8 +1022,9 @@ async function* exportChunks(doc, format, options) {
 
       // Build a fresh PDF from rendered images: reached for image inputs, or a PDF exported with the overlay disabled.
       if (!insertInputPDF) {
-        const props = { rotated: rotateBackground, upscaled: false, colorMode };
         const binary = colorMode === 'binary';
+        // Pass undefined to deskew each black-and-white page by its page angle, or 0 to keep it unrotated.
+        const angle = rotateBackground ? undefined : 0;
 
         // An image could be rendered if either (1) binary is selected or (2) the input data is a PDF.
         // Otherwise, the images uploaded by the user are used.
@@ -1035,7 +1032,7 @@ async function* exportChunks(doc, format, options) {
         const includeImages = doc.inputData.pdfMode || doc.inputData.imageMode;
 
         // Pre-render to benefit from parallel processing, since the loop below is synchronous.
-        if (renderImage && includeImages) await doc.images.preRenderRange({ pageArr, binary, props });
+        if (renderImage && includeImages) await doc.images.preRenderRange({ pageArr, binary, angle });
 
         /** @type {ImageWrapper[]} */
         const images = [];
@@ -1043,15 +1040,15 @@ async function* exportChunks(doc, format, options) {
           for (const i of pageArr) {
             let image;
             if (binary) {
-              image = await doc.images.getBinary(i, props);
+              image = await doc.images.getBinary(i, angle);
             } else if (doc.inputData.pdfMode) {
-              image = await doc.images.getNative(i, props);
+              image = await doc.images.getNative(i);
             } else {
               image = await doc.images.nativeSrc[i];
             }
             // The raster itself contains the redacted content, so the pixels are painted over.
             if (redactRectsByPage.has(i)) {
-              image = await paintRedactionsOntoImage(image, redactRectsByPage.get(i), doc.pageMetrics[i].dims, doc.pageMetrics[i].angle || 0);
+              image = await paintRedactionsOntoImage(image, redactRectsByPage.get(i), doc.pageMetrics[i].dims);
             }
             images.push(image);
             doc.progressHandler({ n: i, type: 'export', info: {} });
@@ -1116,29 +1113,30 @@ async function* exportChunks(doc, format, options) {
   } else if (format === 'html') {
     const images = /** @type {Array<ImageWrapper>} */ ([]);
     if (includeImagesOpt) {
-      const props = { rotated: autoRotate, upscaled: false, colorMode };
       const binary = colorMode === 'binary';
+      // Pass undefined to deskew each black-and-white page by its page angle, or 0 to keep it unrotated.
+      const angle = autoRotate ? undefined : 0;
 
       // An image could be rendered if either (1) binary is selected or (2) the input data is a PDF.
       // Otherwise, the images uploaded by the user are used.
       const renderImage = binary || doc.inputData.pdfMode;
 
       // Pre-render to benefit from parallel processing, since the loop below is synchronous.
-      if (renderImage) await doc.images.preRenderRange({ pageArr, binary, props });
+      if (renderImage) await doc.images.preRenderRange({ pageArr, binary, angle });
 
       for (const i of pageArr) {
         /** @type {ImageWrapper} */
         let image;
         if (binary) {
-          image = await doc.images.getBinary(i, props);
+          image = await doc.images.getBinary(i, angle);
         } else if (doc.inputData.pdfMode) {
-          image = await doc.images.getNative(i, props);
+          image = await doc.images.getNative(i);
         } else {
           image = await doc.images.nativeSrc[i];
         }
         // The raster itself contains the redacted content, so the pixels are painted over.
         if (redactRectsByPage.has(i)) {
-          image = await paintRedactionsOntoImage(image, redactRectsByPage.get(i), doc.pageMetrics[i].dims, doc.pageMetrics[i].angle || 0);
+          image = await paintRedactionsOntoImage(image, redactRectsByPage.get(i), doc.pageMetrics[i].dims);
         }
         // The writer reads each page's image by page index, so a subset leaves gaps.
         images[i] = image;

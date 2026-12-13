@@ -124,12 +124,13 @@ export async function drawDebugImages(args) {
  */
 export async function renderPageStatic(doc, page, options = {}) {
   const autoRotate = options.autoRotate ?? scribeDocDefaults.autoRotate;
-  const image = await doc.images.getNative(page.n, { rotated: autoRotate, upscaled: false });
+  const image = await doc.images.getNative(page.n);
 
   return gs.renderPageStaticImp({
     page,
     image,
     angle: doc.pageMetrics[page.n].angle,
+    autoRotate,
     docId: doc.fonts.id,
   });
 }

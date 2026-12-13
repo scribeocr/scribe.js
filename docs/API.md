@@ -390,10 +390,16 @@ Remove all highlights previously added by `addHighlights`.
 
 ### Rendering methods
 
-#### `doc.renderPageStatic(page)`
+#### `doc.renderPageStatic(page, options?)`
 
-Render a page to a canvas, including the OCR text drawn over the page image. `page` is a page
-number or page object.
+Render a page's image with its text drawn over it.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `page` | `OcrPage` | — | The page to draw. |
+| `options.autoRotate` | `boolean` | `ScribeDoc.defaults.autoRotate` (`true`) | Deskew the page image and draw text horizontally when `true`, or keep the original page skew and rotate text by the page's angle when `false`. |
+
+Returns `Promise<Blob \| string>`: a `Blob` in a browser, a PNG data URL in Node.js. (Async)
 
 #### `doc.renderPageImage(n, options?)`
 
