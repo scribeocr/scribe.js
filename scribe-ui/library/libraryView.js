@@ -186,16 +186,19 @@ const RESUME_STORAGE_KEY = 'scribe-library-resume';
  * @typedef {{kind: 'doc', from: string, to: string, hash: string, arrivedBefore: ?number} | {kind: 'dir', from: string, to: string, index: number}} LibraryMove
  */
 
-/**
- * List-view columns, left to right, per view mode.
- */
+/** List-view columns, left to right, per view mode. */
 const LIST_COLUMNS = {
-  list: [{ min: 180 }, { min: 70 }, { min: 70 }, { min: 104 }, { min: 112 }],
-  compact: [{ min: 180 }, { min: 70 }, { min: 70 }, { min: 104 }, { min: 112 }, { min: 76 }],
+  list: [{ min: 180 }, { min: 58 }, { min: 66 }, { min: 104 }, { min: 112 }],
+  compact: [{ min: 180 }, { min: 58 }, { min: 66 }, { min: 104 }, { min: 112 }, { min: 76 }],
 };
 /** Name's minimum width in the folder column's Compact view. */
 const COLUMN_COMPACT_NAME_MIN = 150;
 
+/**
+ * Name's minimum width in the folder column's List view.
+ * Kept wide enough that the Pages column does not fit beside Name at the default 260px column width.
+ */
+const COLUMN_LIST_NAME_MIN = 195;
 /**
  * How far past its box a row's title may run and still be shown whole.
  * It must not exceed the name cell's side padding, past which the cell clips the title with no ellipsis.
@@ -457,8 +460,9 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-retry:hover { text-decoration: underline; }
 .scribe-pdf-viewer .scribe-library-retry:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: 1px; border-radius: 3px; }
 @media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-badge.progress.alive::after { content: none; } }
-.scribe-pdf-viewer .scribe-library-body.list-mode { padding: 0; }
-.scribe-pdf-viewer .scribe-library-lhead { position: sticky; top: 0; z-index: 2; display: grid; grid-template-columns: var(--scribe-library-cols, minmax(240px, 1fr) 70px 80px 110px 110px 120px); min-width: min-content; align-items: stretch; height: 30px; padding: 0 8px; border-bottom: 1px solid var(--scribe-line); background: var(--scribe-surface); color: var(--scribe-ink-2); font-size: 12px; font-weight: 600; user-select: none; }
+/* The list host scrolls in place of the body, so the stable gutter moves to it: its width then holds whether or not the folder scrolls. */
+.scribe-pdf-viewer .scribe-library-body.list-mode { padding: 0; scrollbar-gutter: auto; }
+.scribe-pdf-viewer .scribe-library-lhead { position: sticky; top: 0; z-index: 2; display: grid; grid-template-columns: var(--scribe-library-cols, minmax(240px, 1fr) 70px 80px 110px 110px 120px); min-width: min-content; align-items: stretch; height: 30px; padding: 0 0 0 8px; border-bottom: 1px solid var(--scribe-line); background: var(--scribe-surface); color: var(--scribe-ink-2); font-size: 12px; font-weight: 600; user-select: none; }
 .scribe-pdf-viewer .scribe-library-lhead.cols-cf { grid-template-columns: var(--scribe-library-cols, minmax(260px, 1fr) 90px 80px 130px 130px); }
 .scribe-pdf-viewer .scribe-library-lhead > * { position: relative; display: flex; align-items: center; gap: 4px; min-width: 0; padding: 0 6px; white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-lhead > :first-child, .scribe-pdf-viewer .scribe-library-row > :first-child { padding: 0 10px; }
@@ -476,7 +480,7 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-cols-drag * { cursor: col-resize !important; }
 .scribe-pdf-viewer.scribe-coarse .scribe-library-hres { display: none; }
 /* The scroll margin is the sticky column header's height, so a row scrolled into view is not hidden behind it. */
-.scribe-pdf-viewer .scribe-library-row { display: grid; grid-template-columns: var(--scribe-library-cols, minmax(240px, 1fr) 70px 80px 110px 110px 120px); min-width: min-content; align-items: center; height: 34px; padding: 0 8px; cursor: pointer; border-bottom: 1px solid color-mix(in srgb, var(--scribe-line) 55%, transparent); font-size: 13px; user-select: none; touch-action: pan-y; scroll-margin-top: 31px; }
+.scribe-pdf-viewer .scribe-library-row { display: grid; grid-template-columns: var(--scribe-library-cols, minmax(240px, 1fr) 70px 80px 110px 110px 120px); min-width: min-content; align-items: center; height: 34px; padding: 0 0 0 8px; cursor: pointer; border-bottom: 1px solid color-mix(in srgb, var(--scribe-line) 55%, transparent); font-size: 13px; user-select: none; touch-action: pan-y; scroll-margin-top: 31px; }
 .scribe-pdf-viewer .scribe-library-row > * { min-width: 0; padding: 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-row:hover:where(.scribe-library-surface:not(.card-drag) *) { background: var(--scribe-hover); }
 .scribe-pdf-viewer .scribe-library-row.selected { background: var(--scribe-active); box-shadow: inset 2px 0 0 var(--scribe-accent); }
@@ -541,7 +545,7 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-cols-drop-3 .scribe-library-lhead > :nth-child(4), .scribe-pdf-viewer .scribe-library-cols-drop-3 .scribe-library-row > :nth-child(4) { display: none; }
 .scribe-pdf-viewer .scribe-library-cols-drop-4 .scribe-library-lhead > :nth-child(5), .scribe-pdf-viewer .scribe-library-cols-drop-4 .scribe-library-row > :nth-child(5) { display: none; }
 .scribe-pdf-viewer .scribe-library-cols-drop-5 .scribe-library-lhead > :nth-child(6), .scribe-pdf-viewer .scribe-library-cols-drop-5 .scribe-library-row > :nth-child(6) { display: none; }
-.scribe-pdf-viewer .scribe-library-rlist { width: 100%; height: 100%; box-sizing: border-box; overflow-y: auto; overflow-x: hidden; background: var(--scribe-surface); outline: none; }
+.scribe-pdf-viewer .scribe-library-rlist { width: 100%; height: 100%; box-sizing: border-box; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; background: var(--scribe-surface); outline: none; }
 .scribe-pdf-viewer .scribe-library-rlist::-webkit-scrollbar { width: 6px; }
 .scribe-pdf-viewer .scribe-library-rlist::-webkit-scrollbar-track { background: transparent; }
 .scribe-pdf-viewer .scribe-library-rlist::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
@@ -6553,9 +6557,13 @@ export function createLibraryInstance(viewer, opts) {
     const rows = document.createElement('div');
     rows.dataset.band = 'rows';
     const cols = LIST_COLUMNS[viewMode];
-    const mins = cols.map((c, j) => (j === 0 && !comfortable && form === 'column' ? COLUMN_COMPACT_NAME_MIN : c.min));
+    const mins = cols.map((c, j) => {
+      if (j !== 0 || form !== 'column') return c.min;
+      return comfortable ? COLUMN_LIST_NAME_MIN : COLUMN_COMPACT_NAME_MIN;
+    });
     // Measure the scrolling host, never the header, which reports its own overflow once it carries wide tracks.
-    const availCols = () => host.clientWidth - 16;
+    // The 8 is the rows' left padding.
+    const availCols = () => host.clientWidth - 8;
     /** @type {?number[]} Content widths per column. */
     let colFits = null;
     /** @type {Set<number>} */
@@ -6595,6 +6603,7 @@ export function createLibraryInstance(viewer, opts) {
         handle.hidden = j === last;
         handle.setAttribute('aria-valuenow', String(eff[j]));
       });
+        handle.setAttribute('aria-valuemin', String(mins[j]));
       colRows = new WeakSet();
       markSnug(rows.querySelectorAll(':scope > .scribe-library-row'));
     };
@@ -6616,6 +6625,7 @@ export function createLibraryInstance(viewer, opts) {
         fit[j] = cell.getBoundingClientRect().width + (cell.hasAttribute('data-sort-key') && !cell.querySelector('.ar') ? arrowW : 0);
       });
       for (const row of rows.querySelectorAll(':scope > .scribe-library-row')) {
+        mins[j] = Math.max(mins[j], Math.ceil(fit[j]));
         [...row.children].forEach((cell, j) => {
           fit[j] = Math.max(fit[j], cell.getBoundingClientRect().width);
         });
@@ -6727,7 +6737,6 @@ export function createLibraryInstance(viewer, opts) {
       handle.setAttribute('role', 'separator');
       handle.setAttribute('aria-orientation', 'vertical');
       handle.setAttribute('aria-label', `Resize the ${label} column`);
-      handle.setAttribute('aria-valuemin', String(mins[i]));
       handle.addEventListener('pointerdown', (e) => {
         if (e.button !== 0) return;
         e.preventDefault();
