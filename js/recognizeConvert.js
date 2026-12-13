@@ -334,17 +334,18 @@ async function calcRecognizeRotateArgs(doc, n, areaMode) {
  *
  * @param {ScribeDoc} doc
  * @param {number} n - Page number to recognize.
- * @param {boolean} legacy - Run the Legacy engine. At least one engine must be named.
+ * @param {boolean} legacy - Run the Legacy engine.
+ *   At least one of `legacy` or `lstm` must be true.
  * @param {boolean} lstm - Run the LSTM engine.
- * @param {boolean} areaMode -
+ * @param {boolean} areaMode - Recognize only the region in `tessOptions.rectangle`.
+ *   Skips skew detection, leaves the page angle unchanged, and does not save the black-and-white image.
  * @param {Object<string, string>} tessOptions - Options to pass to Tesseract.js.
  * @param {boolean} [debugVis=false] - Generate instructions for debugging visualizations.
- * @param {?Array<string>} [langs=null] - Languages for this job. When set, the worker ensures its
- *    engine matches before recognizing, so concurrent documents in different languages stay isolated.
+ * @param {?Array<string>} [langs=null] - Languages for this job.
+ *   When set, the worker ensures its engine matches before recognizing, so concurrent documents in different languages stay isolated.
  * @param {boolean} [vanillaMode=false] - Use the vanilla Tesseract.js model.
- * @param {?AbortSignal} [signal=null] - The run's cancel signal. A page whose run was canceled while it waited for the pool is not sent to a worker.
- * @returns {Promise<Awaited<ReturnType<typeof import('./worker/generalWorker.js').recognizeAndConvert>>>} The page's result: `recognize` and `convert`.
- *    `convert.page` holds the page.
+ * @param {?AbortSignal} [signal=null] - Abort signal to cancel recognition before a queued page is sent to a worker.
+ * @returns {Promise<Awaited<ReturnType<typeof import('./worker/generalWorker.js').recognizeAndConvert>>>} The raw recognition output and converted page.
  */
 export async function recognizePageImp(
   doc, n, legacy, lstm, areaMode, tessOptions = {}, debugVis = false, langs = null, vanillaMode = false, signal = null,
@@ -358,14 +359,18 @@ export async function recognizePageImp(
 
   if (!nativeN) throw new Error(`No image source found for page ${n}`);
 
+  // Disable auto-rotation in area mode because Tesseract rotates the whole page before cropping, which shifts pixels out from under the caller's rectangle.
   const config = {
     ...{
-      rotateRadians, rotateAuto: !angleKnown, legacy, lstm,
+      rotateRadians, rotateAuto: !angleKnown && !areaMode, legacy, lstm,
     },
     ...tessOptions,
   };
 
   const pageDims = doc.pageMetrics[n].dims;
+
+  // Initialize the worker pool for direct callers because recognizeAndConvert skips setup when langs is null and does not pass opt.langPath.
+  await gs.initTesseract({ anyOk: true, vanillaMode, langs: langs || undefined });
 
   throwIfAborted(signal);
 
@@ -391,7 +396,7 @@ export async function recognizePageImp(
     console.log(`Page ${n} recognition time: ${elapsedSec.toFixed(2)}s`);
   }
 
-  if (!angleKnown) doc.pageMetrics[n].angle = (res.recognize.rotateRadians || 0) * (180 / Math.PI) * -1;
+  if (!angleKnown && !areaMode) doc.pageMetrics[n].angle = (res.recognize.rotateRadians || 0) * (180 / Math.PI) * -1;
 
   // An image is rotated if either the source was rotated or rotation was applied by Tesseract.
   const isRotated = Boolean(res.recognize.rotateRadians || 0) || nativeN.rotated;

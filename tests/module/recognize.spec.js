@@ -121,6 +121,13 @@ describe('Check that font optimization works with italics.', () => {
 describe('Check auto-rotate features.', () => {
   test('Baseline overlap is decent', async () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/simple_paragraph.png`]);
+    const area = await doc.recognizePageImp(0, true, true, true, {
+      rectangle: {
+        left: 77, top: 10, width: 157, height: 36,
+      },
+      tessedit_pageseg_mode: '8',
+    });
+    expect(area.convert.page.pageObj.lines.flatMap((line) => line.words.map((word) => word.text)), 'an area read on a freshly opened image, before any recognition, does not return the boxed word').toEqual(['announced']);
     await doc.recognize({
       modeAdv: 'legacy',
     });
@@ -132,6 +139,14 @@ describe('Check auto-rotate features.', () => {
 
   test('Overlap with clockwise rotation is decent', async () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/simple_paragraph_rot5.png`]);
+    const area = await doc.recognizePageImp(0, true, true, true, {
+      rectangle: {
+        left: 501, top: 57, width: 158, height: 41,
+      },
+      tessedit_pageseg_mode: '8',
+    });
+    expect(area.convert.page.pageObj.lines.flatMap((line) => line.words.map((word) => word.text)), 'an area read before the angle is known does not read the box as drawn on the page').toEqual(['acquisition']);
+    expect(doc.pageMetrics[0].angle, 'an area read before the angle is known writes the detected angle to the page').toBe(null);
     // 'quality' must select both engines. The pass-time and alternative-reading assertions below fail if it selects one.
     await doc.recognize({
       mode: 'quality',

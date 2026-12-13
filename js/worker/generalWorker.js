@@ -202,11 +202,8 @@ const reinitialize = async ({
 export const recognizeAndConvert = async ({
   image, options, output, n, pageDims, knownAngle = null, langs = null, vanillaMode = false, docId = null, sourcePageN = null,
 }) => {
-  // Ensure this worker's Tesseract engine matches the job's language before recognizing.
-  // This makes the config part of the job (not a separate broadcast another document could race),
-  // so documents in different languages can share the pool.
-  // `reinitialize` early-returns when the config is unchanged, so same-language documents pay nothing.
-  if (langs) {
+  // Check language and build per job so concurrent documents sharing the worker pool do not race on worker configuration.
+  if (langs || vanillaMode !== vanillaMode_) {
     await reinitialize({
       langs, oem: null, vanillaMode, config: {},
     });

@@ -357,7 +357,7 @@ export class gs {
   static initTesseract = async ({
     anyOk = true, vanillaMode = false, langs = ['eng'], config = {},
   }) => {
-    await gs.schedulerReady;
+    await gs.getGeneralScheduler();
 
     if (anyOk && gs.schedulerReadyTesseract) return gs.schedulerReadyTesseract;
 

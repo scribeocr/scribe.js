@@ -307,10 +307,24 @@ Compare two of this document's text layers page by page.
 Returns `Promise<{ ocr, metrics, debug, errors }>`, each an array by 0-based page index. A page
 missing from either layer is skipped. (Async)
 
-#### `doc.recognizePageImp(n, legacy, lstm, areaMode, tessOptions?, debugVis?, langs?, vanillaMode?)`
+#### `doc.recognizePageImp(n, legacy, lstm, areaMode, tessOptions?, debugVis?, langs?, vanillaMode?, signal?)`
 
-Low-level recognition of a single page (or sub-region) with fine-grained engine control.
-Most callers should use [`recognize`](#docrecognizeoptions) instead. (Async)
+Recognize one page, or one box on it, with the engines named.
+Most callers should use [`recognize`](#docrecognizeoptions) instead. The result is returned and the document's text is left as it is.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `n` | `number` | — | 0-based page index. |
+| `legacy` | `boolean` | — | Run the Legacy engine. |
+| `lstm` | `boolean` | — | Run the LSTM engine. |
+| `areaMode` | `boolean` | — | Read the box in `tessOptions.rectangle` alone, with no skew detection and no change to the page's angle. |
+| `tessOptions` | `Object` | `{}` | Engine options: `rectangle`, a `{ left, top, width, height }` box in pixels on the page turned by its known angle; `upscale`; and any Tesseract parameter by name. |
+| `debugVis` | `boolean` | `false` | Also return the engine's layout visualization as `recognize.debugVis`. |
+| `langs` | `?Array<string>` | `null` | Languages for this call; `null` keeps the loaded engine's, or loads `['eng']` when none is loaded. |
+| `vanillaMode` | `boolean` | `false` | Use the unmodified upstream Tesseract.js engine. |
+| `signal` | `?AbortSignal` | `null` | Cancels the call; a page still waiting for a worker is not sent. |
+
+Returns `Promise<{ recognize, convert, recognitionTime }>`: `recognize` is the engine's output, `convert.page.pageObj` the recognized `OcrPage`, and `recognitionTime` the job's time in ms. Throws when neither engine is named, when the page has no image, and when `signal` aborts (`AbortError`). (Async)
 
 #### `doc.evalOCRPage(params)`
 

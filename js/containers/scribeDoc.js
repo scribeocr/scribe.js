@@ -2062,10 +2062,11 @@ export class ScribeDoc {
    * @param {Parameters<typeof recognizePageImpImpl>[6]} [debugVis]
    * @param {Parameters<typeof recognizePageImpImpl>[7]} [langs]
    * @param {Parameters<typeof recognizePageImpImpl>[8]} [vanillaMode]
+   * @param {Parameters<typeof recognizePageImpImpl>[9]} [signal]
    * @returns {ReturnType<typeof recognizePageImpImpl>}
    */
-  recognizePageImp(n, legacy, lstm, areaMode, tessOptions = {}, debugVis = false, langs = null, vanillaMode = false) {
-    return recognizePageImpImpl(this, n, legacy, lstm, areaMode, tessOptions, debugVis, langs, vanillaMode);
+  recognizePageImp(n, legacy, lstm, areaMode, tessOptions = {}, debugVis = false, langs = null, vanillaMode = false, signal = null) {
+    return recognizePageImpImpl(this, n, legacy, lstm, areaMode, tessOptions, debugVis, langs, vanillaMode, signal);
   }
 
   /**
