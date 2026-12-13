@@ -158,13 +158,13 @@ export async function evalPagesFont(docFonts, images, pageMetrics, font, pageArr
     if (wordsTotal > n) break;
     if (!pageArr[i]) continue;
 
-    const imageI = await images.getBinary(i);
+    const imageI = await images.getBinary(pageArr[i].n);
 
     const res = await gs.evalPageFont({
       font,
       page: pageArr[i],
       binaryImage: imageI,
-      pageMetricsObj: pageMetrics[i],
+      pageMetricsObj: pageMetrics[pageArr[i].n],
       opt,
       docId: docFonts.id,
     });
@@ -273,9 +273,10 @@ const calcBestFonts = (fontMetrics) => {
  * @param {ScribeDoc} doc
  * @param {string} layer - Name of the text layer to evaluate, or `'active'`.
  * @param {boolean} [evaluate=true] - Whether to score fonts against page images and update the default fonts and `enableOpt`.
+ * @param {?Array<number>} [pages=null] - 0-based page indices to score, defaulting to the first five pages.
  * @returns {Promise<boolean>} Whether optimized fonts are enabled.
  */
-export async function runOptimization(doc, layer, evaluate = true) {
+export async function runOptimization(doc, layer, evaluate = true, pages = null) {
   const docFonts = doc.fonts;
   const { images, pageMetrics } = doc;
   await loadBuiltInFontsRaw();
@@ -301,12 +302,9 @@ export async function runOptimization(doc, layer, evaluate = true) {
 
   // If image data exists, select the correct font by comparing to the image.
   if (evaluate && (images.inputModes.image || images.inputModes.pdf)) {
-    // Evaluate default fonts using up to 5 pages.
-    const pageNum = Math.min(images.pageCount, 5);
-
     const serifCandidates = await getSerifCandidateFonts(docFonts.state.charMetrics, doc.pageStore, layer);
 
-    const evalPages = Array.from({ length: pageNum }, (_, n) => doc.pageStore.readOnlyPage(n, layer, true));
+    const evalPages = (pages || Array.from({ length: Math.min(images.pageCount, 5) }, (_, n) => n)).map((n) => doc.pageStore.readOnlyPage(n, layer, true));
     docFonts.rawMetrics = await evaluateFonts(docFonts, images, pageMetrics, evalPages, false, serifCandidates);
     const bestMetricsRaw = calcBestFonts(docFonts.rawMetrics);
 

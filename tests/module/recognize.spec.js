@@ -151,6 +151,7 @@ describe('Check auto-rotate features.', () => {
     await doc.recognize({
       mode: 'quality',
     });
+    expect(doc.images.binary.filter(Boolean).length, 'a recognition left black-and-white pages in the store').toBe(0);
 
     if (!doc.fonts.rawMetrics) throw new Error('DebugData.evalRaw is not defined');
     if (!doc.fonts.optMetrics) throw new Error('DebugData.evalOpt is not defined');
@@ -413,6 +414,26 @@ describe('Check vanilla recognition engine.', () => {
   test('The built-in engine comes back after a vanilla run in the same session', async () => {
     await doc.recognize({ mode: 'quality' });
     expect(doc.getPage(0).textSource, 'a run after a vanilla run in the same session still used the vanilla engine').toBe('scribe.js');
+  });
+
+  afterAll(async () => {
+    await scribe.terminate();
+  });
+});
+
+describe('Check that the font evaluation follows the recognized pages.', () => {
+  beforeAll(async () => {
+    doc = await scribe.openDocument([
+      `${ASSETS_PATH}/simple.png`, `${ASSETS_PATH}/italics_1.png`, `${ASSETS_PATH}/bill.png`,
+      `${ASSETS_PATH}/analyst_report.png`, `${ASSETS_PATH}/article_italics.png`, `${ASSETS_PATH}/simple_paragraph.png`,
+    ]);
+    await doc.recognize({ modeAdv: 'legacy', ocrPages: [false, false, false, false, false, true] });
+  });
+
+  test('A run over the sixth page alone evaluates the fonts on that page', () => {
+    expect(doc.fonts.rawMetrics.NimbusRoman, 'a run that left out the first five pages scored no font against the sixth').toBeLessThan(0.45);
+    expect(doc.fonts.optMetrics.NimbusRoman, 'the optimized fonts were not scored against the sixth page').toBeLessThan(0.45);
+    expect(doc.images.binary.filter(Boolean).length, 'a recognition left black-and-white pages in the store').toBe(0);
   });
 
   afterAll(async () => {

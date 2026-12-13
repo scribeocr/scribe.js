@@ -2106,10 +2106,11 @@ export class ScribeDoc {
   /**
    * Run font optimization and validation for this document.
    * @param {string} [layer] - Name of the text layer to validate fonts against, defaulting to `'active'`.
+   * @param {Parameters<typeof runOptimizationImpl>[3]} [pages] - 0-based page indices to score, defaulting to the first five pages.
    * @returns {ReturnType<typeof runOptimizationImpl>}
    */
-  runOptimization(layer = 'active') {
-    return runOptimizationImpl(this, layer);
+  runOptimization(layer = 'active', pages = null) {
+    return runOptimizationImpl(this, layer, true, pages);
   }
 
   /**

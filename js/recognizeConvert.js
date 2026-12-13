@@ -341,13 +341,15 @@ async function calcRecognizeRotateArgs(doc, n, areaMode) {
  *   When set, the worker ensures its engine matches before recognizing, so concurrent documents in different languages stay isolated.
  * @param {boolean} [vanillaMode=false] - Use the vanilla Tesseract.js model.
  * @param {?AbortSignal} [signal=null] - Abort signal to cancel recognition before a queued page is sent to a worker.
+ * @param {boolean} [saveBinary=true] - Save the black-and-white image produced by the engine.
  * @returns {Promise<Awaited<ReturnType<typeof import('./worker/generalWorker.js').recognizeAndConvert>>>} The raw recognition output and converted page.
  */
 export async function recognizePageImp(
-  doc, n, legacy, lstm, areaMode, tessOptions = {}, debugVis = false, langs = null, vanillaMode = false, signal = null,
+  doc, n, legacy, lstm, areaMode, tessOptions = {}, debugVis = false, langs = null, vanillaMode = false, signal = null, saveBinary = true,
 ) {
   if (!legacy && !lstm) throw new Error('recognizePageImp needs an engine: set legacy or lstm.');
-  const { angleKnown, rotateRadians, saveBinaryImageArg } = await calcRecognizeRotateArgs(doc, n, areaMode);
+  const { angleKnown, rotateRadians, saveBinaryImageArg: binaryWanted } = await calcRecognizeRotateArgs(doc, n, areaMode);
+  const saveBinaryImageArg = saveBinary && binaryWanted;
 
   const nativeN = await doc.images.getNative(n);
 
@@ -642,6 +644,7 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
 }
 
 /**
+ * Run OCR across all selected pages of `doc`.
  * @param {ScribeDoc} doc
  * @param {boolean} legacy
  * @param {boolean} lstm
@@ -649,11 +652,15 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
  * @param {Array<string>} [langs=['eng']]
  * @param {boolean} [vanillaMode=false]
  * @param {Object<string, string>} [config={}]
- * @param {?boolean[]} [ocrPageMask=null] - Per-page mask. When set, only `true` pages are recognized.
- * @param {?AbortSignal} [signal=null] - The run's cancel signal. Once it fires no further page is scheduled and the pages already on a worker land, then the run throws an AbortError.
+ * @param {?boolean[]} [ocrPageMask=null] - Per-page mask.
+ *   When set, only `true` pages are recognized.
+ * @param {?AbortSignal} [signal=null] - Abort signal for the run.
+ *   Once aborted, no further pages are scheduled, in-flight pages finish, and the run throws an AbortError.
+ * @param {?Set<number>} [binaryPages=null] - Page indices for which to save black-and-white images.
+ *   When `null`, black-and-white images are saved for all recognized pages.
  */
 async function recognizeAllPages(
-  doc, legacy = true, lstm = true, mainData = false, langs = ['eng'], vanillaMode = false, config = {}, ocrPageMask = null, signal = null,
+  doc, legacy = true, lstm = true, mainData = false, langs = ['eng'], vanillaMode = false, config = {}, ocrPageMask = null, signal = null, binaryPages = null,
 ) {
   const inputPages = ocrPageMask ? [...Array(doc.images.pageCount).keys()].filter((i) => ocrPageMask[i]) : [...Array(doc.images.pageCount).keys()];
 
@@ -686,7 +693,7 @@ async function recognizeAllPages(
     if ((signal && signal.aborted) || run.failure) break;
     while (inFlight.size >= maxInFlight) await Promise.race(inFlight);
     if ((signal && signal.aborted) || run.failure) break;
-    const chain = recognizePageImp(doc, x, legacy, lstm, false, configPage, scribeDocDefaults.debugVis, langs, vanillaMode, signal).then(async (res) => {
+    const chain = recognizePageImp(doc, x, legacy, lstm, false, configPage, scribeDocDefaults.debugVis, langs, vanillaMode, signal, !binaryPages || binaryPages.has(x)).then(async (res) => {
       // A page that lands after the run stopped must not write into a document that is being put back.
       if ((signal && signal.aborted) || run.failure) return;
       if (res.recognize.debugVis) {
@@ -1332,7 +1339,10 @@ export async function recognize(doc, options = {}) {
 
     // Tesseract is the "main" data, which the page metrics come from, unless user-uploaded data exists.
     const dual = oemMode === 'combined';
-    await recognizeAllPages(doc, oemMode !== 'lstm', oemMode !== 'legacy', !existingOCR, langs, vanillaMode, config, ocrPageMask, signal);
+    const recognizedPages = [...Array(doc.images.pageCount).keys()].filter((i) => ocrPageMask[i]);
+    const fontEvalPages = oemMode === 'lstm' ? [] : recognizedPages.slice(0, 6);
+    const binaryPages = new Set(dual && existingOCR && (userOcr || wholeDocCombine) ? recognizedPages : fontEvalPages);
+    await recognizeAllPages(doc, oemMode !== 'lstm', oemMode !== 'legacy', !existingOCR, langs, vanillaMode, config, ocrPageMask, signal, binaryPages);
 
     if (!dual) {
       // Metrics from the LSTM model are so inaccurate they are not worth using.
@@ -1342,7 +1352,7 @@ export async function recognize(doc, options = {}) {
           clearObjectProperties(doc.fonts.state.charMetrics);
           Object.assign(doc.fonts.state.charMetrics, charMetrics);
         }
-        await doc.runOptimization('Combined').catch((err) => {
+        await doc.runOptimization('Combined', fontEvalPages).catch((err) => {
           if (err?.name === 'WorkerTerminatedError') throw err;
           doc.warningHandler({ message: `Font optimization failed, so the default fonts are used: ${err?.message || err}` });
         });
@@ -1357,17 +1367,12 @@ export async function recognize(doc, options = {}) {
         }
       }
 
-      const recognizedPages = [...Array(doc.images.pageCount).keys()].filter((i) => ocrPageMask[i]);
-      // The font eval skips pages without OCR data, so binarizing an unrecognized page would cost a render plus an engine pass for nothing.
-      const fontEvalPages = recognizedPages.slice(0, 6);
-
-      await doc.images.preRenderRange({ pageArr: fontEvalPages, binary: true });
       const charMetrics = await calcCharMetricsLayer(store, 'Combined');
       if (Object.keys(charMetrics).length > 0) {
         clearObjectProperties(doc.fonts.state.charMetrics);
         Object.assign(doc.fonts.state.charMetrics, charMetrics);
       }
-      await doc.runOptimization('Combined').catch((err) => {
+      await doc.runOptimization('Combined', fontEvalPages).catch((err) => {
         if (err?.name === 'WorkerTerminatedError') throw err;
         doc.warningHandler({ message: `Font optimization failed, so the default fonts are used: ${err?.message || err}` });
       });
@@ -1428,6 +1433,7 @@ export async function recognize(doc, options = {}) {
     }
 
     buildCombinedLayer(doc, 'Combined', ocrPageMask, gateApplies, wholeDocCombine, nativeText, userOcr);
+    doc.images.binary.length = 0;
   } catch (err) {
     const restore = (arr, saved) => {
       // A page's timing row can land past the end of an array the run found empty, so the length comes back too.
@@ -1453,6 +1459,7 @@ export async function recognize(doc, options = {}) {
     restore(doc.layoutDataTables.pages, before.tables);
     restore(doc.inputData.xmlMode, before.xmlMode);
     restore(doc.ocrTiming, before.ocrTiming);
+    doc.images.binary.length = 0;
     throw err;
   }
 }

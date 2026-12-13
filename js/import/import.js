@@ -415,6 +415,8 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
       if (err?.name === 'WorkerTerminatedError') throw err;
       doc.warningHandler({ message: `Font optimization failed, so the default fonts are used: ${err?.message || err}` });
     });
+    doc.images.binary.length = 0;
+    if (doc.inputData.pdfMode) doc.images.native.length = 0;
   }
   if (pageRecords && scribeRestoreObj.layoutRegions) {
     doc.layoutRegions.pages = addCircularRefsRegions(scribeRestoreObj.layoutRegions);
@@ -1231,6 +1233,8 @@ export async function importFiles(doc, files, options = {}) {
         if (err?.name === 'WorkerTerminatedError') throw err;
         doc.warningHandler({ message: `Font optimization failed, so the default fonts are used: ${err?.message || err}` });
       });
+      doc.images.binary.length = 0;
+      if (doc.inputData.pdfMode) doc.images.native.length = 0;
     }
     await assignLayerLineNums(doc.pageStore, oemName);
   }

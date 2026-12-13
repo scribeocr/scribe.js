@@ -386,6 +386,7 @@ describe('Check export for .pdf files.', () => {
 
   test('Highlight, FreeText, and shape annotations are preserved through PDF export and re-import', async () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/complaint_1.pdf`, `${ASSETS_PATH}/complaint_1.abbyy.xml`]);
+    expect(doc.images.native.filter(Boolean).length + doc.images.binary.filter(Boolean).length, 'opening a PDF with its OCR file kept the rasters the font evaluation read').toBe(0);
     doc.addHighlights([{ page: 0, startLine: 0, endLine: 2 }]);
     expect(doc.annotations.pages[0].length, 'addHighlights adds one annotation for the three lines and their 41 words').toBe(1);
 

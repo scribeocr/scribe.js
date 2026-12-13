@@ -17,7 +17,7 @@ describe('Check Abbyy XML import function.', () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/ascenders_descenders_test.png`,
       `${ASSETS_PATH}/ascenders_descenders_test.abbyy.xml`]);
     expect(await doc.images.native[0], 'the uploaded raster is no longer in its slot after an OCR-file import').toBe(await doc.images.nativeSrc[0]);
-    expect((await doc.images.binary[0]).angle, 'the black-and-white page the import made is not at the page\'s angle').toBe(doc.pageMetrics[0].angle);
+    expect(doc.images.binary[0], 'the import kept the black-and-white page its font evaluation read').toBe(undefined);
   });
 
   test('Should correctly import text content from Abbyy XML (default settings)', async () => {

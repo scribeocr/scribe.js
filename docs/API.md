@@ -416,11 +416,16 @@ Returns `Promise<{ dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, ok: bool
 
 ### Font methods
 
-#### `doc.runOptimization(layer?)`
+#### `doc.runOptimization(layer?, pages?)`
 
-Run font optimization and validation for this document against `layer` (or the active layer
-when omitted). Returns `Promise<boolean>` indicating whether optimized fonts are enabled for
-the document. (Async)
+Build the document's optimized fonts and choose its default fonts by scoring the candidates against its page images.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `layer` | `string` | `'active'` | Name of a text layer, or `'active'`. |
+| `pages` | `Array<number>` | the first five pages | 0-based indices of the pages to score; a page with no text in `layer` is skipped. |
+
+Returns `Promise<boolean>`: whether optimized fonts are enabled. (Async)
 
 #### `doc.enableFontOpt(enable, force?)`
 
