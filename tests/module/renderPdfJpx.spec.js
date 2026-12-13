@@ -77,7 +77,7 @@ describe('Check JPEG 2000 images render from damaged codestreams and through the
     if (typeof process !== 'undefined') await ca.getCanvasNode();
     const render = async (/** @type {ObjectCache} */ objCache, /** @type {number} */ dpi) => {
       const page = getPageObjects(objCache)[0];
-      return (await renderPdfPageAsImage(page.objText, objCache, page.mediaBox, 0, 'color', page.rotate, dpi)).dataUrl;
+      return (await renderPdfPageAsImage(page.objText, objCache, page.mediaBox, 0, page.rotate, dpi)).dataUrl;
     };
 
     const objCache = new ObjectCache(bytes, parseXref(bytes, findXrefOffset(bytes)));

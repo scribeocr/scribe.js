@@ -20,7 +20,7 @@ export class ScribeViewerState {
     /** Mirror of the Extract Tables "Preserve source formatting" option, so the preview shows what the export will write. */
     this.tablePreviewFormatting = true;
     this.searchMode = false;
-    /** @type {'color'|'gray'|'binary'} */
+    /** @type {'color'|'binary'} */
     this.colorMode = 'color';
     /**
      * @type {'invis'|'ebook'|'eval'|'proof'|'annot'}

@@ -39,7 +39,7 @@ import { _buildPngDataUrl } from '../pdf/renderPdfPage.js';
  * @property {?Array<number>} [pageArr=null] - Array of 0-based page indices to include.
  *   Overrides `minPage` and `maxPage` when provided.
  * @property {('invis'|'ebook'|'eval'|'proof'|'annot')} [displayMode]
- * @property {('color'|'gray'|'binary')} [colorMode]
+ * @property {('color'|'binary')} [colorMode]
  * @property {number} [overlayOpacity]
  * @property {boolean} [addOverlay]
  * @property {boolean} [autoRotate]
@@ -105,7 +105,7 @@ export async function paintRedactionsOntoImage(image, rects, pageDims, pageAngle
   ctx.drawImage(drawable, 0, 0);
   ctx.fillStyle = '#000000';
 
-  // Mirror the renderer's no-rotation threshold (imageContainer.js `fillPropsDefault`).
+  // Mirror the renderer's no-rotation threshold (imageContainer.js `transformImage`).
   let angle = image.rotated ? (pageAngle || 0) : 0;
   if (Math.abs(angle) < 0.05) angle = 0;
   const rad = -angle * (Math.PI / 180);
@@ -130,7 +130,15 @@ export async function paintRedactionsOntoImage(image, rects, pageDims, pageAngle
   }
 
   const imageData = ctx.getImageData(0, 0, width, height);
-  const dataUrl = await _buildPngDataUrl(imageData, image.colorMode === 'gray' || image.colorMode === 'binary' ? 'gray' : 'color');
+  const { data } = imageData;
+  let gray = true;
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i] !== data[i + 1] || data[i] !== data[i + 2]) {
+      gray = false;
+      break;
+    }
+  }
+  const dataUrl = await _buildPngDataUrl(imageData, gray ? 'gray' : 'color');
   return new ImageWrapper(image.n, dataUrl, image.colorMode, image.rotated, image.upscaled);
 }
 

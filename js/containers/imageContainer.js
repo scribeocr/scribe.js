@@ -12,7 +12,6 @@ import { initPdfScheduler, PdfScheduler } from '../pdfWorkerMain.js';
 import {
   acquireWorkers, releaseWorkers, retireWorkers, setRoomMaker,
 } from '../pdfWorkerPool.js';
-import { scribeDocDefaults } from './scribeDocDefaults.js';
 import { SKIPPED, laneOf, LANE_RANK } from '../../tess/TessScheduler.js';
 import { ca } from '../canvasAdapter.js';
 import { TEXT_MARKUP_ANNOT_TYPES, unchangedMarkupSources, upgradeTextMarkupRows } from '../addHighlights.js';
@@ -103,7 +102,7 @@ function pdfBytesForScheduler(pdfData, usePdfSharedBuffer, scheduler) {
  * @typedef {Object} ImageProperties
  * @property {boolean} [rotated]
  * @property {boolean} [upscaled]
- * @property {('color'|'gray'|'binary')} [colorMode]
+ * @property {('color'|'binary')} [colorMode]
  * @property {number} n
  */
 
@@ -111,7 +110,7 @@ function pdfBytesForScheduler(pdfData, usePdfSharedBuffer, scheduler) {
  * @typedef {Object} ImagePropertiesRequest
  * @property {?boolean} [rotated]
  * @property {?boolean} [upscaled]
- * @property {?('color'|'gray'|'binary')} [colorMode]
+ * @property {?('color'|'binary')} [colorMode]
  */
 
 let renderSourceIdCounter = 0;
@@ -434,39 +433,6 @@ export class ImageStore {
 
   /** Owning document's page metrics array (held by reference, mutated in place by the doc). */
   get #pageMetrics() { return this.#doc.pageMetrics; }
-
-  /**
-   * @param {ImagePropertiesRequest} props
-   * @param {ImageWrapper} inputImage
-   * @param {number} n - Page number
-   * @param {boolean} [binary=false]
-   * @returns {ImageProperties}
-   */
-  fillPropsDefault = (props, inputImage, n, binary = false) => {
-    /** @type {"binary" | "color" | "gray"} */
-    let colorMode = 'binary';
-    if (!binary) {
-      const color = props?.colorMode === 'color' || !props?.colorMode && scribeDocDefaults.colorMode === 'color';
-      colorMode = color ? 'color' : 'gray';
-    }
-
-    let pageAngle = this.#pageMetrics[n].angle || 0;
-    if (Math.abs(pageAngle) < 0.05) pageAngle = 0;
-
-    // If no preference is specified for rotation, default to true.
-    const rotate = props?.rotated !== false && inputImage.rotated === false;
-    const angleArg = rotate ? pageAngle * (Math.PI / 180) * -1 : 0;
-
-    // If no preference is specified for upscaling, default to false.
-    const upscaleArg = props?.upscaled || false;
-
-    const isRotated = Boolean(angleArg) || inputImage.rotated;
-    const isUpscaled = upscaleArg || inputImage.upscaled;
-
-    return {
-      rotated: isRotated, upscaled: isUpscaled, colorMode, n,
-    };
-  };
 
   /**
    * The records the viewer's renders of a display slot apply in place of the document's while a line is open in the editor.
@@ -1079,22 +1045,18 @@ export class ImageStore {
     image: false,
   };
 
-  colorModeDefault = 'gray';
-
   /**
    * Render page `n` from its source and return it as an `ImageWrapper`.
    * @param {number} n - Page number
-   * @param {boolean} [color=false]
    * @param {boolean} [forViewer=false]
    * @param {boolean} [wantBitmap=false] - Take the render as a transferable ImageBitmap (viewer display path) rather than a PNG data URL.
    *   Ignored outside a browser.
    * @returns {Promise<ImageWrapper | typeof SKIPPED>}
    */
-  #renderImage = async (n, color = false, forViewer = false, wantBitmap = false) => {
+  #renderImage = async (n, forViewer = false, wantBitmap = false) => {
     if (this.inputModes.image) {
       return this.nativeSrc[n];
     } if (this.inputModes.pdf) {
-      const colorMode = color ? 'color' : 'gray';
       const pm = this.#pageMetrics[n];
       // Display slot `n` may hold a page copied from another document. Render it from its own source, not this doc's.
       const pdfScheduler = await this.resolveSource(pm).getScheduler();
@@ -1106,14 +1068,14 @@ export class ImageStore {
       // Bitmap output needs OffscreenCanvas, so it is browser-only and Node always renders to PNG.
       const outputFormat = wantBitmap && typeof OffscreenCanvas !== 'undefined' ? 'bitmap' : 'png';
       const result = await pdfScheduler.renderPdfPage({
-        pageIndex: sourcePageN, colorMode, dpi, outputFormat, edits: this.#editsForPage(n, forViewer),
+        pageIndex: sourcePageN, dpi, outputFormat, edits: this.#editsForPage(n, forViewer),
       }, forViewer);
       // The render was dropped from the queue (e.g. evicted to keep the viewer lane bounded).
       if (result === SKIPPED) return SKIPPED;
       this.#recordRenderCost(n, result.perf);
       // A failed render always returns a `dataUrl`, even when a bitmap was requested.
-      if (result.bitmap) return ImageWrapper.fromBitmap(n, result.bitmap, result.colorMode);
-      return new ImageWrapper(n, result.dataUrl, result.colorMode);
+      if (result.bitmap) return ImageWrapper.fromBitmap(n, result.bitmap, 'color');
+      return new ImageWrapper(n, result.dataUrl, 'color');
     }
     throw new Error('Attempted to render image without image input provided.');
   };
@@ -1132,12 +1094,10 @@ export class ImageStore {
     const viewerLane = laneOf(lane);
     const forViewer = viewerLane === 'display' || viewerLane === 'prefetch';
     const edits = this.#editsForPage(n, forViewer);
-    const color = scribeDocDefaults.colorMode === 'color';
     const pm = this.#pageMetrics[n];
     // Recorded before the first await, so the rail's request for the same page, staged in the same task, finds the render coming.
     // A render that hides the line open in the editor does not picture the page as the document has it, so no thumbnail is cut from it.
-    // The host's thumbnail store holds color pictures, so a cut from a gray render is not stored there.
-    const coming = forViewer && !this.#ephemeralRecords.has(n) ? this.#expectRaster(n, viewerLane, color ? this.#thumbCachePage(n, edits) : -1) : null;
+    const coming = forViewer && !this.#ephemeralRecords.has(n) ? this.#expectRaster(n, viewerLane, this.#thumbCachePage(n, edits)) : null;
     /** @type {Awaited<ReturnType<PdfScheduler['renderPdfPage']>>} */
     let result;
     /** @type {?ImageBitmap} */
@@ -1148,7 +1108,7 @@ export class ImageStore {
       // Display slot `n` may have been reordered. Raster its source page, not its position.
       const sourcePageN = pm.sourcePageN ?? n;
       result = await pdfScheduler.renderPdfPage({
-        pageIndex: sourcePageN, colorMode: color ? 'color' : 'gray', targetWidth, outputFormat: 'bitmap', edits,
+        pageIndex: sourcePageN, targetWidth, outputFormat: 'bitmap', edits,
       }, lane);
       if (result !== SKIPPED && result.bitmap) bitmap = result.bitmap;
     } finally {
@@ -1156,9 +1116,9 @@ export class ImageStore {
     }
     if (result === SKIPPED) return SKIPPED;
     this.#recordRenderCost(n, result.perf);
-    if (result.bitmap) return ImageWrapper.fromBitmap(n, result.bitmap, result.colorMode);
+    if (result.bitmap) return ImageWrapper.fromBitmap(n, result.bitmap, 'color');
     // Failure placeholder (`ok: false`): a blank PNG so the page is still present.
-    return new ImageWrapper(n, result.dataUrl, result.colorMode);
+    return new ImageWrapper(n, result.dataUrl, 'color');
   };
 
   /**
@@ -1259,13 +1219,13 @@ export class ImageStore {
 
     if (newNative || newBinary) {
       const renderRaw = !this.native[n] || imageUtils.requiresUndo(this.nativeProps[n], props);
+      /** @type {ImageProperties} */
       const propsRaw = {
-        colorMode: scribeDocDefaults.colorMode, rotated: false, upscaled: false, n,
+        colorMode: 'color', rotated: false, upscaled: false, n,
       };
       const renderTransform = newBinary || !imageUtils.compatible(propsRaw, props, significantRotation);
 
       const propsNew = renderRaw ? propsRaw : JSON.parse(JSON.stringify(this.nativeProps[n]));
-      propsNew.colorMode = props?.colorMode || propsNew.colorMode;
       propsNew.rotated = props?.rotated ?? propsNew.rotated;
       propsNew.upscaled = props?.upscaled ?? propsNew.upscaled;
       const propsNewBinary = JSON.parse(JSON.stringify(propsNew));
@@ -1278,9 +1238,8 @@ export class ImageStore {
         /** @type {?ImageWrapper} */
         let img1;
         if (renderRaw) {
-          const color = props?.colorMode === 'color' || !props?.colorMode && scribeDocDefaults.colorMode === 'color';
           // Take the fast ImageBitmap path only when this render feeds the viewer directly with no follow-on transform.
-          img1 = await this.#renderImage(n, color, forViewer, forViewer && !renderTransform);
+          img1 = await this.#renderImage(n, forViewer, forViewer && !renderTransform);
         } else {
           img1 = await inputNative;
         }
@@ -1404,7 +1363,7 @@ export class ImageStore {
         // Whether the render is stored is decided here, from what it is asked to draw, since the page may be edited while it runs.
         const persistAs = storable ? this.#thumbCachePage(slot, edits) : -1;
         const result = await pdfScheduler.renderPdfPage({
-          pageIndex: sourcePageN, colorMode: 'color', dpi, outputFormat: format, quality, edits,
+          pageIndex: sourcePageN, dpi, outputFormat: format, quality, edits,
         }, lane);
         const blob = result && result !== SKIPPED ? result.blob ?? null : null;
         if (blob && persistAs >= 0) this.#thumbCache?.put(persistAs, blob);
@@ -1484,10 +1443,9 @@ export class ImageStore {
    * @param {number} [options.dpi=300] - Render resolution in dots per inch (72 renders at the PDF's point size).
    * @param {'png'|'jpeg'|'webp'|'bitmap'} [options.format='png'] - Output encoding.
    * @param {number} [options.quality=0.6] - JPEG/WebP quality (0-1); ignored for 'png' and 'bitmap'.
-   * @param {'color'|'gray'} [options.colorMode='color'] - Output color mode.
-   * @returns {Promise<{dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, colorMode: string, ok: boolean, failReason?: string, failDetail?: string}>}
+   * @returns {Promise<{dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string}>}
    *   The image in `dataUrl` ('png'), `blob` ('jpeg'/'webp'), or `bitmap` ('bitmap').
-   *   `colorMode` is the mode actually used, which downgrades to 'gray' on a page with no color.
+   *   A 'png' of a page with no color is single-channel.
    *   On failure `ok` is false and the image is a blank PNG `dataUrl`, whatever format was requested.
    */
   renderPageImage = async (n, options = {}) => {
@@ -1499,7 +1457,6 @@ export class ImageStore {
     const sourcePageN = pm?.sourcePageN ?? n;
     const result = await pdfScheduler.renderPdfPage({
       pageIndex: sourcePageN,
-      colorMode: options.colorMode ?? 'color',
       dpi: options.dpi ?? 300,
       outputFormat: options.format ?? 'png',
       quality: options.quality ?? 0.6,

@@ -557,7 +557,6 @@ async function renderPage({
   const requestedDpi = dpi || 150;
   const { dataUrl } = await pdfScheduler.renderPdfPage({
     pageIndex: pageNum,
-    colorMode: 'color',
     dpi: requestedDpi,
   }, true);
 

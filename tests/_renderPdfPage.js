@@ -9,10 +9,9 @@ import { ca } from '../js/canvasAdapter.js';
  * Render one page of a PDF to a PNG data URL.
  * @param {Uint8Array|ArrayBuffer} pdfData
  * @param {number} pageIndex
- * @param {'color'|'gray'} [colorMode='color']
- * @returns {Promise<{dataUrl: string, colorMode: string}>}
+ * @returns {Promise<{dataUrl: string}>}
  */
-export async function renderPdfPage(pdfData, pageIndex, colorMode = 'color') {
+export async function renderPdfPage(pdfData, pageIndex) {
   if (typeof process !== 'undefined') await ca.getCanvasNode();
   const bytes = pdfData instanceof Uint8Array ? pdfData : new Uint8Array(pdfData);
   const objCache = new ObjectCache(bytes, parseXref(bytes, findXrefOffset(bytes)));
@@ -20,7 +19,7 @@ export async function renderPdfPage(pdfData, pageIndex, colorMode = 'color') {
   try {
     return await renderPdfPageAsImage(
       page.objText, objCache, page.cropBox || page.mediaBox,
-      pageIndex, colorMode, page.rotate,
+      pageIndex, page.rotate,
     );
   } finally {
     if (typeof process !== 'undefined') {

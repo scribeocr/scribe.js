@@ -5066,24 +5066,24 @@ function textMarkupDrawOps(subtype, color, opacity, quads) {
  * @param {ObjectCache} objCache
  * @param {number[]} mediaBox - Page media box [x0, y0, x1, y1]
  * @param {number} pageIndex
- * @param {'color'|'gray'} [colorMode='color']
  * @param {number} [rotate=0] - Page rotation in degrees
  * @param {number} [dpi=300] - Render resolution in dots per inch
  * @param {'png'|'jpeg'|'webp'|'bitmap'} [outputFormat='png']
- * @param {number} [quality=0.6] - JPEG/WebP quality 0-1. WebP quality 1.0 encodes losslessly in Chromium.
+ * @param {number} [quality=0.6] - JPEG/WebP quality 0-1.
+ *   WebP quality 1.0 encodes losslessly in Chromium.
  * @param {?RenderEdits} [edits] - Edit records for this page plus the page dimensions in the records' page-pixel frame.
  *   Glyphs covered by `deleteText` rects are suppressed, matching what the PDF exporter removes.
  * @param {{ transparent?: boolean }} [options] - `transparent` leaves the page background unpainted and returns a 'png' render as a `blob` that keeps its alpha channel.
- * @returns {Promise<{dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, colorMode: string, ok: boolean, failReason?: string, failDetail?: string,
+ * @returns {Promise<{dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string,
  *   perf?: {prepMs: number, drawMs: number, decodeMs: number, flushMs: number}}>}
  *   The rendered image in `dataUrl` ('png'), `blob` ('jpeg'/'webp', or a transparent 'png'), or `bitmap` ('bitmap').
- *   `colorMode` is the mode actually used, which downgrades to 'gray' on a page with no color.
+ *   A 'png' `dataUrl` of a page with no color is single-channel.
  *   'bitmap' falls back to a PNG `dataUrl` when the canvas is not a real OffscreenCanvas (Node).
  *   On failure `ok` is false and the image is a blank PNG `dataUrl`, whatever `outputFormat` requested.
  *   `drawMs - decodeMs` estimates the recurring cost of re-rendering the page.
  */
 export async function renderPdfPageAsImage(
-  pageObjText, objCache, mediaBox, pageIndex, colorMode = 'color', rotate = 0, dpi = 300, outputFormat = 'png', quality = 0.6, edits = null, options = {},
+  pageObjText, objCache, mediaBox, pageIndex, rotate = 0, dpi = 300, outputFormat = 'png', quality = 0.6, edits = null, options = {},
 ) {
   const tRenderStart = performance.now();
   // decodeMs is a subset of drawMs, not a sibling: it counts only the decodes inside the draw loop that were admitted to the doc-wide image cache.
@@ -5125,7 +5125,7 @@ export async function renderPdfPageAsImage(
     cCtx.fillRect(0, 0, w, h);
     const _imgData = cCtx.getImageData(0, 0, w, h);
     const out = {
-      dataUrl: await buildPngDataUrl(_imgData, 'gray'), colorMode: 'gray', ok: false, failReason: 'corrupt_encrypted',
+      dataUrl: await buildPngDataUrl(_imgData, 'gray'), ok: false, failReason: 'corrupt_encrypted',
     };
     ca.closeDrawable(c);
     return out;
@@ -6039,9 +6039,6 @@ export async function renderPdfPageAsImage(
   // The GPU path fails to render certain pages correctly.
   const ctx = /** @type {OffscreenCanvasRenderingContext2D} */ (canvas.getContext('2d', { willReadFrequently: true }));
   ctx.imageSmoothingQuality = 'high';
-
-  // `pageHasColor` can count color that is never drawn, but a page with nothing to draw is white.
-  const effectiveColorMode = (drawOps.length > 0 && pageHasColor && colorMode === 'color') ? 'color' : 'gray';
 
   // Declare caches before try so they're accessible in the finally cleanup block.
   /** @type {Map<string, CanvasPattern>} */
@@ -8741,7 +8738,7 @@ export async function renderPdfPageAsImage(
     blankCtx.fillRect(0, 0, canvasWidth, canvasHeight);
     const blankData = blankCtx.getImageData(0, 0, canvasWidth, canvasHeight);
     const blankResult = {
-      dataUrl: await buildPngDataUrl(blankData, 'gray'), colorMode: 'gray', ok: false, failReason, failDetail,
+      dataUrl: await buildPngDataUrl(blankData, 'gray'), ok: false, failReason, failDetail,
     };
     ca.closeDrawable(blankCanvas);
     return blankResult;
@@ -8754,7 +8751,7 @@ export async function renderPdfPageAsImage(
     perf.flushMs = performance.now() - tFlushStart;
     ca.closeDrawable(canvas);
     return {
-      blob, colorMode: effectiveColorMode, ok: true, perf,
+      blob, ok: true, perf,
     };
   }
 
@@ -8772,7 +8769,7 @@ export async function renderPdfPageAsImage(
     perf.flushMs = performance.now() - tFlushStart;
     ca.closeDrawable(canvas);
     return {
-      bitmap, colorMode: effectiveColorMode, ok: true, perf,
+      bitmap, ok: true, perf,
     };
   }
 
@@ -8787,17 +8784,18 @@ export async function renderPdfPageAsImage(
     perf.flushMs = performance.now() - tFlushStart;
     ca.closeDrawable(canvas);
     return {
-      blob, colorMode: effectiveColorMode, ok: true, perf,
+      blob, ok: true, perf,
     };
   }
 
   // Encode here rather than with the canvas PNG encoder, because this strips alpha and writes gray as a single channel for smaller output.
   const tFlushStart = performance.now();
   const imageData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
-  const dataUrl = await buildPngDataUrl(imageData, effectiveColorMode);
+  // `pageHasColor` can count color that is never drawn, but a page with nothing to draw is white.
+  const dataUrl = await buildPngDataUrl(imageData, drawOps.length > 0 && pageHasColor ? 'color' : 'gray');
   perf.flushMs = performance.now() - tFlushStart;
   const result = {
-    dataUrl, colorMode: effectiveColorMode, ok: true, perf,
+    dataUrl, ok: true, perf,
   };
   ca.closeDrawable(canvas);
   return result;

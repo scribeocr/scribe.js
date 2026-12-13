@@ -26,7 +26,7 @@ describe('Shared PDF worker pool crash containment', () => {
     const doc = await scribe.openDocument([`${ASSETS_PATH}/TSLA-Q4-2020-Update.pdf`]);
     const sched = await doc.images.getPdfScheduler();
     const renders = Array.from({ length: 9 }, (_, i) => sched.renderPdfPage({
-      pageIndex: i + 1, colorMode: 'color', targetWidth: 400, outputFormat: 'jpeg', quality: 0.6,
+      pageIndex: i + 1, targetWidth: 400, outputFormat: 'jpeg', quality: 0.6,
     }, false).then(() => 'ok', () => 'rejected'));
     sched.workers[0].terminate();
     const settled = await Promise.all(renders);
@@ -96,7 +96,7 @@ describe('Shared PDF worker pool crash containment', () => {
     expect(grown.leased - before.leased, 'growing by two leases two more workers').toBe(2);
     // Three renders in flight on A's three workers, then A shrinks while they run and B grows at once.
     const renders = [1, 2, 3].map((i) => schedA.renderPdfPage({
-      pageIndex: i, colorMode: 'color', targetWidth: 1500, outputFormat: 'png',
+      pageIndex: i, targetWidth: 1500, outputFormat: 'png',
     }, 'background'));
     const shrink = a.images.setWorkerTarget(1);
     await b.images.setWorkerTarget(3);
@@ -113,7 +113,7 @@ describe('Shared PDF worker pool crash containment', () => {
     await b.images.setWorkerTarget(1);
     expect(poolStats().leased, 'a worker-count request on a closed document leases no worker').toBe(1);
     const running = schedA.renderPdfPage({
-      pageIndex: 1, colorMode: 'color', targetWidth: 1500, outputFormat: 'png',
+      pageIndex: 1, targetWidth: 1500, outputFormat: 'png',
     }, 'background').catch(() => null);
     const growing = a.images.setWorkerTarget(3);
     await a.close();

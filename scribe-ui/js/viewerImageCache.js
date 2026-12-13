@@ -16,11 +16,11 @@ export const IOS_WEBKIT = typeof navigator !== 'undefined'
  * @typedef {Object} ImageProperties
  * @property {boolean} [rotated]
  * @property {boolean} [upscaled]
- * @property {('color'|'gray'|'binary')} [colorMode]
+ * @property {('color'|'binary')} [colorMode]
  * @property {number} [rotation]
  * @property {number} [srcW] - Width of the source raster the canvas was drawn from.
  * @property {number} [srcH] - Height of the source raster the canvas was drawn from.
- * @property {number} [canvasW] - Backing-store width the canvas was built with (see `_pageCanvasBox`).
+ * @property {number} [canvasW] - Backing-store width the canvas was built with.
  * @property {number} [canvasH] - Backing-store height the canvas was built with.
  * @property {number} [cssW] - CSS width the canvas was styled with.
  * @property {number} [cssH] - CSS height the canvas was styled with.
@@ -31,7 +31,7 @@ export const IOS_WEBKIT = typeof navigator !== 'undefined'
  * @typedef {Object} ImagePropertiesRequest
  * @property {?boolean} [rotated]
  * @property {?boolean} [upscaled]
- * @property {?('color'|'gray'|'binary')} [colorMode]
+ * @property {?('color'|'binary')} [colorMode]
  */
 
 export class BitmapScheduler {
@@ -360,13 +360,10 @@ export class ViewerImageCache {
       // Re-rendering an expensive page would hitch the zoom, so reuse the off-width raster.
       if (haveW < wantW) this._ensureCapUpgrade(n);
     } else if (!slot || !sufficient) {
-      const render = () => {
-        const color = scribe.ScribeDoc.defaults.colorMode === 'color';
-        return images.renderViewerRaster(n, wantW, lane).then((w) => {
-          if (color && w && w !== SKIPPED && w.imageBitmap) doc.rasterRendered?.(n, w.imageBitmap);
-          return w;
-        });
-      };
+      const render = () => images.renderViewerRaster(n, wantW, lane).then((w) => {
+        if (w && w !== SKIPPED && w.imageBitmap) doc.rasterRendered?.(n, w.imageBitmap);
+        return w;
+      });
       // An empty slot does not mean the page is unchanged, because an edit clears the slot too.
       // The change count is the document's, not this viewer's `_contentSeq`, so every viewer refuses the stored raster of an edited page.
       const storedRaster = !slot && images.renderInvalidations(n) === 0 ? doc.storedRaster : null;
@@ -540,7 +537,7 @@ export class ViewerImageCache {
     const props = {
       rotated: backgroundImage.rotated,
       upscaled: backgroundImage.upscaled,
-      colorMode: /** @type {'color'|'gray'|'binary'} */ (backgroundImage.colorMode),
+      colorMode: /** @type {'color'|'binary'} */ (backgroundImage.colorMode),
       rotation,
       srcW: image.width,
       srcH: image.height,

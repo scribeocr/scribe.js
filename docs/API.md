@@ -154,7 +154,7 @@ list.
 
 ## `scribe.ScribeDoc.defaults`
 
-Per-document settings — recognition, rendering, and export behavior. Every export, recognition,
+Per-document settings — import, recognition, and export behavior. Every export, recognition,
 and import function resolves a setting as `options.X ?? ScribeDoc.defaults.X`, so mutating
 `ScribeDoc.defaults` changes the default for every subsequent call, and passing `options.X` to
 `exportData`, `download`, `importFiles`, or `recognize` overrides it for that one call. See
@@ -388,15 +388,11 @@ Render a PDF page to an image.
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `n` | `number` | — | 0-based page index. |
-| `options.dpi` | `number` | `300` | Render resolution. `72` matches the PDF's point size. |
-| `options.format` | `'png' \| 'jpeg' \| 'bitmap'` | `'png'` | Output encoding. |
-| `options.quality` | `number` | `0.6` | JPEG quality, 0-1. Ignored for other formats. |
-| `options.colorMode` | `'color' \| 'gray'` | `'color'` | Output color mode. |
+| `options.dpi` | `number` | `300` | Render resolution in dots per inch (`72` matches PDF point size). |
+| `options.format` | `'png' \| 'jpeg' \| 'webp' \| 'bitmap'` | `'png'` | Output encoding. |
+| `options.quality` | `number` | `0.6` | JPEG or WebP quality, `0-1`. |
 
-Returns `Promise<{ dataUrl?, blob?, bitmap?, colorMode, ok }>`. The image is in `dataUrl` for
-`'png'`, `blob` for `'jpeg'`, and `bitmap` for `'bitmap'`. `colorMode` is the mode actually used,
-which is `'gray'` for a page with no color. A failed render returns `ok: false` and a blank PNG.
-Throws for a page not backed by a PDF. (Async)
+Returns `Promise<{ dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string }>`. The image is in `dataUrl` for `'png'`, `blob` for `'jpeg'` or `'webp'`, and `bitmap` for `'bitmap'` (falling back to a PNG `dataUrl` in Node.js). On render failure, `ok` is `false` and `dataUrl` holds a blank PNG. Throws if page `n` is not backed by a PDF. (Async)
 
 ### Font methods
 

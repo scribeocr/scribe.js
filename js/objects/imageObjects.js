@@ -3,8 +3,8 @@ import { getJpegDimensions, getPngDimensions } from '../utils/imageUtils.js';
 export class ImageWrapper {
   /**
    * @param {number} n - Page number
-   * @param {?string} imageStr - Base-64 image data URL ("data:image/png..." or "data:image/jpeg..."), or `null` for a bitmap-backed wrapper (see `fromBitmap`).
-   * @param {string} colorMode - Color mode ("color", "gray", or "binary").
+   * @param {?string} imageStr - Base-64 image data URL ("data:image/png..." or "data:image/jpeg..."), or `null` for a bitmap-backed wrapper.
+   * @param {string} colorMode - Color mode ("color", "binary", or "native" for an uploaded image).
    * @param {boolean} rotated - Whether image has been rotated.
    * @param {boolean} upscaled - Whether image has been upscaled.
    *
@@ -43,7 +43,7 @@ export class ImageWrapper {
    * `src` stays `null` until a non-display consumer (OCR, export) calls `ensureSrc()`, so the PNG encode is deferred off the display path.
    * @param {number} n - Page number
    * @param {ImageBitmap} imageBitmap - Rendered page pixels.
-   * @param {string} colorMode - Color mode ("color", "gray", or "binary").
+   * @param {string} colorMode - Color mode ("color", "binary", or "native" for an uploaded image).
    * @param {boolean} [rotated] - Whether image has been rotated.
    * @param {boolean} [upscaled] - Whether image has been upscaled.
    * @returns {ImageWrapper} The bitmap-backed wrapper.
@@ -104,8 +104,6 @@ const requiresUndo = (img, props) => {
   if (!props) return false;
   if (img.rotated && props.rotated === false) return true;
   if (img.upscaled && props.upscaled === false) return true;
-  // This condition should only apply to PDFs.
-  if (img.colorMode === 'color' && props.colorMode === 'gray' || img.colorMode === 'gray' && props.colorMode === 'color') return true;
   return false;
 };
 

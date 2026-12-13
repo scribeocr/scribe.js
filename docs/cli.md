@@ -61,7 +61,6 @@ which it lays out onto pages before writing the requested format. This is single
 | `--overwrite` | `extract` | With `--dir`, overwrite existing output files instead of skipping them (by default, files with all requested outputs present are skipped and partially exported files write only missing formats). |
 | `--dpi <number>` | `render` | Render resolution in dots per inch. Default `150`. |
 | `--pages <range>` | `render` | Comma/range list of 0-based pages to render (e.g. `0-4,7`). Default: all. |
-| `--gray` | `render` | Render in grayscale instead of color. |
 | `--pages <range>` | `subset` | Comma/range list of 0-based pages to keep (e.g. `0-4,7`). Required. |
 | `-o, --output <dir>` | `recognize`, `overlay`, `debug` | Output directory. |
 | `-v, --vis` | `recognize`, `overlay` | Print OCR text visibly, colored by confidence. |
@@ -131,8 +130,8 @@ npx scribe type input.pdf
 # Render every page of a PDF to PNG images in ./out (one file per page)
 npx scribe render input.pdf ./out --dpi 300
 
-# Render only the first three pages, in grayscale
-npx scribe render input.pdf ./out --pages 0-2 --gray
+# Render only the first three pages
+npx scribe render input.pdf ./out --pages 0-2
 
 # Write a new PDF containing only pages 0-4 and 7
 npx scribe subset input.pdf output.pdf --pages 0-4,7

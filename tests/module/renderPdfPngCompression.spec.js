@@ -38,27 +38,14 @@ function dataUrlToPngBytes(dataUrl) {
 }
 
 describe('renderPdfPage PNG compression', () => {
-  test('border_patrol_tables.pdf p0 (color mode) compresses to under 1000 kB', async () => {
-    // Sentinel against catastrophic regressions in the color encode path
-    // (e.g., reverting to uncompressed PNG output, ~30 MB). The platform
-    // built-in encoder produces ~969 kB so it would also pass; the narrow
-    // gap is fine because color savings come from alpha-stripping rather
-    // than 1-channel encoding.
+  test('border_patrol_tables.pdf p0 compresses to under 1000 kB as an RGB PNG', async () => {
+    // The platform built-in encoder produces ~969 kB, which is under the 1000 kB cap.
+    // The IHDR color-type check catches a fallback to it because the built-in encoder keeps the alpha channel.
     const bytes = await readFileBytes(PDF_FILE);
-    const { dataUrl } = await renderPdfPage(bytes, 0, 'color');
+    const { dataUrl } = await renderPdfPage(bytes, 0);
     const len = pngByteLength(dataUrl);
     expect(len).toBeLessThan(1000 * 1024);
-  });
-
-  test('border_patrol_tables.pdf p0 (gray mode) compresses to under 600 kB', async () => {
-    // Discriminator: custom output is ~414 kB (1-channel grayscale),
-    // canvas.toBuffer/toDataURL output is ~878 kB (4-channel RGBA).
-    // 600 kB cleanly fails the platform-encoder regression while leaving
-    // ~45% headroom above the custom-encoder output.
-    const bytes = await readFileBytes(PDF_FILE);
-    const { dataUrl } = await renderPdfPage(bytes, 0, 'gray');
-    const len = pngByteLength(dataUrl);
-    expect(len).toBeLessThan(600 * 1024);
+    expect(dataUrlToPngBytes(dataUrl)[25], 'the page PNG is not alpha-stripped RGB (IHDR color type 2)').toBe(2);
   });
 
   test('renders a valid PNG (sanity — not accidentally an all-blank image)', async () => {
@@ -68,7 +55,7 @@ describe('renderPdfPage PNG compression', () => {
     // that case. Decode the PNG and confirm it contains non-trivial
     // pixel variance.
     const bytes = await readFileBytes(PDF_FILE);
-    const { dataUrl } = await renderPdfPage(bytes, 0, 'color');
+    const { dataUrl } = await renderPdfPage(bytes, 0);
     const pngBytes = dataUrlToPngBytes(dataUrl);
     const img = await ca.createImageBitmapFromData(pngBytes);
     const canvas = ca.makeCanvas(img.width, img.height);

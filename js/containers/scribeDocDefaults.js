@@ -1,6 +1,6 @@
 export const scribeDocDefaults = {
 
-  /** @type {('color'|'gray'|'binary')} */
+  /** @type {('color'|'binary')} */
   colorMode: 'color',
 
   autoRotate: true,

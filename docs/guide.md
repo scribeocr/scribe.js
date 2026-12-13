@@ -453,7 +453,7 @@ Scribe.js has two layers of settings:
 - **Process-wide options** on `scribe.opt` — worker count, asset paths, and handler callbacks.
   These are shared across every document. Set them before the relevant operation; `workerN` must
   be set before workers initialize.
-- **Per-document defaults** on `scribe.ScribeDoc.defaults` — recognition, rendering, and export
+- **Per-document defaults** on `scribe.ScribeDoc.defaults` — import, recognition, and export
   behavior. Every export, recognition, and import function resolves a setting as
   `options.X ?? ScribeDoc.defaults.X`. Mutating `ScribeDoc.defaults` changes the default for every
   subsequent call; passing `options.X` to `exportData`, `download`, `importFiles`, or `recognize`
@@ -482,9 +482,9 @@ scribe.ScribeDoc.defaults.reflow = true;        // combine lines into paragraphs
 scribe.ScribeDoc.defaults.lineNumbers = false;  // prefix lines with page:line (txt only)
 scribe.ScribeDoc.defaults.removeMargins = false;
 
-// PDF / image output
+// PDF / HTML output
 scribe.ScribeDoc.defaults.displayMode = 'invis';   // 'invis' | 'proof' | 'ebook'
-scribe.ScribeDoc.defaults.colorMode = 'color';     // 'color' | 'gray' | 'binary'
+scribe.ScribeDoc.defaults.colorMode = 'color';     // 'color' | 'binary'
 scribe.ScribeDoc.defaults.autoRotate = true;
 scribe.ScribeDoc.defaults.includeImages = false;   // include page images in HTML export
 scribe.ScribeDoc.defaults.embedFonts = false;      // embed fonts in HTML export (vs. CDN); enable for offline files

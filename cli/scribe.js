@@ -158,7 +158,6 @@ program
   .argument('[output]', 'Output directory for page images.', '.')
   .option('--dpi <number>', 'Render resolution in dots per inch.', '150')
   .option('--pages <range>', 'Comma/range list of 0-based pages to render (e.g. 0-4,7). Default: all.')
-  .option('--gray', 'Render in grayscale instead of color.')
   .description('Render each page of a PDF to a PNG image.')
   .action(renderCLI);
 

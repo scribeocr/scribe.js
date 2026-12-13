@@ -789,14 +789,15 @@ describe('Check export for .pdf files.', () => {
     // Dimensions are asserted rather than encoded byte sizes because encoders differ between the Node canvas fork and browsers, while canvas sizing from dpi does not.
     const jpegRender = await doc.renderPageImage(0, { dpi: 150, format: 'jpeg', quality: 0.75 });
     expect(jpegRender.ok, 'renderPageImage failed to render a PDF-backed page as JPEG').toBe(true);
-    expect(jpegRender.colorMode, 'renderPageImage downgraded a color page to gray').toBe('color');
     const jpegBytes = new Uint8Array(await (/** @type {Blob} */ (jpegRender.blob)).arrayBuffer());
     expect([jpegBytes[0], jpegBytes[1]], 'renderPageImage JPEG output lacks the JPEG SOI marker').toEqual([0xFF, 0xD8]);
     expect(jpegSofDims(jpegBytes), 'renderPageImage did not honor dpi 150 in its JPEG output').toEqual([1275, 1650]);
     const pngRender = await doc.renderPageImage(0, { dpi: 72 });
     expect(pngRender.ok, 'renderPageImage failed to render a PDF-backed page as PNG').toBe(true);
     expect(pngRender.dataUrl?.startsWith('data:image/png;base64,'), 'renderPageImage PNG output is not a PNG data URL').toBe(true);
-    expect(pngDims(dataUrlToPngBytes(/** @type {string} */ (pngRender.dataUrl))), 'renderPageImage did not render at PDF point size under dpi 72').toEqual([612, 792]);
+    const pngBytes = dataUrlToPngBytes(/** @type {string} */ (pngRender.dataUrl));
+    expect(pngDims(pngBytes), 'renderPageImage did not render at PDF point size under dpi 72').toEqual([612, 792]);
+    expect(pngBytes[25], 'renderPageImage wrote a color page as something other than an RGB PNG (IHDR color type 2)').toBe(2);
 
     scribe.ScribeDoc.defaults.displayMode = 'invis';
     scribe.ScribeDoc.defaults.addOverlay = true;
@@ -1334,7 +1335,7 @@ describe('Check export for .pdf files.', () => {
     await doc.clear();
 
     // The binary image stream must still decode to a non-blank page.
-    const { dataUrl } = await renderPdfPage(new Uint8Array(exportedPdf), 0, 'color');
+    const { dataUrl } = await renderPdfPage(new Uint8Array(exportedPdf), 0);
     const img = await ca.createImageBitmapFromData(dataUrlToPngBytes(dataUrl));
     const canvas = ca.makeCanvas(img.width, img.height);
     const ctx = canvas.getContext('2d');
@@ -2669,6 +2670,23 @@ describe('Check invisible text layer orientation on source pages with /Rotate.',
     expect([Math.round(freshNote.bbox.left), Math.round(freshNote.bbox.top)], 'a note on the rotated page returns to the point it was placed at through a fresh build')
       .toEqual([900, 600]);
     await noOverlayDoc.clear();
+  });
+
+  // Page 5 is exported because the font comparison at import has already cached the images of pages 0 to 4.
+  // `autoRotate` is off because page 5 is skewed, and rotating it shifts the sampled background pixel close to page content.
+  test('A color export without the overlay keeps a page\'s color after a black-and-white export of that page', async () => {
+    await doc.exportData('pdf', {
+      displayMode: 'invis', addOverlay: false, autoRotate: false, colorMode: 'binary', pageArr: [5],
+    });
+    const out = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', {
+      displayMode: 'invis', addOverlay: false, autoRotate: false, pageArr: [5],
+    }));
+    const { dataUrl } = await renderPdfPage(new Uint8Array(out), 0);
+    const img = await ca.createImageBitmapFromData(dataUrlToPngBytes(dataUrl));
+    const ctx = ca.makeCanvas(1, 1).getContext('2d');
+    ctx.drawImage(img, 1166, 2890, 1, 1, 0, 0, 1, 1);
+    expect([...ctx.getImageData(0, 0, 1, 1).data.slice(0, 3)], 'a page exported in color after a black-and-white export of it lost its background color')
+      .toEqual([255, 246, 210]);
   });
 
   // The icon box is written upright in the page's displayed orientation, so on a /Rotate page it extends from a different corner of the unrotated /Rect.

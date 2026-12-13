@@ -42,7 +42,7 @@ describe('pdfWorker font cleanup', () => {
     const beforeCount = pdfAliases().length;
     const pdfBytes = await readPdfBytes();
     await loadPdfForParsing({ pdfBytes });
-    await renderPdfPage({ pageIndex: 0, colorMode: 'color' });
+    await renderPdfPage({ pageIndex: 0 });
     const newAliases = pdfAliases().length - beforeCount;
     expect(newAliases).toBe(2);
   });
@@ -50,7 +50,7 @@ describe('pdfWorker font cleanup', () => {
   test('unloadPdf() releases every _pdf_d* alias for the current document', async () => {
     const pdfBytes = await readPdfBytes();
     await loadPdfForParsing({ pdfBytes });
-    await renderPdfPage({ pageIndex: 0, colorMode: 'color' });
+    await renderPdfPage({ pageIndex: 0 });
     expect(pdfAliases().length).toBe(2);
 
     await unloadPdf();
@@ -65,7 +65,7 @@ describe('pdfWorker font cleanup', () => {
     // would stay registered indefinitely.
     const pdfBytes = await readPdfBytes();
     await loadPdfForParsing({ pdfBytes });
-    await renderPdfPage({ pageIndex: 0, colorMode: 'color' });
+    await renderPdfPage({ pageIndex: 0 });
     const firstAliases = new Set(pdfAliases());
     expect(firstAliases.size).toBe(2);
 
@@ -83,7 +83,7 @@ describe('pdfWorker font cleanup', () => {
     // for two un-parseable embedded fonts (italic + bolditalic).
     const pdfBytes = await readPdfBytes();
     await loadPdfForParsing({ pdfBytes });
-    await renderPdfPage({ pageIndex: 0, colorMode: 'color' });
+    await renderPdfPage({ pageIndex: 0 });
     const scribeDuring = scribeAliases();
     expect(scribeDuring).toContain('_scribe_nimbussans_bolditalic:italic:bold');
     expect(scribeDuring).toContain('_scribe_nimbussans_italic:italic:normal');

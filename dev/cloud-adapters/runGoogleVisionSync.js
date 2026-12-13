@@ -47,7 +47,7 @@ if (isPdf) {
     const dpi = pageDPIs[i];
     console.log(`Processing page ${i + 1}/${pageCount} (${Math.round(dpi)} DPI)...`);
 
-    const { dataUrl } = await pdfScheduler.renderPdfPage({ pageIndex: i, colorMode: 'color', dpi });
+    const { dataUrl } = await pdfScheduler.renderPdfPage({ pageIndex: i, dpi });
     const base64Data = dataUrl.replace(/^data:image\/png;base64,/, '');
     const imageBuffer = new Uint8Array(Buffer.from(base64Data, 'base64'));
 

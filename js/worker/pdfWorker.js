@@ -148,7 +148,7 @@ export async function parsePdfPageAnnotations(args) {
 
 /**
  * Render a single page to an image data URL, a JPEG/WebP blob, or a transferable ImageBitmap.
- * @param {{ pageIndex: number, colorMode: string, dpi?: number, targetWidth?: number, outputFormat?: 'png'|'jpeg'|'webp'|'bitmap', quality?: number,
+ * @param {{ pageIndex: number, dpi?: number, targetWidth?: number, outputFormat?: 'png'|'jpeg'|'webp'|'bitmap', quality?: number,
  * edits?: ?RenderEdits }} args
  */
 export async function renderPdfPage(args) {

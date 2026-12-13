@@ -45,7 +45,7 @@ export class PdfScheduler {
 
   /**
    * Dispatch a single page for rendering via the scheduler.
-   * @param {{ pageIndex: number, colorMode: string, dpi?: number, targetWidth?: number, outputFormat?: 'png'|'jpeg'|'webp'|'bitmap', quality?: number,
+   * @param {{ pageIndex: number, dpi?: number, targetWidth?: number, outputFormat?: 'png'|'jpeg'|'webp'|'bitmap', quality?: number,
    * edits?: ?RenderEdits }} args
    * @param {import('../tess/TessScheduler.js').Lane|boolean} [lane='background'] - The lane the render is served in; `true` is display and `false` background.
    *   A display or preview render the viewer no longer wants may be dropped, resolving to SKIPPED.
@@ -213,11 +213,9 @@ export class PdfSchedulerInProcess {
   layoutPdfChunk = (args) => this.#core.layoutChunk(args);
 
   /**
-   * Render a single page to image data URL.
-   * The lane only exists to order and bound a worker queue.
-   * In-process renders always run, so it is accepted and ignored.
-   * @param {{ pageIndex: number, colorMode: string, dpi?: number, targetWidth?: number, outputFormat?: 'png'|'jpeg'|'webp'|'bitmap', quality?: number }} args
-   * @param {import('../tess/TessScheduler.js').Lane|boolean} [lane='background']
+   * Render a single page to an image data URL, a JPEG/WebP blob, or a transferable ImageBitmap.
+   * @param {{ pageIndex: number, dpi?: number, targetWidth?: number, outputFormat?: 'png'|'jpeg'|'webp'|'bitmap', quality?: number }} args
+   * @param {import('../tess/TessScheduler.js').Lane|boolean} [lane='background'] - Accepted and ignored because in-process renders always run.
    */
   // eslint-disable-next-line no-unused-vars
   renderPdfPage = (args, lane = 'background') => this.#core.renderPage(args);

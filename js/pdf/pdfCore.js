@@ -839,14 +839,14 @@ export class PdfCore {
 
   /**
    * Render a single page to an image data URL, a JPEG/WebP blob, or a transferable ImageBitmap.
-   * @param {{ pageIndex: number, colorMode: string, dpi?: number, targetWidth?: number,
+   * @param {{ pageIndex: number, dpi?: number, targetWidth?: number,
    * outputFormat?: 'png'|'jpeg'|'webp'|'bitmap', quality?: number,
    * edits?: ?RenderEdits }} args - `targetWidth` renders the page exactly that many pixels wide, taking precedence over `dpi`.
-   * @returns {Promise<{ dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, colorMode: string, ok: boolean, failReason?: string, failDetail?: string,
+   * @returns {Promise<{ dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string,
    *   perf?: { prepMs: number, drawMs: number, decodeMs: number, flushMs: number } }>}
    */
   async renderPage({
-    pageIndex, colorMode, dpi, targetWidth, outputFormat = 'png', quality = 0.6, edits = null,
+    pageIndex, dpi, targetWidth, outputFormat = 'png', quality = 0.6, edits = null,
   }) {
     if (!this.#objCache || !this.#pages) throw new Error('PDF not loaded');
     // Lazy import so the renderer stays out of main-thread bundles that never render in-process.
@@ -861,14 +861,14 @@ export class PdfCore {
       const visualWidthPts = page.rotate === 90 || page.rotate === 270 ? heightPts : widthPts;
       dpi = (72 * targetWidth) / visualWidthPts;
     }
-    return renderPdfPageAsImage(page.objText, this.#objCache, box, pageIndex, colorMode, page.rotate, dpi, outputFormat, quality, edits);
+    return renderPdfPageAsImage(page.objText, this.#objCache, box, pageIndex, page.rotate, dpi, outputFormat, quality, edits);
   }
 
   /**
    * Render one of a page's annotations alone, on a transparent background, as a PNG blob the size of its /Rect.
    * The page's /Rotate applies, so the image is the annotation as the page shows it.
    * @param {{ pageIndex: number, annotRef: number, dpi?: number }} args
-   * @returns {Promise<{ blob?: Blob, dataUrl?: string, colorMode: string, ok: boolean, failReason?: string, failDetail?: string }>}
+   * @returns {Promise<{ blob?: Blob, dataUrl?: string, ok: boolean, failReason?: string, failDetail?: string }>}
    */
   async renderAnnotation({ pageIndex, annotRef, dpi = 300 }) {
     if (!this.#objCache || !this.#pages) throw new Error('PDF not loaded');
@@ -880,7 +880,7 @@ export class PdfCore {
     if (!rect || rect.length < 4) throw new Error(`Annotation ${annotRef} has no /Rect to render.`);
     const box = [Math.min(rect[0], rect[2]), Math.min(rect[1], rect[3]), Math.max(rect[0], rect[2]), Math.max(rect[1], rect[3])];
     const pageText = `<</Type/Page/MediaBox[${box.join(' ')}]${page.rotate ? `/Rotate ${page.rotate}` : ''}/Annots[${annotRef} 0 R]>>`;
-    return renderPdfPageAsImage(pageText, this.#objCache, box, pageIndex, 'color', page.rotate, dpi, 'png', 0.6, null, { transparent: true });
+    return renderPdfPageAsImage(pageText, this.#objCache, box, pageIndex, page.rotate, dpi, 'png', 0.6, null, { transparent: true });
   }
 
   /**

@@ -181,13 +181,11 @@ export const extractCLI = async (inputFile, outputDir, options) => {
  * @param {Object} [options]
  * @param {string} [options.dpi] - Render resolution in dots per inch. Default 150.
  * @param {string} [options.pages] - Comma/range list of 0-based pages (e.g. "0-4,7"). Default: all pages.
- * @param {boolean} [options.gray] - Render in grayscale instead of color.
  */
 export const renderCLI = async (inputFile, outputDir, options) => {
   try {
     outputDir = outputDir || '.';
     const dpi = Number(options?.dpi) || 150;
-    const colorMode = options?.gray ? 'gray' : 'color';
 
     const requestedPages = options?.pages ? parsePageRange(options.pages) : null;
 
@@ -214,7 +212,7 @@ export const renderCLI = async (inputFile, outputDir, options) => {
       const pdfScheduler = await doc.images.getPdfScheduler();
 
       for (const n of pageIndices) {
-        const { dataUrl } = await pdfScheduler.renderPdfPage({ pageIndex: n, colorMode, dpi }, true);
+        const { dataUrl } = await pdfScheduler.renderPdfPage({ pageIndex: n, dpi }, true);
         fs.writeFileSync(`${outputDir}/${stem}-${n}.png`, new Uint8Array(Buffer.from(dataUrl.split(',')[1], 'base64')));
       }
     } finally {
