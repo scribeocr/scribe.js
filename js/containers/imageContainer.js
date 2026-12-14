@@ -452,6 +452,14 @@ export class ImageStore {
   };
 
   /**
+   * Return whether viewer renders of display slot `n` omit content included in recognition renders.
+   * This is true while a stamp annotation is being dragged or a line is open in the editor.
+   * @param {number} n - Page number
+   * @returns {boolean}
+   */
+  hasViewerOnlyEdits = (n) => this.#hiddenStamps.has(n) || this.#ephemeralRecords.has(n);
+
+  /**
    * The payload for display slot `n`'s render jobs.
    * @param {number} n - Page number
    * @param {boolean} forViewer - Whether the render serves the on-screen viewer, which shows the open line's ephemeral records.

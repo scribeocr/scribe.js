@@ -10,6 +10,36 @@ import {
 const baselineCharArr = [...xCharArr, ...ascCharArr];
 
 /**
+ * Move every line, word and character box of `pageObj` by `origin`, from crop pixels onto the deskewed page.
+ * @param {OcrPage} pageObj
+ * @param {{x: number, y: number}} origin
+ */
+function shiftBoxes(pageObj, origin) {
+  const boxes = pageObj.lines.flatMap((lineObj) => [lineObj.bbox, ...lineObj.words.flatMap((wordObj) => [wordObj.bbox, ...(wordObj.chars || []).map((charObj) => charObj.bbox)])]);
+  for (const box of boxes) {
+    box.left += origin.x;
+    box.right += origin.x;
+    box.top += origin.y;
+    box.bottom += origin.y;
+  }
+}
+
+/**
+ * Recompute each paragraph's bounding box from its lines.
+ * @param {OcrPage} pageObj
+ */
+function fitParBoxes(pageObj) {
+  for (const parObj of pageObj.pars) {
+    parObj.bbox = {
+      left: Math.min(...parObj.lines.map((lineObj) => lineObj.bbox.left)),
+      top: Math.min(...parObj.lines.map((lineObj) => lineObj.bbox.top)),
+      right: Math.max(...parObj.lines.map((lineObj) => lineObj.bbox.right)),
+      bottom: Math.max(...parObj.lines.map((lineObj) => lineObj.bbox.bottom)),
+    };
+  }
+}
+
+/**
  * Build page objects from built-in recognition engine results.
  * @param {Object} params
  * @param {Array<TessBlock>} params.ocrBlocks
@@ -19,9 +49,10 @@ const baselineCharArr = [...xCharArr, ...ascCharArr];
  *    This is used to transform OCR coordinates back to the original coordinate space after recognizing a rotated intermediate image.
  * @param {boolean} [params.upscale=false]
  * @param {?number} [params.sourcePageN] - The page's index in its source file, set once the page order has been edited.
+ * @param {?{x: number, y: number}} [params.cropOrigin] - For an area read from a crop, the crop's top left corner on the page deskewed by `rotateAngle`.
  */
 export async function convertPageBlocks({
-  ocrBlocks, n, pageDims, rotateAngle, upscale = false, sourcePageN = null,
+  ocrBlocks, n, pageDims, rotateAngle, upscale = false, sourcePageN = null, cropOrigin = null,
 }) {
   rotateAngle = rotateAngle || 0;
 
@@ -165,11 +196,14 @@ export async function convertPageBlocks({
 
   if (upscale) ocr.scalePage(pageObj, 0.5);
 
+  if (cropOrigin) shiftBoxes(pageObj, cropOrigin);
+
   if (Math.abs(rotateAngle) > 0.05) {
     for (const lineObj of pageObj.lines) ocr.rotateLine(lineObj, rotateAngle, null, true);
   }
+  fitParBoxes(pageObj);
   for (const wordObj of dropChars) wordObj.chars = null;
-  if (!pageObj.angle) {
+  if (!pageObj.angle && !cropOrigin) {
     const angleRisePage = pageObj.lines.filter((lineObj) => (lineObj.bbox.right - lineObj.bbox.left) >= 200).map((lineObj) => lineObj.baseline[0]);
     pageObj.angle = Math.asin(mean50(angleRisePage) || 0) * (180 / Math.PI);
   }
@@ -195,9 +229,10 @@ export async function convertPageBlocks({
  *    Its character boxes re-derive a single-word line's baseline.
  * @param {boolean} [params.upscale=false]
  * @param {?number} [params.sourcePageN] - The page's index in its source file, set once the page order has been edited.
+ * @param {?{x: number, y: number}} [params.cropOrigin] - For an area read from a crop, the crop's top left corner on the page deskewed by `rotateAngle`.
  */
 export async function convertPageBlocksVanilla({
-  ocrBlocks, n, pageDims, rotateAngle, legacy, upscale = false, sourcePageN = null,
+  ocrBlocks, n, pageDims, rotateAngle, legacy, upscale = false, sourcePageN = null, cropOrigin = null,
 }) {
   rotateAngle = rotateAngle || 0;
 
@@ -361,8 +396,11 @@ export async function convertPageBlocksVanilla({
 
   if (upscale) ocr.scalePage(pageObj, 0.5);
 
+  if (cropOrigin) shiftBoxes(pageObj, cropOrigin);
+
   pass2(pageObj, rotateAngle);
-  const langSet = pass3(pageObj);
+  fitParBoxes(pageObj);
+  const langSet = pass3(pageObj, !cropOrigin);
 
   ocr.assignPageIds([{ pageObj, sourcePageN }]);
 

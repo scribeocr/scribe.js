@@ -2906,6 +2906,7 @@ export class ScribeViewer {
     if (DEBUG_RENDER_SCHED && this.state.cp.n !== n) {
       console.log(`[render-sched] current page -> ${n} (was ${this.state.cp.n})`);
     }
+    if (this.state.cp.n !== n) this.imageCache.dropRecognitionRaster();
     this.state.cp.n = n;
 
     if (!deferText) {

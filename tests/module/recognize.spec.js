@@ -118,6 +118,13 @@ describe('Check that font optimization works with italics.', () => {
   });
 });
 
+/**
+ * The largest difference between a box's edges and the expected `[left, top, right, bottom]`, in pixels.
+ * @param {{left: number, top: number, right: number, bottom: number}} bbox
+ * @param {Array<number>} expected
+ */
+const edgeDiff = (bbox, expected) => Math.max(...[bbox.left, bbox.top, bbox.right, bbox.bottom].map((v, i) => Math.abs(v - expected[i])));
+
 describe('Check auto-rotate features.', () => {
   test('Baseline overlap is decent', async () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/simple_paragraph.png`]);
@@ -128,6 +135,32 @@ describe('Check auto-rotate features.', () => {
       tessedit_pageseg_mode: '8',
     });
     expect(area.convert.page.pageObj.lines.flatMap((line) => line.words.map((word) => word.text)), 'an area read on a freshly opened image, before any recognition, does not return the boxed word').toEqual(['announced']);
+    const area2x = await doc.recognizePageImp(0, true, true, true, {
+      rectangle: {
+        left: 77, top: 10, width: 157, height: 36,
+      },
+      tessedit_pageseg_mode: '8',
+      upscale: true,
+    });
+    const word2x = area2x.convert.page.pageObj.lines[0]?.words[0];
+    expect(word2x?.text, 'an area read with the 2x enlargement does not return the word boxed at 1x').toBe('announced');
+    expect(edgeDiff(word2x.bbox, [85, 16, 226, 40]), 'the box of a word read at 2x does not land on the 1x read\'s box').toBeLessThanOrEqual(2);
+    expect(edgeDiff(area2x.convert.page.pageObj.pars[0].bbox, [85, 16, 226, 40]), 'the paragraph box of a word read at 2x is not in the page\'s frame').toBeLessThanOrEqual(2);
+    const lines = await doc.recognizePageImp(0, true, true, true, {
+      rectangle: {
+        left: 13, top: 48, width: 1180, height: 110,
+      },
+      tessedit_pageseg_mode: '6',
+    });
+    const linesPage = lines.convert.page.pageObj;
+    expect(linesPage.lines.map((line) => line.words.map((word) => word.text).join(' ')), 'a three-line area read on a level page does not return its three lines').toEqual([
+      'with a $350 million contingent development milestone. As a reminder, Aragon’s lead',
+      'compound, ARN-509, is viewed as a direct 2nd generation androgen receptor inhibitor',
+      'competitor to Xtandi. Also, recall that MDVN is suing Aragon as it claims to have',
+    ]);
+    expect(linesPage.lines.map((line, i) => edgeDiff(line.bbox, [[25, 51, 1180, 82], [25, 80, 1181, 118], [25, 124, 1178, 154]][i])), 'the line boxes of a three-line area on a level page do not land in the page\'s frame').toEqual([0, 0, 0]);
+    expect(linesPage.pars.length, 'a three-line area read as one block does not return one paragraph').toBe(1);
+    expect(edgeDiff(linesPage.pars[0].bbox, [25, 51, 1181, 154]), 'the paragraph box of a three-line area on a level page is not the box of its lines').toBeLessThanOrEqual(2);
     await doc.recognize({
       modeAdv: 'legacy',
     });
@@ -203,6 +236,36 @@ describe('Check auto-rotate features.', () => {
     expect(typeof timing[0], 'the recognition run left no per-page timing record').toBe('number');
     expect(typeof timing[2], 'the core reported no Legacy pass time for a combined recognition').toBe('number');
     expect(typeof timing[3], 'the core reported no LSTM pass time for a combined recognition').toBe('number');
+
+    const angleBefore = doc.pageMetrics[0].angle;
+    const skewedWord = await doc.recognizePageImp(0, true, true, true, {
+      rectangle: {
+        left: 479, top: 56, width: 160, height: 53,
+      },
+      tessedit_pageseg_mode: '8',
+    });
+    const skewedWordPage = skewedWord.convert.page.pageObj;
+    expect(skewedWordPage.lines.flatMap((line) => line.words.map((word) => word.text)), 'a word boxed on the deskewed page is not read').toEqual(['acquisition']);
+    expect(edgeDiff(skewedWordPage.lines[0].words[0].bbox, [503, 63, 651, 102]), 'a word boxed on the deskewed page does not land in the page\'s frame').toBeLessThanOrEqual(2);
+    expect(edgeDiff(skewedWordPage.pars[0].bbox, [503, 63, 651, 102]), 'the paragraph box of a word boxed on the deskewed page is not in the page\'s frame').toBeLessThanOrEqual(2);
+    const skewedLines = await doc.recognizePageImp(0, true, true, true, {
+      rectangle: {
+        left: 33, top: 91, width: 1182, height: 124,
+      },
+      tessedit_pageseg_mode: '6',
+    });
+    const skewedLinesPage = skewedLines.convert.page.pageObj;
+    // Node's and Chrome's canvases resample the turned crop differently, which changes a word or two of the first two lines, so those lines are checked by their first words.
+    expect(skewedLinesPage.lines.map((line) => line.words.slice(0, 4).map((word) => word.text)), 'a three-line area boxed on the deskewed page does not return its three lines').toEqual([
+      ['with', 'a', '$350', 'million'],
+      ['compound.', 'ARN-509.', 'is', 'viewed'],
+      ['competitor', 'to', 'Xtandi.', 'Also,'],
+    ]);
+    expect(skewedLinesPage.lines[2].words.map((word) => word.text).join(' '), 'the third line of a three-line area boxed on the deskewed page is not read whole').toBe('competitor to Xtandi. Also, recall that MDVN is suing Aragon as it claims to have');
+    expect(skewedLinesPage.lines.map((line, i) => edgeDiff(line.bbox, [[66, 57, 1215, 179], [63, 98, 1214, 214], [59, 134, 1208, 251]][i]) <= 2), 'the line boxes of a three-line area on a skewed page do not land in the page\'s frame').toEqual([true, true, true]);
+    expect(skewedLinesPage.pars.length, 'a three-line area on a skewed page read as one block does not return one paragraph').toBe(1);
+    expect(edgeDiff(skewedLinesPage.pars[0].bbox, [59, 57, 1215, 251]), 'the paragraph box of a three-line area on a skewed page is not the box of its lines in the page\'s frame').toBeLessThanOrEqual(2);
+    expect(doc.pageMetrics[0].angle, 'an area read changed the page\'s angle').toBe(angleBefore);
   });
 
   test('Overlap with counterclockwise rotation is decent', async () => {
@@ -408,6 +471,24 @@ describe('Check vanilla recognition engine.', () => {
     expect(debits?.style.font, 'a word recognized by the vanilla engine carries no Tesseract font').toBe(null);
     expect(doc.getPage(0).lines[0].id, 'a line recognized by the vanilla engine does not carry an id of the form its page gives it').toMatch(/^line_[A-Za-z][0-9A-Za-z]{7}_1$/);
     expect(doc.getPage(0).textSource, 'a page recognized by the vanilla engine does not name it as the text source').toBe('tesseract');
+  });
+
+  test('A vanilla area read takes no page angle from the slope of the crop\'s lines', async () => {
+    const skewed = await scribe.openDocument([`${ASSETS_PATH}/simple_paragraph_rot5.png`]);
+    const area = await skewed.recognizePageImp(0, false, true, true, {
+      rectangle: {
+        left: 61, top: 14, width: 600, height: 80,
+      },
+      tessedit_pageseg_mode: '6',
+    }, false, null, true);
+    const areaPage = area.convert.page.pageObj;
+    expect(areaPage.textSource, 'an area read with vanillaMode did not use the vanilla engine').toBe('tesseract');
+    // Chrome and Node produce slightly different canvas pixels, which adds a stray token to the second line in Chrome.
+    expect(areaPage.lines.map((line) => line.words.slice(0, 3).map((word) => word.text)), 'a vanilla area read of two skewed lines does not return them').toEqual([['INJ', 'announced', 'thjg'], ['With', 'a', '$350']]);
+    expect(areaPage.lines[0].words.map((word) => word.text).join(' '), 'the first of two skewed lines is not read whole by the vanilla engine').toBe('INJ announced thjg morning the acquisition');
+    expect(areaPage.angle, 'a vanilla area read took a page angle from the slope of the crop\'s lines').toBe(0);
+    expect(skewed.pageMetrics[0].angle, 'an area read set the page\'s angle').toBe(null);
+    await skewed.close();
   });
 
   test('Combined mode is rejected with vanillaMode, whose cores carry no merge', async () => {

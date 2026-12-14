@@ -209,6 +209,17 @@ export class ViewerImageCache {
      */
     this._fromStored = new Set();
     /**
+     * Wrappers in `_srcRasters` taken from the document's stored raster.
+     * @type {WeakSet<object>}
+     */
+    this._storedWrappers = new WeakSet();
+    /**
+     * Single-page full-width raster cached for area recognition when the display raster cannot be reused.
+     * Kept outside `_srcRasters` so it is not constrained by the iOS limit.
+     * @type {?{n: number, seq: number, wrapper: ImageWrapper}}
+     */
+    this._recognitionRaster = null;
+    /**
      * For each page, a promise that settles once the page's latest draw has put its canvas up or been dropped.
      * A draw that showed a stored raster settles only once the render that follows it has too.
      * @type {Array<Promise<void>|undefined>}
@@ -373,9 +384,11 @@ export class ViewerImageCache {
             this._srcWidths[n] = bitmap.width;
             this._fromStored.add(n);
           }
-          return /** @type {ImageWrapper} */ (/** @type {unknown} */ ({
+          const stored = /** @type {ImageWrapper} */ (/** @type {unknown} */ ({
             imageBitmap: bitmap, src: null, angle: 0, scale: 1, colorMode: 'color', n,
           }));
+          this._storedWrappers.add(stored);
+          return stored;
         });
       } else {
         renderP = render();
@@ -693,6 +706,44 @@ export class ViewerImageCache {
   }
 
   /**
+   * Return a full-width raster of page `n` for area recognition.
+   * Returns null for non-PDF documents or when the render is skipped or invalidated.
+   * @param {number} n - Page number
+   * @returns {Promise<?ImageWrapper>}
+   */
+  async recognitionRaster(n) {
+    const viewer = this._viewer();
+    const { doc } = viewer;
+    if (!doc.images.inputModes?.pdf) return null;
+    const dims = doc.pageMetrics[n].dims;
+    const own = this._usesViewerRaster() && this._srcRasters[n] ? await this._srcRasters[n] : null;
+    if (own && own !== SKIPPED && own.imageBitmap && !this._storedWrappers.has(own) && own.imageBitmap.width === dims.width && !doc.images.hasViewerOnlyEdits(n)) return own;
+    const seq = this._contentSeq[n] || 0;
+    const held = this._recognitionRaster;
+    if (held && held.n === n && held.seq === seq) return held.wrapper;
+    this.dropRecognitionRaster();
+    const wrapper = await doc.images.renderViewerRaster(n, dims.width, 'background');
+    if (!wrapper || wrapper === SKIPPED || !wrapper.imageBitmap) return null;
+    if (this._viewer().doc !== doc || (this._contentSeq[n] || 0) !== seq) {
+      wrapper.imageBitmap.close();
+      return null;
+    }
+    this._recognitionRaster = { n, seq, wrapper };
+    return wrapper;
+  }
+
+  /** Free the raster held for area recognition, if any. */
+  dropRecognitionRaster() {
+    const held = this._recognitionRaster;
+    if (!held) return;
+    this._recognitionRaster = null;
+    if (held.wrapper.imageBitmap) {
+      held.wrapper.imageBitmap.close();
+      held.wrapper.imageBitmap = null;
+    }
+  }
+
+  /**
    * Forget page `n`'s cached display raster after a content change.
    * The next `addPageCanvas` renders the page again.
    * The canvas on screen stays mounted until that render replaces it.
@@ -701,6 +752,7 @@ export class ViewerImageCache {
    */
   invalidatePage(n) {
     this._contentSeq[n] = (this._contentSeq[n] || 0) + 1;
+    if (this._recognitionRaster && this._recognitionRaster.n === n) this.dropRecognitionRaster();
     // Without this re-arm, an edited expensive page could never regain full resolution.
     this._capUpgrades[n] = null;
     const oldSlot = this._srcRasters[n];
@@ -774,6 +826,7 @@ export class ViewerImageCache {
     this._srcCompressPromises.length = 0;
     this._capUpgrades.length = 0;
     this._fromStored.clear();
+    this.dropRecognitionRaster();
     this._drawSettled.length = 0;
     this._iosRenderChain = Promise.resolve();
   }

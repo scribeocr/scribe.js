@@ -337,16 +337,18 @@ export function pass2(pageObj, rotateAngle) {
  * All OCR objects (Tesseract/Abbyy/Stext) should be run through this function before returning.
  * Returns a set containing all languages detected in the OCR object.
  *
- * @param {OcrPage} pageObj - Page object to apply corrections to. Edited in place.
+ * @param {OcrPage} pageObj - Page object to correct in place.
+ * @param {boolean} [inferAngle=true] - Estimate `pageObj.angle` from line baselines when it is unset.
+ *   Pass `false` for crops so a few local lines do not determine a page angle.
  */
-export function pass3(pageObj) {
+export function pass3(pageObj, inferAngle = true) {
   /** @type {Set<string>} */
   const langSet = new Set();
 
   // Calculate page angle, if not already set to non-zero value.
   // If a page angle is already defined, that indicates that angle was already detected and rotation was applied in pre-processing,
   // so that should not be overwritten here (as the number would not be accurate).
-  if (!pageObj.angle) {
+  if (!pageObj.angle && inferAngle) {
     const angleRisePage = [];
     for (const lineObj of pageObj.lines) {
       // Only calculate baselines from lines 200px+.

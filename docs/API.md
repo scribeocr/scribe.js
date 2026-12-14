@@ -317,14 +317,14 @@ Most callers should use [`recognize`](#docrecognizeoptions) instead. The result 
 | `n` | `number` | — | 0-based page index. |
 | `legacy` | `boolean` | — | Run the Legacy engine. |
 | `lstm` | `boolean` | — | Run the LSTM engine. |
-| `areaMode` | `boolean` | — | Read the box in `tessOptions.rectangle` alone, with no skew detection and no change to the page's angle. |
-| `tessOptions` | `Object` | `{}` | Engine options: `rectangle`, a `{ left, top, width, height }` box in pixels on the page turned by its known angle; `upscale`; and any Tesseract parameter by name. |
+| `areaMode` | `boolean` | — | Recognize only `tessOptions.rectangle` from a deskewed crop of the page, without running skew detection or modifying the page's angle. |
+| `tessOptions` | `Object` | `{}` | Engine options: `rectangle`, a `{ left, top, width, height }` box in 1x pixels on the deskewed page (rotated by the page's angle when over 0.05 degrees) and clipped to page bounds; `upscale`; and any Tesseract parameter by name. |
 | `debugVis` | `boolean` | `false` | Also return the engine's layout visualization as `recognize.debugVis`. |
 | `langs` | `?Array<string>` | `null` | Languages for this call; `null` keeps the loaded engine's, or loads `['eng']` when none is loaded. |
 | `vanillaMode` | `boolean` | `false` | Use the unmodified upstream Tesseract.js engine. |
 | `signal` | `?AbortSignal` | `null` | Cancels the call; a page still waiting for a worker is not sent. |
 
-Returns `Promise<{ recognize, convert, recognitionTime }>`: `recognize` is the engine's output, `convert.page.pageObj` the recognized `OcrPage`, and `recognitionTime` the job's time in ms. Throws when neither engine is named, when the page has no image, and when `signal` aborts (`AbortError`). (Async)
+Returns `Promise<{ recognize, convert, recognitionTime }>`: `recognize` is the engine's output, `convert.page.pageObj` the recognized `OcrPage`, and `recognitionTime` the job's time in ms. Throws when neither engine is named, when the page has no image, when the box lies outside the page in `areaMode`, and when `signal` aborts (`AbortError`). (Async)
 
 #### `doc.evalOCRPage(params)`
 

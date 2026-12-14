@@ -1,6 +1,7 @@
 import { opt } from './containers/app.js';
 import { PageStore, holdJson } from './containers/pageStore.js';
 import { scribeDocDefaults } from './containers/scribeDocDefaults.js';
+import { ca } from './canvasAdapter.js';
 import { ensureGlyphSetForText, loadBuiltInFontsRaw, loadChiSimFont } from './fontContainerMain.js';
 import { calcCharMetricsLayer } from './fontStatistics.js';
 import { gs } from './generalWorkerMain.js';
@@ -293,9 +294,11 @@ export async function compareOCR(doc, layerA, layerB, options, progressCallback 
  * @param {boolean} legacy - Run the Legacy engine.
  *   At least one of `legacy` or `lstm` must be true.
  * @param {boolean} lstm - Run the LSTM engine.
- * @param {boolean} areaMode - Recognize only the region in `tessOptions.rectangle`.
- *   Skips skew detection, leaves the page angle unchanged, and does not save the black-and-white image.
- * @param {Object<string, string>} tessOptions - Options to pass to Tesseract.js.
+ * @param {boolean} areaMode - Recognize only `tessOptions.rectangle` from a deskewed crop of the page.
+ *   No skew detection runs, the page's angle is left unchanged, and no black-and-white image is saved.
+ * @param {Partial<TessRecognizeOptions> & {raster?: import('./objects/imageObjects.js').ImageWrapper, [param: string]: unknown}} tessOptions - Options to pass to Tesseract.js.
+ *   In area mode, pass `rectangle` as a `{ left, top, width, height }` box in 1x pixels on the deskewed page.
+ *   Area mode also accepts `upscale` and `raster`, an `ImageWrapper` holding a bitmap at the page's recorded dimensions to use instead of loading the page image.
  * @param {boolean} [debugVis=false] - Generate instructions for debugging visualizations.
  * @param {?Array<string>} [langs=null] - Languages for this job.
  *   When set, the worker ensures its engine matches before recognizing, so concurrent documents in different languages stay isolated.
@@ -308,34 +311,84 @@ export async function recognizePageImp(
   doc, n, legacy, lstm, areaMode, tessOptions = {}, debugVis = false, langs = null, vanillaMode = false, signal = null, saveBinary = true,
 ) {
   if (!legacy && !lstm) throw new Error('recognizePageImp needs an engine: set legacy or lstm.');
-  // Full-page OCR passes the stored angle as a starting prior that auto-rotation refines.
-  // Area OCR uses the viewer's 0.05-degree display threshold so the crop rectangle aligns with the displayed page.
   const angle = doc.pageMetrics[n].angle || 0;
-  const rotateRadians = (areaMode ? Math.abs(angle) > 0.05 : Math.abs(angle) * (Math.PI / 180) >= 0.005) ? -angle * (Math.PI / 180) : 0;
-  const saveBinaryImageArg = saveBinary && !areaMode;
-
-  const nativeN = await doc.images.getNative(n);
-
-  if (!nativeN) throw new Error(`No image source found for page ${n}`);
-
-  const config = {
-    ...{
-      rotateRadians, rotateAuto: !areaMode, legacy, lstm,
-    },
-    ...tessOptions,
-  };
-
   const pageDims = doc.pageMetrics[n].dims;
+  const saveBinaryImageArg = saveBinary && !areaMode;
 
   // Initialize the worker pool for direct callers because recognizeAndConvert skips setup when langs is null and does not pass opt.langPath.
   await gs.initTesseract({ anyOk: true, vanillaMode, langs: langs || undefined });
 
   throwIfAborted(signal);
 
-  const res = await gs.recognizeAndConvert({
+  /** @type {Parameters<typeof gs.recognizeAndConvert>[0]['image']} */
+  let image;
+  /** @type {Parameters<typeof gs.recognizeAndConvert>[0]['options']} */
+  let options;
+  /** @type {?{origin: {x: number, y: number}, angle: number}} */
+  let crop = null;
+  if (areaMode) {
+    const {
+      raster, rectangle, upscale = false, ...engineOptions
+    } = tessOptions;
+    if (!rectangle) throw new Error('recognizePageImp needs a rectangle in area mode.');
+    // Stop right and bottom 1 px short of the page edges, as the engine's rectangle requires.
+    const turn = Math.abs(angle) > 0.05;
+    const left = Math.max(0, Math.round(rectangle.left));
+    const top = Math.max(0, Math.round(rectangle.top));
+    const right = Math.min(pageDims.width - 1, Math.round(rectangle.left + rectangle.width));
+    const bottom = Math.min(pageDims.height - 1, Math.round(rectangle.top + rectangle.height));
+    if (right - left < 1 || bottom - top < 1) throw new Error(`recognizePageImp: the rectangle lies outside page ${n}.`);
+    const origin = { x: Math.max(0, left - 4), y: Math.max(0, top - 4) };
+    const cropWidth = Math.min(pageDims.width, right + 4) - origin.x;
+    const cropHeight = Math.min(pageDims.height, bottom + 4) - origin.y;
+    const source = raster && raster.imageBitmap ? raster : await doc.images.getNative(n);
+    if (!source) throw new Error(`No image source found for page ${n}`);
+    const bitmap = source.imageBitmap || await ca.getImageBitmap(source.src);
+    const canvas = await ca.createCanvas(cropWidth, cropHeight);
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, cropWidth, cropHeight);
+    ctx.translate(-origin.x, -origin.y);
+    if (turn) {
+      ctx.translate(pageDims.width / 2, pageDims.height / 2);
+      ctx.rotate(-angle * (Math.PI / 180));
+      ctx.translate(-pageDims.width / 2, -pageDims.height / 2);
+    }
+    ctx.drawImage(bitmap, 0, 0);
+    if (!source.imageBitmap) ca.closeDrawable(bitmap);
+    // `type` for browsers, `mime` for the Node canvas fork.
+    const blob = await canvas.convertToBlob({ type: 'image/png', mime: 'image/png' });
+    ca.closeDrawable(canvas);
+    image = new Uint8Array(await blob.arrayBuffer());
+    // The engine enlarges the crop before it applies the rectangle, so the rectangle is doubled with it.
+    const scale = upscale ? 2 : 1;
+    options = {
+      ...engineOptions,
+      rectangle: {
+        left: (left - origin.x) * scale, top: (top - origin.y) * scale, width: (right - left) * scale, height: (bottom - top) * scale,
+      },
+      upscale,
+      rotateRadians: 0,
+      rotateAuto: false,
+      legacy,
+      lstm,
+    };
+    crop = { origin, angle: turn ? angle : 0 };
+  } else {
+    const nativeN = await doc.images.getNative(n);
+    if (!nativeN) throw new Error(`No image source found for page ${n}`);
+    const rotateRadians = Math.abs(angle) * (Math.PI / 180) >= 0.005 ? -angle * (Math.PI / 180) : 0;
     // Materialize `src` in case this is a viewer-rendered bitmap-backed wrapper (no-op otherwise).
-    image: nativeN.ensureSrc(),
-    options: config,
+    image = nativeN.ensureSrc();
+    options = {
+      rotateRadians, rotateAuto: true, legacy, lstm, ...tessOptions,
+    };
+  }
+
+  const res = await gs.recognizeAndConvert({
+    image,
+    options,
     // Nothing reads the plain-text output, which the worker produces by default.
     output: {
       blocks: true, text: false, imageBinary: saveBinaryImageArg, debugVis,
@@ -346,6 +399,7 @@ export async function recognizePageImp(
     langs,
     vanillaMode,
     docId: doc.id,
+    crop,
   }, signal);
 
   const elapsedSec = res.recognitionTime / 1000;

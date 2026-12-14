@@ -185,7 +185,7 @@ const reinitialize = async ({
 };
 
 /**
- * Recognize one page image and convert the result into this library's page objects.
+ * Recognize one page image and convert the result into scribe.js page objects.
  * @param {Object} params
  * @param {Parameters<TessWorker['recognize']>[0]} params.image
  * @param {Parameters<TessWorker['recognize']>[1]} params.options
@@ -196,10 +196,11 @@ const reinitialize = async ({
  * @param {boolean} [params.vanillaMode]
  * @param {?number} [params.docId]
  * @param {?number} [params.sourcePageN] - The page's index in its source file, set once the page order has been edited.
+ * @param {?{origin: {x: number, y: number}, angle: number}} [params.crop] - Top-left origin on the deskewed page and page angle in degrees when recognizing a cropped area.
  * Exported for type inference purposes, should not be imported anywhere.
  */
 export const recognizeAndConvert = async ({
-  image, options, output, n, pageDims, langs = null, vanillaMode = false, docId = null, sourcePageN = null,
+  image, options, output, n, pageDims, langs = null, vanillaMode = false, docId = null, sourcePageN = null, crop = null,
 }) => {
   // Check language and build per job so concurrent documents sharing the worker pool do not race on worker configuration.
   if (langs || vanillaMode !== vanillaMode_) {
@@ -217,14 +218,15 @@ export const recognizeAndConvert = async ({
   const res = await worker.recognize(image, options, output);
   const recognize = res.data;
 
-  const angle = (recognize.rotateRadians || 0) * (180 / Math.PI) * -1;
+  const angle = crop ? crop.angle : (recognize.rotateRadians || 0) * (180 / Math.PI) * -1;
+  const cropOrigin = crop ? crop.origin : null;
   if (!recognize.blocks) throw new Error('No OCR blocks returned from recognition.');
   const page = vanillaMode_
     ? await convertPageBlocksVanilla({
-      ocrBlocks: /** @type {TessBlockVanilla[]} */ (recognize.blocks), n, pageDims, rotateAngle: angle, legacy: !!options.legacy, upscale: recognize.upscale, sourcePageN,
+      ocrBlocks: /** @type {TessBlockVanilla[]} */ (recognize.blocks), n, pageDims, rotateAngle: angle, legacy: !!options.legacy, upscale: recognize.upscale, sourcePageN, cropOrigin,
     })
     : await convertPageBlocks({
-      ocrBlocks: /** @type {TessBlock[]} */ (recognize.blocks), n, pageDims, rotateAngle: angle, upscale: recognize.upscale, sourcePageN,
+      ocrBlocks: /** @type {TessBlock[]} */ (recognize.blocks), n, pageDims, rotateAngle: angle, upscale: recognize.upscale, sourcePageN, cropOrigin,
     });
   // The block JSON is already converted, so dropping it keeps a large payload out of the message to the main thread.
   delete recognize.blocks;

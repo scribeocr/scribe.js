@@ -84,26 +84,10 @@ async function recognizeArea(viewer, n, box, wordMode = false) {
 
   const upscale = viewer.doc.inputData.imageMode && scribe.ScribeDoc.defaults.enableUpscale;
 
-  // Tesseract upscales the page 2x before applying rectangle, so the crop box and clip bounds must be scaled to match.
-  const scale = upscale ? 2 : 1;
-  const imageCoords = {
-    left: box.left * scale, top: box.top * scale, width: box.width * scale, height: box.height * scale,
-  };
-
-  const pageDims = viewer.doc.pageMetrics[n].dims;
-  const leftClip = Math.max(0, imageCoords.left);
-  const topClip = Math.max(0, imageCoords.top);
-  // Tesseract has a bug that subtracting 1 from the width and height (when setting the rectangle to the full image) fixes.
-  // See: https://github.com/naptha/tesseract.js/issues/936
-  const rightClip = Math.min(pageDims.width * scale - 1, imageCoords.left + imageCoords.width);
-  const bottomClip = Math.min(pageDims.height * scale - 1, imageCoords.top + imageCoords.height);
-  imageCoords.left = leftClip;
-  imageCoords.top = topClip;
-  imageCoords.width = rightClip - leftClip;
-  imageCoords.height = bottomClip - topClip;
-  if (imageCoords.width < 4 || imageCoords.height < 4) return;
-
-  const res = await viewer.doc.recognizePageImp(n, legacy, lstm, true, { rectangle: imageCoords, tessedit_pageseg_mode: psm, upscale });
+  const raster = await viewer.imageCache.recognitionRaster(n);
+  const res = await viewer.doc.recognizePageImp(n, legacy, lstm, true, {
+    rectangle: box, tessedit_pageseg_mode: psm, upscale, raster,
+  });
 
   const pageNew = res.convert.page.pageObj;
 
