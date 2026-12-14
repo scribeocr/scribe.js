@@ -192,7 +192,6 @@ const reinitialize = async ({
  * @param {Parameters<TessWorker['recognize']>[2]} params.output
  * @param {number} params.n
  * @param {dims} params.pageDims - Original (unrotated) dimensions of input image.
- * @param {?number} [params.knownAngle] - The known angle, or `null` if the angle is not known at the time of recognition.
  * @param {?Array<string>} [params.langs] - Languages for this job.
  * @param {boolean} [params.vanillaMode]
  * @param {?number} [params.docId]
@@ -200,7 +199,7 @@ const reinitialize = async ({
  * Exported for type inference purposes, should not be imported anywhere.
  */
 export const recognizeAndConvert = async ({
-  image, options, output, n, pageDims, knownAngle = null, langs = null, vanillaMode = false, docId = null, sourcePageN = null,
+  image, options, output, n, pageDims, langs = null, vanillaMode = false, docId = null, sourcePageN = null,
 }) => {
   // Check language and build per job so concurrent documents sharing the worker pool do not race on worker configuration.
   if (langs || vanillaMode !== vanillaMode_) {
@@ -218,7 +217,7 @@ export const recognizeAndConvert = async ({
   const res = await worker.recognize(image, options, output);
   const recognize = res.data;
 
-  const angle = knownAngle === null || knownAngle === undefined ? (recognize.rotateRadians || 0) * (180 / Math.PI) * -1 : knownAngle;
+  const angle = (recognize.rotateRadians || 0) * (180 / Math.PI) * -1;
   if (!recognize.blocks) throw new Error('No OCR blocks returned from recognition.');
   const page = vanillaMode_
     ? await convertPageBlocksVanilla({

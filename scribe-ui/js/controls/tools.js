@@ -3118,10 +3118,6 @@ export function fallBackToPdfText(doc) {
   doc.textReady = doc.textReady.then((res) => {
     if (doc.layers.includes('pdf') && !doc.pageMetrics.some((pm, i) => doc.pageStore.hasPage(i, 'active'))) {
       doc.activeLayer = 'pdf';
-      for (let i = 0; i < doc.pageStore.slotCount(); i++) {
-        const page = doc.pageStore.readOnlyPage(i);
-        if (page && doc.pageMetrics[i]) doc.pageMetrics[i].angle = page.angle;
-      }
     }
     return res;
   });

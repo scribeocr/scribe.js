@@ -644,9 +644,8 @@ const recognize = async ({
 
     const { workingOutput, skipRecognition } = processOutput(output);
 
-    // When the auto-rotate option is True, setImage is called with no angle,
-    // then the angle is calculated by Tesseract and then setImage is re-called.
-    // Otherwise, setImage is called once using the user-provided rotateRadiansFinal value.
+    // With `rotateAuto`, the page is set at `rotateRadians` (the caller's angle, or 0), the layout pass measures the skew left over,
+    // and the page is set again at the sum when that remainder is 0.005 radians or more. Otherwise the page is set once at `rotateRadians`.
     let rotateRadiansFinal;
     let findLinesMs = 0;
 
@@ -664,7 +663,8 @@ const recognize = async ({
         api.SetVariable('tessedit_pageseg_mode', String(PSM.AUTO));
       }
 
-      setImage(TessModule, api, image, 0, upscale);
+      const rotateRadiansStart = options.rotateRadians || 0;
+      setImage(TessModule, api, image, rotateRadiansStart, upscale);
       const findLinesStart = performance.now();
       if (typeof TessModule.findLines === 'function') detector = await TessModule.findLines(api, options.gpu);
       else api.FindLines();
@@ -682,9 +682,9 @@ const recognize = async ({
         api.SetVariable('tessedit_pageseg_mode', String(psmInit));
       }
 
-      // Small angles (<0.005 radians/~0.3 degrees) are ignored to save on runtime
+      // A remainder under 0.005 radians (about 0.3 degrees) is ignored, which also saves a layout pass.
       if (Math.abs(rotateRadiansCalc) >= 0.005) {
-        rotateRadiansFinal = rotateRadiansCalc;
+        rotateRadiansFinal = rotateRadiansStart + rotateRadiansCalc;
         // Clear debug visualization file to avoid duplicative visualizations
         if (output.debugVis) TessModule.FS.writeFile('/debugVisInternal.txt', '');
         setImage(TessModule, api, image, rotateRadiansFinal, upscaleFinal);
@@ -693,9 +693,9 @@ const recognize = async ({
         if (psmEdit || upscaleEdit) {
           // Clear debug visualization file to avoid duplicative visualizations
           if (output.debugVis) TessModule.FS.writeFile('/debugVisInternal.txt', '');
-          setImage(TessModule, api, image, 0, upscaleFinal);
+          setImage(TessModule, api, image, rotateRadiansStart, upscaleFinal);
         }
-        rotateRadiansFinal = 0;
+        rotateRadiansFinal = rotateRadiansStart;
       }
     } else {
       rotateRadiansFinal = options.rotateRadians || 0;

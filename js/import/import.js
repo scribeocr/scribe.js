@@ -226,7 +226,6 @@ export async function assignLayerLineNums(store, layer) {
  * @typedef {Object} StagedPage
  * @property {import('../containers/pageStore.js').PageSnapshot} snap
  * @property {dims} dims
- * @property {?number} angle
  * @property {boolean} lineNumMissing - Whether any line has `lineNum === undefined`.
  */
 
@@ -239,7 +238,6 @@ function stagePage(page) {
   return {
     snap: PageStore.snapshotOfPage(page),
     dims: page.dims,
-    angle: page.angle,
     lineNumMissing: page.lines.some((line) => line.lineNum === undefined),
   };
 }
@@ -403,8 +401,7 @@ async function readScribeFile(scribeFile) {
  * @param {?{layer: ?string, pages: Array<?import('../containers/savedDoc.js').SavedPage>}} [records] - Pre-encoded saved-file pages to load into `layer`.
  *   `layer` is `null` when the document has no text.
  * @returns {Promise<{rotations: ?Array<number>, sourceIndices: ?Array<?number>, origins: ?ScribeSessionData['origins'], pageOrigins: ?ScribeSessionData['pageOrigins'],
- *   outline: ?Array<import('../objects/outlineObjects.js').OutlineNode>, angles: ?Array<?number>}>}
- *   `angles` holds per-page deskew angles from `.scribe` page records, or `null` when `part` is `'docBlocks'` or `records` is provided.
+ *   outline: ?Array<import('../objects/outlineObjects.js').OutlineNode>}>}
  */
 async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized }, part = 'whole', records = null) {
   const docBlocks = part !== 'pageRecords';
@@ -526,8 +523,6 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
 
   const savedRotations = scribeRestoreObj.pageRotations ?? null;
   const savedSourceIndices = scribeRestoreObj.session?.pageSourceIndices ?? null;
-  /** @type {?Array<?number>} */
-  let savedAngles = null;
   if (pageRecords && records) {
     const { layer } = records;
     if (layer !== null) {
@@ -535,9 +530,8 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
       records.pages.forEach((page, i) => {
         doc.inputData.xmlMode[i] = true;
         if (!page) return;
-        doc.pageStore.setRecords(i, layer, page.record, page.detail, page.flags, page.counts);
+        doc.pageStore.setRecords(i, layer, page.record, page.detail, page.flags, page.counts, page.angle);
         if (page.order) doc.pageStore.setDetailOrder(i, layer, page.order);
-        if (doc.pageMetrics[i]) doc.pageMetrics[i].angle = page.angle;
       });
       doc.pageStore.active = layer;
     }
@@ -549,7 +543,6 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
     }
 
     doc.pageStore.add('User Upload', pages.length);
-    savedAngles = [];
     let lineNumMissing = false;
     for (let i = 0; i < pages.length; i++) {
       const read = /** @type {?OcrPage|StagedPage} */ (pages[i]);
@@ -558,15 +551,10 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
       doc.inputData.xmlMode[i] = true;
       if (part === 'whole') {
         doc.pageMetrics[i] = new PageMetrics(staged.dims);
-        doc.pageMetrics[i].angle = staged.angle;
         doc.pageMetrics[i].rotation = savedRotations?.[i] || 0;
         doc.pageMetrics[i].sourcePageN = savedSourceIndices?.[i] ?? null;
-      } else if (doc.pageMetrics[i]) {
-        // The pages were arranged when the document opened, so the deskew angle is all the page records add.
-        doc.pageMetrics[i].angle = staged.angle;
       }
       if (staged.lineNumMissing) lineNumMissing = true;
-      savedAngles[i] = staged.angle;
       doc.pageStore.setSnapshot(i, 'User Upload', staged.snap);
     }
     // A saved line with no number holds null, so only a file from before these fields has `lineNum` undefined.
@@ -590,7 +578,6 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
     origins: scribeRestoreObj.session?.origins ?? null,
     pageOrigins: scribeRestoreObj.session?.pageOrigins ?? null,
     outline: 'outline' in scribeRestoreObj ? (scribeRestoreObj.outline || []) : null,
-    angles: savedAngles,
   };
 }
 
@@ -745,8 +732,6 @@ export async function importFiles(doc, files, options = {}) {
   let restoredPageOrigins = null;
   /** @type {Array<import('../objects/outlineObjects.js').OutlineNode>|null} */
   let restoredOutline = null;
-  /** @type {?Array<?number>} */
-  let restoredAngles = null;
   if (options.saved && (pdfFiles.length !== 1 || imageFiles.length > 0 || ocrFiles.length > 0 || scribeFiles.length > 0)) {
     throw new Error('A document opens from its saved files with its PDF alone.');
   }
@@ -761,7 +746,6 @@ export async function importFiles(doc, files, options = {}) {
     restoredOrigins = restoreRes.origins;
     restoredPageOrigins = restoreRes.pageOrigins;
     restoredOutline = restoreRes.outline;
-    restoredAngles = restoreRes.angles;
   }
 
   const xmlModeImport = ocrFiles.length > 0;
@@ -1041,8 +1025,6 @@ export async function importFiles(doc, files, options = {}) {
     }
   }
 
-  // Re-apply page angles from .scribe data after PDF/image loading overwrites pageMetrics.
-  // The PDF/image loading creates new PageMetrics with correct dimensions but angle=null.
   if (scribeFiles[0] || saved) {
     // The source load builds its per-page arrays in source order, so a session whose pages were deleted or moved is put back in its own order.
     if (savedOrder) {
@@ -1095,13 +1077,9 @@ export async function importFiles(doc, files, options = {}) {
         doc.warningHandler({ message: 'The session refers to pages the source file does not have, so the source page order is kept.' });
       }
     }
-    // An image document with no text has an empty text layer, so the page count bounds this loop.
+    doc.pageStore.syncAngles();
     for (let i = 0; i < doc.pageMetrics.length; i++) {
-      const angle = restoredAngles?.[i];
-      if (angle != null) doc.pageMetrics[i].angle = angle;
-      if (restoredRotations?.[i]) {
-        doc.pageMetrics[i].rotation = restoredRotations[i];
-      }
+      if (restoredRotations?.[i]) doc.pageMetrics[i].rotation = restoredRotations[i];
     }
     // Re-apply the session's saved bookmarks, overriding those the PDF load parsed from the source's own /Outlines.
     if (restoredOutline != null) {

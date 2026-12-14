@@ -82,7 +82,7 @@ export async function writeSavedDoc(doc) {
     const key = known ?? `${crc32(record).toString(36)}.${record.length}`;
     rows.push([
       record.length, detail ? detail.length : 0, order ? order.length : 0, extrasBytes ? extrasBytes.length : 0,
-      made.flags, made.counts.words, made.counts.nativeWords, made.counts.textSource ?? null, doc.pageMetrics[n]?.angle ?? null, key,
+      made.flags, made.counts.words, made.counts.nativeWords, made.counts.textSource ?? null, made.angle, key,
     ]);
     keys.push(key);
     records.push(record);

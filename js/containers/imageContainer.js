@@ -1376,9 +1376,12 @@ export class ImageStore {
       const heldAngle = !slot ? undefined : typeof slot.then === 'function' ? this.#binaryAngles.get(slot) : slot.angle;
       if (heldAngle === undefined || Math.abs(heldAngle - target) > tolerance) {
         const made = (async () => {
+          const resident = !!this.native[n];
           const native = await this.getNative(n, forViewer === true);
           if (native === SKIPPED || !native) return native;
-          return this.transformImage(native, n, target);
+          const binary = await this.transformImage(native, n, target);
+          if (!resident && this.inputModes.pdf && forViewer !== true) this.native[n] = undefined;
+          return binary;
         })();
         this.#binaryAngles.set(made, target);
         this.binary[n] = made;

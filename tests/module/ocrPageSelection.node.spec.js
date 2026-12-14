@@ -302,6 +302,7 @@ describe('autoDeep gate wiring through a custom OCR model', () => {
 
     // `active` is reference-identical to the named 'Combined' layer, which is how GUI version-switching identifies the active version.
     expect(intelDoc.activeLayer).toBe('Combined');
+    expect(intelDoc.pageMetrics.map((pm) => pm.angle), 'a page\'s angle does not follow its active page after a partial recognition through a custom model').toEqual(Array.from({ length: 22 }, () => 0));
     // Page 6 reverted to native: a clone of the 90-line native text, not the model's 104-line OCR.
     expect(intelDoc.getPage(6).lines.length).toBe(90);
     expect(intelDoc.getPage(6)).not.toBe(intelDoc.getPage(6, { layer: 'pdf' }));

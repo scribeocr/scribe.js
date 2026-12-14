@@ -38,6 +38,8 @@ import { inflate } from '../pdf/parsePdfUtils.js';
  * @property {number} words - Word count charged against the eviction budget while droppable, floored at 1.
  * @property {number} pins - Number of hosts currently pinning this entry in memory.
  * @property {?PageCounts} counts - Cached word counts while the page is unmodified.
+ * @property {?number} angle - Cached page angle for when the page is not loaded in memory.
+ *   Read `page.angle` instead while `page` is loaded.
  * @property {boolean} borrowed - Whether the page shares another layer's records.
  *   When true, native-text entries and fill shapes in the detail record belong to the source layer and are not loaded onto this entry.
  */
@@ -50,6 +52,7 @@ import { inflate } from '../pdf/parsePdfUtils.js';
  * @property {?Int32Array} order - Index in `detail` for each word on the page, or null when word order matches `detail`.
  * @property {number} flags
  * @property {?PageCounts} counts
+ * @property {?number} angle
  * @property {boolean} borrowed - Whether the page shares another layer's records.
  */
 
@@ -296,9 +299,10 @@ function encodeEntry(entry) {
  * @returns {PageSnapshot}
  */
 function snapshotOf(entry) {
+  const angle = entry.page ? entry.page.angle : entry.angle;
   if (entry.clean) {
     return {
-      record: /** @type {HeldRecord} */ (entry.record), detail: entry.detail, order: entry.detailOrder, flags: entry.flags, counts: entry.counts, borrowed: entry.borrowed,
+      record: /** @type {HeldRecord} */ (entry.record), detail: entry.detail, order: entry.detailOrder, flags: entry.flags, counts: entry.counts, angle, borrowed: entry.borrowed,
     };
   }
   const made = encodeEntry(entry);
@@ -308,6 +312,7 @@ function snapshotOf(entry) {
     order: made.detail ? null : entry.detailOrder,
     flags: made.flags,
     counts: null,
+    angle,
     borrowed: entry.borrowed,
   };
 }
@@ -332,6 +337,7 @@ function entryFor(snap) {
     words: 0,
     pins: 0,
     counts: snap.counts,
+    angle: snap.angle,
     borrowed: snap.borrowed,
   };
 }
@@ -373,6 +379,7 @@ function list(entry) {
     }
     old.priorRecord = null;
     old.priorDetail = null;
+    old.angle = page.angle;
     old.page = null;
     old.detailed = false;
     old.extras = null;
@@ -397,6 +404,16 @@ export class PageStore {
   #active = null;
 
   #holds = 0;
+
+  /** @type {?(n: number, angle: ?number) => void} */
+  #sink;
+
+  /**
+   * @param {?(n: number, angle: ?number) => void} [sink] - Called with a page's index and angle when a page is written to the active layer or when the active layer changes.
+   */
+  constructor(sink = null) {
+    this.#sink = sink;
+  }
 
   /** The names of the layers, in the order they were added. */
   get names() {
@@ -435,7 +452,17 @@ export class PageStore {
 
   set active(name) {
     if (name !== null && !(name in this.#layers)) throw new Error(`No text layer named "${name}" on this document.`);
+    if (name === this.#active) return;
     this.#active = name;
+    this.syncAngles();
+  }
+
+  /** Send every active page's angle to the sink. */
+  syncAngles() {
+    const sink = this.#sink;
+    const slots = this.#slots('active');
+    if (!sink || !slots) return;
+    slots.forEach((entry, n) => { if (entry) sink(n, entry.page ? entry.page.angle : entry.angle); });
   }
 
   /**
@@ -475,6 +502,7 @@ export class PageStore {
       // Page operations move or copy records between slots without re-encoding, so decodePageRecord may return a stale page.n.
       entry.page.n = n;
       entry.detailed = false;
+      entry.angle = entry.page.angle;
       entryOf.set(entry.page, entry);
     }
     if (detail && !entry.detailed) {
@@ -672,16 +700,17 @@ export class PageStore {
    * A modified page whose encoded bytes are unchanged returns its prior `HeldRecord` objects.
    * @param {number} n
    * @param {string} [layer]
-   * @returns {?{record: HeldRecord, detail: ?HeldRecord, order: ?Int32Array, flags: number, counts: PageCounts}} Null when the layer holds no page at `n`.
+   * @returns {?{record: HeldRecord, detail: ?HeldRecord, order: ?Int32Array, flags: number, counts: PageCounts, angle: ?number}} Null when the layer holds no page at `n`.
    *   For unmodified pages, `record` is the same `HeldRecord` object returned by `cleanRecord`.
    */
   recordsOf(n, layer = 'active') {
     const entry = this.#slots(layer)?.[n];
     if (!entry) return null;
+    const angle = entry.page ? entry.page.angle : entry.angle;
     if (entry.clean) {
       const counts = /** @type {PageCounts} */ (this.pageCounts(n, layer));
       return {
-        record: /** @type {HeldRecord} */ (entry.record), detail: entry.detail, order: entry.detailOrder, flags: entry.flags, counts,
+        record: /** @type {HeldRecord} */ (entry.record), detail: entry.detail, order: entry.detailOrder, flags: entry.flags, counts, angle,
       };
     }
     let made = encodeEntry(entry);
@@ -699,6 +728,7 @@ export class PageStore {
       order: made.detail ? null : entry.detailOrder,
       flags: made.flags,
       counts,
+      angle,
     };
   }
 
@@ -734,6 +764,7 @@ export class PageStore {
       words: 0,
       pins: 0,
       counts: null,
+      angle: page.angle,
       borrowed: false,
     });
   }
@@ -760,7 +791,9 @@ export class PageStore {
     entry.detailOrder = snap.order;
     entry.flags = snap.flags;
     entry.counts = snap.counts;
+    entry.angle = snap.angle;
     entry.clean = true;
+    if (layer === this.#active && this.#sink) this.#sink(n, snap.angle);
   }
 
   /**
@@ -778,6 +811,7 @@ export class PageStore {
     if (snap) slots[n] = entryFor({ ...snap, borrowed: true });
     else delete slots[n];
     this.#letGo(old, n);
+    if (snap && to === this.#active && this.#sink) this.#sink(n, snap.angle);
   }
 
   /**
@@ -887,6 +921,7 @@ export class PageStore {
     slots[n] = this.slotFor(page);
     if (extras && slots[n]) /** @type {PageEntry} */ (slots[n]).extras = extras;
     if (old !== slots[n]) this.#letGo(old, n);
+    if (page && name === this.#active && this.#sink) this.#sink(n, page.angle);
   }
 
   /**
@@ -901,6 +936,7 @@ export class PageStore {
     const old = slots[n];
     slots[n] = entryFor(snap);
     this.#letGo(old, n);
+    if (layer === this.#active && this.#sink) this.#sink(n, snap.angle);
   }
 
   /**
@@ -911,15 +947,17 @@ export class PageStore {
    * @param {?Uint8Array} detail
    * @param {number} flags
    * @param {?PageCounts} [counts]
+   * @param {?number} [angle]
    */
-  setRecords(n, layer, record, detail, flags, counts = null) {
+  setRecords(n, layer, record, detail, flags, counts = null, angle = null) {
     this.add(layer);
     const slots = this.#layers[layer];
     const old = slots[n];
     slots[n] = entryFor({
-      record: { bytes: record, deflated: true }, detail: detail ? { bytes: detail, deflated: true } : null, order: null, flags, counts, borrowed: false,
+      record: { bytes: record, deflated: true }, detail: detail ? { bytes: detail, deflated: true } : null, order: null, flags, counts, angle, borrowed: false,
     });
     this.#letGo(old, n);
+    if (layer === this.#active && this.#sink) this.#sink(n, angle);
   }
 
   /**
@@ -954,6 +992,7 @@ export class PageStore {
     delete other.#layers[name];
     if (other.#active === name) other.#active = null;
     if (old) old.forEach((entry, n) => this.#letGo(entry, n));
+    if (name === this.#active) this.syncAngles();
   }
 
   /**
@@ -982,6 +1021,7 @@ export class PageStore {
     slots.length = pages.length;
     pages.forEach((page, n) => { slots[n] = this.slotFor(page); });
     old.forEach((entry, n) => this.#letGo(entry, n));
+    if (layer === this.#active) this.syncAngles();
   }
 
   /**
@@ -994,6 +1034,7 @@ export class PageStore {
     this.#active = other.#active;
     other.#layers = {};
     other.#active = null;
+    this.syncAngles();
   }
 
   /**
@@ -1019,6 +1060,7 @@ export class PageStore {
         words: 0,
         pins: 0,
         counts: null,
+        angle: page.angle,
         borrowed: false,
       };
       entryOf.set(page, entry);

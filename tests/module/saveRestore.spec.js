@@ -321,6 +321,14 @@ describe('Check .scribe export function.', () => {
     await doc.recognize({ model: MockHocrModel, ocrPages: 'autoShallow' });
     expect(scribe.utils.ocr.getPageText(doc.getPage(0)).split('\n')[0], 'native text survives recognizing a restored session whose pages need no OCR').toBe('UNITED STATES DISTRICT COURT');
     expect(doc.inputData.ocrApplied.filter(Boolean).length, 'the conservative page selection applies to a restored session as to a fresh open').toBe(0);
+    expect(doc.pageMetrics[0].angle, 'the restored angle is lost on a recognition that keeps every page').toBe(2.5);
+
+    doc.rotatePages([0], 90);
+    await doc.recognize({ model: MockHocrModel, ocrPages: [true, false, false, false, false, false] });
+    expect(doc.pageMetrics[0].rotation, 'recognizing a page reset the rotation the user gave it').toBe(90);
+    expect(doc.pageMetrics[0].angle, 'the page\'s angle does not follow the recognized page that became active').toBe(0);
+    doc.activeLayer = 'User Upload';
+    expect(doc.pageMetrics[0].angle, 'switching the active layer does not bring the page\'s angle to that layer\'s page').toBe(2.5);
 
     await doc.clear();
     await scribe.terminate();

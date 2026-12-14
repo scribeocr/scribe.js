@@ -284,46 +284,6 @@ export async function compareOCR(doc, layerA, layerB, options, progressCallback 
 }
 
 /**
- *  Calculate what arguments to use with Tesseract `recognize` function relating to rotation.
- * @param {ScribeDoc} doc
- * @param {number} n - Page number to recognize.
- * @param {boolean} areaMode
- */
-async function calcRecognizeRotateArgs(doc, n, areaMode) {
-  // Whether the binary image should be rotated internally by Tesseract
-  // This should always be true (Tesseract results are horrible without auto-rotate) but kept as a variable for debugging purposes.
-  const rotate = true;
-
-  // Whether the rotated images should be saved, overwriting any non-rotated images.
-  const autoRotate = true;
-
-  // Threshold (in radians) under which page angle is considered to be effectively 0.
-  const angleThresh = 0.0008726646;
-
-  const angle = doc.pageMetrics[n]?.angle;
-
-  // Whether the page angle is already known (or needs to be detected)
-  const angleKnown = typeof (angle) === 'number';
-
-  const rotateDegrees = rotate && angle && Math.abs(angle || 0) > 0.05 ? angle * -1 : 0;
-  const rotateRadians = rotateDegrees * (Math.PI / 180);
-
-  let saveBinaryImageArg = false;
-
-  // The binary image is not saved when using "recognize area" as these intermediate images are cropped.
-  if (!areaMode) {
-    const binaryN = await doc.images.binary[n];
-    if (!binaryN || autoRotate && binaryN.angle === 0 && (!angleKnown || Math.abs(rotateRadians) > angleThresh)) saveBinaryImageArg = true;
-  }
-
-  return {
-    angleKnown,
-    rotateRadians,
-    saveBinaryImageArg,
-  };
-}
-
-/**
  * Lower-level function to run OCR for a single page.
  * Requires additional code to handle the results; for advanced users only.
  * Most users should use `recognize` instead to recognize all pages in a document.
@@ -348,17 +308,19 @@ export async function recognizePageImp(
   doc, n, legacy, lstm, areaMode, tessOptions = {}, debugVis = false, langs = null, vanillaMode = false, signal = null, saveBinary = true,
 ) {
   if (!legacy && !lstm) throw new Error('recognizePageImp needs an engine: set legacy or lstm.');
-  const { angleKnown, rotateRadians, saveBinaryImageArg: binaryWanted } = await calcRecognizeRotateArgs(doc, n, areaMode);
-  const saveBinaryImageArg = saveBinary && binaryWanted;
+  // Full-page OCR passes the stored angle as a starting prior that auto-rotation refines.
+  // Area OCR uses the viewer's 0.05-degree display threshold so the crop rectangle aligns with the displayed page.
+  const angle = doc.pageMetrics[n].angle || 0;
+  const rotateRadians = (areaMode ? Math.abs(angle) > 0.05 : Math.abs(angle) * (Math.PI / 180) >= 0.005) ? -angle * (Math.PI / 180) : 0;
+  const saveBinaryImageArg = saveBinary && !areaMode;
 
   const nativeN = await doc.images.getNative(n);
 
   if (!nativeN) throw new Error(`No image source found for page ${n}`);
 
-  // Disable auto-rotation in area mode because Tesseract rotates the whole page before cropping, which shifts pixels out from under the caller's rectangle.
   const config = {
     ...{
-      rotateRadians, rotateAuto: !angleKnown && !areaMode, legacy, lstm,
+      rotateRadians, rotateAuto: !areaMode, legacy, lstm,
     },
     ...tessOptions,
   };
@@ -380,7 +342,6 @@ export async function recognizePageImp(
     },
     n,
     sourcePageN: doc.pageMetrics[n].sourcePageN,
-    knownAngle: doc.pageMetrics[n].angle,
     pageDims,
     langs,
     vanillaMode,
@@ -391,8 +352,6 @@ export async function recognizePageImp(
   if (scribeDocDefaults.printRecognitionTime === true || (typeof scribeDocDefaults.printRecognitionTime === 'number' && elapsedSec > scribeDocDefaults.printRecognitionTime)) {
     console.log(`Page ${n} recognition time: ${elapsedSec.toFixed(2)}s`);
   }
-
-  if (!angleKnown && !areaMode) doc.pageMetrics[n].angle = (res.recognize.rotateRadians || 0) * (180 / Math.PI) * -1;
 
   if (saveBinaryImageArg && res.recognize.imageBinary) {
     doc.images.binary[n] = new ImageWrapper(n, res.recognize.imageBinary, 'binary', (res.recognize.rotateRadians || 0) * (180 / Math.PI) * -1, res.recognize.upscale ? 2 : 1);
@@ -462,15 +421,19 @@ export function insertParsedPage(doc, n, page, {
   const name = /** @type {string} */ (layer ?? engineName);
   addCircularRefsOcr([page]);
 
+  // Ensure pageMetrics[n] exists before storing the page, because PageStore writes the active page's angle into it.
+  // Update dims in place when metrics already exist to preserve user rotation and sourcePageN.
+  if (mainData) {
+    doc.convertPageWarn[n] = warn;
+    if (page.dims && page.dims.height && page.dims.width) {
+      if (doc.pageMetrics[n]) doc.pageMetrics[n].dims = { ...page.dims };
+      else doc.pageMetrics[n] = new PageMetrics(page.dims);
+    }
+  }
+
   doc.pageStore.add(name, doc.inputData.pageCount);
   doc.pageStore.setSnapshot(n, name, PageStore.snapshotOfPage(page));
   if (setActive) doc.pageStore.active = name;
-
-  if (mainData) {
-    doc.convertPageWarn[n] = warn;
-    if (page.dims && page.dims.height && page.dims.width) doc.pageMetrics[n] = new PageMetrics(page.dims);
-    doc.pageMetrics[n].angle = page.angle;
-  }
 
   if (hocrSource !== undefined) {
     if (!doc.hocrSource.pages[n]) doc.hocrSource.pages[n] = {};

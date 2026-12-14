@@ -366,6 +366,10 @@ describe('Check monospace font detection and optimization (M.D.Fla.).', () => {
     expect(advances.size).toBe(1);
   });
 
+  test('The page\'s angle is its active page\'s after a recognition over the sheet\'s own text', () => {
+    expect(doc.pageMetrics[0].angle, 'the page\'s angle does not follow the active page after a recognition over existing text').toBe(0);
+  });
+
   test('Each row of the four-up transcript sheet imports as its own line', () => {
     const page = doc.getPage(0, { layer: 'pdf' });
     const texts = page.lines.map((line) => line.words.map((w) => w.text).join(' '));
@@ -427,7 +431,13 @@ describe('Check that the font evaluation follows the recognized pages.', () => {
       `${ASSETS_PATH}/simple.png`, `${ASSETS_PATH}/italics_1.png`, `${ASSETS_PATH}/bill.png`,
       `${ASSETS_PATH}/analyst_report.png`, `${ASSETS_PATH}/article_italics.png`, `${ASSETS_PATH}/simple_paragraph.png`,
     ]);
+    doc.rotatePages([5], 90);
     await doc.recognize({ modeAdv: 'legacy', ocrPages: [false, false, false, false, false, true] });
+  });
+
+  test('Every page\'s angle is its active page\'s after a run over one page, and the turn the user gave that page survives it', () => {
+    expect(doc.pageMetrics.map((pm) => pm.angle), 'a page\'s angle does not follow its active page after a run over one page').toEqual([0, 0, 0, 0, 0, 0]);
+    expect(doc.pageMetrics[5].rotation, 'recognizing a page reset the rotation the user gave it').toBe(90);
   });
 
   test('A run over the sixth page alone evaluates the fonts on that page', () => {

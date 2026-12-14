@@ -240,7 +240,7 @@ Install a parsed `OcrPage` at index `n` of a text layer.
 | `options.layer` | `string` | — | Target text layer name (created if absent). `engineName` is accepted as an alias. |
 | `options.dataTables` | `LayoutDataTablePage` | — | Detected data tables for page `n`. |
 | `options.warn` | `Object<string, string>` | `{}` | Conversion warnings for page `n`. |
-| `options.mainData` | `boolean` | `true` | Update `doc.pageMetrics[n]` with `page`'s dimensions and angle. |
+| `options.mainData` | `boolean` | `true` | Update `doc.pageMetrics[n]` with `page`'s dimensions, creating it when the slot has none. |
 | `options.setActive` | `boolean` | `true` | Make `layer` the active layer. |
 | `options.hocrSource` | `?HocrSourcePage` | — | Preserved hOCR source markup for round-trip hOCR export. |
 

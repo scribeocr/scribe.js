@@ -129,7 +129,7 @@ export async function extractInternalPDFText(doc, options = {}) {
           if (!out || typeof out !== 'object') return null;
           out.pages.forEach((page, k) => {
             const held = parsed[first + k];
-            staged.setRecords(first + k, 'pdf', page.record, /** @type {Uint8Array} */ (held.detail), held.flags, { words: page.words, nativeWords: page.nativeWords, textSource: 'pdf' });
+            staged.setRecords(first + k, 'pdf', page.record, /** @type {Uint8Array} */ (held.detail), held.flags, { words: page.words, nativeWords: page.nativeWords, textSource: 'pdf' }, held.angle);
             if (page.order) staged.setDetailOrder(first + k, 'pdf', page.order);
             held.dataTablePage = page.dataTablePage;
             held.record = null;
@@ -214,10 +214,7 @@ export async function extractInternalPDFText(doc, options = {}) {
         || (type === 'ocr' && usePDFText.ocr.main)
         || (parsedLayerTrusted && usePDFText.native.main));
 
-    for (let n = 0; n < pageCount; n++) {
-      if (isMainData && doc.pageMetrics[n]) doc.pageMetrics[n].angle = parsed[n].angle;
-      doc.inputData.xmlMode[n] = true;
-    }
+    for (let n = 0; n < pageCount; n++) doc.inputData.xmlMode[n] = true;
 
     if (isMainData) doc.pageStore.active = 'pdf';
 

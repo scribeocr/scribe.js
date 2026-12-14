@@ -439,6 +439,8 @@ function remapPages(doc, { tags, arriving, annots }) {
     next.forEach((value, pos) => { arr[pos] = value; });
     arr.length = full ? tags.length : next.length;
   }
+  // pageStore.remap skips the angle sink because pageMetrics are still at their old indices until this loop finishes.
+  doc.pageStore.syncAngles();
   /** @type {Array<[number, Array<Annotation>|undefined]>} */
   const annotsBack = [];
   for (const [pos, list] of annots || remapAnnotationDestsByTags(doc, tags)) {
@@ -947,7 +949,7 @@ export class ScribeDoc {
     this.inputData = new InputData();
 
     /** The document's text layers. */
-    this.pageStore = new PageStore();
+    this.pageStore = new PageStore((n, angle) => { if (this.pageMetrics[n]) this.pageMetrics[n].angle = angle; });
 
     /** @type {Object<string, Array<string>>} */
     this.ocrRaw = { active: [] };
