@@ -2159,28 +2159,6 @@ export function createLibraryInstance(viewer, opts) {
     colMoreBtn.hidden = !(folderActions.length || folded.view || folded.sort || folded.new);
   };
   let colSearchOpen = false;
-  /** Title the clear button "Close" while the open column field has no text, and "Clear" otherwise. */
-  const syncClearTitle = () => {
-    const title = colSearchOpen && !searchInput.value ? 'Close' : 'Clear';
-    clearBtn.title = title;
-    clearBtn.setAttribute('aria-label', title);
-  };
-  /**
-   * Show or hide the column's search field in its bar.
-   * @param {boolean} open
-   * @param {{still?: boolean}} [options] - `still` makes the change without its motion.
-   */
-  const setColSearch = (open, { still = false } = {}) => {
-    colSearchOpen = open;
-    if (still) {
-      colBar.classList.add('still');
-      requestAnimationFrame(() => { requestAnimationFrame(() => colBar.classList.remove('still')); });
-    }
-    colBar.classList.toggle('searching', open);
-    colSearchBtn.setAttribute('aria-expanded', String(open));
-    colSearchBtn.tabIndex = open ? -1 : 0;
-    syncClearTitle();
-    fitColBar();
   /** Fit the placeholder to the field's inner width. */
   const syncFieldSize = () => {
     const style = getComputedStyle(searchField);
@@ -2197,6 +2175,29 @@ export function createLibraryInstance(viewer, opts) {
   };
   const fieldObserver = new ResizeObserver(syncFieldSize);
   fieldObserver.observe(searchField);
+  /** Title the clear button "Close" while the open column field has no text, and "Clear" otherwise. */
+  const syncClearTitle = () => {
+    const title = colSearchOpen && !searchInput.value ? 'Close' : 'Clear';
+    clearBtn.title = title;
+    clearBtn.setAttribute('aria-label', title);
+  };
+  /**
+   * Show or hide the column's search field in its bar.
+   * @param {boolean} open
+   * @param {{still?: boolean}} [options] - `still` makes the change without its motion.
+   */
+  const setColSearch = (open, { still = false } = {}) => {
+    colSearchOpen = open;
+    syncFieldSize();
+    if (still) {
+      colBar.classList.add('still');
+      requestAnimationFrame(() => { requestAnimationFrame(() => colBar.classList.remove('still')); });
+    }
+    colBar.classList.toggle('searching', open);
+    colSearchBtn.setAttribute('aria-expanded', String(open));
+    colSearchBtn.tabIndex = open ? -1 : 0;
+    syncClearTitle();
+    fitColBar();
   };
   const openColSearch = ({ focus = true, still = false } = {}) => {
     if (storageOpen) closeStorage();
@@ -2210,7 +2211,6 @@ export function createLibraryInstance(viewer, opts) {
    * @param {{focus?: boolean}} [options] - `focus` returns focus to the magnifier button.
    */
   const closeColSearch = ({ focus = true } = {}) => {
-    syncFieldSize();
     if (!colSearchOpen) return;
     setColSearch(false);
     leaveResults();
@@ -6601,9 +6601,9 @@ export function createLibraryInstance(viewer, opts) {
         const handle = /** @type {?HTMLElement} */ (cell.querySelector('.scribe-library-hres'));
         if (!handle) return;
         handle.hidden = j === last;
+        handle.setAttribute('aria-valuemin', String(mins[j]));
         handle.setAttribute('aria-valuenow', String(eff[j]));
       });
-        handle.setAttribute('aria-valuemin', String(mins[j]));
       colRows = new WeakSet();
       markSnug(rows.querySelectorAll(':scope > .scribe-library-row'));
     };
@@ -6623,9 +6623,9 @@ export function createLibraryInstance(viewer, opts) {
       probe.remove();
       [...head.children].forEach((cell, j) => {
         fit[j] = cell.getBoundingClientRect().width + (cell.hasAttribute('data-sort-key') && !cell.querySelector('.ar') ? arrowW : 0);
+        mins[j] = Math.max(mins[j], Math.ceil(fit[j]));
       });
       for (const row of rows.querySelectorAll(':scope > .scribe-library-row')) {
-        mins[j] = Math.max(mins[j], Math.ceil(fit[j]));
         [...row.children].forEach((cell, j) => {
           fit[j] = Math.max(fit[j], cell.getBoundingClientRect().width);
         });
