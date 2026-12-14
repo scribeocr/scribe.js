@@ -255,10 +255,11 @@ describe('Check auto-rotate features.', () => {
       tessedit_pageseg_mode: '6',
     });
     const skewedLinesPage = skewedLines.convert.page.pageObj;
-    // Node's and Chrome's canvases resample the turned crop differently, which changes a word or two of the first two lines, so those lines are checked by their first words.
+    // Node, Chrome, and Firefox resample the rotated crop differently, which changes a word or two on the first two lines.
+    // The comma after "compound" reads as a period on Node and Chrome.
     expect(skewedLinesPage.lines.map((line) => line.words.slice(0, 4).map((word) => word.text)), 'a three-line area boxed on the deskewed page does not return its three lines').toEqual([
       ['with', 'a', '$350', 'million'],
-      ['compound.', 'ARN-509.', 'is', 'viewed'],
+      [expect.toBeOneOf(['compound,', 'compound.']), 'ARN-509.', 'is', 'viewed'],
       ['competitor', 'to', 'Xtandi.', 'Also,'],
     ]);
     expect(skewedLinesPage.lines[2].words.map((word) => word.text).join(' '), 'the third line of a three-line area boxed on the deskewed page is not read whole').toBe('competitor to Xtandi. Also, recall that MDVN is suing Aragon as it claims to have');
