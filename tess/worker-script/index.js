@@ -674,7 +674,8 @@ const recognize = async ({
 
       const estimatedResolution = api.GetEstimatedResolution();
 
-      upscaleFinal = estimatedResolution < 200 ? true : upscale;
+      // The core reports 0 when the layout found no text line to measure, so such a page is left at its size.
+      upscaleFinal = estimatedResolution > 0 && estimatedResolution < 200 ? true : upscale;
       const upscaleEdit = upscaleFinal !== upscale;
 
       // Restore user-provided PSM setting
