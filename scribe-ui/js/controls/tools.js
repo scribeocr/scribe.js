@@ -3,6 +3,7 @@
 import scribeLib from '../../../scribe.js';
 import {
   makeIconButton, setTimestamp, EDIT_PAGES_SVG, RECOGNIZE_SVG,
+  measureScrollbarGutter,
 } from './toolbar.js';
 import {
   applyHighlight, createInkEdges, recolorHighlightGroup, removeHighlightGroup, setHighlightReplies,
@@ -552,10 +553,12 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
       : `note:${t.n}:${pageNotes(scribe, t.n).indexOf(t.annot)}`);
 
     const cmtGrow = () => {
+      // Save and restore cmtThread.scrollTop because reading scrollHeight with height set to auto collapses cmtText and clamps the scroll position.
+      const threadScrollTop = cmtThread.scrollTop;
       cmtText.style.height = 'auto';
-      const rawH = cmtText.scrollHeight;
-      cmtText.style.height = `${Math.min(90, Math.max(18, rawH))}px`;
-      cmtText.style.overflowY = rawH > 90 ? 'auto' : 'hidden';
+      cmtText.style.height = `${cmtText.scrollHeight}px`;
+      cmtThread.scrollTop = threadScrollTop;
+      measureScrollbarGutter(scribe.outerElem || scribe.elem);
       cmtThread.classList.toggle('is-scrollable', cmtThread.scrollHeight > 322);
     };
 

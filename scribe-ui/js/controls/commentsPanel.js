@@ -1,7 +1,7 @@
 // Comments side panel: every annotation in the document as a card, grouped under sticky per-page headers.
 // A card is a text markup (quoting its covered text), a freestanding note, or a redaction mark (listed for review, though it has no comment thread).
 // A sibling of the bookmarks and thumbnails rails.
-import { makeIconButton, setTimestamp } from './toolbar.js';
+import { makeIconButton, measureScrollbarGutter, setTimestamp } from './toolbar.js';
 import { annotMatchesWord } from '../viewerHighlights.js';
 import { createNote, pageNotes } from '../viewerNotes.js';
 import { removeRedactionGroup } from '../viewerRedactions.js';
@@ -1560,6 +1560,8 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
     const autoGrow = () => {
       ta.style.height = 'auto';
       ta.style.height = `${Math.min(190, Math.max(40, ta.scrollHeight))}px`;
+      measureScrollbarGutter(scribe.outerElem || panelElem);
+      ta.classList.toggle('scroll', ta.scrollHeight > ta.clientHeight);
     };
     ta.addEventListener('input', autoGrow);
     ta.addEventListener('keydown', (e) => {

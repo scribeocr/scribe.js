@@ -391,8 +391,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-body { padding: 0; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-body.list-mode { background: var(--scribe-surface); }
 .scribe-pdf-viewer .scribe-library-body::-webkit-scrollbar { width: 6px; }
-.scribe-pdf-viewer .scribe-library-body::-webkit-scrollbar-track { background: transparent; }
-.scribe-pdf-viewer .scribe-library-body::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
 .scribe-pdf-viewer .scribe-library-section-label { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.6; margin: 4px 0 10px; }
 /* placeBands sets a grid's height for all of its rows, drawn or not; max-content rows keep that height from squeezing the drawn rows to fit it. */
 .scribe-pdf-viewer .scribe-library-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 190px)); grid-auto-rows: max-content; justify-content: center; align-content: start; gap: 14px; margin-bottom: 22px; position: relative; }
@@ -547,8 +545,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-cols-drop-5 .scribe-library-lhead > :nth-child(6), .scribe-pdf-viewer .scribe-library-cols-drop-5 .scribe-library-row > :nth-child(6) { display: none; }
 .scribe-pdf-viewer .scribe-library-rlist { width: 100%; height: 100%; box-sizing: border-box; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; background: var(--scribe-surface); outline: none; }
 .scribe-pdf-viewer .scribe-library-rlist::-webkit-scrollbar { width: 6px; }
-.scribe-pdf-viewer .scribe-library-rlist::-webkit-scrollbar-track { background: transparent; }
-.scribe-pdf-viewer .scribe-library-rlist::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
 .scribe-pdf-viewer .scribe-library-rwrap { outline: none; }
 .scribe-pdf-viewer .scribe-library-rsummary { padding: 12px 16px 8px; -webkit-user-select: text; user-select: text; }
 .scribe-pdf-viewer .scribe-library-rsummary .n { font-weight: 600; cursor: text; }
@@ -602,7 +598,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-details.folding:not(.open) .scribe-library-details-body { transition: height 180ms ease, padding 180ms ease, border-top-width 180ms ease, visibility 0s 180ms; }
 @media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-details-body, .scribe-pdf-viewer .scribe-library-details-toggle svg { transition: none; } }
 .scribe-pdf-viewer .scribe-library-details-body::-webkit-scrollbar { width: 6px; }
-.scribe-pdf-viewer .scribe-library-details-body::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
 .scribe-pdf-viewer .scribe-library-details .none { padding: 22px 8px; color: var(--scribe-ink-3); text-align: center; }
 .scribe-pdf-viewer .scribe-library-details .who { padding: 0 6px 8px; margin-bottom: 2px; border-bottom: 1px solid var(--scribe-line); }
 .scribe-pdf-viewer .scribe-library-details .who .n { font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }

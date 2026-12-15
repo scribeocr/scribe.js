@@ -243,9 +243,6 @@ function addAutomateStyles(rootClass) {
     .${r} .scribe-am-xtmenu-row.danger .scribe-am-xtmenu-slot { color: var(--scribe-danger); }
     .${r} .scribe-am-xtmenu-row.danger:hover { background: var(--scribe-danger-soft); color: var(--scribe-danger); }
     .${r} .scribe-am-xtmenu-sep { ${MENU_SEP_CSS} }
-    .${r} .scribe-am-catalog::-webkit-scrollbar, .${r} .scribe-am-thread::-webkit-scrollbar, .${r} .scribe-am-rdbody::-webkit-scrollbar { width: 5px; }
-    .${r} .scribe-am-catalog::-webkit-scrollbar-track, .${r} .scribe-am-thread::-webkit-scrollbar-track, .${r} .scribe-am-rdbody::-webkit-scrollbar-track { background: transparent; }
-    .${r} .scribe-am-catalog::-webkit-scrollbar-thumb, .${r} .scribe-am-thread::-webkit-scrollbar-thumb, .${r} .scribe-am-rdbody::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
     .${r} .scribe-am-desc { font-size: 12.5px; color: var(--scribe-ink-2); line-height: 1.5; margin: 0; }
     .${r} .scribe-am-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
     .${r} .scribe-am-label { font-size: 12px; font-weight: 600; color: var(--scribe-ink-2); }
@@ -318,9 +315,6 @@ function addAutomateStyles(rootClass) {
     .${r} .scribe-am-caption { font-size: 11.5px; color: var(--scribe-ink-2); }
     .${r} .scribe-am-inswrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
     .${r} .scribe-am-ins { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 2px 12px 12px; }
-    .${r} .scribe-am-ins::-webkit-scrollbar { width: 5px; }
-    .${r} .scribe-am-ins::-webkit-scrollbar-track { background: transparent; }
-    .${r} .scribe-am-ins::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
     .${r} .scribe-am-ins .scribe-am-cat { padding: 10px 0 3px; }
     .${r} .scribe-am-ins-kv { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 0 10px; padding: 3px 0; font-size: 12.5px; line-height: 1.35; }
     .${r} .scribe-am-ins-k { color: var(--scribe-ink-2); }
@@ -552,14 +546,6 @@ function addAutomateStyles(rootClass) {
       box-sizing: border-box; resize: none; overflow-y: auto; line-height: 18px; padding: 4px 0; min-height: 26px; max-height: 152px;
     }
     .${r} .scribe-am-cbox textarea::placeholder { color: var(--scribe-ink-3); }
-    .${r} .scribe-am-cbox textarea::-webkit-scrollbar { width: 5px; }
-    .${r} .scribe-am-cbox textarea::-webkit-scrollbar-track { background: transparent; }
-    .${r} .scribe-am-cbox textarea::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
-    /* Firefox lacks ::-webkit-scrollbar and shows a fat native bar in this narrow field.
-       Scoping the standard fallback to non-webkit engines keeps Chrome on the 5px bar above. */
-    @supports not selector(::-webkit-scrollbar) {
-      .${r} .scribe-am-cbox textarea, .${r} .scribe-as-exp { scrollbar-width: thin; scrollbar-color: var(--scribe-scrollbar) transparent; }
-    }
     /* Coarse pointers get the 16px input font that keeps iOS from zooming, so the line box and the cap grow with it. */
     .${r}.scribe-coarse .scribe-am-cbox textarea { line-height: 22px; min-height: 30px; max-height: 184px; }
     .${r} .scribe-am-send { color: var(--scribe-ink-3); }
@@ -640,9 +626,6 @@ function addAutomateStyles(rootClass) {
       transition: max-height .18s ease, opacity .18s ease;
     }
     .${r} .scribe-as-exp-fold { max-height: 0 !important; opacity: 0; }
-    .${r} .scribe-as-exp::-webkit-scrollbar { width: 5px; }
-    .${r} .scribe-as-exp::-webkit-scrollbar-track { background: transparent; }
-    .${r} .scribe-as-exp::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
     .${r} .scribe-as-item {
       display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--scribe-ink-2); min-width: 0;
       cursor: pointer; border-radius: 5px; margin: 0 -4px; padding: 1px 4px;

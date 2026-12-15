@@ -1795,6 +1795,21 @@ export function createSearchBar(initialViewer, rootElem) {
 const injected = new Set();
 
 /**
+ * Record the scrollbar width as `--scribe-scrollbar-w` on `rootElem`.
+ * Does nothing while `rootElem` is disconnected or after the property is set.
+ * @param {?HTMLElement} rootElem
+ */
+export function measureScrollbarGutter(rootElem) {
+  if (!rootElem || !rootElem.isConnected || rootElem.style.getPropertyValue('--scribe-scrollbar-w')) return;
+  const probe = document.createElement('div');
+  probe.style.cssText = 'position:absolute;top:0;left:0;width:60px;height:60px;overflow-y:scroll;visibility:hidden;pointer-events:none;';
+  rootElem.appendChild(probe);
+  const width = probe.offsetWidth === 0 ? -1 : probe.offsetWidth - probe.clientWidth;
+  probe.remove();
+  if (width >= 0) rootElem.style.setProperty('--scribe-scrollbar-w', `${width}px`);
+}
+
+/**
  * Inject the shared control stylesheet scoped to `rootClass`, once per class.
  * @param {string} [rootClass='scribe-pdf-viewer']
  */
@@ -1892,6 +1907,21 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     }
 
     .${r} .scribe-viewport { font-synthesis-weight: auto; }
+
+    /* Reset any scrollbar-color inherited from html (such as VS Code's webview stylesheet), which causes Chromium to ignore ::-webkit-scrollbar. */
+    .${r} { scrollbar-color: auto; }
+    /* :where() keeps zero specificity so single-class rules in other stylesheets win regardless of load order while unlayered rules still beat host @layer defaults. */
+    :where(.${r}) *::-webkit-scrollbar { width: 5px; height: 5px; }
+    :where(.${r}) *::-webkit-scrollbar-track { background: transparent; }
+    :where(.${r}) *::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
+    :where(.${r}) *::-webkit-scrollbar-corner { background: transparent; }
+    /* viewer.js hides the viewport's native scrollbar via scrollbar-width: none, which Safari before 18.2 does not support. */
+    .${r} .scribe-viewport::-webkit-scrollbar { display: none; }
+    /* Firefox reports selector(::-webkit-scrollbar) as supported, so the Firefox-only guard tests -moz-appearance instead. */
+    @supports (-moz-appearance: none) {
+      :where(.${r}) * { scrollbar-width: thin; }
+      .${r} { scrollbar-color: var(--scribe-scrollbar) transparent; }
+    }
 
     .${r} .cr-icon {
       align-items: center;
@@ -3379,8 +3409,8 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       overflow-wrap: anywhere;
     }
     .${r} .scribe-cmt-text::placeholder { color: var(--scribe-ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .${r} .scribe-cmt-thread { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow-y: hidden; }
-    .${r} .scribe-cmt-thread.is-scrollable { overflow-y: auto; }
+    .${r} .scribe-cmt-thread { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow-y: hidden; margin-right: -8px; padding-right: 8px; }
+    .${r} .scribe-cmt-thread.is-scrollable { overflow-y: auto; padding-right: max(3px, calc(8px - var(--scribe-scrollbar-w, 5px))); }
     .${r} .scribe-cmt-msg .scribe-cmt-meta { margin-bottom: 2px; }
     .${r} .scribe-cmt-mtext {
       font-size: 12.5px;
@@ -4016,24 +4046,6 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       width: 6px;
     }
 
-    .${r} .scribe-thumb-scroll::-webkit-scrollbar-track {
-      background: transparent;
-    }
-
-    .${r} .scribe-thumb-scroll::-webkit-scrollbar-thumb {
-      background: var(--scribe-scrollbar);
-      border-radius: 6px;
-    }
-
-    .${r} .scribe-thumb-scroll::-webkit-scrollbar-thumb:hover {
-      background: var(--scribe-scrollbar);
-    }
-
-    /* Firefox reports selector(::-webkit-scrollbar) as supported, so the Firefox-only guard tests -moz-appearance instead. */
-    @supports (-moz-appearance: none) {
-      .${r} .scribe-thumb-scroll { scrollbar-width: thin; scrollbar-color: var(--scribe-scrollbar) transparent; }
-    }
-
     .${r} .scribe-thumb-resize {
       position: absolute;
       top: 0;
@@ -4444,13 +4456,12 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-bm-add:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
     .${r} .scribe-bm-add svg { width: 16px; height: 16px; display: block; }
 
-    /* Fills the panel but for a 6px right gutter, so the tree's scrollbar clears the resize handle (as the rail's does). */
     .${r} .scribe-bm-tree {
       position: absolute;
       top: 0;
       left: 0;
       bottom: 0;
-      right: 6px;
+      right: 0;
       overflow-y: auto;
       overflow-x: hidden;
       padding: 8px 0;
@@ -4465,7 +4476,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       top: 0;
       right: 0;
       bottom: 0;
-      width: 6px;
+      width: 3px;
       cursor: ew-resize;
       z-index: 8;
       touch-action: none;
@@ -4474,10 +4485,6 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-bm-resize:hover {
       background: var(--scribe-hover);
     }
-
-    .${r} .scribe-bm-tree::-webkit-scrollbar { width: 5px; }
-    .${r} .scribe-bm-tree::-webkit-scrollbar-track { background: transparent; }
-    .${r} .scribe-bm-tree::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
 
     .${r} .scribe-bm-row {
       display: flex;
@@ -4736,22 +4743,18 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     }
     .${r} .scribe-cm-new:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
     .${r} .scribe-cm-new svg { width: 15px; height: 15px; display: block; }
-    /* List fills below the header, with a 6px right gutter so its scrollbar clears the resize handle. */
     .${r} .scribe-cm-list {
       position: absolute;
-      top: 37px; left: 0; bottom: 0; right: 6px;
+      top: 37px; left: 0; bottom: 0; right: 0;
       overflow-y: auto;
       overflow-x: hidden;
       padding: 6px;
       box-sizing: border-box;
     }
-    .${r} .scribe-cm-list::-webkit-scrollbar { width: 5px; }
-    .${r} .scribe-cm-list::-webkit-scrollbar-track { background: transparent; }
-    .${r} .scribe-cm-list::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
     .${r} .scribe-cm-resize {
       position: absolute;
       top: 0; right: 0; bottom: 0;
-      width: 6px;
+      width: 3px;
       cursor: ew-resize;
       z-index: 8;
       touch-action: none;
@@ -4863,13 +4866,6 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
        A very tall quote gets .scroll (max-height set inline from QUOTE_SCROLL_MAX_PX) and scrolls inside. */
     .${r} .scribe-cm-quote.expanded { display: block; }
     .${r} .scribe-cm-quote.expanded.scroll { overflow-y: auto; overscroll-behavior: contain; }
-    .${r} .scribe-cm-quote.expanded.scroll::-webkit-scrollbar { width: 5px; }
-    .${r} .scribe-cm-quote.expanded.scroll::-webkit-scrollbar-track { background: transparent; }
-    .${r} .scribe-cm-quote.expanded.scroll::-webkit-scrollbar-thumb { background: var(--scribe-scrollbar); border-radius: 6px; }
-    /* Firefox reports selector(::-webkit-scrollbar) as supported, so the Firefox-only guard tests -moz-appearance instead. */
-    @supports (-moz-appearance: none) {
-      .${r} .scribe-cm-quote.expanded.scroll { scrollbar-width: thin; scrollbar-color: var(--scribe-scrollbar) transparent; }
-    }
     .${r} .scribe-cm-kind {
       flex: 1 1 auto;
       display: inline-flex;
@@ -4981,7 +4977,8 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     /* In-place editor: the card is the writing surface (no inner box); the footer slides in below.
        This is the on-page card's comment sheet, hosted by the row. */
     .${r} .scribe-cm-field {
-      width: 100%;
+      width: calc(100% + 10px);
+      margin-right: -10px;
       box-sizing: border-box;
       resize: none;
       min-height: 40px;
@@ -4994,9 +4991,10 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       color: var(--scribe-ink);
       background: none;
       border: 0;
-      padding: 1px 2px;
+      padding: 1px 12px 1px 2px;
       outline: none;
     }
+    .${r} .scribe-cm-field.scroll { padding-right: max(7px, calc(12px - var(--scribe-scrollbar-w, 5px))); }
     .${r} .scribe-cm-fold { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .18s ease; }
     .${r} .scribe-cm-row.editing .scribe-cm-fold { grid-template-rows: 1fr; }
     .${r} .scribe-cm-fold > div { overflow: hidden; min-height: 0; }
@@ -5489,7 +5487,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-compare-chip svg { width: 13px; height: 13px; display: block; }
     .${r} .scribe-compare-chip:hover { color: var(--scribe-ink); }
     .${r} .scribe-compare-chip.on { color: var(--scribe-accent); border-color: var(--scribe-accent); }
-    .${r} .scribe-export-pane { position: absolute; inset: 0; overflow: auto; padding: 6px 0; box-sizing: border-box; background: var(--scribe-canvas); z-index: 12; outline: none; scrollbar-width: thin; scrollbar-color: var(--scribe-scrollbar, var(--scribe-line-strong)) transparent; }
+    .${r} .scribe-export-pane { position: absolute; inset: 0; overflow: auto; padding: 6px 0; box-sizing: border-box; background: var(--scribe-canvas); z-index: 12; outline: none; }
     .${r} .scribe-export-pane-lane { top: 40px; }
     .${r} .scribe-export-tools { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex: none; position: relative; }
     .${r} .scribe-export-tools + .scribe-mode-banner-exit { margin-left: 0; }
