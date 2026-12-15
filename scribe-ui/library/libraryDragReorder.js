@@ -28,12 +28,15 @@ const CHIP_GRIP_TOP = 6;
 const GATHER_MS = 170;
 const FLICK_PX = 24;
 const FLICK_MS = 60;
+/** Maximum return-flight speed, in px per ms. */
+const FLIGHT_SPEED = 5;
 
 /**
  * State for an active pointer press or drag on a card or row in the document library.
  * @typedef {Object} CardDrag
  * @property {string} relPath - The pressed card's document, or a folder key with its trailing slash.
  * @property {HTMLElement} cardElem - The pressed card or row.
+ * @property {HTMLElement} host - The band element the pressed card or row was lifted from, used to locate its return slot even when unmounted.
  * @property {HTMLElement} scroller - What scrolls the pressed item: the list's column, or the body for the grid.
  * @property {boolean} isRow - Whether the press is on a list row.
  * @property {boolean} isDir
@@ -50,6 +53,7 @@ const FLICK_MS = 60;
  * @property {?HTMLElement} dropElem - The folder card, row, or path bar item that destination comes from.
  * @property {?HTMLElement} ownElem - The folder card or row under the pointer that already holds the pressed item, null for none.
  * @property {?HTMLElement} ghost - Floating copy tracking the pointer, a fan of pages for cards or a stack of rows for lists.
+ * @property {?HTMLElement} stage - The viewport-sized fixed element the ghost and the return flight are drawn in, clipped at release.
  * @property {?HTMLElement} line - Insertion-position line.
  * @property {number} gap - Current insertion gap, -1 before the first.
  * @property {number} sinceGap - Pointer travel since `gap` last changed, for the hysteresis.
@@ -70,7 +74,7 @@ const FLICK_MS = 60;
  * @param {Object} deps
  * @param {import('../basic-viewer/pdf-viewer.js').ScribePDFViewer} deps.viewer
  * @param {HTMLElement} deps.surface - Document library root, flagged with a class for the length of a drag.
- * @param {HTMLElement} deps.body - The surface the cards and rows live in, which scrolls the grid.
+ * @param {HTMLElement} deps.body - The container the cards and rows live in, which scrolls the grid.
  * @param {Set<string>} deps.selectedPaths
  * @param {() => ?import('./libraryStore.js').LibraryManifest} deps.getManifest
  * @param {() => void} deps.saveManifestSoon
@@ -90,10 +94,12 @@ const FLICK_MS = 60;
  * @param {(phase: 'move'|'drop'|'cancel', clientX: number, clientY: number, carried: string[], ghost?: ?HTMLElement) => boolean} [deps.foreignDrop] - A target outside the document library.
  *   The drop phase passes the ghost so the target can animate its thumbnail into place before the ghost is removed.
  *   Answers whether the pointer is over such a target, and on a `drop` whether that target took the carried document.
+ * @param {(relPath: string, host?: ?HTMLElement) => ?DOMRect} deps.slotOf - Return-flight target rect for an item's thumbnail, fold, or row content, even if unmounted.
+ *   Looks up the item in `host`, or in the default drag bands when `host` is omitted, and returns null if not found.
  */
 export function createDragReorder({
   viewer, surface, body, selectedPaths, getManifest, saveManifestSoon, render, openCardMenu, dragAllowed, reorderAllowed,
-  previewFolder, unpreviewFolder, markOwnFolder, startLanding, moveItems, foldFor, finishLanding, thumbFor, selectOnly, foreignDrop,
+  previewFolder, unpreviewFolder, markOwnFolder, startLanding, moveItems, foldFor, finishLanding, thumbFor, selectOnly, foreignDrop, slotOf,
 }) {
   /** @type {?CardDrag} */
   let drag = null;
@@ -124,8 +130,12 @@ export function createDragReorder({
 
   /** @param {string} relPath */
   const elemOf = (relPath, d = drag) => {
-    // The pressed card itself, since it may be a Recent or Just added copy, which CARRY_BANDS leaves out.
-    if (d && d.relPath === relPath && d.cardElem.isConnected) return d.cardElem;
+    // Resolve the pressed card only in d.host, because it may come from the Recent strip or Just added shelf, which CARRY_BANDS omits.
+    // Falling through when d.cardElem is detached could match a main-grid duplicate instead of staying in the lifted band.
+    if (d && d.relPath === relPath) {
+      if (d.cardElem.isConnected) return d.cardElem;
+      return /** @type {?HTMLElement} */ (d.host.querySelector(`:scope > [data-rel-path="${CSS.escape(relPath)}"]`));
+    }
     return /** @type {?HTMLElement} */(body.querySelector(CARRY_BANDS.map((b) => `[data-band="${b}"] > [data-rel-path="${CSS.escape(relPath)}"]`).join(', ')));
   };
 
@@ -217,7 +227,7 @@ export function createDragReorder({
     if (page) ghost.appendChild(page);
     ghost.appendChild(col);
     if (d.carried.length > 1) ghost.appendChild(countBadge(d.carried.length));
-    document.body.appendChild(ghost);
+    /** @type {HTMLElement} */ (d.stage).appendChild(ghost);
     d.pageW = page ? page.offsetWidth : 0;
     d.pageH = page ? page.offsetHeight : 0;
     return ghost;
@@ -357,17 +367,18 @@ export function createDragReorder({
     ghost.style.width = '';
     ghost.style.minWidth = `${r.width}px`;
     const home = chipHome(d);
+    const { ms } = aim(r, home, GATHER_MS);
     const gone = { backgroundColor: 'transparent', borderColor: 'transparent', boxShadow: 'none' };
     // Animate left and top instead of transform so position stays on the main thread in the same frame as the thumbnail resize.
     const anims = [
-      ghost.animate([{ left: `${r.left}px`, top: `${r.top}px` }, { left: `${home.left}px`, top: `${home.top}px` }], { duration: GATHER_MS, easing: 'ease', fill: 'forwards' }),
-      ghost.animate([{ backgroundColor: from.bg, borderColor: from.bd, boxShadow: from.sh }, { ...gone, offset: 0.7 }, gone], { duration: GATHER_MS, easing: 'ease', fill: 'forwards' }),
+      ghost.animate([{ left: `${r.left}px`, top: `${r.top}px` }, { left: `${home.left}px`, top: `${home.top}px` }], { duration: ms, easing: 'ease', fill: 'forwards' }),
+      ghost.animate([{ backgroundColor: from.bg, borderColor: from.bd, boxShadow: from.sh }, { ...gone, offset: 0.7 }, gone], { duration: ms, easing: 'ease', fill: 'forwards' }),
     ];
     if (page) {
-      anims.push(page.animate([{ width: `${from.w}px`, height: `${from.h}px` }, { width: `${home.pageW}px`, height: `${home.pageH}px` }], { duration: GATHER_MS, easing: 'ease', fill: 'forwards' }));
-      anims.push(ghost.animate([{ columnGap: from.gap }, { columnGap: `${home.gap}px` }], { duration: GATHER_MS, easing: 'ease', fill: 'forwards' }));
+      anims.push(page.animate([{ width: `${from.w}px`, height: `${from.h}px` }, { width: `${home.pageW}px`, height: `${home.pageH}px` }], { duration: ms, easing: 'ease', fill: 'forwards' }));
+      anims.push(ghost.animate([{ columnGap: from.gap }, { columnGap: `${home.gap}px` }], { duration: ms, easing: 'ease', fill: 'forwards' }));
     }
-    if (from.colTop || home.nameDY) anims.push(col.animate([{ top: `${from.colTop}px` }, { top: `${home.nameDY}px` }], { duration: GATHER_MS, easing: 'ease', fill: 'forwards' }));
+    if (from.colTop || home.nameDY) anims.push(col.animate([{ top: `${from.colTop}px` }, { top: `${home.nameDY}px` }], { duration: ms, easing: 'ease', fill: 'forwards' }));
     return Promise.all(anims.map((a) => a.finished)).then(() => {
       release();
       for (const cell of row.querySelectorAll(':scope > :not(.nm)')) cell.animate([{ opacity: 0.3 }, { opacity: 1 }], { duration: 100, easing: 'ease' });
@@ -449,7 +460,7 @@ export function createDragReorder({
     lift.appendChild(label);
     ghost.appendChild(lift);
     if (d.carried.length > 1) ghost.appendChild(countBadge(d.carried.length));
-    document.body.appendChild(ghost);
+    /** @type {HTMLElement} */ (d.stage).appendChild(ghost);
     if (!reducedMotion()) lift.animate([{ transform: 'scale(1)' }, { transform: `scale(${LIFT_SCALE})` }], { duration: LIFT_MS, easing: 'ease', fill: 'forwards' });
     return ghost;
   };
@@ -469,6 +480,10 @@ export function createDragReorder({
     const docs = d.carried.filter((p) => !p.endsWith('/'));
     d.fan = d.isDir ? [] : fanOrder(d.relPath, docs).map(({ item }) => ({ relPath: item, img: /** @type {?HTMLImageElement} */ (elemOf(item)?.querySelector('img.thumb') ?? null) }));
     const rect = d.cardElem.getBoundingClientRect();
+    // Each drag draws in a stage of its own, so a drag that starts during the last one's return flight is not clipped with it.
+    d.stage = document.createElement('div');
+    d.stage.className = 'scribe-library-stage';
+    document.body.appendChild(d.stage);
     if (d.isDir) {
       d.ghost = buildFoldGhost(d);
     } else if (d.isRow) {
@@ -479,7 +494,7 @@ export function createDragReorder({
       const thumb = d.cardElem.querySelector('img.thumb');
       const tr = thumb && thumb.getBoundingClientRect().width > 0 ? thumb.getBoundingClientRect() : rect;
       const cards = fanOrder(d.relPath, docs).map(({ item, dir }) => ({ img: /** @type {HTMLImageElement} */ (elemOf(item)?.querySelector('img.thumb') ?? document.createElement('img')), dir }));
-      d.ghost = buildGhost(cards, tr, d.carried.length);
+      d.ghost = buildGhost(cards, tr, d.carried.length, d.stage);
       d.grabDX = d.startX - tr.left;
       d.grabDY = d.startY - tr.top;
       // The fan goes in a wrapper of its own because d.ghost.style.transform scales the ghost over drop targets.
@@ -824,29 +839,98 @@ export function createDragReorder({
   };
 
   /**
+   * Clip the drag stage to the scrollable item area, extending across the viewer between its top and bottom bars in column mode.
+   * Call on release so the held ghost stays above the bars while the return flight passes under them.
+   * @param {CardDrag} d
+   */
+  const clipStage = (d) => {
+    const sr = d.scroller.getBoundingClientRect();
+    const head = d.scroller.querySelector(':scope > .scribe-library-lhead');
+    const top = head ? head.getBoundingClientRect().bottom : sr.top;
+    /** @type {Array<[number, number]>} */
+    const pts = [[sr.left, top]];
+    if (surface.classList.contains('column')) {
+      const root = viewer.pdfViewerElem.getBoundingClientRect();
+      const seam = surface.getBoundingClientRect().right;
+      const bars = viewer._barRects();
+      const xs = [...new Set([seam, root.right, ...bars.flatMap((r) => [r.left, r.right])])].filter((x) => x >= seam && x <= root.right).sort((a, b) => a - b);
+      pts.push([seam, top]);
+      let prevEdge = NaN;
+      for (let i = 0; i + 1 < xs.length; i++) {
+        const mid = (xs[i] + xs[i + 1]) / 2;
+        let edge = root.top;
+        for (let grew = true; grew;) {
+          grew = false;
+          for (const r of bars) {
+            if (r.left <= mid && r.right >= mid && r.top <= edge + 2 && r.bottom > edge) {
+              edge = r.bottom;
+              grew = true;
+            }
+          }
+        }
+        if (edge === prevEdge) pts[pts.length - 1][0] = xs[i + 1];
+        else pts.push([xs[i], edge], [xs[i + 1], edge]);
+        prevEdge = edge;
+      }
+      const bottom = root.bottom - viewer._bottomBarsHeight();
+      pts.push([root.right, bottom], [seam, bottom], [seam, sr.bottom], [sr.left, sr.bottom]);
+    } else pts.push([sr.right, top], [sr.right, sr.bottom], [sr.left, sr.bottom]);
+    /** @type {HTMLElement} */ (d.stage).style.clipPath = `polygon(${pts.map(([x, y]) => `${x}px ${y}px`).join(', ')})`;
+  };
+
+  /**
+   * Compute the endpoint and duration for a return flight.
+   * A far flight is clamped to end past the viewport by the copy's own size and shadow, so it has left the screen when it stops.
+   * @param {{left: number, top: number, width: number, height: number}} from
+   * @param {{left: number, top: number, width: number, height: number}} to
+   * @param {number} base - Minimum duration, in ms.
+   */
+  const aim = (from, to, base) => {
+    const dist = Math.hypot(to.left - from.left, to.top - from.top);
+    const reach = Math.hypot(window.innerWidth + to.width + 40, window.innerHeight + to.height + 40);
+    const k = dist > reach ? reach / dist : 1;
+    return {
+      to: k === 1 ? to : {
+        left: from.left + (to.left - from.left) * k, top: from.top + (to.top - from.top) * k, width: to.width, height: to.height,
+      },
+      ms: Math.max(base, (dist * k) / FLIGHT_SPEED),
+    };
+  };
+
+  /**
    * Put the carried cards back as they were.
    * @param {CardDrag} d
    */
   const settleBack = async (d) => {
     const release = () => {
       for (const p of d.carried) elemOf(p, d)?.classList.remove('dragging');
+      d.stage?.remove();
     };
     if (!d.ghost) {
       release();
       return;
     }
-    if (!d.cardElem.isConnected) {
-      d.ghost.remove();
+    clipStage(d);
+    const elem = elemOf(d.relPath, d);
+    if (elem) d.cardElem = elem;
+    if (d.chip && elem) {
+      await gatherOut(d);
       release();
       return;
     }
-    if (d.chip) {
-      await gatherOut(d);
-      return;
-    }
-    if (d.isRow || d.isDir) {
-      const home = d.isDir ? (d.cardElem.querySelector('.scribe-library-fold') ?? d.cardElem) : d.cardElem;
-      await glideRowGhost(d, home.getBoundingClientRect(), false, REORDER_SLIDE_MS);
+    if (d.isRow || d.isDir || d.chip) {
+      let home = elem ? (d.isDir ? (elem.querySelector('.scribe-library-fold') ?? elem) : elem).getBoundingClientRect() : slotOf(d.relPath, d.host);
+      if (home && !elem && d.isRow) {
+        const hr = d.ghost.getBoundingClientRect();
+        const cr = d.chip ? /** @type {HTMLElement} */ (d.ghost.querySelector('img.pg') ?? d.ghost.querySelector('.n')).getBoundingClientRect() : null;
+        home = {
+          left: home.left - (cr ? cr.left - hr.left : 0), top: home.top + home.height / 2 - (cr ? hr.height / 2 : 16), width: hr.width, height: hr.height,
+        };
+      }
+      if (home && !reducedMotion()) {
+        const flight = aim(d.ghost.getBoundingClientRect(), home, REORDER_SLIDE_MS);
+        await glideRowGhost(d, flight.to, false, flight.ms);
+      } else d.ghost.remove();
       release();
       return;
     }
@@ -858,15 +942,19 @@ export function createDragReorder({
     }
     /** @type {Parameters<typeof flyCopies>[0]} */
     const flights = [];
+    let ms = REORDER_SLIDE_MS;
     for (const page of pages) {
       const cardElem = elemOf(page.relPath, d);
-      const home = cardElem?.querySelector('img.thumb');
-      if (!cardElem || !home) continue;
+      const home = cardElem?.querySelector('img.thumb') ?? null;
+      const to = home ? home.getBoundingClientRect() : slotOf(page.relPath, page.relPath === d.relPath ? d.host : null);
+      if (!to) continue;
+      const flight = aim(page.from, to, REORDER_SLIDE_MS);
+      ms = Math.max(ms, flight.ms);
       flights.push({
-        img: page.img, from: page.from, to: home.getBoundingClientRect(), rot: page.rot, opacity: page.opacity, fit: 'contain', land: landingLook(cardElem, home),
+        img: page.img, from: page.from, to: flight.to, rot: page.rot, opacity: page.opacity, fit: 'contain', land: cardElem && home ? landingLook(cardElem, home) : undefined,
       });
     }
-    await flyCopies(flights, REORDER_SLIDE_MS);
+    await flyCopies(flights, ms, /** @type {HTMLElement} */ (d.stage));
     release();
   };
 
@@ -906,7 +994,7 @@ export function createDragReorder({
           return {
             img: page.img, from: page.from, to: spot.to, rot: page.rot, opacity: page.opacity, fade: spot.fade, fit: 'cover',
           };
-        }), FOLDER_FLY_MS);
+        }), FOLDER_FLY_MS, /** @type {HTMLElement} */ (d.stage));
       }
       const { moves, failed } = await moveItems(d.carried, destDir);
       // Path bar drops show an inline undo row in the list, so undo state must be recorded before re-rendering.
@@ -914,6 +1002,7 @@ export function createDragReorder({
       renderWithSlide();
       for (const p of failed) elemOf(p, d)?.classList.remove('dragging');
       await flight;
+      d.stage?.remove();
       if (isFolder) finishLanding(destDir, moves, fromDir);
       else target.classList.remove('drop');
     } catch (err) {
@@ -922,6 +1011,7 @@ export function createDragReorder({
       else target.classList.remove('drop');
       for (const p of d.carried) elemOf(p, d)?.classList.remove('dragging');
       d.ghost?.remove();
+      d.stage?.remove();
       throw err;
     }
   };
@@ -949,9 +1039,11 @@ export function createDragReorder({
     saveManifestSoon();
     const pages = ghostPages(d);
     d.ghost?.remove();
+    clipStage(d);
     renderWithSlide(moving);
     if (reducedMotion()) {
       for (const p of moving) body.querySelector(`[data-rel-path="${CSS.escape(p)}"]`)?.classList.remove('dragging');
+      d.stage?.remove();
       return;
     }
     /** @type {HTMLImageElement[]} */
@@ -968,9 +1060,10 @@ export function createDragReorder({
         img: page.img, from: page.from, to: img.getBoundingClientRect(), rot: page.rot, opacity: page.opacity, fit: 'contain', land: landingLook(cardElem, img),
       });
     }
-    await flyCopies(flights, REORDER_SLIDE_MS);
+    await flyCopies(flights, REORDER_SLIDE_MS, /** @type {HTMLElement} */ (d.stage));
     for (const img of hidden) img.style.opacity = '';
     for (const p of moving) body.querySelector(`[data-rel-path="${CSS.escape(p)}"]`)?.classList.remove('dragging');
+    d.stage?.remove();
   };
 
   /** @param {boolean} commit */
@@ -1003,10 +1096,17 @@ export function createDragReorder({
       if (taken) {
         if (d.ghost && d.chip && !reducedMotion()) {
           const ghost = d.ghost;
+          const { stage } = d;
           const fade = ghost.animate([{ opacity: 1 }, { opacity: 0 }], { duration: CHIP_FADE_MS, easing: 'ease', fill: 'forwards' });
-          const gone = () => ghost.remove();
+          const gone = () => {
+            ghost.remove();
+            stage?.remove();
+          };
           fade.finished.then(gone, gone);
-        } else d.ghost?.remove();
+        } else {
+          d.ghost?.remove();
+          d.stage?.remove();
+        }
         for (const p of d.carried) elemOf(p, d)?.classList.remove('dragging');
         renderPending = false;
         render();
@@ -1041,6 +1141,7 @@ export function createDragReorder({
       // A lift released without ever dragging opens the card menu, the touch home for Remove.
       if (commit && !d.moved) {
         d.ghost?.remove();
+        d.stage?.remove();
         for (const p of d.carried) elemOf(p, d)?.classList.remove('dragging');
         if (renderPending) {
           renderPending = false;
@@ -1082,6 +1183,7 @@ export function createDragReorder({
     drag = {
       relPath,
       cardElem: card,
+      host: /** @type {HTMLElement} */ (card.parentElement),
       scroller: /** @type {HTMLElement} */ (card.closest('.scribe-library-rlist') ?? body),
       isRow: false,
       isDir: relPath.endsWith('/'),
@@ -1098,6 +1200,7 @@ export function createDragReorder({
       dropElem: null,
       ownElem: null,
       ghost: null,
+      stage: null,
       line: null,
       gap: -1,
       sinceGap: 0,

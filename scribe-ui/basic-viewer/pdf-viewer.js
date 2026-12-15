@@ -4739,6 +4739,22 @@ class ScribePDFViewer {
       + (this._tabStripVisible ? TAB_STRIP_HEIGHT + 1 : 0);
   }
 
+  /**
+   * Viewport rects of the visible top bars, banners, sidebar tab strip, and open panel headers.
+   * @returns {DOMRect[]}
+   */
+  _barRects() {
+    const root = this.pdfViewerElem.getBoundingClientRect();
+    const rects = [new DOMRect(root.left, root.top, root.width, this._topBarsHeight())];
+    const bars = [this._sidebarTabsElem, this._modeBanner, this._highlightPrompt, this._banner,
+      ...this.pdfViewerElem.querySelectorAll('.scribe-am-hd, .scribe-am-strip, .scribe-bm-hd, .scribe-cm-hd')];
+    for (const el of bars) {
+      const r = el?.getBoundingClientRect();
+      if (r && r.width > 0 && r.height > 0) rects.push(r);
+    }
+    return rects;
+  }
+
   /** The width of the Library column at the window's left edge, 0 while it is not shown. */
   _columnWidth() {
     if (this._phoneUi) return 0;

@@ -403,6 +403,8 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-card.dragging::before { opacity: 1; transition: opacity 140ms ease; }
 @media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-card.dragging::before, .scribe-pdf-viewer .scribe-library-card.folder.dragging .fstrip::before { transition: none; } }
 .scribe-pdf-viewer .scribe-library-row.dragging { opacity: .3; }
+/* A drag's stage holds its ghost and return flight; a clip-path set at release keeps the flight under the bars. */
+.scribe-library-stage { position: fixed; inset: 0; z-index: 9999; pointer-events: none; }
 .scribe-library-ghost { position: fixed; z-index: 9999; pointer-events: none; font-size: 14px; color: var(--scribe-ink); }
 .scribe-library-ghost .fold-ghost { position: absolute; left: 0; top: 0; display: block; }
 .scribe-library-ghost .fold-ghost > .scribe-library-fold { filter: drop-shadow(0 10px 18px rgba(0, 0, 0, .38)); }
@@ -9171,6 +9173,24 @@ export function createLibraryInstance(viewer, opts) {
       selectedPaths.add(relPath);
       selAnchor = relPath;
       syncSelectionUI();
+    },
+    slotOf: (relPath, host = null) => {
+      for (const band of bands) {
+        const name = band.host.dataset.band;
+        if (host ? band.host !== host : (name !== 'folders-grid' && name !== 'main-grid' && name !== 'rows')) continue;
+        if (!band.cols) continue;
+        const at = band.items.findIndex((item) => band.pathOf(item) === relPath);
+        if (at < 0) continue;
+        const hr = band.host.getBoundingClientRect();
+        const left = hr.left + band.left0 + (at % band.cols) * band.colPitch;
+        const top = hr.top + (band.tops ? band.tops[at] : Math.floor(at / band.cols) * band.pitch);
+        // Offsets and sizes mirror the CSS for row left padding, card border and thumbnail ratio, and folder fold size and padding.
+        if (band.tops) return new DOMRect(left + 8, top, band.itemW - 8, band.tops[at + 1] - band.tops[at]);
+        if (!relPath.endsWith('/')) return new DOMRect(left + 1, top + 1, band.itemW - 2, ((band.itemW - 2) * 4) / 3);
+        const fit = parseFloat(band.host.style.getPropertyValue('--fold-fit')) || 1;
+        return new DOMRect(left + 1 + (band.itemW - 2 - 150 * fit) / 2, top + 1 + (form === 'column' ? 8 : 11), 150 * fit, 68 * fit);
+      }
+      return null;
     },
     foreignDrop: (phase, x, y, carried, ghost) => {
       if (carried.length !== 1 || carried[0].endsWith('/') || !viewer._cardDragTarget) return false;

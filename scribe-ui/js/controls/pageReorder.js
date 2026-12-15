@@ -252,9 +252,10 @@ function slideRows(snapshot, movedOld, noSlide) {
  * Fly page copies across the screen and remove them once they land.
  * @param {Array<PageFlight>} flights
  * @param {number} ms - Flight duration.
+ * @param {HTMLElement} [parent] - Where the copies are drawn, document.body unless given.
  * @returns {Promise<void>} Resolves once the copies are gone.
  */
-export function flyCopies(flights, ms) {
+export function flyCopies(flights, ms, parent = document.body) {
   /** @type {Array<HTMLElement>} */
   const clones = [];
   flights.forEach((f, i) => {
@@ -277,7 +278,7 @@ export function flyCopies(flights, ms) {
     imgClone.style.objectPosition = f.fit === 'cover' ? 'top' : 'center';
     imgClone.style.display = 'block';
     clone.appendChild(imgClone);
-    document.body.appendChild(clone);
+    parent.appendChild(clone);
     clones.push(clone);
   });
   // A layout read commits the start boxes before the transitions arm.
@@ -391,16 +392,16 @@ function pictureCopy(img) {
 }
 
 /**
- * Build the floating drag ghost on document.body: a fan of up to three page images, front on top, with a count badge.
+ * Build a floating drag ghost showing up to three fanned page images with an optional count badge.
  * @param {Array<{img: HTMLImageElement, dir: number}>} cards - Cards front first (already capped by the caller).
  *   dir is -1 for a page before the grabbed one (fans left), 1 for after (fans right), 0 for the front card.
  * @param {{width: number, height: number}} rect - Size of the front card.
  * @param {number} badgeCount - Total pages moving; a badge shows when >1.
+ * @param {HTMLElement} [parent] - Where the ghost is drawn, document.body unless given.
  * @returns {HTMLDivElement}
  */
-export function buildGhost(cards, rect, badgeCount) {
+export function buildGhost(cards, rect, badgeCount, parent = document.body) {
   const ghost = document.createElement('div');
-  // position: fixed on document.body follows the pointer without being clipped by a transformed ancestor.
   ghost.style.cssText = 'position:fixed;margin:0;pointer-events:none;z-index:9999;'
     + `width:${rect.width}px;height:${rect.height}px`;
   const cardCount = cards.length;
@@ -440,7 +441,7 @@ export function buildGhost(cards, rect, badgeCount) {
       + 'border:1px solid rgba(255,255,255,.25);color:#fff;font:600 11px sans-serif;box-sizing:border-box';
     ghost.appendChild(badge);
   }
-  document.body.appendChild(ghost);
+  parent.appendChild(ghost);
   return ghost;
 }
 
