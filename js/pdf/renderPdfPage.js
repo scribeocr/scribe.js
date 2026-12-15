@@ -6128,12 +6128,18 @@ export async function renderPdfPageAsImage(
       }
     }
 
+    /** @type {?OffscreenCanvasRenderingContext2D} */
+    let clipRunCtx = null;
+    /** @type {?ClipEntry[]} */
+    let clipRunClips = null;
+
     /**
      * Apply all clip paths from an op's clip stack to the canvas context.
      * Text clips (from Tr modes 4-7) are skipped here, and handled via compositing instead.
      */
     function applyClips(renderCtx, op) {
       if (!op.clips || op.clips.length === 0) return;
+      if (renderCtx === clipRunCtx && op.clips === clipRunClips) return;
       // Clip intersection is commutative, so apply the cheapest (fewest-point) clips first.
       const clips = op.clips.length > 1
         ? [...op.clips].sort((a, b) => (a.path ? a.path.length : 0) - (b.path ? b.path.length : 0))
@@ -8632,12 +8638,32 @@ export async function renderPdfPageAsImage(
         const grpDx = -tgtEntry.offX / scale;
         const grpDy = tgtEntry.offY / scale;
         let runFirst = null;
+        let clipRunFirst = null;
         for (let opIdx = 0; opIdx < group.ops.length; opIdx++) {
           const op = grpShift ? shiftOpBy(group.ops[opIdx], grpDx, grpDy) : group.ops[opIdx];
 
           const textClipCharsForOp = getTextClip(op);
 
-          // Clipped glyphs keep their own save, clip, and restore because merging them changes anti-aliased pixels in Chromium.
+          // Each op has its own copy of the clip stack, but copies of the same clip share path command objects.
+          // Shading and shading-pattern draws stay out of clip runs because painting a gradient after a path fill inside a shared anti-aliased clip changes edge pixels in Safari.
+          const canShareClips = !!op.clips && op.clips.length > 0 && !textClipCharsForOp
+            && op.type !== 'shading' && !op.patternShading && !op.strokePatternShading;
+          let joinsClipRun = canShareClips && clipRunFirst !== null && op.clips.length === clipRunFirst.clips.length;
+          for (let ci = 0; joinsClipRun && ci < op.clips.length; ci++) {
+            const clip = op.clips[ci];
+            const runClip = clipRunFirst.clips[ci];
+            joinsClipRun = clip.path?.[0] === runClip.path?.[0] && clip.path?.length === runClip.path?.length && clip.evenOdd === runClip.evenOdd
+              && clip.ctm[0] === runClip.ctm[0] && clip.ctm[1] === runClip.ctm[1] && clip.ctm[2] === runClip.ctm[2]
+              && clip.ctm[3] === runClip.ctm[3] && clip.ctm[4] === runClip.ctm[4] && clip.ctm[5] === runClip.ctm[5];
+          }
+          if (clipRunFirst && !joinsClipRun) {
+            currentCtx.restore();
+            clipRunFirst = null;
+            clipRunCtx = null;
+            clipRunClips = null;
+          }
+
+          // Clipped glyphs keep their own save and restore because merging them changes anti-aliased pixels in Chromium.
           let runStep = 0;
           if (op.type === 'type0text' && (!op.clips || op.clips.length === 0) && !op.textRenderMode && !op.tilingPattern && !op.patternShading) {
             const sameState = runFirst !== null && op.fontFamily === runFirst.fontFamily && op.bold === runFirst.bold
@@ -8652,6 +8678,16 @@ export async function renderPdfPageAsImage(
             if (runStep === 1) runFirst = op;
             renderTextOp(currentCtx, op, runStep);
             continue;
+          }
+
+          if (canShareClips) {
+            if (!clipRunFirst) {
+              currentCtx.save();
+              applyClips(currentCtx, op);
+              clipRunFirst = op;
+              clipRunCtx = currentCtx;
+            }
+            clipRunClips = op.clips;
           }
 
           if (textClipCharsForOp) {
@@ -8701,6 +8737,11 @@ export async function renderPdfPageAsImage(
           }
         }
         if (runFirst) currentCtx.restore();
+        if (clipRunFirst) {
+          currentCtx.restore();
+          clipRunCtx = null;
+          clipRunClips = null;
+        }
       }
       flushComposites();
     }
