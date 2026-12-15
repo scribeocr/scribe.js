@@ -1,6 +1,6 @@
 import { OcrPar, OcrLine } from '../objects/ocrObjects.js';
 import {
-  quantile, calcBboxUnion, normalizeHeadingText, cleanFamilyName,
+  quantile, calcBboxUnion, normalizeHeadingText, cleanFamilyName, maxOf, minOf,
 } from '../utils/miscUtils.js';
 
 // Superscript-digit footnote markers are unreliable in CJK text, where ordinary digits get spuriously flagged as superscript, so every digit-convention site skips CJK lines.
@@ -403,7 +403,7 @@ function profileDocument(pages, opts, feats, carryOut) {
     // 'Body' means a non-member line carrying letters, so a bare page number at the bottom cannot extend the span down and re-admit the block.
     // Skipped under 4 body lines so a fully-numbered case-B page whose members are the body stays accepted.
     const bodyLines = pf.filter((f) => !memberSet.has(f) && /[A-Za-z]/.test(f.text || ''));
-    const bodyBottom = bodyLines.length ? Math.max(...bodyLines.map((f) => f.top)) : Infinity;
+    const bodyBottom = bodyLines.length ? maxOf(bodyLines, (f) => f.top) : Infinity;
     const bodyOverlap = bodyLines.length < 4 || bestRun.some((c) => c.top <= bodyBottom);
     // The run cap (LN_MAX_RUN) is skipped for a standalone case-A column (saFrac >= 0.5), which can legitimately be long on a dense single-spaced page.
     // The start cap on its first value still guards it.
@@ -453,7 +453,7 @@ function profileDocument(pages, opts, feats, carryOut) {
     for (const lockX of lockXs) {
       const atX = recurEntries.filter(([, r]) => Math.abs(r.colX - lockX) <= bodySize).map(([p]) => p).sort((a, b) => a - b);
       if (carriedLnCols.some((c) => Math.abs(c.x - lockX) <= bodySize)) atX.unshift(-1);
-      const confMin = Math.min(...atX) - 1; const confMax = Math.max(...atX) + 1; const confSet = new Set(atX);
+      const confMin = minOf(atX) - 1; const confMax = maxOf(atX) + 1; const confSet = new Set(atX);
       if (confMax === pages.length) carryOut.lineNumCols.push({ x: lockX, ceil: lnCeil });
       for (const [p, r] of lnPageRuns) {
         if (Math.abs(r.colX - lockX) > bodySize) continue;
@@ -602,7 +602,7 @@ function profileDocument(pages, opts, feats, carryOut) {
     for (const f of pageFeatArr[p]) if (f.nChar >= 4 && Math.abs(f.size - pb) <= pb * 0.08) pl.push(f.left);
     const pk = clusterPeaks(pl, pb * 0.3).filter((c) => c.count >= Math.max(2, pl.length * 0.08));
     if (pk.length) { pageFlush.set(p, pk[0].center); continue; }
-    if (pl.length) { pageFlush.set(p, Math.min(...pl)); continue; }
+    if (pl.length) { pageFlush.set(p, minOf(pl)); continue; }
     if (docLeftMedian == null) docLeftMedian = quantile(feats.map((ff) => ff.left), 0.5) || 0;
     pageFlush.set(p, docLeftMedian);
   }
@@ -1310,7 +1310,7 @@ function findNotesAndFurniture(pages, opts, feats, profile, carryOut) {
     // an open note reaches the page bottom and ends without terminal punctuation
     const last = notes.reduce((a, b) => (b.bottom > a.bottom ? b : a));
     if (notesEndUnpunct || last.bottom / qH <= 0.8 || /[.!?)”’"']\s*$/.test(last.text.trim())) return null;
-    if (last.size > Math.max(...realNotes.map((g) => g.size)) * 1.15) return null;
+    if (last.size > maxOf(realNotes, (g) => g.size) * 1.15) return null;
     return last.size;
   };
   for (let p = 0; p < pages.length; p++) {
@@ -1323,7 +1323,7 @@ function findNotesAndFurniture(pages, opts, feats, profile, carryOut) {
     if (!curNotes.length) continue;
     // A continued note is bottom-anchored like any footnote, so a zone whose last line leaves most of the page blank below it is not one.
     const curH = pages[p].dims?.height || 0;
-    if (!curH || Math.max(...curNotes.map((f) => f.bottom)) / curH < 0.75) continue;
+    if (!curH || maxOf(curNotes, (f) => f.bottom) / curH < 0.75) continue;
     // p's note-zone opener: a continuation carries no active sup-ref marker (a new note would), neither leading its line nor as a standalone fragment on its row.
     const opener = curNotes.reduce((a, b) => (b.top < a.top ? b : a));
     const openerIsMarker = !!(opener.firstWordSup && opener.enumerator
@@ -1880,7 +1880,7 @@ function findNotesAndFurniture(pages, opts, feats, profile, carryOut) {
       if (!pf || !(p > 0 ? openBlockAt(p - 1) : (carryIn && carryIn.openNoteBlock))) continue;
       const content = pf.filter((f) => !f.runningFurniture && !f.pageNumLine && !f.lineNum && f.nChar >= 2);
       const marked = content.filter((f) => f.footnoteBlock);
-      const regionTop = marked.length ? Math.min(...marked.map((f) => f.top)) : Infinity;
+      const regionTop = marked.length ? minOf(marked, (f) => f.top) : Infinity;
       const zone = content.filter((f) => f.top < regionTop).sort((a, b) => a.top - b.top);
       const tail = [];
       // Walking up from the zone's bottom keeps the run bottom-anchored, so a small-type block with body text below it never qualifies.
@@ -2504,7 +2504,7 @@ function buildParagraphs(pages, opts, profile, roles, carryOut) {
         || (refHeadCarry.has(p) && pf.length > 0 && startTop - pf[0].top <= pitchP * 3);
       if (cur.lines.length < (headed ? 4 : 8)) return;
       // Width is judged in the run's own frame, not the doc's: a list inside a narrower column or box still wraps at its own margin, and doc-frame tests would read every such line as short.
-      const runRight = Math.max(...cur.lines.map((ln) => ln.right));
+      const runRight = maxOf(cur.lines, (ln) => ln.right);
       const runWidth = runRight - cur.flush;
       /** @param {LineFeat} ln */
       const early = (ln) => ln.right < runRight - runWidth * 0.12;
@@ -2717,14 +2717,14 @@ function buildParagraphs(pages, opts, profile, roles, carryOut) {
       // A real block repeats one advance, so any advance beyond 1.3x the run's minimum is a seam (a lead-in above a quote, extra leading between quoted paragraphs), never an interior wrap.
       const advances = [];
       for (let i = k + 1; i < j; i++) advances.push(pf[i].top - pf[i - 1].top);
-      const minAdv = advances.length ? Math.min(...advances) : 0;
+      const minAdv = advances.length ? minOf(advances) : 0;
       let segStart = k;
       for (let segEnd = k + 1; segEnd <= j; segEnd++) {
         if (segEnd < j && pf[segEnd].top - pf[segEnd - 1].top <= minAdv * 1.3) continue;
         if (segEnd - segStart >= 2) {
           const run = pf.slice(segStart, segEnd);
-          const left = Math.min(...run.map((ln) => ln.left));
-          const right = Math.max(...run.map((ln) => ln.right));
+          const left = minOf(run, (ln) => ln.left);
+          const right = maxOf(run, (ln) => ln.right);
           // The run's shared left indent alone also matches a stack of one-line indented paragraphs that each reach full body width and end terminally.
           // A real quotation is additionally inset on the right and wraps some non-final line mid-sentence.
           const bothSides = rightHere - right >= (left - flushHere) * 0.5;

@@ -1,4 +1,5 @@
 import { calcColumnBounds } from '../utils/detectTables.js';
+import { maxOf, minOf } from '../utils/miscUtils.js';
 import { cmykToRgb } from './pdfColorFunctions.js';
 
 // Graphics-heavy pages (figures, maps, charts) can carry hundreds of thousands of vector paths.
@@ -2204,9 +2205,9 @@ function extractGridSegments(paths, scale, visualHeightPts, boxOriginX, boxOrigi
       if (c.y < b.y0) b.y0 = c.y; if (c.y > b.y1) b.y1 = c.y;
     }
     const thinH = subBoxes.length >= 2 && subBoxes.every((b) => !b.curved && b.y1 - b.y0 < 2)
-      && Math.max(...subBoxes.map((b) => (b.y0 + b.y1) / 2)) - Math.min(...subBoxes.map((b) => (b.y0 + b.y1) / 2)) <= 1;
+      && maxOf(subBoxes, (b) => (b.y0 + b.y1) / 2) - minOf(subBoxes, (b) => (b.y0 + b.y1) / 2) <= 1;
     const thinV = subBoxes.length >= 2 && subBoxes.every((b) => !b.curved && b.x1 - b.x0 < 2)
-      && Math.max(...subBoxes.map((b) => (b.x0 + b.x1) / 2)) - Math.min(...subBoxes.map((b) => (b.x0 + b.x1) / 2)) <= 1;
+      && maxOf(subBoxes, (b) => (b.x0 + b.x1) / 2) - minOf(subBoxes, (b) => (b.x0 + b.x1) / 2) <= 1;
     const pathBarKey = thinH || thinV ? pathIdx : -1;
 
     if (path.stroke && cmds.length === 5

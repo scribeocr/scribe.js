@@ -119,6 +119,42 @@ export function quantile(arr, ntile) {
 }
 
 /**
+ * Returns the largest value in `values`, or the largest `pick(value, index)` when `pick` is given.
+ * Returns `-Infinity` for an empty input and `NaN` if any value is `NaN`.
+ * Avoids spreading into `Math.max`, which throws above about 65,000 arguments in Safari and 125,000 in V8.
+ * @template T
+ * @param {ArrayLike<T>} values
+ * @param {(value: T, index: number) => number} [pick]
+ */
+export function maxOf(values, pick) {
+  let best = -Infinity;
+  for (let i = 0; i < values.length; i++) {
+    const v = +(pick ? pick(values[i], i) : values[i]);
+    if (Number.isNaN(v)) return NaN;
+    if (v > best) best = v;
+  }
+  return best;
+}
+
+/**
+ * Returns the smallest value in `values`, or the smallest `pick(value, index)` when `pick` is given.
+ * Returns `Infinity` for an empty input and `NaN` if any value is `NaN`.
+ * Avoids spreading into `Math.min`, which throws above about 65,000 arguments in Safari and 125,000 in V8.
+ * @template T
+ * @param {ArrayLike<T>} values
+ * @param {(value: T, index: number) => number} [pick]
+ */
+export function minOf(values, pick) {
+  let best = Infinity;
+  for (let i = 0; i < values.length; i++) {
+    const v = +(pick ? pick(values[i], i) : values[i]);
+    if (Number.isNaN(v)) return NaN;
+    if (v < best) best = v;
+  }
+  return best;
+}
+
+/**
  * Statistical median of `arr`.
  * Not interchangeable with `quantile(arr, 0.5)`, which returns the upper of the two middle values when the count is even and `null` when empty.
  * @param {Array<number>} arr

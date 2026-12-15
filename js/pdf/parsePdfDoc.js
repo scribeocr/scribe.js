@@ -4910,32 +4910,45 @@ export function groupCharsIntoPage(
           // A rect extending well past the line's text on either side is a table-row divider or section line passing under the word, not an underline.
           // The tolerance absorbs the slight overshoot real underlines get from stroke caps and trailing spaces.
           const lineOverhangLimit = wordChars[0].fontSize * 0.5;
-          for (let rectI = 0; rectI < rects.length; rectI++) {
-            const rect = rects[rectI];
-            if (rect.right > wordLeft && rect.left < wordRight
-              && rect.y >= baselineYWord - wordChars[0].fontSize * 0.1
-              && rect.y <= baselineYWord + wordChars[0].fontSize * 0.35
-              && rect.left >= lineLeft - lineOverhangLimit
-              && rect.right <= lineRight + lineOverhangLimit) {
-              // A saturated line whose hue differs from the text is a decorative line, not a text underline.
-              // Normalize across color spaces first, since the same black may be stored as DeviceGray for the text and DeviceRGB for the path.
-              // A grayscale line is exempt because producers draw hyperlink underlines in neutral gray under black link text, and the overhang guard above already pins the rect within the line.
-              if (rect.color && charColor) {
-                const rectRgb = colorToRgb(rect.color);
-                const charRgb = colorToRgb(charColor);
-                const rectGray = rectRgb && Math.max(rectRgb[0], rectRgb[1], rectRgb[2]) - Math.min(rectRgb[0], rectRgb[1], rectRgb[2]) < 0.1;
-                const bothDark = rectRgb && charRgb
-                  && rectRgb.every((v) => v < 0.3) && charRgb.every((v) => v < 0.3);
-                if (rectRgb && charRgb && !bothDark && !rectGray
-                  && rectRgb.some((v, ci) => Math.abs(v - charRgb[ci]) > 0.1)) {
-                  continue;
-                }
-              }
-              wordObj.style.underline = true;
-              // Mark the rect as consumed so parseSinglePage does not carry it into pageObj.graphicLines as a paragraph separator.
-              rect.isUnderline = true;
-              break;
+          // Pick the matching rect with the lowest stream index, because stopping at the first match in y order can exclude a different rect from pageObj.graphicLines.
+          const bandLo = baselineYWord - wordChars[0].fontSize * 0.1;
+          const bandHi = baselineYWord + wordChars[0].fontSize * 0.35;
+          let bestRectI = -1;
+          if (bandLo <= bandHi) {
+            let k = 0;
+            let kHi = rectYs.length;
+            while (k < kHi) {
+              const mid = (k + kHi) >> 1;
+              if (rectYs[mid] < bandLo) k = mid + 1; else kHi = mid;
             }
+            for (; k < rectYs.length && rectYs[k] <= bandHi; k++) {
+              const rectI = rectOrder[k];
+              if (bestRectI >= 0 && rectI > bestRectI) continue;
+              const rect = rects[rectI];
+              if (rect.right > wordLeft && rect.left < wordRight
+                && rect.left >= lineLeft - lineOverhangLimit
+                && rect.right <= lineRight + lineOverhangLimit) {
+                // Normalize across color spaces first, since the same black may be stored as DeviceGray for the text and DeviceRGB for the path.
+                // Exempt grayscale rects from the color check because producers draw hyperlink underlines in neutral gray under black link text.
+                if (rect.color && charColor) {
+                  const rectRgb = colorToRgb(rect.color);
+                  const charRgb = colorToRgb(charColor);
+                  const rectGray = rectRgb && Math.max(rectRgb[0], rectRgb[1], rectRgb[2]) - Math.min(rectRgb[0], rectRgb[1], rectRgb[2]) < 0.1;
+                  const bothDark = rectRgb && charRgb
+                    && rectRgb.every((v) => v < 0.3) && charRgb.every((v) => v < 0.3);
+                  if (rectRgb && charRgb && !bothDark && !rectGray
+                    && rectRgb.some((v, ci) => Math.abs(v - charRgb[ci]) > 0.1)) {
+                    continue;
+                  }
+                }
+                bestRectI = rectI;
+              }
+            }
+          }
+          if (bestRectI >= 0) {
+            wordObj.style.underline = true;
+            // Mark the rect as consumed so parseSinglePage does not carry it into pageObj.graphicLines as a paragraph separator.
+            rects[bestRectI].isUnderline = true;
           }
         }
 
@@ -5004,6 +5017,11 @@ export function groupCharsIntoPage(
     };
     buildLineObjects();
   };
+  const rectOrder = [];
+  for (let i = 0; i < underlineRects.length; i++) if (Number.isFinite(underlineRects[i].y)) rectOrder.push(i);
+  rectOrder.sort((a, b) => underlineRects[a].y - underlineRects[b].y);
+  const rectYs = new Float64Array(rectOrder.length);
+  for (let k = 0; k < rectOrder.length; k++) rectYs[k] = underlineRects[rectOrder[k]].y;
   for (const lineChars of lines) buildPageLine(lineChars);
 
   const finishPage = () => {
