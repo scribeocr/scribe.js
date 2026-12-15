@@ -9705,6 +9705,8 @@ export function createLibraryInstance(viewer, opts) {
             if (to >= 0) viewer._moveTabWithin(0, viewer._groupTabs(0).indexOf(opened), to);
             placed.push({ rec, tab: opened });
             placed.sort((a, b) => record.tabs.indexOf(a.rec) - record.tabs.indexOf(b.rec));
+            // Snap after each placement so tabs inserted ahead of the active one do not push it off screen while the rest load.
+            viewer._tabStrip?.revealActive('instant');
           }
           if (!background && rec === activeRec && viewer._tabs.length > tabsBefore) activeRestored = true;
         }

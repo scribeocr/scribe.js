@@ -703,6 +703,7 @@ const TAB_FADE_WIDTH = 24;
  *   When it answers true to a `drop`, the owner applies the drop and the strip only restores its tabs.
  * @returns {{ tabStripElem: HTMLDivElement,
  *   render: (tabs: StripTab[], activeIndex: number, group?: {grouped: boolean, inGroup: (tab: Object) => boolean}) => void,
+ *   revealActive: (behavior?: ScrollBehavior) => void,
  *   addPinnedTab: (elem: HTMLElement) => void, removePinnedTab: (elem: HTMLElement) => void, setPinnedActive: (on: boolean) => void,
  *   showTabNote: (index: number, message: string, options?: {actionLabel?: string, onAction?: () => void}) => void }}
  */
@@ -1158,19 +1159,24 @@ export function createTabStrip({
       });
     }
     syncOverflow();
-    if (!reveal) return;
-    const activeElem = laneElem.querySelector(`[data-tab-index="${activeIndex}"]`);
-    if (activeElem && laneElem.clientWidth) {
-      const tabElems = laneElem.querySelectorAll('.scribe-tab');
-      const laneRect = laneElem.getBoundingClientRect();
-      const rect = activeElem.getBoundingClientRect();
-      const minLeft = laneRect.left + (activeElem === tabElems[0] ? 0 : TAB_FADE_WIDTH);
-      const maxRight = laneRect.right - (activeElem === tabElems[tabElems.length - 1] ? 0 : TAB_FADE_WIDTH);
-      const delta = rect.left < minLeft ? rect.left - minLeft : Math.max(0, rect.right - maxRight);
-      if (delta) {
-        laneElem.scrollTo({ left: Math.max(0, Math.min(laneElem.scrollWidth - laneElem.clientWidth, laneElem.scrollLeft + delta)) });
-      }
-    }
+    if (reveal) revealActive();
+  }
+
+  /**
+   * Scroll the lane until the active tab is in view, clear of the edge fades.
+   * @param {ScrollBehavior} [behavior] - Defaults to `'auto'`, which follows the lane's CSS smooth scroll.
+   */
+  function revealActive(behavior = 'auto') {
+    const activeElem = lastRender && lastRender.activeIndex >= 0 ? laneElem.querySelector(`[data-tab-index="${lastRender.activeIndex}"]`) : null;
+    if (!activeElem || !laneElem.clientWidth || drag) return;
+    const tabElems = laneElem.querySelectorAll('.scribe-tab');
+    const laneRect = laneElem.getBoundingClientRect();
+    const rect = activeElem.getBoundingClientRect();
+    const minLeft = laneRect.left + (activeElem === tabElems[0] ? 0 : TAB_FADE_WIDTH);
+    const maxRight = laneRect.right - (activeElem === tabElems[tabElems.length - 1] ? 0 : TAB_FADE_WIDTH);
+    const delta = rect.left < minLeft ? rect.left - minLeft : Math.max(0, rect.right - maxRight);
+    if (!delta) return;
+    laneElem.scrollTo({ left: Math.max(0, Math.min(laneElem.scrollWidth - laneElem.clientWidth, laneElem.scrollLeft + delta)), behavior });
   }
 
   // --- Drag to reorder ---
@@ -1495,7 +1501,7 @@ export function createTabStrip({
   }
 
   return {
-    tabStripElem, render, addPinnedTab, removePinnedTab, setPinnedActive, showTabNote,
+    tabStripElem, render, revealActive, addPinnedTab, removePinnedTab, setPinnedActive, showTabNote,
   };
 }
 
