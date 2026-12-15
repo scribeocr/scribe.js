@@ -25,7 +25,8 @@ import layout, { calcTableBbox } from './js/objects/layoutObjects.js';
 import ocr from './js/objects/ocrObjects.js';
 import { calcEvalStatsDoc } from './js/recognizeConvert.js';
 import { calcWordMetrics } from './js/utils/fontUtils.js';
-import { base64ToBytes, imageStrToBlob } from './js/utils/imageUtils.js';
+import { imageStrToBlob } from './js/utils/imageUtils.js';
+import { ca } from './js/canvasAdapter.js';
 import {
   calcConf, checkOcrWordsAdjacent, mergeOcrWords, splitOcrWord,
 } from './js/utils/ocrUtils.js';
@@ -239,7 +240,7 @@ const clear = async () => {
 
 /**
  *
- * @param {Array<Array<CompDebugNode>>} compDebugArrArr
+ * @param {Array<Array<CompDebug>>} compDebugArrArr
  * @param {string} filePath
  * @public
  */
@@ -247,10 +248,9 @@ async function writeDebugImages(compDebugArrArr, filePath) {
   if (typeof process === 'undefined') {
     throw new Error('This function is only available in Node.js.');
   } else {
-    const canvas = await drawDebugImages({ compDebugArrArr, context: 'node' });
+    const canvas = await drawDebugImages({ compDebugArrArr });
 
-    const imgURL = canvas.toDataURL();
-    const imgData = base64ToBytes(imgURL);
+    const imgData = await ca.encodeCanvas(canvas, 'image/png');
     const fs = await import('node:fs');
     fs.writeFileSync(filePath, imgData);
   }

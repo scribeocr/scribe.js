@@ -555,13 +555,12 @@ async function renderPage({
 
   const pdfScheduler = await images.getPdfScheduler();
   const requestedDpi = dpi || 150;
-  const { dataUrl } = await pdfScheduler.renderPdfPage({
+  const { bytes } = await pdfScheduler.renderPdfPage({
     pageIndex: pageNum,
     dpi: requestedDpi,
   }, true);
 
-  // Strip "data:image/png;base64," prefix for MCP image content
-  const base64 = dataUrl.split(',')[1];
+  const base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
 
   return {
     base64, page: pageNum, pageCount, dpi: requestedDpi,

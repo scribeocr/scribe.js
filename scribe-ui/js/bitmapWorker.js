@@ -1,40 +1,27 @@
-import { imageStrToBlob } from '../../js/utils/imageUtils.js';
-
 const parentPort = typeof process === 'undefined' ? globalThis : (await import('node:worker_threads')).parentPort;
 if (!parentPort) throw new Error('This file must be run in a worker');
 
 /**
- * Handles various image formats, always returns a ImageBitmap.
+ * Decode encoded image bytes to an ImageBitmap.
  *
- * @param {string|ImageBitmap|Promise<string>|Promise<ImageBitmap>} img
+ * @param {[Uint8Array]} img
  * @returns {Promise<ImageBitmap>}
  */
 export async function getImageBitmap(img) {
-  const imgBlob = imageStrToBlob(img[0]);
-  const imgBit = await createImageBitmap(imgBlob);
-  return imgBit;
-}
-
-function blobToDataUrl(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
-  });
+  return createImageBitmap(new Blob([img[0]]));
 }
 
 /**
- * Compresses a page's bitmap to PNG when the viewer evicts it, so a revisit re-decodes the PNG instead of re-rendering the page from the PDF.
+ * Encode an ImageBitmap as PNG bytes.
  * @param {ImageBitmap} bitmap
- * @returns {Promise<string>} A "data:image/png;base64,..." string.
+ * @returns {Promise<Uint8Array>}
  */
 export async function compressBitmap(bitmap) {
   const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
   /** @type {OffscreenCanvasRenderingContext2D} */ (canvas.getContext('2d')).drawImage(bitmap, 0, 0);
   bitmap.close();
   const blob = await canvas.convertToBlob({ type: 'image/png' });
-  return blobToDataUrl(blob);
+  return new Uint8Array(await blob.arrayBuffer());
 }
 
 const handleMessage = async (data) => {
@@ -48,8 +35,7 @@ const handleMessage = async (data) => {
     compressBitmap,
   })[func](args)
     .then((x) => {
-      // Only an ImageBitmap is transferable; other results are cloned.
-      const transfer = (typeof ImageBitmap !== 'undefined' && x instanceof ImageBitmap) ? [x] : [];
+      const transfer = (typeof ImageBitmap !== 'undefined' && x instanceof ImageBitmap) ? [x] : (x instanceof Uint8Array ? [x.buffer] : []);
       parentPort.postMessage({ data: x, id, status: 'resolve' }, transfer);
     })
     .catch((err) => parentPort.postMessage({ data: err, id, status: 'reject' }));

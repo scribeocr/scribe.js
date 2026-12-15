@@ -2,6 +2,7 @@ import scribeLib from '../../scribe.js';
 import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
 import { selectOcrPages } from '../../js/pdf/ocrPageSelection.js';
 import { TEXT_MARKUP_ANNOT_TYPES } from '../../js/addHighlights.js';
+import { detectImageFormat } from '../../js/utils/imageUtils.js';
 
 /**
  * @typedef {Object} LiveDoc
@@ -91,9 +92,11 @@ export const renderCover = async (doc) => {
   const width300 = doc.images.pdfDims300[0]?.width;
   // `renderThumbnail` omits text markup, so PDF covers render via `renderPageImage`.
   /** @param {'jpeg'|'webp'} format @param {number} quality @returns {Promise<?Blob>} */
-  const render = async (format, quality) => (width300
-    ? (await doc.images.renderPageImage(0, { dpi: 300 * (width / width300), format, quality })).blob ?? null
-    : doc.images.renderThumbnail(0, width, quality, true, format));
+  const render = async (format, quality) => {
+    if (!width300) return doc.images.renderThumbnail(0, width, quality, true, format);
+    const result = await doc.images.renderPageImage(0, { dpi: 300 * (width / width300), format, quality });
+    return result.ok && result.bytes ? new Blob([result.bytes], { type: `image/${detectImageFormat(result.bytes)}` }) : null;
+  };
   if (!rotation) return render('jpeg', 0.6);
   // A turned page is rendered lossless, so the JPEG encoding after the turn is its only lossy one.
   const page = await render('webp', 1.0);

@@ -18,7 +18,7 @@ import { PageMetrics } from '../objects/pageMetricsObjects.js';
 import { reassignOutlineIds } from '../objects/outlineObjects.js';
 import { checkCharWarn, convertOCR } from '../recognizeConvert.js';
 import { assignPageLineNums } from './assignPageLineNums.js';
-import { base64ToBytes, importImageFileToBase64 } from '../utils/imageUtils.js';
+import { base64ToBytes } from '../utils/imageUtils.js';
 import {
   readOcrFile, clearObjectProperties, objectAssignDefined, readTextFile,
 } from '../utils/miscUtils.js';
@@ -114,7 +114,7 @@ export async function sortInputFiles(files) {
     // Tesseract.js definitely supports more formats, so if the .pdfs we make also support a format,
     // then we should be able to expand the list of supported types without issue.
     // Update: It looks like .bmp does not work.
-    } else if (['png', 'jpeg', 'jpg'].includes(fileExt)) {
+    } else if (['png', 'jpeg', 'jpg', 'webp'].includes(fileExt)) {
       imageFilesAll.push(file);
       // All .gz files are assumed to be OCR data (xml) since all other file types can be compressed already
     } else if (['hocr', 'xml', 'html', 'gz', 'stext', 'json', 'txt', 'docx', 'md'].includes(fileExt)) {
@@ -167,10 +167,7 @@ export const importImageFilesP = async (files) => {
   /** @type {ImageWrapper[]} */
   const images = [];
   for (let i = 0; i < files2.length; i++) {
-    images[i] = await importImageFileToBase64(files2[i]).then(async (imgStr) => {
-      const imgWrapper = new ImageWrapper(i, imgStr, 'native');
-      return imgWrapper;
-    });
+    images[i] = new ImageWrapper(i, new Uint8Array(await files2[i].arrayBuffer()), 'native');
   }
   return images;
 };
@@ -1014,12 +1011,11 @@ export async function importFiles(doc, files, options = {}) {
   if (doc.inputData.imageMode) {
     doc.images.pageCount = imageFiles.length;
     for (let i = 0; i < imageFiles.length; i++) {
-      doc.images.nativeSrc[i] = await importImageFileToBase64(imageFiles[i]).then(async (imgStr) => {
-        const imgWrapper = new ImageWrapper(i, imgStr, 'native');
-        const imageDims = await imageUtils.getDims(imgWrapper);
-        doc.pageMetrics[i] = new PageMetrics(imageDims);
-        return imgWrapper;
-      });
+      const file = imageFiles[i];
+      const bytes = file instanceof ArrayBuffer ? new Uint8Array(file) : new Uint8Array(await file.arrayBuffer());
+      const imgWrapper = new ImageWrapper(i, bytes, 'native');
+      doc.pageMetrics[i] = new PageMetrics(imageUtils.getDims(imgWrapper));
+      doc.images.nativeSrc[i] = imgWrapper;
       doc.images.loadCount++;
       doc.progressHandler({ n: i, type: 'importImage', info: { } });
     }

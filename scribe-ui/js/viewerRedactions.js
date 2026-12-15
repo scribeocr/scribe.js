@@ -292,7 +292,7 @@ export function syncRedactPreviews(viewer) {
       const canvas = document.createElement('canvas');
       try {
         const raster = await exported.images.renderViewerRaster(0, viewer.imageCache._maxSrcWidth(n), 'background');
-        const bitmap = raster.imageBitmap || await viewer.imageCache.imageStrToBitmap(raster.src);
+        const bitmap = raster.imageBitmap || await viewer.imageCache.bytesToBitmap(/** @type {Uint8Array} */ (raster.bytes));
         canvas.width = bitmap.width;
         canvas.height = bitmap.height;
         /** @type {CanvasRenderingContext2D} */ (canvas.getContext('2d')).drawImage(bitmap, 0, 0);

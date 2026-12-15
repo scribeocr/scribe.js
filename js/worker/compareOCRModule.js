@@ -220,8 +220,6 @@ export async function evalWords({
 
   if (anyChinese) return { metricA: 1, metricB: 0, debug: null };
 
-  const binaryImageBit = await ca.getImageBitmap(binaryImage);
-
   if (!FontCont.raw) throw new Error('Fonts must be defined before running this function.');
 
   const view = options?.view === undefined ? false : options?.view;
@@ -234,7 +232,7 @@ export async function evalWords({
   const baselineA = wordsA[0].line.baseline;
 
   // Draw the actual words (from the user-provided image)
-  const drawn = await drawWordActual([...wordsA, ...wordsB], binaryImageBit, angle);
+  const drawn = await drawWordActual([...wordsA, ...wordsB], binaryImage, angle);
   if (!drawn) return { metricA: 1, metricB: 1, debug: null };
   const {
     canvas, cropY, width, height,
@@ -354,37 +352,15 @@ export async function evalWords({
     metricB = diffB / totalB;
   }
 
-  /** @type {?CompDebugBrowser|CompDebugNode} */
+  /** @type {?CompDebug} */
   let debugImg = null;
   if (view) {
-    if (typeof process === 'undefined') {
-      let imageRaw;
-      let imageA;
-      let imageB;
-
-      if (canvasView0) imageRaw = await canvasView0.convertToBlob();
-      if (canvasView1) imageA = await canvasView1.convertToBlob();
-      if (canvasView2) imageB = await canvasView2.convertToBlob();
-      const dims = { width, height };
-
-      debugImg = {
-        context: 'browser', imageRaw, imageA, imageB, dims, errorRawA: metricA, errorRawB: metricB, errorAdjA: null, errorAdjB: null,
-      };
-    } else {
-      let imageRaw;
-      let imageA;
-      let imageB;
-
-      if (canvasView0) imageRaw = canvasView0.toDataURL('image/png');
-      if (canvasView1) imageA = canvasView1.toDataURL('image/png');
-      if (canvasView2) imageB = canvasView2.toDataURL('image/png');
-
-      const dims = { width, height };
-
-      debugImg = {
-        context: 'node', imageRaw, imageA, imageB, dims, errorRawA: metricA, errorRawB: metricB, errorAdjA: null, errorAdjB: null,
-      };
-    }
+    const imageRaw = canvasView0 ? await ca.encodeCanvas(canvasView0, 'image/png') : undefined;
+    const imageA = canvasView1 ? await ca.encodeCanvas(canvasView1, 'image/png') : undefined;
+    const imageB = canvasView2 ? await ca.encodeCanvas(canvasView2, 'image/png') : undefined;
+    debugImg = {
+      imageRaw, imageA, imageB, dims: { width, height }, errorRawA: metricA, errorRawB: metricB, errorAdjA: null, errorAdjB: null,
+    };
   }
 
   if (typeof process !== 'undefined') {
@@ -517,7 +493,7 @@ export async function compareOCRPageImp({
   let imgAngle = 0;
 
   if (binaryImage) {
-    binaryImageBit = binaryImage.imageBitmap || await ca.getImageBitmap(binaryImage.src);
+    binaryImageBit = binaryImage.imageBitmap || await ca.createImageBitmapFromData(/** @type {Uint8Array} */ (binaryImage.bytes));
     imageUpscaled = binaryImage.scale === 2;
     imgAngle = binaryImage.angle || 0;
   }
@@ -1146,7 +1122,7 @@ export async function checkWords(wordsA, binaryImage, angle, tessWorker, options
     tessedit_pageseg_mode: '6', // "Single block"
   };
 
-  const inputImage = typeof process === 'undefined' ? await canvas.convertToBlob() : await canvas.toDataURL();
+  const inputImage = await ca.encodeCanvas(canvas, 'image/png');
 
   const res = (await tessWorker.recognize(inputImage, extraConfig)).data;
 
@@ -1202,7 +1178,7 @@ export async function evalPageBase({
     }
   }
 
-  const binaryImageBit = binaryImage.imageBitmap || await ca.getImageBitmap(binaryImage.src);
+  const binaryImageBit = binaryImage.imageBitmap || await ca.createImageBitmapFromData(/** @type {Uint8Array} */ (binaryImage.bytes));
 
   if (!FontCont.raw) throw new Error('Fonts must be defined before running this function.');
 
@@ -1327,7 +1303,7 @@ export const renderPageStaticImp = async ({
   const deskew = Boolean(image) && autoRotate && Math.abs(angle) > 0.05;
 
   if (image) {
-    const imageBit = await ca.getImageBitmap(image.src);
+    const imageBit = await ca.createImageBitmapFromData(/** @type {Uint8Array} */ (image.bytes));
     ctx.save();
     ctx.translate(dims.width / 2, dims.height / 2);
     ctx.rotate(((image.angle || 0) - (deskew ? angle : 0)) * (Math.PI / 180));
@@ -1415,7 +1391,7 @@ export const renderPageStaticImp = async ({
     }
   }
 
-  const img = typeof process === 'undefined' ? await canvas.convertToBlob() : await canvas.toDataURL();
+  const img = await ca.encodeCanvas(canvas, 'image/png');
 
   return img;
 };

@@ -549,7 +549,10 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
 
     const tables = await scribe.openDocument([`${ASSETS_PATH}/border_patrol_tables.pdf`]);
     const article = await scribe.openDocument([`${ASSETS_PATH}/academic_article_1.pdf`]);
-    const drawing = async (/** @type {typeof filing} */ shown, /** @type {number} */ n) => (await shown.renderPageImage(n, { dpi: 36 })).dataUrl;
+    const drawing = async (/** @type {typeof filing} */ shown, /** @type {number} */ n) => {
+      const digest = await crypto.subtle.digest('SHA-256', /** @type {Uint8Array} */ ((await shown.renderPageImage(n, { dpi: 36 })).bytes));
+      return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    };
     const asDrawn = { tables2: await drawing(tables, 2), tables3: await drawing(tables, 3), article: await drawing(article, 0) };
     filing.insertPages([...tables.copyPages([1, 2, 3]), ...article.copyPages([0])], 1);
     await tables.close();

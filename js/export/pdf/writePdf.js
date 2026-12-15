@@ -118,12 +118,12 @@ export async function writePdf({
   if (fullPageImages || regionImageArr.length > 0) {
     const allocObjNum = () => objectI++;
     for (const image of fullPageImages || []) {
-      const { objNum, objects } = await createImageObjects(/** @type {string} */ (image.ensureSrc()), allocObjNum, { alpha: 'flatten', humanReadable });
+      const { objNum, objects } = await createImageObjects(/** @type {Uint8Array} */ (image.bytes), allocObjNum, { alpha: 'flatten', humanReadable });
       for (const o of objects) pdfImageObjStrArr.push(o.content);
       imageObjIndices.push(objNum);
     }
     for (const r of regionImageArr) {
-      const { objNum, objects } = await createImageObjects(/** @type {string} */ (r.image.ensureSrc()), allocObjNum, { alpha: 'smask', humanReadable });
+      const { objNum, objects } = await createImageObjects(/** @type {Uint8Array} */ (r.image.bytes), allocObjNum, { alpha: 'smask', humanReadable });
       for (const o of objects) pdfImageObjStrArr.push(o.content);
       if (!regionPlacementsByPage.has(r.i)) regionPlacementsByPage.set(r.i, []);
       regionPlacementsByPage.get(r.i)?.push({ objIndex: objNum, bbox: r.bbox, rotation: r.rotation });

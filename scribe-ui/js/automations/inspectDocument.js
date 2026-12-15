@@ -621,10 +621,8 @@ export function buildInspectWorkspace(host, container, nav = null) {
       const src = doc.images.nativeSrc?.[0];
       const format = src?.format ? src.format.toUpperCase() : null;
       rows.push(['Kind', format ? `${format} image` : 'Image']);
-      // No original file bytes survive an image import; the stored data URL is the same encoding when the file was PNG or JPEG.
-      const dataUrl = src?.src;
-      const approxBytes = dataUrl ? Math.round((dataUrl.length - dataUrl.indexOf(',') - 1) * 3 / 4) : null;
-      rows.push(['Size', approxBytes != null ? `${fmtBytes(approxBytes)} (${fmtInt(approxBytes)} bytes)` : null]);
+      const size = src?.bytes ? src.bytes.length : null;
+      rows.push(['Size', size != null ? `${fmtBytes(size)} (${fmtInt(size)} bytes)` : null]);
       rows.push(['Pages', String(pageCount)]);
       const counts = new Map();
       for (const pm of doc.pageMetrics) { if (!pm?.dims) continue; const k = `${Math.round(pm.dims.width)}x${Math.round(pm.dims.height)}`; counts.set(k, (counts.get(k) || 0) + 1); }

@@ -790,13 +790,14 @@ describe('Check export for .pdf files.', () => {
     // Dimensions are asserted rather than encoded byte sizes because encoders differ between the Node canvas fork and browsers, while canvas sizing from dpi does not.
     const jpegRender = await doc.renderPageImage(0, { dpi: 150, format: 'jpeg', quality: 0.75 });
     expect(jpegRender.ok, 'renderPageImage failed to render a PDF-backed page as JPEG').toBe(true);
-    const jpegBytes = new Uint8Array(await (/** @type {Blob} */ (jpegRender.blob)).arrayBuffer());
+    const jpegBytes = /** @type {Uint8Array} */ (jpegRender.bytes);
+    expect(jpegBytes instanceof Uint8Array, 'renderPageImage JPEG output is not a Uint8Array').toBe(true);
     expect([jpegBytes[0], jpegBytes[1]], 'renderPageImage JPEG output lacks the JPEG SOI marker').toEqual([0xFF, 0xD8]);
     expect(jpegSofDims(jpegBytes), 'renderPageImage did not honor dpi 150 in its JPEG output').toEqual([1275, 1650]);
     const pngRender = await doc.renderPageImage(0, { dpi: 72 });
     expect(pngRender.ok, 'renderPageImage failed to render a PDF-backed page as PNG').toBe(true);
-    expect(pngRender.dataUrl?.startsWith('data:image/png;base64,'), 'renderPageImage PNG output is not a PNG data URL').toBe(true);
-    const pngBytes = dataUrlToPngBytes(/** @type {string} */ (pngRender.dataUrl));
+    const pngBytes = /** @type {Uint8Array} */ (pngRender.bytes);
+    expect(pngBytes instanceof Uint8Array && pngBytes[0] === 0x89 && pngBytes[1] === 0x50, 'renderPageImage PNG output is not PNG bytes').toBe(true);
     expect(pngDims(pngBytes), 'renderPageImage did not render at PDF point size under dpi 72').toEqual([612, 792]);
     expect(pngBytes[25], 'renderPageImage wrote a color page as something other than an RGB PNG (IHDR color type 2)').toBe(2);
 
@@ -1346,6 +1347,33 @@ describe('Check export for .pdf files.', () => {
     for (let i = 0; i < data.length; i += 1600) seen.add((data[i] + data[i + 1] + data[i + 2]) >> 2);
     expect(seen.size).toBeGreaterThanOrEqual(10);
 
+    await doc.clear();
+  });
+
+  test('A WebP image imports at its pixel size and exports to a PDF that re-imports at the same page size (testocr.webp)', async () => {
+    doc = await scribe.openDocument([`${ASSETS_PATH}/testocr.webp`]);
+    expect(doc.pageCount, 'a WebP file imports as one page').toBe(1);
+    expect(doc.pageMetrics[0].dims, 'a WebP page takes the image pixel size').toEqual({ width: 640, height: 480 });
+
+    const exportedPdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf'));
+    await doc.clear();
+    const pdfText = new TextDecoder('latin1').decode(new Uint8Array(exportedPdf));
+    expect(pdfText, 'the WebP page is written as a 640 by 480 image XObject').toMatch(/\/Subtype\s*\/Image\s*\/Width\s*640\s*\/Height\s*480\b/);
+
+    doc = await scribe.openDocument({ pdfFiles: [exportedPdf] });
+    expect(doc.pageCount, 'the exported PDF re-imports with its one page').toBe(1);
+    expect(doc.pageMetrics[0].dims, 'the exported page keeps the image size, 640 by 480 points, at 300 dpi').toEqual({ width: 2667, height: 2000 });
+    const render = await doc.renderPageImage(0, { dpi: 72 });
+    expect(render.ok, 'the re-imported WebP page renders').toBe(true);
+    const img = await ca.createImageBitmapFromData(/** @type {Uint8Array} */ (render.bytes));
+    expect([img.width, img.height], 'the re-imported page renders at the image size at 72 dpi').toEqual([640, 480]);
+    const canvas = ca.makeCanvas(img.width, img.height);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const data = ctx.getImageData(0, 0, img.width, img.height).data;
+    let dark = 0;
+    for (let i = 0; i < data.length; i += 4) if (data[i] + data[i + 1] + data[i + 2] < 384) dark++;
+    expect(dark, 'the image content survives into the exported page').toBe(29060);
     await doc.clear();
   });
 
@@ -2209,8 +2237,8 @@ describe('Check faux-bold (stroked) native text keeps its weight through edit an
    * @param {bbox} box
    * @param {{width: number, height: number}} dims
    */
-  const inkInBox = async (dataUrl, box, dims) => {
-    const img = await ca.createImageBitmapFromData(dataUrlToPngBytes(dataUrl));
+  const inkInBox = async (png, box, dims) => {
+    const img = await ca.createImageBitmapFromData(png);
     const sx = img.width / dims.width;
     const sy = img.height / dims.height;
     const x = Math.floor(box.left * sx) - 2;
@@ -2250,11 +2278,11 @@ describe('Check faux-bold (stroked) native text keeps its weight through edit an
     await editDoc.replaceTextLine(appendLine, `${lineText(appendLine)} APPENDSENT`);
     if (isNode) {
       const img = await editDoc.images.getNative(0);
-      inkOriginal = await inkInBox(img.src, line.words[13].bbox, page.dims);
-      inkRedrawn = await inkInBox(img.src, line.words[18].bbox, page.dims);
-      inkPlainTwin = await inkInBox(img.src, italicLine.words[0].bbox, page.dims);
-      inkBoldToggled = await inkInBox(img.src, boldLine.words[4].bbox, page.dims);
-      inkAppended = await inkInBox(img.src, appendLine.words[appendLine.words.length - 1].bbox, page.dims);
+      inkOriginal = await inkInBox(img.bytes, line.words[13].bbox, page.dims);
+      inkRedrawn = await inkInBox(img.bytes, line.words[18].bbox, page.dims);
+      inkPlainTwin = await inkInBox(img.bytes, italicLine.words[0].bbox, page.dims);
+      inkBoldToggled = await inkInBox(img.bytes, boldLine.words[4].bbox, page.dims);
+      inkAppended = await inkInBox(img.bytes, appendLine.words[appendLine.words.length - 1].bbox, page.dims);
     }
     const pdfData = /** @type {ArrayBuffer} */ (await editDoc.exportData('pdf'));
     exportRaw = new TextDecoder('latin1').decode(new Uint8Array(pdfData));

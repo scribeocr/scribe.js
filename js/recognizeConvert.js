@@ -11,7 +11,6 @@ import ocr, { addCircularRefsOcr, OcrPage } from './objects/ocrObjects.js';
 import { PageMetrics } from './objects/pageMetricsObjects.js';
 import { estimateOcrLayerQuality } from './ocrLayerQuality.js';
 import { selectOcrPages } from './pdf/ocrPageSelection.js';
-import { base64ToBytes } from './utils/imageUtils.js';
 import { clearObjectProperties } from './utils/miscUtils.js';
 
 /** @typedef {import('./containers/scribeDoc.js').ScribeDoc} ScribeDoc */
@@ -230,7 +229,7 @@ export async function compareOCR(doc, layerA, layerB, options, progressCallback 
   const errors = [];
   /** @type {Array<?EvalMetrics>} */
   const metricsArr = [];
-  /** @type {Array<Array<CompDebugBrowser | CompDebugNode>>} */
+  /** @type {Array<Array<CompDebug>>} */
   const debugImageArr = [];
 
   const comparePageI = async (i) => {
@@ -343,7 +342,7 @@ export async function recognizePageImp(
     const cropHeight = Math.min(pageDims.height, bottom + 4) - origin.y;
     const source = raster && raster.imageBitmap ? raster : await doc.images.getNative(n);
     if (!source) throw new Error(`No image source found for page ${n}`);
-    const bitmap = source.imageBitmap || await ca.getImageBitmap(source.src);
+    const bitmap = source.imageBitmap || await ca.createImageBitmapFromData(/** @type {Uint8Array} */ (source.bytes));
     const canvas = await ca.createCanvas(cropWidth, cropHeight);
     const ctx = canvas.getContext('2d');
     ctx.imageSmoothingQuality = 'high';
@@ -357,10 +356,8 @@ export async function recognizePageImp(
     }
     ctx.drawImage(bitmap, 0, 0);
     if (!source.imageBitmap) ca.closeDrawable(bitmap);
-    // `type` for browsers, `mime` for the Node canvas fork.
-    const blob = await canvas.convertToBlob({ type: 'image/png', mime: 'image/png' });
+    image = await ca.encodeCanvas(canvas, 'image/png');
     ca.closeDrawable(canvas);
-    image = new Uint8Array(await blob.arrayBuffer());
     // The engine enlarges the crop before it applies the rectangle, so the rectangle is doubled with it.
     const scale = upscale ? 2 : 1;
     options = {
@@ -379,8 +376,7 @@ export async function recognizePageImp(
     const nativeN = await doc.images.getNative(n);
     if (!nativeN) throw new Error(`No image source found for page ${n}`);
     const rotateRadians = Math.abs(angle) * (Math.PI / 180) >= 0.005 ? -angle * (Math.PI / 180) : 0;
-    // Materialize `src` in case this is a viewer-rendered bitmap-backed wrapper (no-op otherwise).
-    image = nativeN.ensureSrc();
+    image = nativeN.bytes;
     options = {
       rotateRadians, rotateAuto: true, legacy, lstm, ...tessOptions,
     };
@@ -1072,17 +1068,10 @@ async function recognizeCustomModel(doc, options, ocrPageMask, nativeLayer) {
         return;
       }
 
-      // Convert base64 data URL to Uint8Array for the model.
-      // Materialize `src` in case this is a viewer-rendered bitmap-backed wrapper (no-op otherwise).
-      const imageData = base64ToBytes(nativeN.ensureSrc());
+      const imageData = /** @type {Uint8Array} */ (nativeN.bytes);
 
-      // Drop the cached render once its bytes are copied.
-      // Without this every page's rendered image stays cached for the whole run,
-      // and a large document exhausts the heap before recognition finishes.
-      // TODO: This will delete images at the user's current position in the viewer.
-      // Additionally, rendering 1k pages in the viewer will still cause a crash.
-      // We should switch to a more robust system for clearing cache.
-      // Gated to large documents for now since small docs are not a memory risk.
+      // Evict rendered PDF pages on large documents so recognition does not exhaust heap memory.
+      // TODO: Replace this with bounded cache eviction, since deleting here can drop the page currently shown in the viewer.
       if (doc.inputData.pdfMode && doc.inputData.pageCount > 100) delete doc.images.native[n];
 
       const maxThrottleRetries = 3;

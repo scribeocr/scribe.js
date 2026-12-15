@@ -399,7 +399,7 @@ Render a page's image with its text drawn over it.
 | `page` | `OcrPage` | — | The page to draw. |
 | `options.autoRotate` | `boolean` | `ScribeDoc.defaults.autoRotate` (`true`) | Deskew the page image and draw text horizontally when `true`, or keep the original page skew and rotate text by the page's angle when `false`. |
 
-Returns `Promise<Blob \| string>`: a `Blob` in a browser, a PNG data URL in Node.js. (Async)
+Returns `Promise<Uint8Array>`: the drawing as PNG bytes. (Async)
 
 #### `doc.renderPageImage(n, options?)`
 
@@ -412,7 +412,7 @@ Render a PDF page to an image.
 | `options.format` | `'png' \| 'jpeg' \| 'webp' \| 'bitmap'` | `'png'` | Output encoding. |
 | `options.quality` | `number` | `0.6` | JPEG or WebP quality, `0-1`. |
 
-Returns `Promise<{ dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string }>`. The image is in `dataUrl` for `'png'`, `blob` for `'jpeg'` or `'webp'`, and `bitmap` for `'bitmap'` (falling back to a PNG `dataUrl` in Node.js). On render failure, `ok` is `false` and `dataUrl` holds a blank PNG. Throws if page `n` is not backed by a PDF. (Async)
+Returns `Promise<{ bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string }>`. The image is in `bytes` for `'png'`, `'jpeg'` and `'webp'`, and in `bitmap` for `'bitmap'` (falling back to PNG `bytes` in Node.js). On render failure, `ok` is `false` and `bytes` holds a blank PNG. Throws if page `n` is not backed by a PDF. (Async)
 
 ### Font methods
 

@@ -143,11 +143,7 @@ async function main(func, params) {
 
     for (let i = 0; i < doc.pageCount; i++) {
       const outputPathPngI = `${debugDir}/page_vis_${i}.png`;
-      const img = await doc.renderPageStatic(doc.pageStore.readOnlyPage(i));
-      const imgData = new Uint8Array(atob(img.split(',')[1])
-        .split('')
-        .map((c) => c.charCodeAt(0)));
-      fs.writeFileSync(outputPathPngI, imgData);
+      fs.writeFileSync(outputPathPngI, await doc.renderPageStatic(doc.pageStore.readOnlyPage(i)));
     }
   }
 

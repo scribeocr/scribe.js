@@ -256,7 +256,8 @@ export function createDragReorder({
   };
 
   /**
-   * Screen position and thumbnail size that align the chip over its source row at the start or end of a lift.
+   * Screen position, thumbnail size, and vertical name offset that align the chip over its source row.
+   * Requires `.col` to have no active vertical offset, because `nameDY` is measured from its current position.
    * @param {CardDrag} d
    */
   const chipHome = (d) => {
@@ -267,14 +268,19 @@ export function createDragReorder({
     if (page && rowImg && rowImg.getBoundingClientRect().width > 0) {
       const cr = page.getBoundingClientRect();
       const r = rowImg.getBoundingClientRect();
+      const tr = /** @type {HTMLElement} */ (d.cardElem.querySelector('.nm .t')).getBoundingClientRect();
+      const nr = /** @type {HTMLElement} */ (ghost.querySelector('.n')).getBoundingClientRect();
+      // While .dest is still closing, vertical centering shifts the name upward by half of destH.
+      const destH = ghost.querySelector('.dest')?.getBoundingClientRect().height ?? 0;
       return {
         left: r.left - (cr.left - hr.left), top: r.top - (cr.top - hr.top), pageW: r.width, pageH: r.height, gap: 12,
+        nameDY: (tr.top + tr.height / 2 - (r.top + r.height / 2)) - (nr.top + nr.height / 2 - (cr.top + cr.height / 2) + destH / 2),
       };
     }
     const nameL = /** @type {HTMLElement} */ (ghost.querySelector('.n')).getBoundingClientRect().left - hr.left;
     const r = /** @type {HTMLElement} */ (d.cardElem.querySelector('.nm .t')).getBoundingClientRect();
     return {
-      left: r.left - nameL, top: r.top + r.height / 2 - hr.height / 2, pageW: d.pageW, pageH: d.pageH, gap: page ? 10 : 0,
+      left: r.left - nameL, top: r.top + r.height / 2 - hr.height / 2, pageW: d.pageW, pageH: d.pageH, gap: page ? 10 : 0, nameDY: 0,
     };
   };
 
@@ -297,6 +303,7 @@ export function createDragReorder({
       ghost.animate([{ columnGap: `${home.gap}px` }, { columnGap: cs.columnGap }], { duration: GATHER_MS, easing: 'ease' });
     }
     ghost.animate([{ backgroundColor: 'transparent', borderColor: 'transparent', boxShadow: 'none' }, plate], { duration: GATHER_MS, easing: 'ease' });
+    if (home.nameDY) /** @type {HTMLElement} */ (ghost.querySelector('.col')).animate([{ top: `${home.nameDY}px` }, { top: '0px' }], { duration: GATHER_MS, easing: 'ease' });
     const t0 = performance.now();
     /** @param {number} now */
     const step = (now) => {
@@ -333,13 +340,15 @@ export function createDragReorder({
       return Promise.resolve();
     }
     const page = ghost.querySelector('img.pg');
+    const col = /** @type {HTMLElement} */ (ghost.querySelector('.col'));
     const r = ghost.getBoundingClientRect();
     const pr = page ? page.getBoundingClientRect() : null;
     const cs = getComputedStyle(ghost);
     const from = {
-      bg: cs.backgroundColor, bd: cs.borderTopColor, sh: cs.boxShadow, gap: cs.columnGap, w: pr ? pr.width : 0, h: pr ? pr.height : 0,
+      bg: cs.backgroundColor, bd: cs.borderTopColor, sh: cs.boxShadow, gap: cs.columnGap, w: pr ? pr.width : 0, h: pr ? pr.height : 0, colTop: parseFloat(getComputedStyle(col).top) || 0,
     };
-    for (const a of ghost.getAnimations({ subtree: true })) a.cancel();
+    // Leave CSS transitions running so a closing .dest line does not snap shut.
+    for (const a of ghost.getAnimations({ subtree: true })) if (!(a instanceof CSSTransition)) a.cancel();
     ghost.classList.remove('has-dest');
     ghost.style.transform = 'none';
     ghost.style.left = `${r.left}px`;
@@ -349,14 +358,16 @@ export function createDragReorder({
     ghost.style.minWidth = `${r.width}px`;
     const home = chipHome(d);
     const gone = { backgroundColor: 'transparent', borderColor: 'transparent', boxShadow: 'none' };
+    // Animate left and top instead of transform so position stays on the main thread in the same frame as the thumbnail resize.
     const anims = [
-      ghost.animate([{ transform: 'none' }, { transform: `translate(${home.left - r.left}px, ${home.top - r.top}px)` }], { duration: GATHER_MS, easing: 'ease', fill: 'forwards' }),
+      ghost.animate([{ left: `${r.left}px`, top: `${r.top}px` }, { left: `${home.left}px`, top: `${home.top}px` }], { duration: GATHER_MS, easing: 'ease', fill: 'forwards' }),
       ghost.animate([{ backgroundColor: from.bg, borderColor: from.bd, boxShadow: from.sh }, { ...gone, offset: 0.7 }, gone], { duration: GATHER_MS, easing: 'ease', fill: 'forwards' }),
     ];
     if (page) {
       anims.push(page.animate([{ width: `${from.w}px`, height: `${from.h}px` }, { width: `${home.pageW}px`, height: `${home.pageH}px` }], { duration: GATHER_MS, easing: 'ease', fill: 'forwards' }));
       anims.push(ghost.animate([{ columnGap: from.gap }, { columnGap: `${home.gap}px` }], { duration: GATHER_MS, easing: 'ease', fill: 'forwards' }));
     }
+    if (from.colTop || home.nameDY) anims.push(col.animate([{ top: `${from.colTop}px` }, { top: `${home.nameDY}px` }], { duration: GATHER_MS, easing: 'ease', fill: 'forwards' }));
     return Promise.all(anims.map((a) => a.finished)).then(() => {
       release();
       for (const cell of row.querySelectorAll(':scope > :not(.nm)')) cell.animate([{ opacity: 0.3 }, { opacity: 1 }], { duration: 100, easing: 'ease' });

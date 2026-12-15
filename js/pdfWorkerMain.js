@@ -213,7 +213,7 @@ export class PdfSchedulerInProcess {
   layoutPdfChunk = (args) => this.#core.layoutChunk(args);
 
   /**
-   * Render a single page to an image data URL, a JPEG/WebP blob, or a transferable ImageBitmap.
+   * Render a single page to encoded image bytes or a transferable ImageBitmap.
    * @param {{ pageIndex: number, dpi?: number, targetWidth?: number, outputFormat?: 'png'|'jpeg'|'webp'|'bitmap', quality?: number }} args
    * @param {import('../tess/TessScheduler.js').Lane|boolean} [lane='background'] - Accepted and ignored because in-process renders always run.
    */

@@ -974,7 +974,7 @@ export class ScribeDoc {
     /** @type {Array<Object<string, string>>} */
     this.convertPageWarn = [];
 
-    /** @type {{ debugImg: {[key: string]: Array<Array<CompDebugBrowser|CompDebugNode>> | undefined} }} */
+    /** @type {{ debugImg: {[key: string]: Array<Array<CompDebug>> | undefined} }} */
     this.debug = { debugImg: {} };
 
     /** @type {{ pages: Array<LayoutPage> }} */

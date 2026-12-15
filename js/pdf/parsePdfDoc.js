@@ -3803,33 +3803,137 @@ export function groupCharsIntoPage(
     const clusteredLines = clusterLines();
 
     const mergeStrayLines = (/** @type {Array<Array<PositionedChar>>} */ lines) => {
-      // PDF generators sometimes emit characters far from their neighbors in stream order, creating spurious single-char lines.
-      // The orphan is inserted at its x-position in the target line so word splitting groups it with its spatial neighbor.
-      // Both merge cases require x-adjacency, so a line whose extent misses the orphan by more than the loosest per-char slack cannot contain a match and is skipped whole.
-      // A table page of single-digit cells makes thousands of lines orphans, and without the skip every one re-walks every char on the page.
+      // Table pages with single-digit cells can produce thousands of single-char lines, so lines are indexed into vertical buckets to avoid scanning every line per orphan.
+      // The per-class gather reach and line pre-check reuse the 0.5 factor from the same-size vertical merge test, so widening that test without updating them silently drops merges.
+      let baseLo = Infinity;
       const lineExtents = lines.map((lineChars) => {
         let minX = Infinity;
         let maxRight = -Infinity;
         let maxFontSize = 0;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        let minTop = Infinity;
+        let maxTop = -Infinity;
         for (let chI = 0; chI < lineChars.length; chI++) {
           const ch = lineChars[chI];
           if (ch.x < minX) minX = ch.x;
           const r = ch.x + ch.width;
           if (r > maxRight) maxRight = r;
           if (ch.fontSize > maxFontSize) maxFontSize = ch.fontSize;
+          if (ch.y < minY) minY = ch.y;
+          if (ch.y > maxY) maxY = ch.y;
+          const top = ch.y - (ch.fontInfo.ascent / 1000) * ch.fontSize;
+          if (top < minTop) minTop = top;
+          if (top > maxTop) maxTop = top;
+          // The marker reattach pass below uses this minimum as its grid origin, since each line's anchor baseline is a median of these values.
+          const base = ch._perpDist ?? ch.y;
+          if (base < baseLo) baseLo = base;
         }
-        return { minX, maxRight, maxFontSize };
+        // Partition by font-size class so one oversized glyph only widens the vertical search reach for its own class.
+        const cls = maxFontSize > 1 ? Math.min(12, Math.ceil(Math.log2(maxFontSize))) : 0;
+        return {
+          minX, maxRight, maxFontSize, minY, maxY, minTop, maxTop, cls,
+        };
       });
+      let yLo = Infinity;
+      let yHi = -Infinity;
+      let topLo = Infinity;
+      let topHi = -Infinity;
+      for (let lj = 0; lj < lineExtents.length; lj++) {
+        const ext = lineExtents[lj];
+        if (ext.minY < yLo) yLo = ext.minY;
+        if (ext.maxY > yHi) yHi = ext.maxY;
+        if (ext.minTop < topLo) topLo = ext.minTop;
+        if (ext.maxTop > topHi) topHi = ext.maxTop;
+      }
+      const bucket = Math.max(1, (yHi - yLo) / 4096, (topHi - topLo) / 4096);
+      /** @type {Array<Array<Array<number>|undefined>|undefined>} */
+      const byYByClass = [];
+      /** @type {Array<number>} */
+      const classMaxFont = [];
+      /** @type {Array<Array<number>|undefined>} */
+      const byTop = [];
+      const file = (grid, lj, lo, hi, base, oldLo, oldHi) => {
+        if (!(lo <= hi)) return;
+        const had = oldLo <= oldHi;
+        const k0 = had ? Math.floor((oldLo - base) / bucket) : 0;
+        const k1 = had ? Math.floor((oldHi - base) / bucket) : -1;
+        for (let k = Math.floor((lo - base) / bucket); k <= Math.floor((hi - base) / bucket); k++) {
+          if (had && k >= k0 && k <= k1) continue;
+          (grid[k] ||= []).push(lj);
+        }
+      };
+      for (let lj = 0; lj < lines.length; lj++) {
+        const ext = lineExtents[lj];
+        file(byYByClass[ext.cls] ||= [], lj, ext.minY, ext.maxY, yLo, Infinity, -Infinity);
+        if (!(classMaxFont[ext.cls] >= ext.maxFontSize)) classMaxFont[ext.cls] = ext.maxFontSize;
+        file(byTop, lj, ext.minTop, ext.maxTop, topLo, Infinity, -Infinity);
+      }
+      const gather = (grid, lo, hi, base, out, gatheredBy, mark) => {
+        if (!(lo <= hi)) return;
+        const kEnd = Math.min(grid.length - 1, Math.floor((hi - base) / bucket));
+        for (let k = Math.max(0, Math.floor((lo - base) / bucket)); k <= kEnd; k++) {
+          const arr = grid[k];
+          if (!arr) continue;
+          for (let a = 0; a < arr.length; a++) {
+            if (gatheredBy[arr[a]] === mark) continue;
+            gatheredBy[arr[a]] = mark;
+            out.push(arr[a]);
+          }
+        }
+      };
+      const gatheredBy = new Int32Array(lines.length);
+      const removed = new Uint8Array(lines.length);
+      /** @type {Array<number>} */
+      const cands = [];
+      const absorb = (li, lj, insertIdx) => {
+        const orphan = lines[li][0];
+        const orphanRight = orphan.x + orphan.width;
+        const orphanTop = orphan.y - (orphan.fontInfo.ascent / 1000) * orphan.fontSize;
+        const ext = lineExtents[lj];
+        lines[lj].splice(insertIdx, 0, orphan);
+        if (orphan.x < ext.minX) ext.minX = orphan.x;
+        if (orphanRight > ext.maxRight) ext.maxRight = orphanRight;
+        if (orphan.fontSize > ext.maxFontSize) ext.maxFontSize = orphan.fontSize;
+        const {
+          minY, maxY, minTop, maxTop, cls,
+        } = ext;
+        if (orphan.y < ext.minY) ext.minY = orphan.y;
+        if (orphan.y > ext.maxY) ext.maxY = orphan.y;
+        if (orphanTop < ext.minTop) ext.minTop = orphanTop;
+        if (orphanTop > ext.maxTop) ext.maxTop = orphanTop;
+        // Leaving the old entry in the previous class is harmless because candidates are deduplicated and checked against the live line.
+        ext.cls = ext.maxFontSize > 1 ? Math.min(12, Math.ceil(Math.log2(ext.maxFontSize))) : 0;
+        if (!(classMaxFont[ext.cls] >= ext.maxFontSize)) classMaxFont[ext.cls] = ext.maxFontSize;
+        if (ext.cls === cls) file(byYByClass[cls], lj, ext.minY, ext.maxY, yLo, minY, maxY);
+        else file(byYByClass[ext.cls] ||= [], lj, ext.minY, ext.maxY, yLo, Infinity, -Infinity);
+        file(byTop, lj, ext.minTop, ext.maxTop, topLo, minTop, maxTop);
+        removed[li] = 1;
+      };
       for (let li = lines.length - 1; li >= 0; li--) {
         if (lines[li].length !== 1) continue;
         const orphan = lines[li][0];
         const orphanRight = orphan.x + orphan.width;
         const orphanTop = orphan.y - (orphan.fontInfo.ascent / 1000) * orphan.fontSize;
-        let merged = false;
-        for (let lj = 0; lj < lines.length && !merged; lj++) {
-          if (lj === li) continue;
+        cands.length = 0;
+        for (let cls = 0; cls < byYByClass.length; cls++) {
+          const grid = byYByClass[cls];
+          if (!grid) continue;
+          const reach = Math.max(orphan.fontSize, classMaxFont[cls]) * 0.5;
+          gather(grid, orphan.y - reach, orphan.y + reach, yLo, cands, gatheredBy, li + 1);
+        }
+        // The capital merge requires ch.fontSize < orphan.fontSize / 2 and a top gap under ch.fontSize * 0.25, which bounds the top gap by orphan.fontSize * 0.125.
+        gather(byTop, orphanTop - orphan.fontSize * 0.125, orphanTop + orphan.fontSize * 0.125, topLo, cands, gatheredBy, li + 1);
+        let bestLj = -1;
+        let bestIdx = 0;
+        for (let c = 0; c < cands.length; c++) {
+          const lj = cands[c];
+          if (lj === li || removed[lj] || (bestLj >= 0 && lj > bestLj)) continue;
           const target = lines[lj];
           const ext = lineExtents[lj];
+          const reachLine = Math.max(orphan.fontSize, ext.maxFontSize) * 0.5;
+          if (!(ext.maxY > orphan.y - reachLine && ext.minY < orphan.y + reachLine)
+            && !(ext.maxTop > orphanTop - orphan.fontSize * 0.125 && ext.minTop < orphanTop + orphan.fontSize * 0.125)) continue;
           const slack = Math.max(orphan.fontSize, ext.maxFontSize) * 0.1;
           if (orphanRight < ext.minX - slack || orphan.x > ext.maxRight + slack) continue;
           for (const ch of target) {
@@ -3846,13 +3950,8 @@ export function groupCharsIntoPage(
               for (let k = 0; k < target.length; k++) {
                 if (target[k].x > orphan.x) { insertIdx = k; break; }
               }
-              target.splice(insertIdx, 0, orphan);
-              if (orphan.x < ext.minX) ext.minX = orphan.x;
-              if (orphanRight > ext.maxRight) ext.maxRight = orphanRight;
-              if (orphan.fontSize > ext.maxFontSize) ext.maxFontSize = orphan.fontSize;
-              lines.splice(li, 1);
-              lineExtents.splice(li, 1);
-              merged = true;
+              bestLj = lj;
+              bestIdx = insertIdx;
               break;
             }
 
@@ -3864,19 +3963,18 @@ export function groupCharsIntoPage(
                 for (let k = 0; k < target.length; k++) {
                   if (target[k].x > orphan.x) { insertIdx = k; break; }
                 }
-                target.splice(insertIdx, 0, orphan);
-                if (orphan.x < ext.minX) ext.minX = orphan.x;
-                if (orphanRight > ext.maxRight) ext.maxRight = orphanRight;
-                if (orphan.fontSize > ext.maxFontSize) ext.maxFontSize = orphan.fontSize;
-                lines.splice(li, 1);
-                lineExtents.splice(li, 1);
-                merged = true;
+                bestLj = lj;
+                bestIdx = insertIdx;
                 break;
               }
             }
           }
         }
+        if (bestLj >= 0) absorb(li, bestLj, bestIdx);
       }
+      let kept = 0;
+      for (let i = 0; i < lines.length; i++) if (!removed[i]) lines[kept++] = lines[i];
+      lines.length = kept;
 
       // Merge line fragments split by an inline superscript's y-shift.
       // The superscript-size check is what gates the merge, because a shared baseline and small gap alone would also merge unrelated column-aligned lines.
@@ -3954,6 +4052,18 @@ export function groupCharsIntoPage(
       const refMarker = /^[0-9,]+$|^[®*†‡§]+$/;
       // The "FN"+number convention sets its in-text reference at full body size but raised, so the size-gated superscript merges above never claim it and it strands the same way.
       const fnMarker = /^FN\d{1,3}$/;
+      // The 0.4 size floor caps host size at 2.5 * fragSize, so the -0.1 to 0.8 drop limits bound host.baselineY to [fragBaseline - 0.25 * fragSize, fragBaseline + 2 * fragSize].
+      /** @type {Array<Array<number>|undefined>} */
+      const byBaseline = [];
+      const fileHost = (lj) => {
+        const a = anchors[lj];
+        if (a && Number.isFinite(a.baselineY)) (byBaseline[Math.floor((a.baselineY - baseLo) / bucket)] ||= []).push(lj);
+      };
+      for (let lj = 0; lj < lines.length; lj++) fileHost(lj);
+      const hostGatheredBy = new Int32Array(lines.length);
+      const dropped = new Uint8Array(lines.length);
+      /** @type {Array<number>} */
+      const hosts = [];
       for (let li = lines.length - 1; li >= 0; li--) {
         const frag = lines[li].filter((c) => c.text !== ' ');
         if (frag.length === 0 || frag.length > 6) continue;
@@ -3969,10 +4079,13 @@ export function groupCharsIntoPage(
           if (c.x < fragLeft) fragLeft = c.x;
           fragBaseline = c._perpDist ?? c.y;
         }
+        hosts.length = 0;
+        gather(byBaseline, fragBaseline - fragSize * 0.25, fragBaseline + fragSize * 2, baseLo, hosts, hostGatheredBy, li + 1);
         let best = -1;
         let bestDist = Infinity;
-        for (let lj = 0; lj < lines.length; lj++) {
-          if (lj === li) continue;
+        for (let h = 0; h < hosts.length; h++) {
+          const lj = hosts[h];
+          if (lj === li || dropped[lj]) continue;
           const host = anchors[lj];
           if (!host) continue;
           // The marker must be superscript-scaled for its host: reduced, but not below ~0.4x, since a body-size line number beside an oversized garbage line is not that line's superscript.
@@ -3984,7 +4097,8 @@ export function groupCharsIntoPage(
           if (drop < -host.anchorFontSize * 0.1 || drop > host.anchorFontSize * 0.8) continue;
           if (fragLeft < host.leftX - host.anchorFontSize * 0.5) continue;
           if (fragLeft > host.rightX + host.anchorFontSize) continue;
-          if (Math.abs(drop) < bestDist) { bestDist = Math.abs(drop); best = lj; }
+          const dist = Math.abs(drop);
+          if (dist < bestDist || (dist === bestDist && lj < best)) { bestDist = dist; best = lj; }
         }
         if (best < 0) continue;
         const target = lines[best];
@@ -3994,9 +4108,13 @@ export function groupCharsIntoPage(
         }
         target.splice(insertIdx, 0, ...lines[li]);
         anchors[best] = lineAnchorOf(target);
-        lines.splice(li, 1);
-        anchors.splice(li, 1);
+        // Re-anchoring can shift the host's baseline into a different bucket, so file it again for later fragments.
+        fileHost(best);
+        dropped[li] = 1;
       }
+      let left = 0;
+      for (let i = 0; i < lines.length; i++) if (!dropped[i]) lines[left++] = lines[i];
+      lines.length = left;
     };
     mergeStrayLines(clusteredLines);
 

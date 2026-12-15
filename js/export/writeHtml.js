@@ -7,6 +7,7 @@ import { assignParagraphs, lineEndEvidence, lineJoin } from '../utils/reflowPars
 import { extractTableContent } from '../extractTables.js';
 import { calcTableBbox } from '../objects/layoutObjects.js';
 import { calcBoxOverlap } from '../utils/miscUtils.js';
+import { bytesToDataUrl } from '../utils/imageUtils.js';
 
 const formatNum = (num) => (num.toFixed(5).replace(/\.?0+$/, ''));
 
@@ -848,7 +849,7 @@ export function* writeHtmlChunks({
       if (imageObj) {
         const imageRotation = (imageObj.angle || 0) - (autoRotate ? pageAngle : 0);
         const turn = Math.abs(imageRotation) > 0.05 ? `transform:rotate(${imageRotation}deg);` : '';
-        bodyStr += `  <img class="scribe-image" src="${imageObj.ensureSrc()}" style="width:${dims.width}px;height:${dims.height}px;${turn}">\n`;
+        bodyStr += `  <img class="scribe-image" src="${bytesToDataUrl(/** @type {Uint8Array} */ (imageObj.bytes), imageObj.format)}" style="width:${dims.width}px;height:${dims.height}px;${turn}">\n`;
       }
 
       if (removeMargins) {

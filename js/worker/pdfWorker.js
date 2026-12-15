@@ -147,7 +147,7 @@ export async function parsePdfPageAnnotations(args) {
 }
 
 /**
- * Render a single page to an image data URL, a JPEG/WebP blob, or a transferable ImageBitmap.
+ * Render a single page to encoded image bytes or a transferable ImageBitmap.
  * @param {{ pageIndex: number, dpi?: number, targetWidth?: number, outputFormat?: 'png'|'jpeg'|'webp'|'bitmap', quality?: number,
  * edits?: ?RenderEdits }} args
  */
@@ -156,7 +156,7 @@ export async function renderPdfPage(args) {
 }
 
 /**
- * Render one of a page's annotations alone, on a transparent background, as a PNG blob.
+ * Render one of a page's annotations alone, on a transparent background, as PNG bytes.
  * @param {{ pageIndex: number, annotRef: number, dpi?: number }} args
  */
 export async function renderPdfAnnotation(args) {
@@ -261,9 +261,9 @@ if (parentPort) {
       unloadPdf,
     })[func](args)
       .then((/** @type {any} */ x) => {
-        // Font and embedded-file bytes are per-call copies, so transferring them detaches nothing shared.
+        // Font and embedded-file bytes are per-call copies, and rendered bytes are freshly allocated, so transferring them does not detach any shared buffer.
         const transfer = (typeof ImageBitmap !== 'undefined' && x && x.bitmap instanceof ImageBitmap) ? [x.bitmap]
-          : (x && x.bytes instanceof ArrayBuffer ? [x.bytes] : []);
+          : (x && x.bytes instanceof ArrayBuffer ? [x.bytes] : (x && x.bytes instanceof Uint8Array ? [x.bytes.buffer] : []));
         if (func === 'parsePdfPageRecords') transfer.push(x.record.buffer, x.detail.buffer);
         if (func === 'layoutPdfChunkRecords') for (const page of x.pages) transfer.push(page.record.buffer);
         port.postMessage({ data: x, id, status: 'resolve' }, transfer);

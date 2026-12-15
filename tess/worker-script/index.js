@@ -1,4 +1,3 @@
-import arrayBufferToBase64 from './utils/arrayBufferToBase64.js';
 import {
   PSM, imageType, defaultParams, defaultOutput,
 } from '../constants.js';
@@ -181,12 +180,12 @@ const dump = (TessModule, api, output, options) => {
       .map((e) => e.slice(prefix.length + 1))[0]
   );
 
+  // The file read allocates a fresh `Uint8Array`, so the result's buffer is the worker's own to transfer.
   const getImage = (type) => {
     api.WriteImage(type, '/image.png');
-    const pngBuffer = TessModule.FS.readFile('/image.png');
-    const pngStr = `data:image/png;base64,${arrayBufferToBase64(pngBuffer.buffer)}`;
+    const pngBytes = TessModule.FS.readFile('/image.png');
     TessModule.FS.unlink('/image.png');
-    return pngStr;
+    return pngBytes;
   };
 
   return {
@@ -744,7 +743,7 @@ const recognize = async ({
       api.RestoreParameters();
     }
 
-    res.resolve(result);
+    res.resolve(result, [result.imageColor, result.imageGrey, result.imageBinary].filter(Boolean).map((png) => png.buffer));
   } catch (err) {
     res.reject(err.toString());
   }
@@ -786,7 +785,7 @@ const resetState = async (_, res) => {
  * @param {function} send - trigger job to work
  */
 export const dispatchHandlers = (packet, send) => {
-  const res = (status, data) => {
+  const res = (status, data, transfer = []) => {
     // Return only the necessary info to avoid sending unnecessarily large messages
     const packetRes = {
       jobId: packet.jobId,
@@ -797,7 +796,7 @@ export const dispatchHandlers = (packet, send) => {
       ...packetRes,
       status,
       data,
-    });
+    }, transfer);
   };
   res.resolve = res.bind(this, 'resolve');
   res.reject = res.bind(this, 'reject');
@@ -819,11 +818,11 @@ export const dispatchHandlers = (packet, send) => {
 
 if (typeof process === 'undefined') {
   globalThis.addEventListener('message', ({ data }) => {
-    dispatchHandlers(data, (obj) => postMessage(obj));
+    dispatchHandlers(data, (obj, transfer) => postMessage(obj, transfer));
   });
 } else {
   parentPort.on('message', (packet) => {
-    dispatchHandlers(packet, (obj) => parentPort.postMessage(obj));
+    dispatchHandlers(packet, (obj, transfer) => parentPort.postMessage(obj, transfer));
   });
 }
 

@@ -212,8 +212,8 @@ export const renderCLI = async (inputFile, outputDir, options) => {
       const pdfScheduler = await doc.images.getPdfScheduler();
 
       for (const n of pageIndices) {
-        const { dataUrl } = await pdfScheduler.renderPdfPage({ pageIndex: n, dpi }, true);
-        fs.writeFileSync(`${outputDir}/${stem}-${n}.png`, new Uint8Array(Buffer.from(dataUrl.split(',')[1], 'base64')));
+        const { bytes } = await pdfScheduler.renderPdfPage({ pageIndex: n, dpi }, true);
+        fs.writeFileSync(`${outputDir}/${stem}-${n}.png`, bytes);
       }
     } finally {
       await scribe.terminate();

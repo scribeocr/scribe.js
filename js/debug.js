@@ -1,30 +1,21 @@
 import { gs } from './generalWorkerMain.js';
-import { loadImageElem } from './utils/imageUtils.js';
 import { ca } from './canvasAdapter.js';
 import { scribeDocDefaults } from './containers/scribeDocDefaults.js';
 
 /** @typedef {import('./containers/scribeDoc.js').ScribeDoc} ScribeDoc */
 
 /**
- * @typedef {Object} CompDebugParamsBrowser
- * @property {HTMLCanvasElement|OffscreenCanvas} canvas
- * @property {Array<Array<CompDebugBrowser>>} compDebugArrArr
- * @property {'browser'} context
+ * @typedef {Object} CompDebugParams
+ * @property {HTMLCanvasElement|OffscreenCanvas} [canvas] - Existing canvas to draw onto, or omit to create a new one.
+ * @property {Array<Array<CompDebug>>} compDebugArrArr
  */
 
 /**
- * @typedef {Object} CompDebugParamsNode
- * @property {Array<Array<CompDebugNode>>} compDebugArrArr
- * @property {'node'} context
- */
-
-/**
- * @param {CompDebugParamsBrowser|CompDebugParamsNode} args
+ * @param {CompDebugParams} args
  */
 export async function drawDebugImages(args) {
   let canvas = args.canvas;
   const compDebugArrArr = args.compDebugArrArr;
-  const context = args.context;
 
   let top = 5;
 
@@ -74,24 +65,10 @@ export async function drawDebugImages(args) {
       // Drawing the rectangle
       ctx.fillRect(rectX, rectY, rectWidth, rectHeight);
 
-      if (context === 'browser' && compDebugObj.context === 'browser') {
-        const topI = top;
-        await [compDebugObj.imageRaw, compDebugObj.imageA, compDebugObj.imageB].forEach(async (image, i) => {
-          if (!image) return;
-          const imgElem = document.createElement('img');
-          await loadImageElem(image, imgElem);
-          ctx.drawImage(imgElem, 5 + i * (colWidth + 10), topI);
-        });
-      } else if (context === 'node' && compDebugObj.context === 'node') {
-        const imgElem0 = await ca.getImageBitmap(compDebugObj.imageRaw);
-        const imgElem1 = await ca.getImageBitmap(compDebugObj.imageA);
-        const imgElem2 = await ca.getImageBitmap(compDebugObj.imageB);
-
-        ctx.drawImage(imgElem0, 5, top);
-        ctx.drawImage(imgElem1, 5 + colWidth + 10, top);
-        ctx.drawImage(imgElem2, 5 + 2 * (colWidth + 10), top);
-      } else {
-        throw new Error('Attempted to draw debug images in wrong context.');
+      const images = await Promise.all([compDebugObj.imageRaw, compDebugObj.imageA, compDebugObj.imageB]
+        .map((image) => (image ? ca.createImageBitmapFromData(image) : null)));
+      for (let i = 0; i < images.length; i++) {
+        if (images[i]) ctx.drawImage(images[i], 5 + i * (colWidth + 10), top);
       }
 
       if (compDebugObj.errorRawA || compDebugObj.errorAdjA) {

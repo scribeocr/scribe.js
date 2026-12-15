@@ -413,7 +413,7 @@ const addLibraryStyles = () => {
 .scribe-library-ghost.chip[data-theme="dark"] { box-shadow: 0 6px 18px rgba(0, 0, 0, .55); }
 .scribe-library-ghost.chip img.pg { width: 26px; height: 34px; box-sizing: border-box; object-fit: cover; object-position: top; border: 1px solid var(--scribe-line); border-radius: 2px; background: #fff; flex: none; }
 .scribe-library-ghost.chip.nopage { padding-left: 12px; }
-.scribe-library-ghost.chip .col { display: flex; flex-direction: column; min-width: 0; }
+.scribe-library-ghost.chip .col { position: relative; top: 0; display: flex; flex-direction: column; min-width: 0; }
 .scribe-library-ghost.chip .n { font-size: 13px; font-weight: 600; line-height: 18px; overflow: hidden; text-overflow: ellipsis; }
 .scribe-library-ghost.chip .dest { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 120ms ease; font-size: 12px; font-weight: 500; line-height: 16px; color: var(--scribe-accent); }
 .scribe-library-ghost.chip .dest > span { min-height: 0; overflow: hidden; text-overflow: ellipsis; }

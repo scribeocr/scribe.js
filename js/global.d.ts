@@ -180,29 +180,10 @@ declare global {
      * Adjusted errors are calculated by applying ad-hoc adjustments to raw errors. The intent of these adjustments is to penalize patterns of letters
      * that are visually similar to other letters but unlikely to occur in correct recognition results.
      */
-    type CompDebugBrowser = {
-        context: 'browser';
-        imageRaw: Blob; // The raw image blob.
-        imageA: Blob; // The first image blob for comparison.
-        imageB: Blob; // The second image blob for comparison.
-        dims: dims; // Dimensions object specifying size or other dimensional data.
-        errorRawA: number; // Raw error of "A" words, calculated purely based on visual overlap.
-        errorRawB: number; // Raw error of "B" words, similar to errorRawA.
-        errorAdjA: number | null; // Adjusted error of "A" words. Null until calculated.
-        errorAdjB: number | null; // Adjusted error of "B" words. Null until calculated.
-    };
-
-    /**
-     * Represents a comparison debug object with image data and error metrics.
-     * Raw errors are calculated purely based on visual overlap. Words where most pixels overlap with the underlying image will have low raw error.
-     * Adjusted errors are calculated by applying ad-hoc adjustments to raw errors. The intent of these adjustments is to penalize patterns of letters
-     * that are visually similar to other letters but unlikely to occur in correct recognition results.
-     */
-    type CompDebugNode = {
-        context: 'node';
-        imageRaw: import('canvas').Image; // The raw image.
-        imageA: import('canvas').Image; // The first image for comparison.
-        imageB: import('canvas').Image; // The second image for comparison.
+    type CompDebug = {
+        imageRaw?: Uint8Array; // The raw image, as PNG bytes.
+        imageA?: Uint8Array; // The first image for comparison, as PNG bytes.
+        imageB?: Uint8Array; // The second image for comparison, as PNG bytes.
         dims: dims; // Dimensions object specifying size or other dimensional data.
         errorRawA: number; // Raw error of "A" words, calculated purely based on visual overlap.
         errorRawB: number; // Raw error of "B" words, similar to errorRawA.
@@ -1247,7 +1228,7 @@ declare global {
         height: number;
     };
 
-    type TessImageLike = string | Blob;
+    type TessImageLike = string | Blob | Uint8Array;
 
     type TessBaseline = {
         x0: number;
@@ -1374,9 +1355,9 @@ declare global {
         tsv: string | null;
         box: string | null;
         unlv: string | null;
-        imageColor: string | null;
-        imageGrey: string | null;
-        imageBinary: string | null;
+        imageColor: Uint8Array | null;
+        imageGrey: Uint8Array | null;
+        imageBinary: Uint8Array | null;
         rotateRadians: number | null;
         upscale: boolean;
         debug: string | null;

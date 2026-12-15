@@ -1,5 +1,6 @@
 // These ops are only correct inside the caller's overlay `cm`, which applies px-to-pt scaling and page rotation.
 import { createImageObjects } from './writePdfImages.js';
+import { base64ToBytes } from '../../utils/imageUtils.js';
 
 /**
  * Build the content operators for a page's fill & sign items.
@@ -47,7 +48,7 @@ export async function buildFillItemOps({
     }
     let objNum;
     try {
-      const made = await createImageObjects(item.imageData, allocObjNum, { alpha: 'smask', humanReadable });
+      const made = await createImageObjects(base64ToBytes(item.imageData), allocObjNum, { alpha: 'smask', humanReadable });
       for (const o of made.objects) pushObj(o);
       objNum = made.objNum;
     } catch (err) {

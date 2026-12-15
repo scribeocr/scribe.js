@@ -1,35 +1,27 @@
-import { getJpegDimensions, getPngDimensions } from '../utils/imageUtils.js';
+import {
+  detectImageFormat, getPngIHDRInfo, getWebpDimensions, parseJpegHeader,
+} from '../utils/imageUtils.js';
 
 export class ImageWrapper {
   /**
-   * @param {number} n - Page number
-   * @param {?string} imageStr - Base-64 image data URL ("data:image/png..." or "data:image/jpeg..."), or `null` for a bitmap-backed wrapper.
+   * Create an image wrapper for a page.
+   * All properties must be serializable because ImageWrapper instances are sent between threads.
+   * `imageBitmap` is populated only on the browser main thread and is `null` on wrappers sent across worker boundaries.
+   * @param {number} n - Page number.
+   * @param {?Uint8Array} bytes - Encoded PNG, JPEG, or WebP bytes, or `null` for a bitmap-backed wrapper.
    * @param {string} colorMode - Color mode ("color", "binary", or "native" for an uploaded image).
-   * @param {number} [angle=0] - Deskew angle baked into the pixels, in degrees (0 for unrotated page images).
+   * @param {number} [angle=0] - Deskew angle baked into the pixels, in degrees.
    * @param {number} [scale=1] - Pixel scale factor (1, or 2 for an upscaled image).
-   *
-   * All properties of this object must be serializable, as ImageWrapper objects are sent between threads.
-   * This means that no promises can be used.
-   * `imageBitmap` is null on any wrapper that crosses a worker boundary.
-   * It is only populated on the browser main thread.
    */
-  constructor(n, imageStr, colorMode, angle = 0, scale = 1) {
+  constructor(n, bytes, colorMode, angle = 0, scale = 1) {
     this.n = n;
     /**
-     * Base-64 data URL.
-     * May be `null` on a bitmap-backed wrapper until `ensureSrc()` materializes it.
-     * @type {?string}
+     * Encoded image bytes, `null` on a bitmap-backed wrapper.
+     * @type {?Uint8Array}
      */
-    this.src = imageStr;
-    if (imageStr) {
-      const format0 = /** @type {'png'|'jpeg'|undefined} */ (imageStr.match(/^data:image\/(png|jpeg)/)?.[1]);
-      if (!format0 || !['png', 'jpeg'].includes(format0)) throw new Error(`Invalid image format: ${format0}`);
-      /** @type {'png'|'jpeg'} */
-      this.format = format0;
-    } else {
-      // Bitmap-backed wrapper: `src` is materialized (as PNG) on demand by `ensureSrc()`.
-      this.format = 'png';
-    }
+    this.bytes = bytes;
+    /** @type {'png'|'jpeg'|'webp'} */
+    this.format = bytes ? detectImageFormat(bytes) : 'png';
     this._dims = null;
     this.angle = angle;
     this.scale = scale;
@@ -39,8 +31,7 @@ export class ImageWrapper {
   }
 
   /**
-   * Build a wrapper backed directly by a rendered `ImageBitmap`.
-   * `src` stays `null` until a caller invokes `ensureSrc()`, deferring PNG encoding until needed.
+   * Build a wrapper backed directly by a rendered `ImageBitmap`, with no encoded bytes.
    * @param {number} n - Page number
    * @param {ImageBitmap} imageBitmap - Rendered page pixels.
    * @param {string} colorMode - Color mode ("color", "binary", or "native" for an uploaded image).
@@ -53,39 +44,26 @@ export class ImageWrapper {
     img.imageBitmap = imageBitmap;
     return img;
   }
-
-  /**
-   * Ensure `src` exists, materializing it (as PNG) from the backing `ImageBitmap` if this is a bitmap-backed wrapper whose bytes were never encoded.
-   * Synchronous, and only valid on the browser main thread (a bitmap-backed wrapper can only exist there).
-   * A no-op on a normal string-backed wrapper.
-   * @returns {?string} The base-64 data URL.
-   */
-  ensureSrc() {
-    if (this.src == null && this.imageBitmap) {
-      const canvas = document.createElement('canvas');
-      canvas.width = this.imageBitmap.width;
-      canvas.height = this.imageBitmap.height;
-      /** @type {CanvasRenderingContext2D} */ (canvas.getContext('2d')).drawImage(this.imageBitmap, 0, 0);
-      this.src = canvas.toDataURL('image/png');
-    }
-    return this.src;
-  }
 }
 
 /**
- *
+ * The pixel size of an image, from its bitmap or its encoded header.
  * @param {ImageWrapper} img
  * @returns {dims}
  */
 const getDims = (img) => {
   if (!img._dims) {
     if (img.imageBitmap) {
-      // Bitmap-backed wrapper: read dimensions off the bitmap so `src` need not be materialized.
       img._dims = { width: img.imageBitmap.width, height: img.imageBitmap.height };
     } else if (img.format === 'jpeg') {
-      img._dims = getJpegDimensions(img.src);
+      const frame = parseJpegHeader(/** @type {Uint8Array} */ (img.bytes));
+      if (!frame) throw new Error('The JPEG has no frame header.');
+      img._dims = { width: frame.width, height: frame.height };
+    } else if (img.format === 'webp') {
+      img._dims = getWebpDimensions(/** @type {Uint8Array} */ (img.bytes));
     } else {
-      img._dims = getPngDimensions(img.src);
+      const { width, height } = getPngIHDRInfo(/** @type {Uint8Array} */ (img.bytes));
+      img._dims = { width, height };
     }
   }
   return img._dims;

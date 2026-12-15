@@ -28,10 +28,10 @@ for (let n = 0; n <= 0xff; ++n) {
 }
 
 /**
- * Converts an ArrayBuffer to a hexadecimal string.
+ * Converts bytes to a hexadecimal string.
  *
- * @param {ArrayBufferLike} arrayBuffer - The ArrayBuffer to be converted.
- * @returns {string} The hexadecimal representation of the ArrayBuffer.
+ * @param {ArrayBufferLike|Uint8Array} arrayBuffer - A buffer, or a Uint8Array (only the bytes in the view are converted).
+ * @returns {string} The hexadecimal representation of the bytes.
  */
 export function hex(arrayBuffer) {
   const buff = new Uint8Array(arrayBuffer);

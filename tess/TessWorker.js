@@ -4,8 +4,8 @@ import { Worker } from '../js/utils/crossOriginWorker.js';
 
 const loadImage = async (image) => {
   if (typeof image === 'string') return base64ToBytes(image);
-  const data = image instanceof Blob ? await new Response(image).arrayBuffer() : image;
-  return new Uint8Array(data);
+  if (image instanceof Uint8Array) return image;
+  return new Uint8Array(image instanceof Blob ? await new Response(image).arrayBuffer() : image);
 };
 
 /** @typedef {TessImageLike} ImageLike */

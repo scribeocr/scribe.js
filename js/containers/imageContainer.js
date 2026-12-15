@@ -5,6 +5,7 @@ import { reassignOutlineIds } from '../objects/outlineObjects.js';
 
 import { gs } from '../generalWorkerMain.js';
 import { imageUtils, ImageWrapper } from '../objects/imageObjects.js';
+import { detectImageFormat } from '../utils/imageUtils.js';
 import { range } from '../utils/miscUtils.js';
 import { opt } from './app.js';
 
@@ -322,6 +323,7 @@ export class RenderSource {
 /**
  * Per-document image cache and registry of `RenderSource`s.
  * Each page resolves its raster through `pageMetrics[n].sourceId`, so a page copied from another document renders from its origin.
+ * Images read by recognition and export are stored as encoded bytes on `ImageWrapper`, while images displayed in the UI are `Blob`s for object URLs.
  */
 export class ImageStore {
   /**
@@ -1054,7 +1056,7 @@ export class ImageStore {
       // The render was dropped from the queue (e.g. evicted to keep the viewer lane bounded).
       if (result === SKIPPED) return SKIPPED;
       this.#recordRenderCost(n, result.perf);
-      return new ImageWrapper(n, result.dataUrl, 'color');
+      return new ImageWrapper(n, result.bytes, 'color');
     }
     throw new Error('Attempted to render image without image input provided.');
   };
@@ -1097,7 +1099,7 @@ export class ImageStore {
     this.#recordRenderCost(n, result.perf);
     if (result.bitmap) return ImageWrapper.fromBitmap(n, result.bitmap, 'color');
     // Failure placeholder (`ok: false`): a blank PNG so the page is still present.
-    return new ImageWrapper(n, result.dataUrl, 'color');
+    return new ImageWrapper(n, result.bytes, 'color');
   };
 
   /**
@@ -1120,9 +1122,6 @@ export class ImageStore {
     if (!entry) return;
     Promise.resolve(entry).then((img) => {
       if (!img || img === SKIPPED) return;
-      // A src==null wrapper has no `src` to re-decode from, so freeing its bitmap would lose the image; the viewer's eviction-compression owns it.
-      if (img.src == null) return;
-      // String-backed wrapper: free only the decoded bitmap so the page can re-decode from `src` on revisit.
       if (img.imageBitmap) img.imageBitmap = null;
     }).catch(() => {});
   }
@@ -1137,19 +1136,16 @@ export class ImageStore {
   transformImage = async (inputImage, n, angle) => {
     await gs.getGeneralScheduler();
 
-    // Materialize `src` in case the input is a viewer-rendered bitmap-backed wrapper (no-op otherwise).
-    const inputSrc = inputImage.ensureSrc();
-
     await gs.initTesseract({ anyOk: true });
     const res = await gs.recognize({
-      image: inputSrc,
+      image: /** @type {Uint8Array} */ (inputImage.bytes),
       options: { rotateRadians: angle * (Math.PI / 180) * -1, upscale: false },
       output: {
         imageBinary: true, imageColor: false, debug: true, text: false, hocr: false, tsv: false, blocks: false,
       },
     });
 
-    return new ImageWrapper(n, /** @type {string} */(/** @type {unknown} */(res.imageBinary)), 'binary', angle, 1);
+    return new ImageWrapper(n, /** @type {Uint8Array} */(/** @type {unknown} */(res.imageBinary)), 'binary', angle, 1);
   };
 
   /**
@@ -1244,14 +1240,16 @@ export class ImageStore {
         const result = await pdfScheduler.renderPdfPage({
           pageIndex: sourcePageN, dpi, outputFormat: format, quality, edits,
         }, lane);
-        const blob = result && result !== SKIPPED ? result.blob ?? null : null;
+        // Failed renders still return a blank PNG in `result.bytes`, so check `result.ok` to avoid caching or storing it.
+        const bytes = result && result !== SKIPPED && result.ok ? result.bytes : null;
+        const blob = bytes ? new Blob([bytes], { type: `image/${detectImageFormat(bytes)}` }) : null;
         if (blob && persistAs >= 0) this.#thumbCache?.put(persistAs, blob);
         return blob;
       }
       if (slot < 0) return null;
       const native = await this.getNative(slot);
       if (!native) return null;
-      const bitmap = await ca.getImageBitmap(native.src);
+      const bitmap = await ca.createImageBitmapFromData(/** @type {Uint8Array} */ (native.bytes));
       const canvas = ca.makeCanvas(widthPx, Math.max(1, Math.round(widthPx * (bitmap.height / bitmap.width))));
       const ctx = canvas.getContext('2d');
       // Back transparent images with white so thumbnails match the page sheet and JPEG encoding does not turn them black.
@@ -1322,10 +1320,10 @@ export class ImageStore {
    * @param {number} [options.dpi=300] - Render resolution in dots per inch (72 renders at the PDF's point size).
    * @param {'png'|'jpeg'|'webp'|'bitmap'} [options.format='png'] - Output encoding.
    * @param {number} [options.quality=0.6] - JPEG/WebP quality (0-1); ignored for 'png' and 'bitmap'.
-   * @returns {Promise<{dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string}>}
-   *   The image in `dataUrl` ('png'), `blob` ('jpeg'/'webp'), or `bitmap` ('bitmap').
+   * @returns {Promise<{bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string}>}
+   *   The image as encoded `bytes` ('png', 'jpeg', 'webp', and 'bitmap' in Node), or as a `bitmap` ('bitmap' in a browser).
    *   A 'png' of a page with no color is single-channel.
-   *   On failure `ok` is false and the image is a blank PNG `dataUrl`, whatever format was requested.
+   *   On failure `ok` is false and `bytes` is a blank PNG, whatever format was requested.
    */
   renderPageImage = async (n, options = {}) => {
     if (!this.pdfDims300[n]) throw new Error(`renderPageImage requires a PDF-backed page; page ${n} is not backed by a PDF.`);
@@ -1359,8 +1357,8 @@ export class ImageStore {
     // Display slot `n` may hold a page copied from another document, so render it from its own source, not this doc's.
     const pdfScheduler = await this.resolveSource(pm).getScheduler();
     const result = await pdfScheduler.renderPdfAnnotation({ pageIndex: pm?.sourcePageN ?? n, annotRef: srcRef, dpi });
-    if (!result.ok || !result.blob) throw new Error(`renderAnnotationImage: annotation ${srcRef} of page ${n} did not render${result.failReason ? ` (${result.failReason})` : ''}.`);
-    return result.blob;
+    if (!result.ok || !result.bytes) throw new Error(`renderAnnotationImage: annotation ${srcRef} of page ${n} did not render${result.failReason ? ` (${result.failReason})` : ''}.`);
+    return new Blob([result.bytes], { type: 'image/png' });
   };
 
   /**

@@ -1,6 +1,8 @@
 import { ca } from '../../canvasAdapter.js';
 import { deflateBytes } from './writePdfStreams.js';
-import { base64ToBytes, getPngIHDRInfo, upFilterRows } from '../../utils/imageUtils.js';
+import {
+  detectImageFormat, getPngIHDRInfo, parseJpegHeader, upFilterRows,
+} from '../../utils/imageUtils.js';
 import { hex } from './writePdfFonts.js';
 
 /**
@@ -46,33 +48,6 @@ function readPngChunks(pngBytes) {
 }
 
 /**
- * The frame header of a JPEG, and whether an Adobe APP14 segment precedes it.
- * @param {Uint8Array} bytes
- * @returns {?{ width: number, height: number, components: number, adobe: boolean }}
- */
-function parseJpegHeader(bytes) {
-  let adobe = false;
-  let i = 2;
-  while (i + 9 < bytes.length) {
-    if (bytes[i] !== 0xFF) { i++; continue; }
-    const marker = bytes[i + 1];
-    if (marker === 0xFF) { i++; continue; }
-    // Standalone markers carry no length.
-    if (marker === 0xD8 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { i += 2; continue; }
-    if (marker === 0xDA || marker === 0xD9) return null;
-    const length = (bytes[i + 2] << 8) | bytes[i + 3];
-    if (marker === 0xEE && bytes[i + 4] === 0x41 && bytes[i + 5] === 0x64 && bytes[i + 6] === 0x6F && bytes[i + 7] === 0x62 && bytes[i + 8] === 0x65) adobe = true;
-    if (marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC) {
-      return {
-        height: (bytes[i + 5] << 8) | bytes[i + 6], width: (bytes[i + 7] << 8) | bytes[i + 8], components: bytes[i + 9], adobe,
-      };
-    }
-    i += 2 + length;
-  }
-  return null;
-}
-
-/**
  * An image XObject holding `stream`.
  * @param {number} objNum
  * @param {string} entries - The dictionary entries after `/Subtype /Image`, each ending in a newline.
@@ -85,7 +60,7 @@ function parseJpegHeader(bytes) {
 function imageObject(objNum, entries, stream, filter, parms, humanReadable) {
   const dict = `${objNum} 0 obj\n<</Type /XObject\n/Subtype /Image\n${entries}`;
   if (humanReadable) {
-    const hexStr = hex(stream.slice().buffer);
+    const hexStr = hex(stream);
     const decodeParms = parms ? `/DecodeParms [ null ${parms} ]\n` : '';
     return { objNum, content: `${dict}${decodeParms}/Filter [ /ASCIIHexDecode /${filter} ]\n/Length ${hexStr.length}\n>>\nstream\n${hexStr}\nendstream\nendobj\n\n` };
   }
@@ -133,17 +108,17 @@ export async function imageDataToObjects(imageData, allocObjNum, { alpha, gray =
 }
 
 /**
- * Build PDF image XObjects for a PNG or JPEG data URL.
- * @param {string} dataUrl
+ * Build PDF image XObjects for encoded PNG, JPEG or WebP bytes.
+ * @param {Uint8Array} bytes
  * @param {() => number} allocObjNum
  * @param {object} options
- * @param {'flatten'|'smask'} options.alpha - `'flatten'` composites transparent PNGs onto white, while `'smask'` preserves transparency under a soft mask.
+ * @param {'flatten'|'smask'} options.alpha - `'flatten'` composites transparent images onto white, while `'smask'` preserves transparency under a soft mask.
  * @param {boolean} options.humanReadable
  * @returns {Promise<{ objNum: number, objects: ImageObject[] }>} Image XObjects in `allocObjNum` allocation order.
  */
-export async function createImageObjects(dataUrl, allocObjNum, { alpha, humanReadable }) {
-  const bytes = base64ToBytes(dataUrl);
-  if (bytes[0] === 0xFF && bytes[1] === 0xD8) {
+export async function createImageObjects(bytes, allocObjNum, { alpha, humanReadable }) {
+  const format = detectImageFormat(bytes);
+  if (format === 'jpeg') {
     const frame = parseJpegHeader(bytes);
     if (!frame) throw new Error('The JPEG has no frame header.');
     const colorSpace = { 1: 'DeviceGray', 3: 'DeviceRGB', 4: 'DeviceCMYK' }[frame.components];
@@ -153,26 +128,29 @@ export async function createImageObjects(dataUrl, allocObjNum, { alpha, humanRea
     const objNum = allocObjNum();
     return { objNum, objects: [imageObject(objNum, `/Width ${frame.width}\n/Height ${frame.height}\n/ColorSpace /${colorSpace}\n/BitsPerComponent 8\n${decode}`, bytes, 'DCTDecode', null, humanReadable)] };
   }
-  const ihdr = getPngIHDRInfo(bytes);
-  const { idat, hasTrns } = readPngChunks(bytes);
-  if ((ihdr.colorType === 0 || ihdr.colorType === 2) && ihdr.interlaceMethod === 0 && !hasTrns) {
-    const colors = ihdr.colorType === 2 ? 3 : 1;
-    const objNum = allocObjNum();
-    // The predictor's own BitsPerComponent defaults to 8, so any other depth must be repeated in the parameters.
-    return { objNum, objects: [imageObject(objNum, `/Width ${ihdr.width}\n/Height ${ihdr.height}\n/ColorSpace /${colors === 3 ? 'DeviceRGB' : 'DeviceGray'}\n/BitsPerComponent ${ihdr.bitDepth}\n`, idat, 'FlateDecode', `<</Predictor 15 /Colors ${colors} /BitsPerComponent ${ihdr.bitDepth} /Columns ${ihdr.width} >>`, humanReadable)] };
+  const ihdr = format === 'png' ? getPngIHDRInfo(bytes) : null;
+  if (ihdr) {
+    const { idat, hasTrns } = readPngChunks(bytes);
+    if ((ihdr.colorType === 0 || ihdr.colorType === 2) && ihdr.interlaceMethod === 0 && !hasTrns) {
+      const colors = ihdr.colorType === 2 ? 3 : 1;
+      const objNum = allocObjNum();
+      // FlateDecode /BitsPerComponent defaults to 8 and does not inherit from the image dictionary, so non-8-bit PNGs need it repeated here.
+      return { objNum, objects: [imageObject(objNum, `/Width ${ihdr.width}\n/Height ${ihdr.height}\n/ColorSpace /${colors === 3 ? 'DeviceRGB' : 'DeviceGray'}\n/BitsPerComponent ${ihdr.bitDepth}\n`, idat, 'FlateDecode', `<</Predictor 15 /Colors ${colors} /BitsPerComponent ${ihdr.bitDepth} /Columns ${ihdr.width} >>`, humanReadable)] };
+    }
   }
-  const bitmap = await ca.getImageBitmap(dataUrl);
-  const canvas = await ca.createCanvas(ihdr.width, ihdr.height);
+  const bitmap = await ca.createImageBitmapFromData(bytes);
+  const { width, height } = bitmap;
+  const canvas = await ca.createCanvas(width, height);
   const ctx = canvas.getContext('2d');
   if (alpha === 'flatten') {
     ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, ihdr.width, ihdr.height);
+    ctx.fillRect(0, 0, width, height);
   }
   ctx.drawImage(bitmap, 0, 0);
-  const imageData = ctx.getImageData(0, 0, ihdr.width, ihdr.height);
+  const imageData = ctx.getImageData(0, 0, width, height);
   ca.closeDrawable(bitmap);
   ca.closeDrawable(canvas);
-  return imageDataToObjects(imageData, allocObjNum, { alpha, gray: ihdr.colorType === 0 || ihdr.colorType === 4, humanReadable });
+  return imageDataToObjects(imageData, allocObjNum, { alpha, gray: !!ihdr && (ihdr.colorType === 0 || ihdr.colorType === 4), humanReadable });
 }
 
 /**

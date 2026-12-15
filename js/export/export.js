@@ -27,7 +27,8 @@ import { nativeTextForPage } from '../textEdits.js';
 import { splitOcrWord } from '../utils/ocrUtils.js';
 import { ImageWrapper, imageUtils } from '../objects/imageObjects.js';
 import { ca } from '../canvasAdapter.js';
-import { _buildPngDataUrl } from '../pdf/renderPdfPage.js';
+import { _buildPngBytes } from '../pdf/renderPdfPage.js';
+import { bytesToBase64 } from '../utils/imageUtils.js';
 
 /** @typedef {import('../containers/scribeDoc.js').ScribeDoc} ScribeDoc */
 
@@ -94,11 +95,11 @@ import { _buildPngDataUrl } from '../pdf/renderPdfPage.js';
  * @returns {Promise<ImageWrapper>}
  */
 export async function paintRedactionsOntoImage(image, rects, pageDims) {
-  const drawable = image.imageBitmap || await ca.getImageBitmap(image.ensureSrc());
+  const drawable = image.imageBitmap || await ca.createImageBitmapFromData(/** @type {Uint8Array} */ (image.bytes));
   const { width, height } = imageUtils.getDims(image);
   const canvas = await ca.createCanvas(width, height);
   const ctx = /** @type {OffscreenCanvasRenderingContext2D} */ (canvas.getContext('2d'));
-  // `_buildPngDataUrl` drops the alpha channel without compositing, leaving unfilled pixels black.
+  // `_buildPngBytes` drops the alpha channel without compositing, leaving unfilled pixels black.
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, width, height);
   ctx.drawImage(drawable, 0, 0);
@@ -134,8 +135,8 @@ export async function paintRedactionsOntoImage(image, rects, pageDims) {
       break;
     }
   }
-  const dataUrl = await _buildPngDataUrl(imageData, gray ? 'gray' : 'color');
-  return new ImageWrapper(image.n, dataUrl, image.colorMode, image.angle, image.scale);
+  const bytes = await _buildPngBytes(imageData, gray ? 'gray' : 'color');
+  return new ImageWrapper(image.n, bytes, image.colorMode, image.angle, image.scale);
 }
 
 /**
@@ -148,7 +149,7 @@ export async function paintRedactionsOntoImage(image, rects, pageDims) {
  */
 export async function resolveRegionImage(region, image, pageDims) {
   if (region.source) throw new Error(`Unsupported image region source: ${region.source.kind}`);
-  const drawable = image.imageBitmap || await ca.getImageBitmap(image.ensureSrc());
+  const drawable = image.imageBitmap || await ca.createImageBitmapFromData(/** @type {Uint8Array} */ (image.bytes));
   const { width } = imageUtils.getDims(image);
   // The render preserves aspect ratio, so one axis's ratio maps region coordinates to raster pixels.
   const scale = width / pageDims.width;
@@ -164,13 +165,9 @@ export async function resolveRegionImage(region, image, pageDims) {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, outW, outH);
   ctx.drawImage(drawable, srcX, srcY, srcW, srcH, 0, 0, outW, outH);
-  // `type` for browsers, `mime` for the Node canvas fork: both are needed to get a JPEG (not PNG) Blob.
-  const blob = await canvas.convertToBlob({ type: 'image/jpeg', mime: 'image/jpeg', quality: 0.85 });
+  const bytes = await ca.encodeCanvas(canvas, 'image/jpeg', 0.85);
   ca.closeDrawable(canvas);
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  let binary = '';
-  for (let j = 0; j < bytes.length; j += 32768) binary += String.fromCharCode(...bytes.subarray(j, j + 32768));
-  return new ImageWrapper(region.page.n, `data:image/jpeg;base64,${btoa(binary)}`, image.colorMode, image.angle, image.scale);
+  return new ImageWrapper(region.page.n, bytes, image.colorMode, image.angle, image.scale);
 }
 
 // Transport granularity only: this batch size does not affect the output bytes.
@@ -1212,9 +1209,7 @@ async function* exportChunks(doc, format, options) {
     for (const [k, origin] of (taken?.origins || []).entries()) {
       const pdf = await origin.bytes();
       if (!pdf) throw new Error('The saved copy of a file this document takes pages from is missing, so the session was not exported.');
-      let binary = '';
-      for (let i = 0; i < pdf.length; i += 32768) binary += String.fromCharCode.apply(null, pdf.subarray(i, i + 32768));
-      /** @type {NonNullable<ScribeSessionData['origins']>} */ (/** @type {ScribeSessionData} */ (envelope.session).origins)[k].pdf = btoa(binary);
+      /** @type {NonNullable<ScribeSessionData['origins']>} */ (/** @type {ScribeSessionData} */ (envelope.session).origins)[k].pdf = bytesToBase64(pdf);
     }
     const serializeOpts = { includeText: includeExtraTextScribe, includeCharBoxes: includeCharBoxesScribe };
     const ocrOut = includeOcrScribe ? ocrDownload : [];

@@ -133,12 +133,6 @@ export class ViewerImageCache {
      */
     this._drawing = new Map();
     /**
-     * Per-page identity of the compression promise installed into `native[n]`, so each page is compressed once on eviction rather than re-wrapped on every cleanup sweep.
-     * A re-render replaces the slot and re-enables it.
-     * @type {Array<?Promise<any>>}
-     */
-    this._compressPromises = [];
-    /**
      * Byte size (`width * height * 4`) of each retained display canvas, keyed by page number, summed to enforce `canvasCacheBytes`.
      * @type {Map<number, number>}
      */
@@ -167,7 +161,7 @@ export class ViewerImageCache {
     this._srcWidths = [];
     /** Re-decode dedupe for compressed `_srcRasters` wrappers (mirrors `_nativeBitmapPromises`). @type {Array<?Promise<boolean>>} */
     this._srcBitmapPromises = [];
-    /** Per-page identity of the compression promise installed into `_srcRasters` (mirrors `_compressPromises`). @type {Array<?Promise<any>>} */
+    /** Per-page compression promise installed in `_srcRasters`. @type {Array<?Promise<any>>} */
     this._srcCompressPromises = [];
     /**
      * One-shot full-resolution background upgrade per expensive page.
@@ -242,9 +236,14 @@ export class ViewerImageCache {
     return _bitmapScheduler;
   }
 
-  async imageStrToBitmap(imageStr) {
+  /**
+   * Decode encoded image bytes in the bitmap worker.
+   * @param {Uint8Array} bytes
+   * @returns {Promise<ImageBitmap>}
+   */
+  async bytesToBitmap(bytes) {
     const bitmapScheduler = await this.getBitmapScheduler();
-    return bitmapScheduler.scheduler.addJob('getImageBitmap', [imageStr]);
+    return bitmapScheduler.scheduler.addJob('getImageBitmap', [bytes]);
   }
 
   /**
@@ -385,7 +384,7 @@ export class ViewerImageCache {
             this._fromStored.add(n);
           }
           const stored = /** @type {ImageWrapper} */ (/** @type {unknown} */ ({
-            imageBitmap: bitmap, src: null, angle: 0, scale: 1, colorMode: 'color', n,
+            imageBitmap: bitmap, bytes: null, angle: 0, scale: 1, colorMode: 'color', n,
           }));
           this._storedWrappers.add(stored);
           return stored;
@@ -423,8 +422,8 @@ export class ViewerImageCache {
     if (!wrapper.imageBitmap) {
       // Evicted-and-compressed raster: re-decode its PNG (deduped across concurrent draws).
       if (this._srcBitmapPromises[n]) await this._srcBitmapPromises[n];
-      if (!wrapper.imageBitmap && wrapper.src != null) {
-        const bitmapPromise = this.imageStrToBitmap(wrapper.src);
+      if (!wrapper.imageBitmap && wrapper.bytes != null) {
+        const bitmapPromise = this.bytesToBitmap(wrapper.bytes);
         this._srcBitmapPromises[n] = bitmapPromise.then(() => true, () => true);
         wrapper.imageBitmap = await bitmapPromise;
       }
@@ -562,7 +561,7 @@ export class ViewerImageCache {
     if (nativeN === SKIPPED) return SKIPPED;
     if (this._nativeBitmapPromises[n]) await this._nativeBitmapPromises[n];
     if (!nativeN.imageBitmap) {
-      const bitmapPromise = this.imageStrToBitmap(nativeN.src);
+      const bitmapPromise = this.bytesToBitmap(/** @type {Uint8Array} */ (nativeN.bytes));
 
       this._nativeBitmapPromises[n] = bitmapPromise.then(() => (true));
       nativeN.imageBitmap = await bitmapPromise;
@@ -579,7 +578,7 @@ export class ViewerImageCache {
     if (binaryN === SKIPPED) return SKIPPED;
     if (this._binaryBitmapPromises[n]) await this._binaryBitmapPromises[n];
     if (!binaryN.imageBitmap) {
-      const bitmapPromise = this.imageStrToBitmap(binaryN.src);
+      const bitmapPromise = this.bytesToBitmap(/** @type {Uint8Array} */ (binaryN.bytes));
 
       this._binaryBitmapPromises[n] = bitmapPromise.then(() => (true));
       binaryN.imageBitmap = await bitmapPromise;
@@ -816,7 +815,6 @@ export class ViewerImageCache {
     this._binaryBitmapPromises.length = 0;
     // `_renderSeq` is kept: counting from zero again would let a render still in flight for the outgoing document match a new render's number and attach.
     this._drawing.clear();
-    this._compressPromises.length = 0;
     this._canvasBytes.clear();
     this._canvasLru.clear();
     this._bitmapPages.clear();
@@ -1015,11 +1013,10 @@ export class ViewerImageCache {
   }
 
   /**
-   * Compress `arr[n]`'s bitmap to a PNG `src` and free the bitmap, so a revisit re-decodes the PNG instead of rendering the page again.
-   * Only a `src==null` wrapper holding a bitmap is touched.
-   * @param {Array<ImageWrapper|Promise<ImageWrapper|typeof SKIPPED>|null|undefined>} arr - Store array holding the slot (`doc.images.native` or `_srcRasters`).
+   * Compress the bitmap in `arr[n]` to PNG bytes and free the bitmap.
+   * @param {Array<ImageWrapper|Promise<ImageWrapper|typeof SKIPPED>|null|undefined>} arr
    * @param {number} n
-   * @param {Array<?Promise<any>>} promises - Compression promises installed into `arr`, so each slot is compressed once rather than re-wrapped on every cleanup sweep.
+   * @param {Array<?Promise<any>>} promises - Per-slot compression promises installed in `arr`.
    */
   _compressSlot(arr, n, promises) {
     const entry = arr[n];
@@ -1030,13 +1027,13 @@ export class ViewerImageCache {
     // A draw holds a live reference to this bitmap, so leave it for a later eviction pass.
     if (this._drawing.has(n)) return;
     const compressP = Promise.resolve(entry).then(async (w) => {
-      if (!w || w === SKIPPED || w.src != null || !w.imageBitmap) return w;
+      if (!w || w === SKIPPED || w.bytes != null || !w.imageBitmap) return w;
       const bitmap = w.imageBitmap;
       w.imageBitmap = null;
       const bitmapScheduler = await this.getBitmapScheduler();
-      const dataUrl = await bitmapScheduler.scheduler.addJob('compressBitmap', bitmap);
+      const bytes = await bitmapScheduler.scheduler.addJob('compressBitmap', bitmap);
       // Only write back if this slot is still ours (a re-render may have replaced it).
-      if (arr[n] === compressP) w.src = dataUrl;
+      if (arr[n] === compressP) w.bytes = bytes;
       return w;
     }).catch(() => {
       // Compression failed after the bitmap was already transferred away.
@@ -1044,19 +1041,9 @@ export class ViewerImageCache {
       if (arr[n] === compressP) arr[n] = undefined;
       return SKIPPED;
     });
-    // Until this settles the wrapper has lost its bitmap and not yet gained a `src`, so hand consumers the promise instead.
-    // The catch widens the sentinel to `symbol`, but it is only ever `SKIPPED`, so narrow back for the store.
+    // Replace `arr[n]` with `compressP` so readers wait while the wrapper has no bitmap and `bytes` is still pending.
     arr[n] = /** @type {Promise<ImageWrapper|typeof SKIPPED>} */ (compressP);
     promises[n] = compressP;
-  }
-
-  /**
-   * Compress page `n`'s viewer bitmap in `native[n]` (binary-mode and image-input display paths).
-   * @param {number} n
-   */
-  _compressNative(n) {
-    // Broadly-typed view of the store array: it also holds SKIPPED-promises and `undefined` that the narrow field type omits.
-    this._compressSlot(/** @type {Array<ImageWrapper|Promise<ImageWrapper|typeof SKIPPED>|undefined>} */ (this._viewer().doc.images.native), n, this._compressPromises);
   }
 
   /**
@@ -1067,8 +1054,7 @@ export class ViewerImageCache {
     const entry = this._srcRasters[n];
     if (!entry) return;
     Promise.resolve(entry).then((w) => {
-      // A `src`-less wrapper's bitmap is the raster's only copy, so `_compressSlot` compresses it into a `src` before dropping it.
-      if (!w || w === SKIPPED || w.src == null) return;
+      if (!w || w === SKIPPED || w.bytes == null) return;
       if (this._drawing.has(n)) return;
       if (w.imageBitmap) {
         w.imageBitmap.close();
@@ -1106,8 +1092,6 @@ export class ViewerImageCache {
     // Deleting from a Set mid-iteration is safe.
     for (const i of this._bitmapPages) {
       if (Math.abs(curr - i) > ViewerImageCache.cacheDeletePages) {
-        // Compress the viewer bitmaps to a re-decodable PNG `src`, then free the page's decoded bitmaps to bound viewer memory.
-        this._compressNative(i);
         this._compressSlot(this._srcRasters, i, this._srcCompressPromises);
         images.releaseBitmapCache(i);
         this._releaseViewerSrcBitmap(i);

@@ -1,4 +1,3 @@
-import { base64ToBytes, imageStrToBlob } from './utils/imageUtils.js';
 import { registerFallbackFonts } from './fallbackFonts.js';
 
 export class ca {
@@ -69,15 +68,13 @@ export class ca {
   };
 
   /**
-   * Decode raw image bytes (JPEG, PNG, etc.) into a drawable for `ctx.drawImage()`.
-   * Browser: creates Blob + createImageBitmap.
-   * Node: @scribe.js/canvas's loadImage which accepts a Buffer / Uint8Array.
-   * @param {Uint8Array} data - Raw image bytes
+   * Decode encoded image bytes (PNG, JPEG, WebP) into a drawable for `ctx.drawImage()`.
+   * @param {Uint8Array} data
    */
   static createImageBitmapFromData = async (data) => {
     if (typeof process !== 'undefined') {
-      const CanvasNode = ca.getCanvasNodeSync();
-      return CanvasNode.loadImage(Buffer.from(data));
+      const CanvasNode = await ca.getCanvasNode();
+      return CanvasNode.loadImage(Buffer.from(data.buffer, data.byteOffset, data.byteLength));
     }
     return createImageBitmap(new Blob([data]));
   };
@@ -109,25 +106,22 @@ export class ca {
   };
 
   /**
-   * Handles various image formats, always returns something drawable.
-   *
-   * @param {string|*|Promise<string>|Promise<*>} img
+   * Encode a canvas to image bytes.
+   * @param {OffscreenCanvas|import('@scribe.js/canvas').Canvas} canvas
+   * @param {'image/png'|'image/jpeg'|'image/webp'} mime
+   * @param {number} [quality] - JPEG or WebP quality, 0 to 1.
+   * @returns {Promise<Uint8Array>} Encoded bytes backed by a transferable `ArrayBuffer` of the exact length.
    */
-  static getImageBitmap = async (img) => {
-    img = await img;
-    if (img === undefined) throw new Error('Input is undefined');
-    if (img === null) throw new Error('Input is null');
-
-    if (typeof img === 'string') {
-      if (typeof process !== 'undefined') {
-        const CanvasNode = await ca.getCanvasNode();
-        return CanvasNode.loadImage(Buffer.from(base64ToBytes(img)));
-      }
-      const imgBlob = imageStrToBlob(img);
-      return createImageBitmap(imgBlob);
+  static encodeCanvas = async (canvas, mime, quality) => {
+    if (typeof process !== 'undefined') {
+      const node = /** @type {import('@scribe.js/canvas').Canvas} */ (canvas);
+      // Copy the buffer because canvas.encode() returns an external Buffer that Node 22+ refuses to transfer.
+      const buf = mime === 'image/png' ? await node.encode('png')
+        : await node.encode(mime === 'image/webp' ? 'webp' : 'jpeg', quality != null ? Math.round(quality * 100) : undefined);
+      return new Uint8Array(buf);
     }
-
-    return img;
+    const blob = await /** @type {OffscreenCanvas} */ (canvas).convertToBlob({ type: mime, quality });
+    return new Uint8Array(await blob.arrayBuffer());
   };
 
   /**

@@ -1,26 +1,14 @@
 /**
- * Loads an image from a given URL and sets it to a specified HTML element.
- *
- * @param {string|Blob|ArrayBuffer} src - Image source.  Accepts ArrayBuffer, Blob, or URL.
- * @param {HTMLImageElement} elem - The image element where the loaded image will be set.
- * @returns {Promise<HTMLImageElement>} A promise that resolves with the image element when the image is loaded successfully.
+ * The format of an encoded image, read from its signature bytes.
+ * @param {Uint8Array} bytes
+ * @returns {('png'|'jpeg'|'webp')}
  */
-export async function loadImageElem(src, elem) {
-  return new Promise((resolve, reject) => {
-    let urlLoad;
-    if (src instanceof Blob) {
-      urlLoad = URL.createObjectURL(src);
-    } else if (src instanceof ArrayBuffer) {
-      const blob = new Blob([src]);
-      urlLoad = URL.createObjectURL(blob);
-    } else {
-      urlLoad = src;
-    }
-    // const urlLoad = url instanceof Blob ? URL.createObjectURL(url) : url;
-    elem.onload = () => resolve(elem);
-    elem.onerror = reject;
-    elem.src = urlLoad;
-  });
+export function detectImageFormat(bytes) {
+  if (bytes[0] === 0xFF && bytes[1] === 0xD8) return 'jpeg';
+  if (bytes[0] === 0x89 && bytes[1] === 0x50) return 'png';
+  if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'webp';
+  throw new Error('Unsupported image type');
 }
 
 export function imageStrToBlob(imgStr) {
@@ -32,91 +20,57 @@ export function imageStrToBlob(imgStr) {
 }
 
 /**
- * Automatically detects the image type (jpeg or png).
- * @param {Uint8Array} image
- * @returns {('jpeg'|'png')}
- */
-const detectImageFormat = (image) => {
-  if (image[0] === 0xFF && image[1] === 0xD8) {
-    return 'jpeg';
-  } if (image[0] === 0x89 && image[1] === 0x50) {
-    return 'png';
-  }
-  throw new Error('Unsupported image type');
-};
-
-/**
- *
- * @param {File|FileNode|ArrayBuffer} file
- * @returns {Promise<string>}
- */
-export const importImageFileToBase64 = async (file) => new Promise((resolve, reject) => {
-  if (file instanceof ArrayBuffer) {
-    const imageUint8 = new Uint8Array(file);
-    const format = detectImageFormat(imageUint8);
-    // `String.fromCharCode(...arr)` throws RangeError above ~125k bytes.
-    const chunkSize = 8192;
-    let binary = '';
-    for (let i = 0; i < imageUint8.length; i += chunkSize) {
-      binary += String.fromCharCode.apply(null, imageUint8.subarray(i, i + chunkSize));
-    }
-    resolve(`data:image/${format};base64,${btoa(binary)}`);
-    return;
-  }
-
-  // The `typeof process` condition is necessary to avoid error in Node.js versions <20, where `File` is not defined.
-  if (typeof process === 'undefined' && file instanceof File) {
-    const reader = new FileReader();
-
-    reader.onloadend = async () => {
-      resolve(/** @type {string} */(reader.result));
-    };
-
-    reader.onerror = (error) => {
-      reject(error);
-    };
-
-    reader.readAsDataURL(file);
-    return;
-  }
-
-  if (typeof process !== 'undefined') {
-    if (!file?.name || typeof file.arrayBuffer !== 'function') {
-      reject(new Error('Invalid input. Must be a FileNode or ArrayBuffer.'));
-      return;
-    }
-    const format = file.name.match(/jpe?g$/i) ? 'jpeg' : 'png';
-    file.arrayBuffer().then((imageBuffer) => resolve(`data:image/${format};base64,${Buffer.from(imageBuffer).toString('base64')}`), reject);
-    return;
-  }
-
-  reject(new Error('Invalid input. Must be a File or ArrayBuffer.'));
-});
-
-/**
- * Converts a base64 encoded string to an array of bytes.
- *
- * @param {string} base64 - The base64 encoded string of the PNG image.
- * @returns {Uint8Array} The byte array representation of the image data.
+ * Decode base64, bare or in a data URL, to bytes.
+ * @param {string} base64
+ * @returns {Uint8Array} Plain Uint8Array backed by an exact-sized ArrayBuffer that is safe to transfer.
  */
 export function base64ToBytes(base64) {
   const commaIndex = base64.slice(0, 100).indexOf(',');
   if (commaIndex > 0) {
     base64 = base64.slice(commaIndex + 1);
   }
+  if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(base64);
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(base64, 'base64');
+    // Small Buffer.from results share Node's internal pool, so copy them to get an exact-sized ArrayBuffer that can be transferred.
+    return buf.byteOffset === 0 && buf.byteLength === buf.buffer.byteLength ? new Uint8Array(buf.buffer) : new Uint8Array(buf);
+  }
   const binaryString = atob(base64);
-  const len = binaryString.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < bytes.length; i++) {
     bytes[i] = binaryString.charCodeAt(i);
   }
   return bytes;
 }
 
 /**
- * Extracts complete IHDR information from a PNG image encoded in base64.
+ * Encode bytes as base64.
+ * @param {Uint8Array} bytes
+ * @returns {string}
+ */
+export function bytesToBase64(bytes) {
+  if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
+  if (typeof Buffer !== 'undefined') return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  // `String.fromCharCode(...arr)` throws RangeError above ~125k bytes.
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+  return btoa(binary);
+}
+
+/**
+ * Encode image bytes as a `data:image/...;base64,` URL.
+ * @param {Uint8Array} bytes
+ * @param {'png'|'jpeg'|'webp'} format
+ * @returns {string}
+ */
+export function bytesToDataUrl(bytes, format) {
+  return `data:image/${format};base64,${bytesToBase64(bytes)}`;
+}
+
+/**
+ * The IHDR chunk of a PNG.
  *
- * @param {Uint8Array<ArrayBufferLike>} bytes - The base64 encoded string of the PNG image.
+ * @param {Uint8Array<ArrayBufferLike>} bytes
  * @returns {PngIHDRInfo}
  */
 export function getPngIHDRInfo(bytes) {
@@ -154,59 +108,49 @@ export function getPngIHDRInfo(bytes) {
 }
 
 /**
- * Extracts the width and height from the IHDR chunk of a PNG image encoded in base64.
- *
- * This function decodes the base64 to bytes and parses the IHDR chunk to extract the image dimensions.
- * It assumes the base64 string is a valid PNG image and directly starts parsing the binary data.
- * Note: This is a basic implementation without extensive error handling or validation.
- *
- * @param {string} base64 - The base64 encoded string of the PNG image.
- * @returns {dims} An object containing the width and height of the image.
+ * The frame header of a JPEG, and whether an Adobe APP14 segment precedes it.
+ * @param {Uint8Array} bytes
+ * @returns {?{ width: number, height: number, components: number, adobe: boolean }}
  */
-export function getPngDimensions(base64) {
-  // The number 96 is chosen to line up leanly with byte boundaries (97 would result in an error)
-  // but is otherwise arbitrary, while being large enough to contain the IHDR chunk.
-  const bytes = base64ToBytes(base64.slice(0, 150).split(',')[1].slice(0, 96));
-  // The width and height are located at specific positions in the IHDR chunk
-  const width = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
-  const height = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
-  return { width, height };
+export function parseJpegHeader(bytes) {
+  let adobe = false;
+  let i = 2;
+  while (i + 9 < bytes.length) {
+    if (bytes[i] !== 0xFF) { i++; continue; }
+    const marker = bytes[i + 1];
+    if (marker === 0xFF) { i++; continue; }
+    if (marker === 0xD8 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { i += 2; continue; }
+    if (marker === 0xDA || marker === 0xD9) return null;
+    const length = (bytes[i + 2] << 8) | bytes[i + 3];
+    if (marker === 0xEE && bytes[i + 4] === 0x41 && bytes[i + 5] === 0x64 && bytes[i + 6] === 0x6F && bytes[i + 7] === 0x62 && bytes[i + 8] === 0x65) adobe = true;
+    if (marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC) {
+      return {
+        height: (bytes[i + 5] << 8) | bytes[i + 6], width: (bytes[i + 7] << 8) | bytes[i + 8], components: bytes[i + 9], adobe,
+      };
+    }
+    i += 2 + length;
+  }
+  return null;
 }
 
 /**
- * Gets the dimensions of a base64 encoded JPEG image.
- * @param {string} base64 - The base64 encoded JPEG image.
- * @returns {dims} The dimensions of the image.
+ * The canvas size of a WebP image, read from its first chunk.
+ * @param {Uint8Array} bytes
+ * @returns {dims}
  */
-export function getJpegDimensions(base64) {
-  // It would be more efficient if this only converted the base64 string up to the point where the dimensions are found.
-  const bytes = base64ToBytes(base64.split(',')[1]);
-  let i = 0;
-
-  // Skip the initial marker if it exists.
-  if (bytes[i] === 0xFF && bytes[i + 1] === 0xD8) {
-    i += 2;
+export function getWebpDimensions(bytes) {
+  const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+  if (chunk === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9D && bytes[24] === 0x01 && bytes[25] === 0x2A) {
+    return { width: (bytes[26] | (bytes[27] << 8)) & 0x3FFF, height: (bytes[28] | (bytes[29] << 8)) & 0x3FFF };
   }
-
-  while (i < bytes.length) {
-    // Look for the 0xFF marker that might indicate the start of an SOF segment
-    if (bytes[i] === 0xFF) {
-      // List of JPEG SOF markers taken from jhead.
-      // https://github.com/Matthias-Wandel/jhead/blob/4d04ac965632e35a65709c7f92a857a749e71811/jhead.h#L247-L259
-      if ([0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF].includes(bytes[i + 1])) {
-        // The height and width are stored after the marker and segment length
-        const height = (bytes[i + 5] << 8) | bytes[i + 6];
-        const width = (bytes[i + 7] << 8) | bytes[i + 8];
-        return { width, height };
-      }
-      // Skip to the next marker if not an SOF marker
-      const segmentLength = (bytes[i + 2] << 8) | bytes[i + 3];
-      i += segmentLength + 2;
-      continue;
-    }
-    i++;
+  if (chunk === 'VP8L' && bytes.length >= 25 && bytes[20] === 0x2F) {
+    const bits = bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24);
+    return { width: (bits & 0x3FFF) + 1, height: ((bits >>> 14) & 0x3FFF) + 1 };
   }
-  throw new Error('Could not find dimensions in the JPEG image.');
+  if (chunk === 'VP8X' && bytes.length >= 30) {
+    return { width: (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16)) + 1, height: (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16)) + 1 };
+  }
+  throw new Error('Could not find dimensions in the WebP image.');
 }
 
 /**

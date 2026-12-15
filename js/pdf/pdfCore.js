@@ -838,11 +838,11 @@ export class PdfCore {
   }
 
   /**
-   * Render a single page to an image data URL, a JPEG/WebP blob, or a transferable ImageBitmap.
+   * Render a single page to encoded image bytes or a transferable ImageBitmap.
    * @param {{ pageIndex: number, dpi?: number, targetWidth?: number,
    * outputFormat?: 'png'|'jpeg'|'webp'|'bitmap', quality?: number,
    * edits?: ?RenderEdits }} args - `targetWidth` renders the page exactly that many pixels wide, taking precedence over `dpi`.
-   * @returns {Promise<{ dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string,
+   * @returns {Promise<{ bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string,
    *   perf?: { prepMs: number, drawMs: number, decodeMs: number, flushMs: number } }>}
    */
   async renderPage({
@@ -865,10 +865,10 @@ export class PdfCore {
   }
 
   /**
-   * Render one of a page's annotations alone, on a transparent background, as a PNG blob the size of its /Rect.
+   * Render one of a page's annotations alone, on a transparent background, as PNG bytes the size of its /Rect.
    * The page's /Rotate applies, so the image is the annotation as the page shows it.
    * @param {{ pageIndex: number, annotRef: number, dpi?: number }} args
-   * @returns {Promise<{ blob?: Blob, dataUrl?: string, ok: boolean, failReason?: string, failDetail?: string }>}
+   * @returns {Promise<{ bytes?: Uint8Array, ok: boolean, failReason?: string, failDetail?: string }>}
    */
   async renderAnnotation({ pageIndex, annotRef, dpi = 300 }) {
     if (!this.#objCache || !this.#pages) throw new Error('PDF not loaded');

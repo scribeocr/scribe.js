@@ -13,7 +13,7 @@ import {
 } from '../../cli/details.js';
 import { locateDetails, openDetails } from '../../js/docDetailsNode.js';
 import { getRandomAlphanum } from '../../js/utils/miscUtils.js';
-import { getPngDimensions } from '../../js/utils/imageUtils.js';
+import { getPngIHDRInfo } from '../../js/utils/imageUtils.js';
 import { ASSETS_PATH } from '../module/_paths.js';
 import { docPages } from '../module/_pages.js';
 
@@ -445,7 +445,7 @@ describe('Render CLI command.', () => {
     expect(bytes[2]).toBe(0x4E);
     expect(bytes[3]).toBe(0x47);
 
-    const { width, height } = getPngDimensions(`data:image/png;base64,${bytes.toString('base64')}`);
+    const { width, height } = getPngIHDRInfo(bytes);
     expect(width).toBe(1013);
     expect(height).toBe(1500);
   }, 20000);

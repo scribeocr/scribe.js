@@ -5073,13 +5073,13 @@ function textMarkupDrawOps(subtype, color, opacity, quads) {
  *   WebP quality 1.0 encodes losslessly in Chromium.
  * @param {?RenderEdits} [edits] - Edit records for this page plus the page dimensions in the records' page-pixel frame.
  *   Glyphs covered by `deleteText` rects are suppressed, matching what the PDF exporter removes.
- * @param {{ transparent?: boolean }} [options] - `transparent` leaves the page background unpainted and returns a 'png' render as a `blob` that keeps its alpha channel.
- * @returns {Promise<{dataUrl?: string, blob?: Blob, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string,
+ * @param {{ transparent?: boolean }} [options] - `transparent` leaves the page background unpainted and returns a 'png' render that keeps its alpha channel.
+ * @returns {Promise<{bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string,
  *   perf?: {prepMs: number, drawMs: number, decodeMs: number, flushMs: number}}>}
- *   The rendered image in `dataUrl` ('png'), `blob` ('jpeg'/'webp', or a transparent 'png'), or `bitmap` ('bitmap').
- *   A 'png' `dataUrl` of a page with no color is single-channel.
- *   'bitmap' falls back to a PNG `dataUrl` when the canvas is not a real OffscreenCanvas (Node).
- *   On failure `ok` is false and the image is a blank PNG `dataUrl`, whatever `outputFormat` requested.
+ *   The rendered image as encoded `bytes` ('png', 'jpeg', 'webp'), or as a `bitmap` ('bitmap').
+ *   A 'png' of a page with no color is single-channel.
+ *   'bitmap' falls back to PNG `bytes` when the canvas is not a real OffscreenCanvas (Node).
+ *   On failure `ok` is false and `bytes` is a blank PNG, whatever `outputFormat` requested.
  *   `drawMs - decodeMs` estimates the recurring cost of re-rendering the page.
  */
 export async function renderPdfPageAsImage(
@@ -5125,7 +5125,7 @@ export async function renderPdfPageAsImage(
     cCtx.fillRect(0, 0, w, h);
     const _imgData = cCtx.getImageData(0, 0, w, h);
     const out = {
-      dataUrl: await buildPngDataUrl(_imgData, 'gray'), ok: false, failReason: 'corrupt_encrypted',
+      bytes: await buildPngBytes(_imgData, 'gray'), ok: false, failReason: 'corrupt_encrypted',
     };
     ca.closeDrawable(c);
     return out;
@@ -8738,20 +8738,20 @@ export async function renderPdfPageAsImage(
     blankCtx.fillRect(0, 0, canvasWidth, canvasHeight);
     const blankData = blankCtx.getImageData(0, 0, canvasWidth, canvasHeight);
     const blankResult = {
-      dataUrl: await buildPngDataUrl(blankData, 'gray'), ok: false, failReason, failDetail,
+      bytes: await buildPngBytes(blankData, 'gray'), ok: false, failReason, failDetail,
     };
     ca.closeDrawable(blankCanvas);
     return blankResult;
   }
 
-  // The canvas encoder keeps alpha, where buildPngDataUrl strips it.
+  // The canvas encoder keeps alpha, where buildPngBytes strips it.
   if (options.transparent) {
     const tFlushStart = performance.now();
-    const blob = await canvas.convertToBlob({ type: 'image/png', mime: 'image/png' });
+    const bytes = await ca.encodeCanvas(canvas, 'image/png');
     perf.flushMs = performance.now() - tFlushStart;
     ca.closeDrawable(canvas);
     return {
-      blob, ok: true, perf,
+      bytes, ok: true, perf,
     };
   }
 
@@ -8773,18 +8773,13 @@ export async function renderPdfPageAsImage(
     };
   }
 
-  // JPEG/WebP output: encode the canvas directly to a Blob, skipping getImageData and the PNG build.
-  // Pass both `type` (the W3C OffscreenCanvas option browsers read) and `mime` (the option the Node @scribe.js/canvas fork reads).
-  // Given only `type`, the fork ignores the format and falls back to PNG.
-  // WebP at quality 1.0 encodes losslessly in Chromium.
   if (outputFormat === 'jpeg' || outputFormat === 'webp') {
-    const mime = outputFormat === 'webp' ? 'image/webp' : 'image/jpeg';
     const tFlushStart = performance.now();
-    const blob = await canvas.convertToBlob({ type: mime, mime, quality });
+    const bytes = await ca.encodeCanvas(canvas, outputFormat === 'webp' ? 'image/webp' : 'image/jpeg', quality);
     perf.flushMs = performance.now() - tFlushStart;
     ca.closeDrawable(canvas);
     return {
-      blob, ok: true, perf,
+      bytes, ok: true, perf,
     };
   }
 
@@ -8792,10 +8787,10 @@ export async function renderPdfPageAsImage(
   const tFlushStart = performance.now();
   const imageData = ctx.getImageData(0, 0, canvasWidth, canvasHeight);
   // `pageHasColor` can count color that is never drawn, but a page with nothing to draw is white.
-  const dataUrl = await buildPngDataUrl(imageData, drawOps.length > 0 && pageHasColor ? 'color' : 'gray');
+  const bytes = await buildPngBytes(imageData, drawOps.length > 0 && pageHasColor ? 'color' : 'gray');
   perf.flushMs = performance.now() - tFlushStart;
   const result = {
-    dataUrl, ok: true, perf,
+    bytes, ok: true, perf,
   };
   ca.closeDrawable(canvas);
   return result;
@@ -8861,13 +8856,14 @@ async function deflateViaCompressionStream(raw) {
 }
 
 /**
- * Assemble a PNG byte stream from an already-deflated IDAT payload and convert it to a base64 data URL.
+ * Assemble a PNG byte stream from an already-deflated IDAT payload.
  * @param {number} width
  * @param {number} height
  * @param {boolean} isGray
  * @param {Uint8Array} compressedData
+ * @returns {Uint8Array}
  */
-function assemblePngDataUrl(width, height, isGray, compressedData) {
+function assemblePng(width, height, isGray, compressedData) {
   const ihdr = new Uint8Array(13);
   const ihdrView = new DataView(ihdr.buffer);
   ihdrView.setUint32(0, width);
@@ -8888,36 +8884,27 @@ function assemblePngDataUrl(width, height, isGray, compressedData) {
   pngBytes.set(ihdrChunk, pos); pos += ihdrChunk.length;
   pngBytes.set(idatChunk, pos); pos += idatChunk.length;
   pngBytes.set(iendChunk, pos);
-
-  // Buffer's native base64 is far faster than the String.fromCharCode plus btoa loop below, so this branch is not redundant.
-  if (typeof Buffer !== 'undefined') {
-    return `data:image/png;base64,${Buffer.from(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength).toString('base64')}`;
-  }
-  let binary = '';
-  for (let i = 0; i < pngBytes.length; i++) {
-    binary += String.fromCharCode(pngBytes[i]);
-  }
-  return `data:image/png;base64,${btoa(binary)}`;
+  return pngBytes;
 }
 
 /**
- * Build a compressed PNG data URL from RGBA canvas ImageData.
+ * Build compressed PNG bytes from RGBA canvas ImageData.
  *
  * @param {ImageData} imageData - RGBA pixel data from canvas getImageData()
- * @param {'gray'|'color'} colorMode - 'gray' → colorType 0, else colorType 2
- * @returns {Promise<string>} PNG as data:image/png;base64,... URL
+ * @param {'gray'|'color'} colorMode - 'gray' for colorType 0, 'color' for colorType 2
+ * @returns {Promise<Uint8Array>}
  */
-async function buildPngDataUrl(imageData, colorMode) {
+async function buildPngBytes(imageData, colorMode) {
   const { width, height, data } = imageData;
   const isGray = colorMode === 'gray';
   const raw = upFilterRows(data, width, height, isGray ? 'gray' : 'rgb');
   const compressed = await deflateCompressed(raw);
-  return assemblePngDataUrl(width, height, isGray, compressed);
+  return assemblePng(width, height, isGray, compressed);
 }
 
 export { buildFontFromCFF as _buildFontFromCFF };
 export { type1ShadingToAxial as _type1ShadingToAxial };
 export { parseShadings as _parseShadings };
 export { cssGenericForFontObj as _cssGenericForFontObj };
-export { buildPngDataUrl as _buildPngDataUrl };
+export { buildPngBytes as _buildPngBytes };
 export { imageInfoToBitmap as _imageInfoToBitmap };
