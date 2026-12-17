@@ -7,6 +7,7 @@ import { bboxToPageSpace } from '../../../js/addHighlights.js';
 import { docxStrings } from '../../../js/export/resources/docxFiles.js';
 import { scribeDocDefaults } from '../../../js/containers/scribeDocDefaults.js';
 import { makeIconButton } from './toolbar.js';
+import { knownPageCounts } from './tools.js';
 import { resolveActiveSheet } from '../viewerTablePreview.js';
 
 const modeIcon = (inner) => `<svg viewBox="0 0 17 17" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" style="pointer-events:none;display:block;width:100%;height:100%;" aria-hidden="true">${inner}</svg>`;
@@ -116,12 +117,15 @@ const formatOf = (id) => /** @type {ExportFormat} */ (EXPORT_FORMATS.find((f) =>
 
 /**
  * Return whether `doc` has any words.
- * Returns `true` provisionally while `doc._textArriving` is set.
- * @param {?import('../../../js/containers/scribeDoc.js').ScribeDoc & {_textArriving?: boolean}} doc
- * @returns {boolean}
+ * Uses the saved-file page table while page records are still loading.
+ * @param {?import('../../../js/containers/scribeDoc.js').ScribeDoc} doc
+ * @returns {?boolean} Null while text is still loading and no saved page table is available.
  */
-export const docHasWords = (doc) => !!doc
-  && (!!doc._textArriving || doc.pageMetrics.some((pm, n) => (doc.pageStore.pageCounts(n)?.words || 0) > 0));
+export const docHasWords = (doc) => {
+  if (!doc) return false;
+  if (doc._textReadySettle && !doc._savedTable) return null;
+  return doc.pageMetrics.some((pm, n) => (knownPageCounts(doc, n)?.words || 0) > 0);
+};
 
 const PANE_RULES = '  .scribe-export-body {\n    position:relative;\n    margin:0 auto;\n  }\n  .scribe-page {\n    background:#fff;\n    box-shadow:var(--scribe-page-shadow);\n  }\n';
 const BOXES_RULES = '  .scribe-word {\n    outline:1px solid rgba(28,98,212,.45);\n    outline-offset:1px;\n  }\n';
@@ -917,7 +921,7 @@ export function createExportTool(app) {
     closeRoleMenu();
     paneBody.replaceChildren();
     paneStyle.textContent = '';
-    if (format().needsWords && !docHasWords(doc)) {
+    if (format().needsWords && docHasWords(doc) === false) {
       layoutPane();
       paneNote(`This document has no text, so there is nothing to export as ${format().label}.`);
       return;
@@ -1548,7 +1552,7 @@ export function createExportTool(app) {
    * @param {ExportFormat} f
    * @param {?import('../../../js/containers/scribeDoc.js').ScribeDoc} doc
    */
-  const formatAllowed = (f, doc) => !!doc && (!f.needsWords || docHasWords(doc));
+  const formatAllowed = (f, doc) => !!doc && (!f.needsWords || docHasWords(doc) === true);
   const syncPick = () => {
     const f = format();
     pickBtn.innerHTML = `${esc(f.label)} (${esc(f.ext)}) ${CARET_SVG}`;
@@ -1588,7 +1592,7 @@ export function createExportTool(app) {
       b.classList.toggle('on', on);
       b.setAttribute('aria-checked', on ? 'true' : 'false');
       b.disabled = !formatAllowed(f, doc);
-      if (b.disabled) b.title = 'The document has no text to export';
+      if (b.disabled) b.title = docHasWords(doc) === null ? 'The document is still loading' : 'The document has no text to export';
       b.addEventListener('click', () => { closePick(); setFormat(f.id); });
       return b;
     }));
@@ -1967,6 +1971,7 @@ export function createExportTool(app) {
     if (settings.format === id) return;
     settings.format = id;
     syncOptions();
+    syncExportBtn();
     syncPageMarks();
     if (active && view !== 'page') remount();
   };
@@ -1980,8 +1985,9 @@ export function createExportTool(app) {
     if (!active && view !== 'page') setView('page');
     syncSeg();
     if (active) {
-      if (!formatAllowed(format(), sv.doc)) settings.format = 'pdf';
+      if (format().needsWords && docHasWords(sv.doc) === false) settings.format = 'pdf';
       syncOptions();
+      syncExportBtn();
       hookEdits(sv);
       sv.pageMarks = pageMarks;
       syncPageMarks(sv);

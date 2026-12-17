@@ -143,9 +143,12 @@ export function createModeController(app) {
     picks += 1;
     if (tab.mode && current() === tab.mode && app.doc === tab.doc) turnOff();
     if (tab.mode) entries.get(tab.mode)?.tool.ended?.();
+    const hadSession = !!tab.session;
     tab.mode = null;
     tab.session = null;
     tab.modePair = null;
+    // Queued text recognition waits for active edit sessions to end, so notify each document library instance after clearing the session.
+    if (hadSession) for (const inst of app._libraryInstances) inst.sessionEnded?.();
   };
 
   /**

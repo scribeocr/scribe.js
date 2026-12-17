@@ -131,13 +131,19 @@ export const folderNameProblem = (name) => {
  * @property {number} lastOpened - Epoch ms; 0 when never opened.
  * @property {'pending'|'indexed'|'error'|'missing'|'changed'} status
  * @property {?('text'|'ocr'|'image')} [pdfType] - The import's document verdict.
- * @property {number} [ocrShallow] - Pages the conservative automatic OCR selection would recognize. Informational only.
- * @property {number} [ocrDeep] - Pages the deep automatic OCR selection would recognize, which drives Recognize eligibility and the queued run's scope.
- *    Never a user-facing claim about the document.
+ * @property {boolean} [layerTrusted] - Whether the document's existing OCR layer is kept as its text.
+ *    False when the layer quality estimate scores it under 0.85 or finds too little text to score.
+ * @property {number} [pagesToRecognize] - Pages a recognition run would send to the engine under the `usePDFText` policy derived from `layerTrusted`.
+ *    0 once recognition is saved, and for a document with an attached OCR file or a portfolio.
  * @property {number} [editedAt] - Epoch ms of the last checkpoint save that followed edits, absent while the sidecar is as imported.
  * @property {number} [recognizedAt] - Epoch ms when text recognition last completed for this document.
- * @property {boolean} [ocrQueued] - Waiting in the recognition queue, and stored so the queue resumes after a reload.
- * @property {string} [ocrError] - Why the last recognition attempt did not finish, cleared by the next request or completed run.
+ * @property {boolean} [ocrQueued] - Whether the document is waiting in the recognition queue or being recognized.
+ *    Stored so the queue resumes after a reload.
+ * @property {boolean} [ocrAuto] - Whether the queued recognition was started automatically rather than by user request.
+ * @property {boolean} [ocrDeclined] - Whether the user declined recognition for this document.
+ *    Suppresses automatic runs and prompts until the user requests recognition explicitly.
+ * @property {string} [ocrError] - Error message from the last failed recognition attempt.
+ *    Cleared by the next recognition request or completed run.
  * @property {string} [ocrFile] - Name of the OCR file beside the source file that the import used.
  * @property {string} [ocrFileNote] - What the import did to align that OCR file, when its page count differed from the PDF's.
  * @property {string} [ocrFileError] - Why the OCR file beside the source file was not used, when there was one.
@@ -164,6 +170,10 @@ export const folderNameProblem = (name) => {
  * @property {Object<string, LibraryDocEntry>} docs
  * @property {string[]} [dirs] - Every subdirectory seen at the last folder scan, empty ones included.
  * @property {string[]} [others] - Every non-PDF file seen at the last folder scan, for the optional "Other files" listing.
+ * @property {boolean} [recognizeAuto] - Whether documents added to the document library are recognized on arrival, up to the page cap.
+ *    On when absent.
+ * @property {boolean} [recognizePaused] - Whether the recognition queue is paused.
+ * @property {string[]} [recognizeLangs] - The recognition language last chosen while this document library was open.
  */
 
 /**

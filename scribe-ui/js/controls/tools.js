@@ -3126,6 +3126,21 @@ export function fallBackToPdfText(doc) {
   });
 }
 
+/**
+ * Return whether a document's existing OCR layer should be kept as its text.
+ * @param {import('../../../js/containers/scribeDoc.js').ScribeDoc} doc - Its text must be loaded.
+ */
+export async function layerTrustedOf(doc) {
+  const quality = await doc.estimateOcrLayerQuality({ minAccuracy: 0.85 });
+  return quality.status === 'scored' ? !quality.belowMinAccuracy : quality.status !== 'too-little-text';
+}
+
+/**
+ * Build the `usePDFText` option used with `ocrPages: 'autoShallow'` for page counts and recognition runs.
+ * @param {boolean} layerTrusted
+ */
+export const recognitionTextPolicy = (layerTrusted) => ({ native: { main: true, supp: true }, ocr: { main: layerTrusted, supp: true } });
+
 const EDIT_TEXT_SVG = modeIcon('<path d="M2.5 4.5h12M2.5 7.5h7M2.5 10.5h4"/><path d="M12.5 7.5l2 2-5 5h-2v-2z"/>');
 
 /**
@@ -3235,16 +3250,25 @@ export const whenTextArrived = async (doc) => {
 export const DOCUMENT_IMPORT_SOURCES = new Set(['docx', 'md', 'text']);
 
 /**
+ * Return a page's word counts and text source.
+ * Falls back to the saved-file page table while page records are still loading.
+ * @param {import('../../../js/containers/scribeDoc.js').ScribeDoc} doc
+ * @param {number} n
+ * @returns {?{words: number, nativeWords: number, textSource: ?string}} Null when no counts are available for the page.
+ */
+export const knownPageCounts = (doc, n) => doc.pageStore.pageCounts(n) ?? doc._savedTable?.pages[n] ?? null;
+
+/**
  * Whether `doc` has machine-read words to proofread.
- * A document whose text is still arriving counts until it settles.
+ * Returns true while text is still loading and no saved page table is available.
  * @param {?import('../../../js/containers/scribeDoc.js').ScribeDoc} doc
  * @returns {boolean}
  */
 export const docProofreadable = (doc) => {
   if (!doc || doc.pageMetrics.length === 0) return false;
-  if ('_textArriving' in doc && doc._textArriving) return true;
+  if (doc._textReadySettle && !doc._savedTable) return true;
   return doc.pageMetrics.some((pm, n) => {
-    const counts = doc.pageStore.pageCounts(n);
+    const counts = knownPageCounts(doc, n);
     return !!counts && !DOCUMENT_IMPORT_SOURCES.has(counts.textSource) && counts.words > counts.nativeWords;
   });
 };

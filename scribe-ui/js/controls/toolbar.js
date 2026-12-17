@@ -479,7 +479,7 @@ export function createOpenControls(scribe, rootElem, onFiles) {
  * @returns {{
  *   menuWrap: HTMLSpanElement, triggerElem: HTMLSpanElement, menuElem: HTMLDivElement,
  *   addAction: (label: string, iconSvg: string, onClick: () => void, accel?: string) => HTMLDivElement,
- *   addToggle: (label: string, iconSvg: string, getState: () => boolean, onToggle: () => void) => { item: HTMLDivElement, sync: () => void },
+ *   addToggle: (label: string, iconSvg: string, getState: () => boolean, onToggle: () => void) => { item: HTMLDivElement, sync: () => void, remove: () => void },
  *   addSubmenu: (label: string, iconSvg: string) => { wrap: HTMLDivElement, setItems: (rows: Array<'sep' | { label: string, onClick: () => void, onRemove?: () => void }>) => void },
  *   addSeparator: () => HTMLDivElement, close: () => void, destroy: () => void,
  * }}
@@ -604,7 +604,12 @@ export function createAppMenu(rootClass) {
     menuElem.appendChild(item);
     toggleSyncs.push(sync);
     sync();
-    return { item, sync };
+    const remove = () => {
+      item.remove();
+      const at = toggleSyncs.indexOf(sync);
+      if (at >= 0) toggleSyncs.splice(at, 1);
+    };
+    return { item, sync, remove };
   };
 
   const addSeparator = () => {
@@ -1509,6 +1514,7 @@ export function createTabStrip({
  * Build the find/search bar and its behaviors.
  * @param {import('../../viewer.js').ScribeViewer} initialViewer
  * @param {HTMLElement} rootElem - The app's root element (used to scope the Ctrl/Cmd+F shortcut).
+ * @param {?(() => void)} [onOpen] - Called when the bar opens for the user to type in.
  * @returns {{
  *   searchElem: HTMLSpanElement, findGroupElem: HTMLSpanElement,
  *   searchInputElem: HTMLInputElement, searchCounterElem: HTMLSpanElement,
@@ -1517,7 +1523,7 @@ export function createTabStrip({
  *   installFindShortcut: () => (() => void), rebind: (viewer: import('../../viewer.js').ScribeViewer) => Promise<void>
  * }}
  */
-export function createSearchBar(initialViewer, rootElem) {
+export function createSearchBar(initialViewer, rootElem, onOpen = null) {
   let scribe = initialViewer;
   const searchElem = makeIconButton('Find', barIcon('find'));
   searchElem.dataset.tipKey = shortcutLabel('F');
@@ -1644,6 +1650,7 @@ export function createSearchBar(initialViewer, rootElem) {
     if (focus) {
       searchInputElem.focus();
       searchInputElem.select();
+      onOpen?.();
     }
     // A retained query gets its highlights and its active match back, but the view must not move until the user types or steps through matches.
     if (!searchInputElem.value.trim()) return;
@@ -5368,12 +5375,15 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       background: var(--scribe-accent-soft); border-bottom: 1px solid var(--scribe-line);
       color: var(--scribe-ink); user-select: none;
     }
-    .${r} .scribe-hl-prompt { padding-right: 14px; }
+    /* The recognition prompt is a quiet band of the toolbar's own color, where a mode's banner is tinted. */
+    .${r} .scribe-hl-prompt { padding-right: 14px; background: var(--scribe-surface); }
     .${r} .scribe-hl-prompt-text { flex: 1 1 auto; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .${r} .scribe-mode-banner-ic { display: inline-flex; width: 17px; height: 17px; color: var(--scribe-accent); flex: none; }
     .${r} .scribe-mode-banner-name { font-size: 12.5px; font-weight: 650; white-space: nowrap; }
     .${r} .scribe-mode-banner-dot { color: var(--scribe-ink-3); }
     .${r} .scribe-mode-banner-hint { font-size: 12px; color: var(--scribe-ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    /* The hint and the prompt's sentence select as text; the bar's controls keep the bar's none, and the coarse state keeps the touch policy. */
+    .${r}:not(.scribe-coarse) .scribe-mode-banner-hint, .${r}:not(.scribe-coarse) .scribe-hl-prompt-text { -webkit-user-select: text; user-select: text; }
     .${r} .scribe-mode-banner-done {
       margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: 6px;
       padding: 3px 12px; border: none; border-radius: 6px; background: transparent;

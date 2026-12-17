@@ -38,8 +38,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // The shell runs a native menu's action here as a user gesture, since a file or folder picker opens only under one.
   runMenuAction: (id) => { if (menuActionHandler) menuActionHandler(id); },
   sendMenuState: (state) => ipcRenderer.send('menu-state', state),
-  getPowerState: () => ipcRenderer.invoke('power-state'),
-  onPowerChanged: (callback) => ipcRenderer.on('power-changed', (_event, data) => callback(data)),
+  holdAwake: (on) => ipcRenderer.send('hold-awake', !!on),
   minimize: () => ipcRenderer.send('window-minimize'),
   toggleMaximize: () => ipcRenderer.send('window-maximize-toggle'),
   toggleFullScreen: () => ipcRenderer.send('window-fullscreen-toggle'),

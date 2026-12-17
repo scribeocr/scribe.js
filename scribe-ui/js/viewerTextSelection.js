@@ -1235,7 +1235,32 @@ export class TextSelection {
 
     const { n, x, y } = this.viewer.clientToPage(event.clientX, event.clientY);
     const idx = this.index(n);
-    if (!idx) { this.clear(); return; }
+    /**
+     * Tell the host once this press on empty space has moved far enough to be a drag.
+     * @param {boolean} textless - Whether the page has no text at all.
+     */
+    const watchDrag = (textless) => {
+      const { clientX, clientY } = event;
+      const stop = () => {
+        window.removeEventListener('pointermove', watch);
+        window.removeEventListener('pointerup', stop);
+        window.removeEventListener('pointercancel', stop);
+      };
+      /** @param {PointerEvent} moved */
+      const watch = (moved) => {
+        if (Math.hypot(moved.clientX - clientX, moved.clientY - clientY) < 6) return;
+        stop();
+        this.viewer.onTextlessDrag?.(n, textless);
+      };
+      window.addEventListener('pointermove', watch);
+      window.addEventListener('pointerup', stop);
+      window.addEventListener('pointercancel', stop);
+    };
+    if (!idx) {
+      this.clear();
+      watchDrag(true);
+      return;
+    }
 
     if (event.altKey) {
       // Alt+drag selects a rectangle of the page rather than a run of reading order: the right gesture for a table column, and one a linear DOM selection cannot express at all.
@@ -1266,7 +1291,11 @@ export class TextSelection {
       // Selectability matches the I-beam, so a dead-space press dismisses instead of snapping to the nearest caret.
       if (!this.isOverText(event.clientX, event.clientY)) {
         this.clear();
-        if (!linkArm) { this.viewer.scrollContainer.focus({ preventScroll: true }); return; }
+        if (!linkArm) {
+          this.viewer.scrollContainer.focus({ preventScroll: true });
+          watchDrag(false);
+          return;
+        }
         // A link can sit over dead space, so its press still arms the release confirmation.
         this._drag = {
           anchor: null, granularity, pointerId: event.pointerId, box: null, editWord: null, linkArm,

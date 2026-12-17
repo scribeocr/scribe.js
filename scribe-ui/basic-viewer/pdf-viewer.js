@@ -36,9 +36,9 @@ import {
 } from '../js/editTextStyle.js';
 import { createCommentsPanel, COMMENT_SVG } from '../js/controls/commentsPanel.js';
 import {
-  createHighlightTool, createDropZone, openDocumentFromFile, pdfFromImages, filesNamedForPdf, createRedactTool, createEditTextTool,
+  createHighlightTool, createDropZone, openDocumentFromFile, pdfFromImages, filesNamedForPdf, layerTrustedOf, recognitionTextPolicy, createRedactTool, createEditTextTool,
   createGraphicsEditTool, createFillSignTool, createEditPagesTool, createRecognizeTextTool, createExtractTablesTool, createInspectDocumentTool,
-  createProofreadTextTool, createCompareVersionsTool, docProofreadable, DOCUMENT_IMPORT_SOURCES,
+  createProofreadTextTool, createCompareVersionsTool, docProofreadable, knownPageCounts, DOCUMENT_IMPORT_SOURCES,
 } from '../js/controls/tools.js';
 import { createExportTool, docHasWords } from '../js/controls/exportTool.js';
 import { createModeController } from '../js/controls/modes.js';
@@ -349,6 +349,12 @@ const STOP_SVG = editIcon('<circle cx="12" cy="12" r="8.5"/><rect x="9" y="9" wi
 const PROOF_PREV_SVG = editIcon('<path d="M15 6l-6 6 6 6"/>');
 const PROOF_NEXT_SVG = editIcon('<path d="M9 6l6 6-6 6"/>');
 const RECOGNIZE_LANGS = [['eng', 'English'], ['deu', 'German'], ['fra', 'French'], ['spa', 'Spanish'], ['ita', 'Italian']];
+/** Recognize Text banner hints for queued document library recognition runs, keyed by wait reason. */
+const WAITING_HINTS = {
+  index: 'Waiting: this document is being indexed first.',
+  other: 'Waiting: another document is being recognized.',
+  queue: 'Waiting: queued for recognition.',
+};
 /**
  * Wrap SVG in a stroked icon for the app menu's 16px slots.
  * One unit of its 16-unit grid is one pixel, so 1-unit strokes centered on half units cover whole pixels.
@@ -392,7 +398,10 @@ const ICON_ROTATE_RIGHT = appMenuIcon('<path d="M11.8 6A5 5 0 1 1 7.5 3.5h2M7.5 
  * @typedef {{docOpen: boolean, split: boolean,
  *   coverEnabled: boolean, coverChecked: boolean, darkChecked: boolean,
  *   fieldsEnabled: boolean, fieldsChecked: boolean, library: boolean, libraryConnected: boolean, closeFolderLabel: string,
- *   indexing: 'running'|'paused'|'idle', closeTab: boolean, folderId: ?string}} MenuState
+ *   indexing: 'running'|'paused'|'idle', closeTab: boolean, folderId: ?string,
+ *   recognition: {state: 'running'|'paused'|'none'|'idle', docs: number, pages: number}, recognizeAuto: ?boolean}} MenuState
+ *   `recognition` reports the state of the menu item that recognizes the whole document library and the counts it would queue when idle.
+ *   `recognizeAuto` is whether documents are recognized as they arrive, or null where that is not offered.
  */
 
 // A release still travelling down this fast, in px/ms, closes the panel.
@@ -974,8 +983,18 @@ class ScribePDFViewer {
      *   save: HTMLButtonElement, discard: HTMLButtonElement, exit: HTMLSpanElement}}
      */
     this._modeBannerParts = null;
-    /** @type {?HTMLDivElement} The prompt to recognize, shown while the highlighter is on over a document with no text. */
-    this._highlightPrompt = null;
+    /** @type {?HTMLDivElement} Prompt banner that offers recognition for the lane's document or shows status for a recognition run. */
+    this._recognizePrompt = null;
+    /** Whether the recognition prompt banner is currently shown. */
+    this._recognizePromptOn = false;
+    /** @type {WeakSet<object>} Documents eligible for the recognition prompt after a user search, selection, or highlight attempt. */
+    this._recognizePrompted = new WeakSet();
+    /** @type {WeakMap<object, boolean>} Whether each document outside a document library keeps its existing OCR layer. */
+    this._layerTrusted = new WeakMap();
+    /** @type {WeakMap<object, Promise<boolean>>} Cached OCR layer quality estimate promise per document. */
+    this._layerEstimates = new WeakMap();
+    /** @type {WeakSet<object>} Documents opened outside a document library with a user-supplied OCR file. */
+    this._textFileDocs = new WeakSet();
     /** @type {?Object} The running comparison of the Compare Versions mode, or null. */
     this._compare = null;
     /** @type {?HTMLSpanElement} */
@@ -990,11 +1009,16 @@ class ScribePDFViewer {
     /** @type {WeakMap<object, string>} Documents recognized this session, keyed to the run's language signature, and never exported. */
     this._recognizeRuns = new WeakMap();
     /**
-     * The recognition run in flight. One run at a time.
-     * @type {?{doc: import('../../js/containers/scribeDoc.js').ScribeDoc, controller: AbortController,
-     *   phase: 'running'|'canceling'|'finishing', seen: Set<number>, total: number, mode: 'speed'|'quality', statusWidth: number}}
+     * Active viewer-initiated recognition run for a document outside any document library.
+     * @type {?{doc: import('../../js/containers/scribeDoc.js').ScribeDoc, cancel: () => void, ended?: Promise<unknown>,
+     *   phase: 'running'|'canceling'|'finishing', done: number, total: number, mode: 'speed'|'quality', statusWidth: number}}
      */
     this._recognizeRun = null;
+    /**
+     * Active document-library recognition run for a document open in a tab.
+     * @type {ScribePDFViewer['_recognizeRun']}
+     */
+    this._queueRun = null;
     /** The document whose last run did not finish, so the row can say so until the next Start. */
     this._recognizeFailedDoc = null;
     /** @type {?HTMLDivElement} The docked verb bar for the picked line or placement. */
@@ -1102,7 +1126,10 @@ class ScribePDFViewer {
         colors: highlightColors, defaultColor: defaultHighlightColor ?? highlightColors[0], rootClass: ROOT_CLASS,
       })
       : null;
-    this._highlightTool?.highlightElem.addEventListener('click', () => this._syncHighlightPrompt());
+    this._highlightTool?.highlightElem.addEventListener('click', () => this._syncRecognizePrompt());
+    this.scribe.onTextlessDrag = (n, textless) => {
+      if (this.doc && (textless || this._recognizeMask(this.doc)?.[n])) this._promptRecognize();
+    };
 
     /** @type {?ReturnType<typeof createSearchBar>} */
     this._searchBar = null;
@@ -1284,6 +1311,8 @@ class ScribePDFViewer {
         'open-folder': () => this._library?.openFolder?.(),
         'close-folder': () => this._library?.closeFolder?.(),
         'pause-indexing': () => this._library?.toggleIndexingPause?.(),
+        'recognize-all': () => this._library?.runRecognitionRow?.(),
+        'recognize-auto': () => this._library?.toggleAutoRecognize?.(),
         'library-storage': () => this._library?.openStorage?.(),
       };
       appMenu.addAction('Open file', OPEN_SVG, this._menuCommands.open, shortcutLabel('O'));
@@ -1394,7 +1423,7 @@ class ScribePDFViewer {
       this._toolbarButtonsElem = toolbarButtons;
 
       // Find / search controls (right-aligned).
-      this._searchBar = createSearchBar(this.scribe, this.pdfViewerElem);
+      this._searchBar = createSearchBar(this.scribe, this.pdfViewerElem, () => this._promptRecognize());
       // The find bar floats (absolute) under the toolbar, so it must hang off `toolbarElem` (the positioned ancestor) rather than the right-zone flex row.
       // Otherwise showing it would reflow the other controls.
       toolbarElem.appendChild(this._searchBar.findGroupElem);
@@ -2545,7 +2574,14 @@ class ScribePDFViewer {
     this._syncDocGatedControls();
     // Deferred text extraction can add the first visible native words after load.
     const loadedDoc = this.doc;
-    loadedDoc?.textReady?.then(() => { if (this.doc === loadedDoc) this._syncDocGatedControls(); }).catch(() => {});
+    loadedDoc?.textReady?.then(async () => {
+      // Documents owned by a document library are estimated during indexing.
+      const tab = this._tabs.find((t) => t.doc === loadedDoc);
+      if (tab?.libraryOwner == null && !loadedDoc._textMissing) await this._estimateLayer(loadedDoc);
+      if (this.doc !== loadedDoc) return;
+      this._syncDocGatedControls();
+      this._syncModeBanner();
+    }).catch(() => {});
 
     // A load is not a user toggle, so the reopened rail lands instantly rather than sliding in.
     if (!prev && !this._phoneUi && this._sidebarWhenLoaded && !this._activeSidebar) {
@@ -2729,6 +2765,7 @@ class ScribePDFViewer {
         // deferText: the tab displays immediately. Extraction continues behind `doc.textReady`, and starts once the tab has asked for its first screen.
         let startText = () => {};
         const textStart = new Promise((resolve) => { startText = resolve; });
+        let textFileUsed = named.ocrFiles.length > 0;
         doc = await openDocumentFromFile(pdf, {
           deferText: true,
           textStart,
@@ -2736,6 +2773,7 @@ class ScribePDFViewer {
           ocrFiles: named.ocrFiles,
           scribeFiles: named.scribeFiles,
           onOcrFileRejected: (err) => {
+            textFileUsed = false;
             const text = err.name === 'OcrPageMismatchError'
               ? `PDF has ${pages(err.pageCount ?? 0)}, text data has ${pages(err.ocrPages ?? 0)}. Text data could not be aligned with PDF.`
               : `${named.ocrFiles[0].name} could not be read as text data.`;
@@ -2750,6 +2788,7 @@ class ScribePDFViewer {
           await this._openPortfolio(doc, pdf.name || 'Portfolio');
           continue;
         }
+        if (textFileUsed) this._textFileDocs.add(doc);
         const match = doc.inputData.ocrPageMatch;
         if (match) notice = { kind: 'warn', lead: 'Text misalignment repaired', text: `PDF has ${pages(doc.inputData.pageCount)}, text data has ${pages(match.ocrPages)}. Text data auto-aligned with PDF.` };
         opened.push({
@@ -2773,6 +2812,7 @@ class ScribePDFViewer {
       try {
         doc = await scribe.openDocument(others);
         if (!doc || doc.inputData.pageCount === 0) throw new Error('no pages');
+        if (others.some((f) => !(f.type || '').startsWith('image/') && extOf(f) !== 'scribe')) this._textFileDocs.add(doc);
         const name = others.length === 1 ? others[0].name : `${others[0].name} +${others.length - 1}`;
         opened.push({ doc, name });
       } catch (err) {
@@ -3252,9 +3292,7 @@ class ScribePDFViewer {
     const wasActive = i === this._activeTab;
     const pos = this._groupTabs(0).indexOf(removed);
     this._tabs.splice(i, 1);
-    // A library tab with unsaved edits writes its sidecar first, and closes only once that settles.
-    Promise.all(this._libraryInstances.map((inst) => inst.saveTabIfDirty(removed))).catch(() => {})
-      .then(() => removed.doc.close().catch(() => {}));
+    this._closeTabDoc(removed);
 
     const lane = this._groupTabs(0);
     if (lane.length === 0) {
@@ -3281,6 +3319,19 @@ class ScribePDFViewer {
       this._renderTabs();
     }
     return true;
+  }
+
+  /**
+   * Close the document of a tab that has left the strip.
+   * @param {ViewerTab} tab
+   */
+  _closeTabDoc(tab) {
+    const own = this._recognizeRun?.doc === tab.doc ? this._recognizeRun : null;
+    own?.cancel();
+    this._libraryRunEnded(tab.doc, false);
+    const saved = Promise.all(this._libraryInstances.map((inst) => inst.saveTabIfDirty(tab))).catch(() => {});
+    const kept = this._libraryInstances.some((inst) => inst.keepRecognizing?.(tab, saved));
+    saved.then(() => own?.ended).then(() => { if (!kept) tab.doc.close().catch(() => {}); });
   }
 
   /**
@@ -4198,10 +4249,7 @@ class ScribePDFViewer {
     this._removeTab(tab);
     // A view item shows the lane's document, which stays open with the lane.
     if (tab.view) this._dropSideView(tab);
-    else {
-      Promise.all(this._libraryInstances.map((inst) => inst.saveTabIfDirty(tab))).catch(() => {})
-        .then(() => tab.doc.close().catch(() => {}));
-    }
+    else this._closeTabDoc(tab);
     const rest = this._groupTabs(1);
     if (!rest.length) {
       this._closeGroup();
@@ -4746,7 +4794,7 @@ class ScribePDFViewer {
   _barRects() {
     const root = this.pdfViewerElem.getBoundingClientRect();
     const rects = [new DOMRect(root.left, root.top, root.width, this._topBarsHeight())];
-    const bars = [this._sidebarTabsElem, this._modeBanner, this._highlightPrompt, this._banner,
+    const bars = [this._sidebarTabsElem, this._modeBanner, this._recognizePrompt, this._banner,
       ...this.pdfViewerElem.querySelectorAll('.scribe-am-hd, .scribe-am-strip, .scribe-bm-hd, .scribe-cm-hd')];
     for (const el of bars) {
       const r = el?.getBoundingClientRect();
@@ -4765,7 +4813,7 @@ class ScribePDFViewer {
     return 0;
   }
 
-  /** Stack the overlay banners across the top of the document area, the mode banner above the message banner. */
+  /** Stack the mode banner, recognition prompt, and message banner across the top of the document area. */
   _positionBanners() {
     const top = this._topBarsHeight();
     const panelW = (!this._phoneUi && this._automatePanel?.isOpen()) ? this._automatePanel.width : 0;
@@ -4773,23 +4821,21 @@ class ScribePDFViewer {
     // The highlighter's prompt covers the lane alone, since its button opens Recognize Text on the left document.
     const bannerLeft = `${this._columnWidth()}px`;
     const bannerRight = `${panelW}px`;
-    const promptRight = `${panelW + (g ? this._groupW : 0)}px`;
-    const modeBanners = [this._modeBanner, this._highlightPrompt].filter((el) => !!el);
-    for (const el of modeBanners) {
-      el.style.top = `${top}px`;
-      el.style.right = el === this._highlightPrompt ? promptRight : bannerRight;
-      el.style.left = bannerLeft;
-    }
-    if (this._banner) { this._banner.style.right = bannerRight; this._banner.style.left = bannerLeft; }
-    const modeH = modeBanners.some((el) => el.style.display !== 'none') ? MODE_BANNER_HEIGHT : 0;
-    if (this._banner) this._banner.style.top = `${top + modeH}px`;
+    const modeH = this._modeBanner && this._modeBanner.style.display !== 'none' ? MODE_BANNER_HEIGHT : 0;
+    const promptH = this._recognizePromptOn ? MODE_BANNER_HEIGHT : 0;
+    if (this._modeBanner) Object.assign(this._modeBanner.style, { top: `${top}px`, right: bannerRight, left: bannerLeft });
+    if (this._recognizePrompt) Object.assign(this._recognizePrompt.style, { top: `${top + modeH}px`, right: `${panelW + (g ? this._groupW : 0)}px`, left: bannerLeft });
+    if (this._banner) Object.assign(this._banner.style, { top: `${top + modeH + promptH}px`, right: bannerRight, left: bannerLeft });
     const messageH = (this._banner && this._banner.style.display !== 'none') ? MESSAGE_BANNER_HEIGHT : 0;
+    // The message banner is measured, since its border and any wrapped line make it taller than its nominal height.
+    const bandsH = modeH + promptH + (messageH ? this._banner.offsetHeight : 0);
+    if (this._searchBar) this._searchBar.findGroupElem.style.top = (bandsH && !this._phoneUi) ? `calc(100% + ${(top - this.toolbarHeight) + bandsH + 6}px)` : '';
     // The banners span the sidebar too, so the rail reserves leading scroll space for them to keep its first row's controls reachable.
     // The view-switch strip's band already holds the rows that much lower, so only the overlap past it needs reserving.
     const stripH = (this._sidebarTabsElem && !this._phoneUi) ? SIDEBAR_TABS_HEIGHT : 0;
     // Edit Pages needs the reserve on desktop, since its selection checkboxes overhang the first row's top edge.
     const railModeH = (this._phoneUi || messageH > 0 || (this._editPagesTool && this._editPagesTool.isActive()))
-      ? modeH : 0;
+      ? modeH + promptH : 0;
     if (this._thumbnailPanel) this._thumbnailPanel.setTopInset(Math.max(0, railModeH + messageH - stripH));
     this._shedModeBanner();
   }
@@ -5030,46 +5076,79 @@ class ScribePDFViewer {
   }
 
   /**
-   * Show the prompt to recognize while the highlighter is on and the active document has no text for it to mark.
+   * Offer text recognition for the lane's document.
+   * Call after the user performs an action that requires searchable text.
    */
-  _syncHighlightPrompt() {
+  _promptRecognize() {
+    if (!this.doc || this._activeViewer() !== this.scribe) return;
+    this._recognizePrompted.add(this.doc);
+    this._syncRecognizePrompt();
+  }
+
+  /**
+   * Update the recognition prompt banner for the lane's document.
+   * Shows active progress, queued status, or an offer to recognize the document.
+   */
+  _syncRecognizePrompt() {
     const { doc } = this;
+    const mode = this._modes.current();
     // An empty viewer still holds a document object, so a document counts as open only when it has pages.
-    let show = !!this._highlightTool?.isArmed() && !!this._recognizeTool && !this._phoneUi
-      && !this._modes.current()
-      && !!doc && doc.pageMetrics.length > 0 && !this._frontSurface()
-      && !(this._recognizeRun && this._recognizeRun.doc === doc);
-    // A file's verdict arrives with its text, a moment after it opens.
-    // The prompt stays as it was until then, so it does not drop and return when one scan is opened after another.
-    if (show && doc._textReadySettle) return;
-    if (show) {
-      // A scan can carry native header words, so only non-PDF words or an OCR record count as recognized text.
-      const { pdfMode, imageMode, pdfType, ocrApplied } = doc.inputData;
-      show = (pdfMode ? pdfType === 'image' : imageMode) && !ocrApplied?.some(Boolean)
-        && !doc.pageMetrics.some((pm, n) => {
-          const counts = doc.pageStore.pageCounts(n);
-          return !!counts && counts.words > 0 && counts.textSource !== 'pdf';
-        });
+    const open = !!this._recognizeTool && !this._phoneUi && !!doc && doc.pageMetrics.length > 0 && !this._frontSurface();
+    if (open && this._highlightTool?.isArmed()) this._recognizePrompted.add(doc);
+    /** @type {?{text: string, action: string, act: () => void, disabled?: boolean}} */
+    let line = null;
+    if (open && mode !== 'recognize') {
+      const run = this._runOn(doc);
+      const held = this._libraryRecognition(doc);
+      if (run && run.phase !== 'canceling') {
+        line = {
+          text: `Recognizing ${run.done} of ${run.total} page${run.total === 1 ? '' : 's'}…`,
+          action: 'Cancel',
+          act: () => this._cancelRun(run),
+          // An Accurate run's last pass cannot be interrupted.
+          disabled: run.phase !== 'running',
+        };
+      } else if (held?.waiting) {
+        line = { text: WAITING_HINTS[held.waitingOn ?? 'queue'], action: 'Cancel', act: () => held.inst.cancelRecognize?.(held.tab) };
+      } else if (!mode && this._recognizePrompted.has(doc)) {
+        // Hold the banner unchanged while initial text loading settles, since unsearchable pages cannot be counted yet.
+        if (doc._textReadySettle) return;
+        const offer = this._recognizeOffer(doc);
+        if (offer.pages > 0) {
+          const pages = `${offer.pages} page${offer.pages === 1 ? '' : 's'}`;
+          const text = offer.trusted && offer.pages >= doc.pageMetrics.length
+            ? `This document has no searchable text (${pages}).` : `Searchable text looks incomplete or low-quality (${pages}).`;
+          line = { text, action: 'Recognize Text', act: () => this._startRecognition() };
+        }
+      }
     }
-    if (show && !this._highlightPrompt) {
+    if (line && !this._recognizePrompt) {
       const prompt = document.createElement('div');
       prompt.className = 'scribe-hl-prompt';
       prompt.setAttribute('role', 'status');
+      prompt.style.display = 'none';
       const text = document.createElement('span');
       text.className = 'scribe-hl-prompt-text';
-      text.textContent = 'This document has no text to highlight yet.';
-      const recognize = document.createElement('button');
-      recognize.type = 'button';
-      recognize.className = 'scribe-mode-banner-run';
-      recognize.textContent = 'Recognize Text';
-      recognize.addEventListener('click', () => { this._modes.pick('recognize').catch(() => {}); });
-      prompt.append(text, recognize);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'scribe-mode-banner-run';
+      prompt.append(text, button);
       this.pdfViewerElem.appendChild(prompt);
-      this._highlightPrompt = prompt;
+      this._recognizePrompt = prompt;
     }
-    const display = show ? 'flex' : 'none';
-    if (!this._highlightPrompt || this._highlightPrompt.style.display === display) return;
-    this._highlightPrompt.style.display = display;
+    const prompt = this._recognizePrompt;
+    if (!prompt) return;
+    if (line) {
+      const button = /** @type {HTMLButtonElement} */ (prompt.lastElementChild);
+      /** @type {HTMLElement} */ (prompt.firstElementChild).textContent = line.text;
+      button.textContent = line.action;
+      button.disabled = !!line.disabled;
+      button.onclick = line.act;
+    }
+    if (!!line === this._recognizePromptOn) return;
+    this._recognizePromptOn = !!line;
+    prompt.style.display = line ? 'flex' : 'none';
+    if (this.scribe.scrollContainer) this._relayout();
     this._positionBanners();
   }
 
@@ -5078,8 +5157,8 @@ class ScribePDFViewer {
    * The banner is hidden while no mode is on.
    */
   _syncModeBanner() {
-    // This sync runs for every change of mode and of document, which is how the highlight prompt hears of either.
-    this._syncHighlightPrompt();
+    // _syncModeBanner runs on every mode and document change, so the recognition prompt relies on this call for both.
+    this._syncRecognizePrompt();
     const activeBtn = this._modes.activeBtn();
     if (this._automatePanel) this._automatePanel.syncMode(activeBtn ? activeBtn.ariaLabel : null);
     // The root class lets the stylesheet lift the companion strip above the Fill & Sign bar.
@@ -5142,7 +5221,7 @@ class ScribePDFViewer {
         if (this._recognizeDockUi.parentElement !== this._dockModeRow) this._dockModeRow.insertBefore(this._recognizeDockUi, this._dockModeParts.status);
         if (this._recognizeRunBtn.parentElement !== this._recognizeDockUi) this._recognizeDockUi.appendChild(this._recognizeRunBtn);
         this._syncRecognizeSpeedPicker();
-        this._syncRecognizeRow();
+        this._syncRecognizeRow({ fit: false });
       } else {
         this._recognizeExtras?.remove();
         this._recognizeDockUi?.remove();
@@ -5271,12 +5350,9 @@ class ScribePDFViewer {
         }
       } else {
         this._ensureRecognizeExtras();
-        const pages = this._deepOcrPageCount();
-        if (pages === 0) this._modeBannerParts.hint.textContent = 'Text is already selectable on every page';
-        this._recognizeRunBtn.disabled = pages === 0;
         this._syncRecognizeSpeedPicker();
         if (this._recognizeExtras.parentElement !== this._modeBanner) this._modeBanner.insertBefore(this._recognizeExtras, this._modeBannerParts.exit);
-        this._syncRecognizeRow();
+        this._syncRecognizeRow({ fit: false });
       }
     } else if (this._recognizeExtras) {
       this._recognizeExtras.remove();
@@ -5284,8 +5360,9 @@ class ScribePDFViewer {
 
     if (this._proofreadTool && activeBtn === this._proofreadTool.toolbarElem && !proofNote) {
       this._ensureProofreadExtras();
-      if (this._proofreadExtras.parentElement !== this._modeBanner) this._modeBanner.insertBefore(this._proofreadExtras, this._modeBannerParts.exit);
-      this._syncProofreadRow();
+      const freshMount = this._proofreadExtras.parentElement !== this._modeBanner;
+      if (freshMount) this._modeBanner.insertBefore(this._proofreadExtras, this._modeBannerParts.exit);
+      this._syncProofreadRow({ freshMount });
       // The switch keeps its state across exits, but the stepping hook is armed only while the mode is on.
       this._setProofFollow(this._proofFollow);
       this._applyProofView(this._proofView);
@@ -5725,8 +5802,14 @@ class ScribePDFViewer {
   }
 
   /** Draw the Proofread Text count from the words still to check and the selected word's place among them. */
-  _syncProofreadRow() {
+  _syncProofreadRow({ freshMount = false } = {}) {
     if (!this._proofreadExtras || !this._proofreadExtras.isConnected || !this.doc) return;
+    const count = this._proofreadCountElem;
+    if (!count) return;
+    if (this.doc._textReadySettle) {
+      if (freshMount) count.textContent = '…';
+      return;
+    }
     const lists = wordsToCheck(this.doc);
     const total = lists.reduce((sum, list) => sum + list.length, 0);
     const selected = this.scribe.CanvasSelection.getUiWords();
@@ -5737,8 +5820,6 @@ class ScribePDFViewer {
       const at = (lists[page.n] || []).indexOf(page.lines.indexOf(word.line) * 65536 + word.line.words.indexOf(word));
       if (at >= 0) pos = lists.slice(0, page.n).reduce((sum, list) => sum + list.length, at + 1);
     }
-    const count = this._proofreadCountElem;
-    if (!count) return;
     const short = this._modeBannerShed >= 2;
     const suffix = short ? '' : ' to check';
     // The widest reading for this many digits, pinned as the box's width, so the chevrons and the switch hold still as the text changes.
@@ -5956,7 +6037,7 @@ class ScribePDFViewer {
       return { wrap, show };
     };
     const lang = buildPicker('lang', 'Recognition language', RECOGNIZE_LANGS,
-      opt.langs?.[0] || 'eng', (code) => { opt.langs = [code]; });
+      opt.langs?.[0] || 'eng', (code) => this._pickRecognizeLang(code));
     const speed = buildPicker('speed', 'Recognition speed', [['speed', 'Fast'], ['quality', 'Accurate']], opt.recognizeMode, (mode) => {
       opt.recognizeMode = /** @type {'speed'|'quality'} */ (mode);
     });
@@ -5971,15 +6052,16 @@ class ScribePDFViewer {
     runBtn.textContent = 'Start';
     runBtn.addEventListener('click', () => {
       if (runBtn.classList.contains('busy') || runBtn.disabled) return;
-      this._recognizeAll();
+      this._startRecognition({ again: this._recognizeOffer().again, picked: true });
     });
-    // Cooperative: the pages already on a worker land before the run ends.
     const cancelRun = () => {
-      const run = this._recognizeRun;
-      if (!run || run.phase !== 'running') return;
-      run.phase = 'canceling';
-      run.controller.abort();
-      this._syncRecognizeRow();
+      const run = this.doc ? this._runOn(this.doc) : null;
+      if (run) {
+        this._cancelRun(run);
+        return;
+      }
+      const held = this.doc ? this._libraryRecognition(this.doc) : null;
+      if (held?.waiting) held.inst.cancelRecognize?.(held.tab);
     };
     const deskWrap = document.createElement('span');
     deskWrap.className = 'scribe-recog-desk';
@@ -6089,8 +6171,7 @@ class ScribePDFViewer {
     select.setAttribute('aria-label', 'Language');
     for (const [code, name] of RECOGNIZE_LANGS) select.add(new Option(name, code));
     select.addEventListener('change', () => {
-      opt.langs = [select.value];
-      lang.show(select.value);
+      this._pickRecognizeLang(select.value);
       // A changed setting decides whether the row shows the receipt or Start.
       this._syncModeBanner();
     });
@@ -6150,21 +6231,27 @@ class ScribePDFViewer {
    * Draw the Recognize Text controls from the run's state.
    * The phone's dock row, the desktop banner's Start and the settings sheet all read the same run.
    */
-  _syncRecognizeRow() {
+  _syncRecognizeRow({ fit = true } = {}) {
     if (!this._recognizeExtras) return;
     const { doc } = this;
     const opt = this.scribe.opt;
-    const run = this._recognizeRun && this._recognizeRun.doc === doc ? this._recognizeRun : null;
+    const run = doc ? this._runOn(doc) : null;
+    const held = doc ? this._libraryRecognition(doc) : null;
+    const waiting = !run && !!held?.waiting;
     const ui = this._recognizeDockParts;
     const runBtn = this._recognizeRunBtn;
     const onPhone = runBtn.parentElement === this._recognizeDockUi;
-    // Start is busy for its own run, and disabled while another document's run holds the engine or nothing needs recognizing.
-    runBtn.classList.toggle('busy', !!run);
-    runBtn.textContent = run ? 'Recognizing…' : 'Start';
-    runBtn.disabled = !run && (!!this._recognizeRun || this._deepOcrPageCount() === 0);
-    this._recognizeSettings.style.display = run ? 'none' : '';
-    const receipt = !run && this._recognizeAlreadyRan();
-    const failed = !run && !!doc && this._recognizeFailedDoc === doc;
+    const offer = this._recognizeOffer();
+    const shape = () => [
+      this._modeBannerParts?.hint.textContent, runBtn.textContent, runBtn.disabled, runBtn.style.display, this._recognizeSettings.style.display, this._recognizeDeskParts.wrap.style.display,
+    ].join('|');
+    const before = fit ? shape() : null;
+    runBtn.classList.toggle('busy', !!run || waiting);
+    runBtn.textContent = run ? 'Recognizing…' : waiting ? 'Waiting…' : offer.pages === 0 && offer.again ? 'Recognize again' : 'Start';
+    runBtn.disabled = !run && !waiting && (!!this._recognizeRun || (offer.pages === 0 && !offer.again));
+    this._recognizeSettings.style.display = run || waiting ? 'none' : '';
+    const receipt = !run && !waiting && this._recognizeAlreadyRan();
+    const failed = !run && !waiting && !!doc && this._recognizeFailedDoc === doc;
     const langCode = opt.langs?.[0] || 'eng';
     const langName = (RECOGNIZE_LANGS.find(([code]) => code === langCode) || [langCode, langCode])[1];
     const fast = !!opt.vanillaMode || opt.recognizeMode === 'speed';
@@ -6175,15 +6262,34 @@ class ScribePDFViewer {
       : opt.vanillaMode || opt.ignorePdfText ? `✓ Recognized${opt.vanillaMode ? ' with Tesseract' : ''}${opt.ignorePdfText ? ', PDF text ignored' : ''}`
         : '✓ Recognized — text is selectable';
     ui.twoSumText.textContent = `${langName} · ${speedName}`;
-    ui.chip.style.display = !run && !receipt && !failed ? '' : 'none';
-    ui.two.style.display = !run && (receipt || failed) ? '' : 'none';
-    ui.prog.style.display = run ? '' : 'none';
-    ui.cancel.style.display = run ? '' : 'none';
+    ui.chip.style.display = !run && !waiting && !receipt && !failed ? '' : 'none';
+    ui.two.style.display = !run && !waiting && (receipt || failed) ? '' : 'none';
+    ui.prog.style.display = run || waiting ? '' : 'none';
+    ui.cancel.style.display = run || waiting ? '' : 'none';
     const dk = this._recognizeDeskParts;
-    dk.wrap.style.display = run && !onPhone ? '' : 'none';
-    runBtn.style.display = run || (onPhone && receipt) ? 'none' : '';
+    dk.wrap.style.display = (run || waiting) && !onPhone ? '' : 'none';
+    runBtn.style.display = run || waiting || (onPhone && receipt) ? 'none' : '';
+    // After a run the banner shows its receipt in the hint, which a queue event must not replace with the offer.
+    if (!receipt && this._modeBannerParts && this._recognizeTool && this._modeBannerBtn === this._recognizeTool.toolbarElem) {
+      const { hint } = this._modeBannerParts;
+      if (run) hint.textContent = this._modeBannerBtn.dataset.modeHint ?? '';
+      else if (waiting) hint.textContent = WAITING_HINTS[held?.waitingOn ?? 'queue'];
+      else if (offer.pages === 0) hint.textContent = offer.again ? 'Text is already searchable. Recognize again to replace it.' : 'Text is already selectable on every page';
+      else if (!offer.trusted) hint.textContent = 'Searchable text looks incomplete or low-quality. Recognize text to replace it.';
+      else hint.textContent = this._modeBannerBtn.dataset.modeHint ?? '';
+    }
+    if (waiting) {
+      ui.progLabel.textContent = 'Waiting…';
+      ui.progFill.style.width = '0%';
+      ui.progTrack.classList.remove('alive');
+      ui.cancel.disabled = false;
+      dk.cancel.classList.remove('disabled');
+      dk.cancel.setAttribute('aria-disabled', 'false');
+      dk.status.style.minWidth = '';
+      dk.status.textContent = 'Waiting…';
+    }
     if (run) {
-      const n = run.seen.size;
+      const n = run.done;
       const label = run.phase === 'canceling' ? 'Canceling…' : run.phase === 'finishing' ? 'Finishing…' : n === 0 ? 'Starting…' : `${n} of ${run.total} pages`;
       ui.progLabel.textContent = label;
       // An Accurate run ends with a pass that cannot be canceled, so its pages fill the first nine tenths of the bar.
@@ -6213,15 +6319,17 @@ class ScribePDFViewer {
     sp.segAccurate.setAttribute('aria-pressed', String(!fast));
     sp.segFast.disabled = !!opt.vanillaMode;
     sp.segAccurate.disabled = !!opt.vanillaMode;
+    if (fit && before !== shape() && this._recognizeExtras.parentElement === this._modeBanner) this._shedModeBanner();
   }
 
   /** The Recognize Text row's subtitle in the phone's tools sheet. */
   _recognizeSheetSubtitle() {
-    const run = this._recognizeRun && this._recognizeRun.doc === this.doc ? this._recognizeRun : null;
+    const run = this.doc ? this._runOn(this.doc) : null;
     if (run) {
-      const n = run.seen.size;
+      const n = run.done;
       return run.phase === 'canceling' ? 'Canceling…' : run.phase === 'finishing' ? 'Finishing…' : n === 0 ? 'Recognizing…' : `Recognizing — ${n} of ${run.total} pages`;
     }
+    if (this.doc && this._libraryRecognition(this.doc)?.waiting) return 'Waiting…';
     return this._recognizeAlreadyRan() ? 'Recognized' : 'Make scanned pages selectable';
   }
 
@@ -6599,7 +6707,7 @@ class ScribePDFViewer {
     if (!this._highlightTool?.isArmed() && !this._redactTool?.isArmed()) return;
     this._highlightTool?.setArmed(false);
     this._redactTool?.setArmed(false);
-    this._syncHighlightPrompt();
+    this._syncRecognizePrompt();
   }
 
   /**
@@ -6864,9 +6972,10 @@ class ScribePDFViewer {
       if (panel && !this._phoneUi) panel.panelElem.style.left = `${colW}px`;
     }
     // Both overlay tracks are positioned against the full-width container, so each is moved to the document's edge by hand.
-    const topInset = this._modeBannerOn ? MODE_BANNER_HEIGHT : 0;
+    const modeInset = this._modeBannerOn ? MODE_BANNER_HEIGHT : 0;
+    const topInset = modeInset + (this._recognizePromptOn ? MODE_BANNER_HEIGHT : 0);
     const groupTopInset = this._modeBannerOn && group ? MODE_BANNER_HEIGHT : 0;
-    this._modeBannerMask = (this._modeBannerOn ? 1 : 0) | (topInset ? 2 : 0) | (groupTopInset ? 4 : 0);
+    this._modeBannerMask = (this._modeBannerOn ? 1 : 0) | (modeInset ? 2 : 0) | (groupTopInset ? 4 : 0);
     if (this._vScrollTrack) {
       this._vScrollTrack.style.right = `${rightW + groupW}px`;
       this._vScrollTrack.style.top = `${topInset}px`;
@@ -7343,6 +7452,8 @@ class ScribePDFViewer {
       libraryConnected: !!this._library?.connected?.(),
       closeFolderLabel: this._library?.closeFolderLabel?.() ?? 'Close Folder',
       indexing: this._library?.indexingState?.() ?? 'idle',
+      recognition: this._library?.recognitionMenu?.() ?? { state: 'none', docs: 0, pages: 0 },
+      recognizeAuto: this._library?.autoRecognize?.() ?? null,
       // Mirrors closeActiveDocument's refusals.
       closeTab: front ? !!front.close : this._activeTab >= 0 && (this._libraryInstances.length > 0 || this._tabs.length >= 2),
       // Lets a shell with several windows find the one that has a folder open.
@@ -8973,11 +9084,12 @@ class ScribePDFViewer {
     dim(this._fieldsToggleItem, disabled || !docHasFormFields(doc));
 
     const arriving = !!doc && !!(/** @type {typeof doc & ProvisionalDocHooks} */ (doc))._textArriving;
-    // Deferred text extraction can add visible native text after load, so the load path re-syncs on textReady.
+    const table = doc ? doc._savedTable : null;
+    const guess = arriving && !table;
     const editBtn = this._editTextTool?.toolbarElem;
     if (editBtn) {
-      const editable = !disabled && (arriving || doc.pageMetrics.some((pm, n) => {
-        const counts = doc.pageStore.pageCounts(n);
+      const editable = !disabled && (guess || doc.pageMetrics.some((pm, n) => {
+        const counts = knownPageCounts(doc, n);
         return !!counts && counts.textSource === 'pdf' && counts.nativeWords > 0;
       }));
       dim(editBtn, !editable && editBtn !== running);
@@ -8988,7 +9100,7 @@ class ScribePDFViewer {
     if (cmpBtn) {
       const [docA, docB] = this._compareDocs();
       const sideShown = !!(this._sideView && this._rightGroup && this._rightGroup.active === this._sideView.tab);
-      const comparable = !front && !this._phoneUi && !!this._rightGroup && !sideShown && docHasWords(docA) && docHasWords(docB);
+      const comparable = !front && !this._phoneUi && !!this._rightGroup && !sideShown && (docHasWords(docA) ?? true) && (docHasWords(docB) ?? true);
       cmpBtn.dataset.tip = comparable ? 'Compare Versions' : !this._rightGroup || !docB || sideShown ? 'Open the other draft on the right to compare' : 'Both drafts need text to compare';
       dim(cmpBtn, !comparable && cmpBtn !== running);
       this._compareMenuRow?.classList.toggle('disabled', !comparable);
@@ -8999,8 +9111,10 @@ class ScribePDFViewer {
     if (graphicsBtn) {
       // The area cap matches the tool's picker, so near-full-page graphics, which it never selects, do not enable the button.
       let pathsIneligibleSomewhere = false;
-      const hasGraphics = !disabled && (arriving || doc.pageMetrics.some((pm, n) => {
-        const flags = doc.pageStore.shapeFlags(n) ?? fillShapeFlags({ dims: pm.dims }, doc.fillShapes.pages[n] ?? null);
+      // Saved tables record shape flags only for the `pdf` layer and 0 for other layers.
+      const tableFlags = table && table.layer === 'pdf' ? table.pages : null;
+      const hasGraphics = !disabled && ((arriving && !tableFlags) || doc.pageMetrics.some((pm, n) => {
+        const flags = doc.pageStore.shapeFlags(n) ?? tableFlags?.[n]?.flags ?? fillShapeFlags({ dims: pm.dims }, doc.fillShapes.pages[n] ?? null);
         if (flags & 2) pathsIneligibleSomewhere = true;
         return (flags & 1) !== 0;
       }));
@@ -9349,23 +9463,162 @@ class ScribePDFViewer {
   }
 
   /**
-   * Pages a Recognize Text run would send to the engine, or 0 when there is none.
-   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} [doc] - The lane's document when omitted.
-   * @returns {number}
+   * Look up the document library recognition state for `doc`.
+   * Returns the state merged with the matching tab and document library instance, or null if `doc` is not in a document library.
+   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
    */
-  _deepOcrPageCount(doc = this.doc) {
-    if (!doc || doc.pageMetrics.length === 0) return 0;
-    if (doc._textReadySettle) return 0;
-    const { pageStats, pageCount, pdfType } = doc.inputData;
-    if (this.scribe.opt.ignorePdfText) return pageCount;
-    // A run recognizes every page of a document that holds text from an OCR file or a saved recognition, by the test `recognize` applies to the restored layer.
-    const otherText = doc.layers.includes('User Upload') && (doc.layers.includes('pdf') || doc.pageMetrics.some((pm, n) => {
+  _libraryRecognition(doc) {
+    const tab = this._tabs.find((t) => t.doc === doc);
+    if (!tab || tab.libraryOwner == null) return null;
+    for (const inst of this._libraryInstances) {
+      const held = inst.recognitionOf?.(tab);
+      if (held) return { ...held, tab, inst };
+    }
+    return null;
+  }
+
+  /**
+   * Estimate whether to trust a document's existing OCR layer.
+   * Caches the result per document.
+   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc - Its text must be loaded.
+   * @returns {Promise<boolean>}
+   */
+  _estimateLayer(doc) {
+    let estimate = this._layerEstimates.get(doc);
+    if (!estimate) {
+      estimate = layerTrustedOf(doc).then((trusted) => {
+        this._layerTrusted.set(doc, trusted);
+        return trusted;
+      });
+      this._layerEstimates.set(doc, estimate);
+    }
+    return estimate;
+  }
+
+  /**
+   * Return whether `doc` has non-PDF text loaded from an OCR file or saved recognition results.
+   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
+   */
+  // eslint-disable-next-line class-methods-use-this
+  _holdsOtherText(doc) {
+    const table = doc._savedTable;
+    if (table) return table.layer === 'User Upload' && table.pages.some((row) => row && row.words > 0 && row.textSource !== 'pdf');
+    return doc.layers.includes('User Upload') && (doc.layers.includes('pdf') || doc.pageMetrics.some((pm, n) => {
       const counts = doc.pageStore.pageCounts(n, 'User Upload');
       return !!counts && counts.words > 0 && counts.textSource !== 'pdf';
     }));
-    if (otherText) return pageCount;
-    if (pageStats && pageStats.length === pageCount) return selectOcrPages(pageStats, pdfType, 'autoDeep').filter(Boolean).length;
-    return pageCount;
+  }
+
+  /**
+   * Return the number of pages a recognition run would send to the engine.
+   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} [doc] - The lane's document when omitted.
+   * @returns {number}
+   */
+  _pagesToRecognize(doc = this.doc) {
+    if (!doc || doc.pageMetrics.length === 0) return 0;
+    const held = this._libraryRecognition(doc);
+    if (held && held.pages !== null) return held.pages;
+    const mask = this._recognizeMask(doc);
+    return mask ? mask.filter(Boolean).length : 0;
+  }
+
+  /**
+   * Return a per-page mask of pages a recognition run would send to the engine.
+   * May return null when no pages would be sent, or while a deferred extraction has yet to produce the page statistics, though a returned array can still be all false.
+   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
+   * @returns {?boolean[]}
+   */
+  _recognizeMask(doc) {
+    if (doc.pageMetrics.length === 0) return null;
+    const held = this._libraryRecognition(doc);
+    if (held && held.pages === 0) return null;
+    const { pageStats, pageCount, pdfType } = doc.inputData;
+    if (this.scribe.opt.ignorePdfText) return Array(pageCount).fill(true);
+    // In-session recognition does not add a `User Upload` layer or update `pageStats`, so check `_recognizeRuns` for completed runs.
+    if (!held && (this._recognizeRuns.has(doc) || this._holdsOtherText(doc))) return null;
+    if (pageStats && pageStats.length === pageCount) {
+      return selectOcrPages(pageStats, pdfType, 'autoShallow', recognitionTextPolicy(held ? held.layerTrusted : this._layerTrusted.get(doc) ?? true));
+    }
+    if (doc._textReadySettle) return null;
+    return Array(pageCount).fill(true);
+  }
+
+  /**
+   * Describe what recognition actions apply to a document.
+   * `pages` is the number of pages a run would send to the engine, or null while text is still loading and the count is not yet known.
+   * `trusted` is whether the document's existing OCR layer is trusted.
+   * `again` is whether the Recognize Text bar should offer to re-recognize when `pages` is 0.
+   * @param {?import('../../js/containers/scribeDoc.js').ScribeDoc} [doc] - The lane's document when omitted.
+   * @returns {{pages: ?number, trusted: boolean, again: boolean}}
+   */
+  _recognizeOffer(doc = this.doc) {
+    if (!doc || doc.pageMetrics.length === 0) return { pages: 0, trusted: true, again: false };
+    const held = this._libraryRecognition(doc);
+    const trusted = held ? held.layerTrusted : this._layerTrusted.get(doc) ?? true;
+    if (doc._textReadySettle && !doc.inputData.pageStats && !(held && held.pages !== null)) return { pages: null, trusted, again: false };
+    const pages = this._pagesToRecognize(doc);
+    let again = false;
+    if (pages === 0 && !(held ? held.textFile : this._textFileDocs.has(doc))) {
+      const { pageStats, pageCount, pdfType } = doc.inputData;
+      const selected = pageStats && pageStats.length === pageCount
+        ? selectOcrPages(pageStats, pdfType, 'autoShallow', recognitionTextPolicy(false)).filter(Boolean).length : pageCount;
+      // Re-recognizing a document with saved recognition runs on every page, so only offer it when every page is selected for OCR.
+      again = (held ? held.recognized : this._holdsOtherText(doc)) ? selected === pageCount : selected > 0;
+    }
+    return { pages, trusted, again };
+  }
+
+  /**
+   * The recognition run under way on `doc`, whether the viewer's own or a document library's.
+   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
+   */
+  _runOn(doc) {
+    if (this._recognizeRun?.doc === doc) return this._recognizeRun;
+    return this._queueRun?.doc === doc ? this._queueRun : null;
+  }
+
+  /**
+   * Cancel a recognition run.
+   * Pages already on a worker finish before the run ends.
+   * @param {NonNullable<ScribePDFViewer['_recognizeRun']>} run
+   */
+  _cancelRun(run) {
+    if (run.phase !== 'running') return;
+    run.phase = 'canceling';
+    run.cancel();
+    this._syncRecognizeRow();
+    this._syncRecognizePrompt();
+  }
+
+  /**
+   * Start recognizing the lane's document.
+   * Files from a document library are queued there ahead of any batch.
+   * Other documents run directly in the viewer.
+   * @param {{again?: boolean, picked?: boolean}} [how] - `again` also recognizes pages with a kept OCR layer.
+   *   `picked` uses the speed and engine settings from the Recognize Text bar instead of the queue's Fast default.
+   * @returns {Promise<boolean>} Whether a viewer run recognized pages without aborting or failing, or true once a document-library run is queued.
+   */
+  async _startRecognition({ again = false, picked = false } = {}) {
+    const held = this.doc ? this._libraryRecognition(this.doc) : null;
+    if (!held) return this._recognizeAll(again);
+    if (held.tab.preview) {
+      held.tab.preview = false;
+      this._renderTabs();
+    }
+    const opt = this.scribe.opt;
+    held.inst.requestRecognize?.(held.tab, picked ? { mode: opt.vanillaMode ? 'speed' : opt.recognizeMode, vanillaMode: !!opt.vanillaMode, again } : { again });
+    return true;
+  }
+
+  /**
+   * Set the active recognition language across the viewer and open document libraries.
+   * @param {string} code
+   */
+  _pickRecognizeLang(code) {
+    this.scribe.opt.langs = [code];
+    this._recognizeLangShow?.(code);
+    for (const inst of this._libraryInstances) inst.setRecognizeLangs?.([code]);
+    this._syncRecognizeRow();
   }
 
   /**
@@ -9378,11 +9631,12 @@ class ScribePDFViewer {
   }
 
   /**
-   * The settings a Recognize Text run is keyed on.
+   * Build the settings key for a Recognize Text run.
+   * @param {'speed'|'quality'} [mode] - Recognition speed mode, defaulting to the current setting.
    */
-  _recognizeRunSig() {
+  _recognizeRunSig(mode = this.scribe.opt.recognizeMode) {
     const opt = this.scribe.opt;
-    return `${(opt.langs || ['eng']).join('+')}|${opt.recognizeMode}${opt.vanillaMode ? '|vanilla' : ''}${opt.ignorePdfText ? '|nopdf' : ''}`;
+    return `${(opt.langs || ['eng']).join('+')}|${mode}${opt.vanillaMode ? '|vanilla' : ''}${opt.ignorePdfText ? '|nopdf' : ''}`;
   }
 
   /**
@@ -9431,30 +9685,13 @@ class ScribePDFViewer {
   }
 
   /**
-   * Recognize the auto-selected (deep) pages, then re-render the current page so the new text appears.
-   * A cancel is honored until the last page lands, and puts the document back as it was.
+   * Update the viewer UI when a recognition run starts.
+   * @param {NonNullable<ScribePDFViewer['_recognizeRun']>} run
    */
-  async _recognizeAll() {
-    const { doc } = this;
-    if (!doc || doc.pageMetrics.length === 0 || this._recognizeRun) return;
-    const runSig = this._recognizeRunSig();
-    const controller = new AbortController();
-    const run = {
-      doc,
-      controller,
-      phase: /** @type {'running'|'canceling'|'finishing'} */ ('running'),
-      seen: new Set(),
-      total: this._deepOcrPageCount(doc),
-      mode: /** @type {'speed'|'quality'} */ (this.scribe.opt.vanillaMode ? 'speed' : this.scribe.opt.recognizeMode),
-      statusWidth: 0,
-    };
-    this._recognizeRun = run;
-    if (this._recognizeFailedDoc === doc) this._recognizeFailedDoc = null;
+  _showRunBegun(run) {
+    if (this._recognizeFailedDoc === run.doc) this._recognizeFailedDoc = null;
     this._closeRecognizeSheet();
     this.pdfViewerElem.classList.add('scribe-recog-alive');
-    this._syncRecognizeRow();
-
-    // Key progress strictly on `convert` events (deduped by page index) so the faster pre-render `render` events do not inflate it.
     // The desktop toolbar line runs from a 0.04 sliver to 0.9, reserving the last tenth for the compare/optimize tail (no page index), which the snap-to-full fills on success.
     // The phone's dock row draws its own bar, so the line stays idle there.
     const bar = this._phoneUi ? null : this._ocrProgress;
@@ -9465,37 +9702,144 @@ class ScribePDFViewer {
       bar.getBoundingClientRect();
       bar.style.transition = '';
     }
+    this._syncRecognizeRow();
+    this._syncRecognizePrompt();
+  }
+
+  /**
+   * Show a run's progress after a page has landed.
+   * @param {NonNullable<ScribePDFViewer['_recognizeRun']>} run
+   */
+  _showRunProgress(run) {
+    const bar = this._phoneUi ? null : this._ocrProgress;
+    if (bar && run.total > 0) bar.style.transform = `scaleX(${Math.max(0.04, 0.9 * Math.min(1, run.done / run.total))})`;
+    if (run.done > 0 && run.total > 1) {
+      this.pdfViewerElem.classList.remove('scribe-recog-alive');
+      if (this.doc === run.doc) this._companionStrip?.setRecognition(Math.min(1, run.done / run.total));
+    }
+    // After the last page finishes, quality mode performs font optimization and a compare pass that cannot be canceled.
+    if (run.phase === 'running' && run.mode === 'quality' && run.total > 0 && run.done >= run.total) run.phase = 'finishing';
+    this._syncRecognizeRow();
+    this._syncRecognizePrompt();
+  }
+
+  /**
+   * Update the viewer UI after a recognition run ends.
+   * @param {NonNullable<ScribePDFViewer['_recognizeRun']>} run
+   * @param {boolean} ok - Whether the run succeeded.
+   */
+  async _showRunEnded(run, ok) {
+    this.pdfViewerElem.classList.remove('scribe-recog-alive');
+    const bar = this._phoneUi ? null : this._ocrProgress;
+    if (bar) {
+      if (ok) bar.style.transform = 'scaleX(1)';
+      setTimeout(() => { bar.style.opacity = '0'; }, ok ? 250 : 0);
+      setTimeout(() => { bar.style.transform = 'scaleX(0)'; }, 600);
+    }
+    if (this._companionStrip && this.doc === run.doc) {
+      if (ok && run.total > 1) this._companionStrip.finishRecognition();
+      else this._companionStrip.setRecognition(null);
+    }
+    this._syncModeBanner();
+    this._syncDocGatedControls();
+    // runSearch writes its query argument back to the input, so pass rawQuery untrimmed to preserve a trailing space.
+    if (ok && this._searchBar && this.scribe.state.searchMode && this.doc === run.doc) {
+      const rawQuery = this._searchBar.searchInputElem.value;
+      if (rawQuery.trim()) await this._searchBar.runSearch(rawQuery, undefined, this.scribe._searchState.matchList.length === 0);
+    }
+  }
+
+  /**
+   * Update viewer progress UI for a document library recognition run on an open document.
+   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
+   * @param {{done: number, total: number, mode: 'speed'|'quality', cancel: () => void}} progress
+   */
+  _libraryRunProgress(doc, {
+    done, total, mode, cancel,
+  }) {
+    let run = this._queueRun;
+    if (!run || run.doc !== doc) {
+      run = {
+        doc, cancel, phase: 'running', done, total, mode, statusWidth: 0,
+      };
+      this._queueRun = run;
+      this._showRunBegun(run);
+    }
+    run.done = done;
+    run.total = total;
+    this._showRunProgress(run);
+  }
+
+  /**
+   * Update the viewer UI after a document library recognition run ends on `doc`.
+   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
+   * @param {boolean} ok
+   */
+  async _libraryRunEnded(doc, ok) {
+    const run = this._queueRun;
+    if (!run || run.doc !== doc) return;
+    this._queueRun = null;
+    if (ok) {
+      this._recognizeRuns.set(doc, this._recognizeRunSig(run.mode));
+      await this._redrawRecognized(doc);
+    }
+    await this._showRunEnded(run, ok);
+  }
+
+  /**
+   * Run text recognition on a standalone document open in this viewer.
+   * Documents belonging to a document library go through the document library queue instead.
+   * @param {boolean} [again] - Re-recognize pages that already have a kept OCR layer.
+   * @returns {Promise<boolean>} Whether pages were recognized without aborting or failing.
+   */
+  async _recognizeAll(again = false) {
+    const { doc } = this;
+    if (!doc || doc.pageMetrics.length === 0 || this._recognizeRun) return false;
+    const opt = this.scribe.opt;
+    const runSig = this._recognizeRunSig();
+    const controller = new AbortController();
+    let settle = () => {};
+    /** @type {NonNullable<ScribePDFViewer['_recognizeRun']>} */
+    const run = {
+      doc,
+      cancel: () => controller.abort(),
+      ended: new Promise((resolve) => { settle = () => resolve(undefined); }),
+      phase: 'running',
+      done: 0,
+      total: this._pagesToRecognize(doc),
+      mode: opt.vanillaMode ? 'speed' : opt.recognizeMode,
+      statusWidth: 0,
+    };
+    this._recognizeRun = run;
+    this._showRunBegun(run);
+
+    // Key progress strictly on `convert` events (deduped by page index) so the faster pre-render `render` events do not inflate it.
+    const seen = new Set();
     const prevProgress = doc.progressHandler;
     doc.progressHandler = (msg) => {
       prevProgress?.(msg);
-      if (msg && msg.type === 'convert' && typeof msg.n === 'number') run.seen.add(msg.n);
-      if (bar && run.total > 0) bar.style.transform = `scaleX(${Math.max(0.04, 0.9 * Math.min(1, run.seen.size / run.total))})`;
-      // A one-page job has no wind bar to fill, so the icon and button cues carry its whole run.
-      if (run.seen.size > 0 && run.total > 1) {
-        this.pdfViewerElem.classList.remove('scribe-recog-alive');
-        // Mid-run, a tab switch moves this.doc to another document, whose strip must not show this run's band.
-        if (this.doc === doc) this._companionStrip?.setRecognition(Math.min(1, run.seen.size / run.total));
-      }
-      // Once every page has landed, an Accurate run's end (font optimization and the compare pass) cannot be canceled.
-      if (run.phase === 'running' && run.mode === 'quality' && run.total > 0 && run.seen.size >= run.total) run.phase = 'finishing';
-      this._syncRecognizeRow();
+      if (msg && msg.type === 'convert' && typeof msg.n === 'number') seen.add(msg.n);
+      run.done = seen.size;
+      this._showRunProgress(run);
     };
 
     let ok = false;
     try {
+      if (doc._textReadySettle) await doc.textReady;
+      const usePDFText = recognitionTextPolicy(!again && await this._estimateLayer(doc));
+      // Replacement runs use combineMode 'none' because 'data' keeps existing text as the base in quality mode and only proofreads it.
       /** @type {Parameters<typeof doc.recognize>[0]} */
       const recognizeOptions = {
-        langs: this.scribe.opt.langs, mode: this.scribe.opt.recognizeMode, vanillaMode: !!this.scribe.opt.vanillaMode, ocrPages: 'autoDeep', signal: controller.signal,
+        langs: opt.langs, mode: opt.recognizeMode, vanillaMode: !!opt.vanillaMode, ocrPages: 'autoShallow', usePDFText, combineMode: again ? 'none' : 'data', signal: controller.signal,
       };
-      if (this.scribe.opt.ignorePdfText) {
+      if (opt.ignorePdfText) {
         recognizeOptions.ocrPages = 'all';
         recognizeOptions.usePDFText = { native: { supp: false, main: false }, ocr: { supp: false, main: false } };
       }
-      if (doc._textReadySettle) {
-        await doc.textReady;
-        run.total = this._deepOcrPageCount(doc);
-        run.statusWidth = 0;
-      }
+      const { pageStats, pageCount, pdfType } = doc.inputData;
+      if (!again) run.total = this._pagesToRecognize(doc);
+      else run.total = pageStats && pageStats.length === pageCount && !this._holdsOtherText(doc) ? selectOcrPages(pageStats, pdfType, 'autoShallow', usePDFText).filter(Boolean).length : pageCount;
+      run.statusWidth = 0;
       // With no page to recognize the run ends here, so no receipt claims a recognition that did not happen.
       if (run.total > 0) {
         await doc.recognize(recognizeOptions);
@@ -9517,20 +9861,10 @@ class ScribePDFViewer {
     } finally {
       doc.progressHandler = prevProgress;
       this._recognizeRun = null;
-      this.pdfViewerElem.classList.remove('scribe-recog-alive');
-      if (bar) {
-        if (ok) bar.style.transform = 'scaleX(1)';
-        setTimeout(() => { bar.style.opacity = '0'; }, ok ? 250 : 0);
-        setTimeout(() => { bar.style.transform = 'scaleX(0)'; }, 600);
-      }
-      if (this._companionStrip && this.doc === doc) {
-        if (ok && run.total > 1) this._companionStrip.finishRecognition();
-        else this._companionStrip.setRecognition(null);
-      }
-      // The mode stays open on the run's own result, so these syncs repaint the row as the receipt, Ready, or the failure.
-      this._syncModeBanner();
-      this._syncDocGatedControls();
+      settle();
     }
+    await this._showRunEnded(run, ok);
+    return ok;
   }
 
   /**

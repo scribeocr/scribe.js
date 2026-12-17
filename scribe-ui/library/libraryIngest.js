@@ -5,18 +5,22 @@ import { TEXT_MARKUP_ANNOT_TYPES } from '../../js/addHighlights.js';
 import { detectImageFormat } from '../../js/utils/imageUtils.js';
 
 /**
+ * An already-open document used by a recognition task.
  * @typedef {Object} LiveDoc
  * @property {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
- * @property {(recognized: boolean) => Promise<void>} [checkpoint] - Sidecar save hook present when a viewer tab owns the document.
- *   Records completed OCR when `recognized` is true.
+ * @property {() => Promise<void>} [checkpoint] - Saves recognition results through the owning viewer tab when a tab holds the document.
  */
-import { openDocumentFromFile, filesNamedForPdf } from '../js/controls/tools.js';
+import {
+  openDocumentFromFile, filesNamedForPdf, layerTrustedOf, recognitionTextPolicy,
+} from '../js/controls/tools.js';
 import { poolRoom } from '../../js/pdfWorkerPool.js';
 import { hashBytes, pageEditKeyOf, previewKeysOf } from './libraryStore.js';
 import { openLibraryDoc } from './libraryDocLoads.js';
 
 /** Byte budget past which no additional source file starts while another is in flight. */
 const IN_FLIGHT_BYTES = 256 * 1024 * 1024;
+/** Orders queued recognition tasks by path, with digit runs compared by value. */
+const pathCollator = new Intl.Collator(undefined, { numeric: true });
 
 const THUMB_WIDTH = 300;
 /** Stored page rasters stand in for the live preview, so they need its pane width rather than thumbnail width. */
@@ -112,22 +116,20 @@ export const renderCover = async (doc) => {
 };
 
 /**
- * Record the import's text verdict and per-mode OCR page counts on a manifest entry.
- * @param {import('./libraryStore.js').LibraryDocEntry} entry
- * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
- */
-const recordTextSignals = (entry, doc) => {
-  const stats = doc.inputData.pageStats;
-  const pdfType = doc.inputData.pdfType ?? null;
-  entry.pdfType = pdfType;
-  entry.ocrShallow = stats ? selectOcrPages(stats, pdfType, 'autoShallow').filter(Boolean).length : 0;
-  entry.ocrDeep = stats ? selectOcrPages(stats, pdfType, 'autoDeep').filter(Boolean).length : 0;
-};
-
-/**
  * A task on the index lanes.
  * @typedef {{relPath: string, kind: 'ingest'|'verify', resetSidecar?: boolean, added?: boolean, ocrName?: string}} IndexTask
  *   `ocrName` names the text file the app copied in beside the document, which the directory's listing may predate.
+ */
+
+/**
+ * A queued text-recognition task.
+ * @typedef {Object} RecognizeTask
+ * @property {string} relPath
+ * @property {'recognize'} kind
+ * @property {boolean} auto - Queued by automatic recognition rather than a user request.
+ * @property {boolean} urgent - Requested for this specific document so it runs alongside indexing even while paused.
+ * @property {{mode?: 'speed'|'quality', vanillaMode?: boolean, again?: boolean}} [run] - Settings for a run started from the Recognize Text bar.
+ *   When `again` is true, pages with a kept OCR layer are recognized too.
  */
 
 export class LibraryIngest {
@@ -142,31 +144,35 @@ export class LibraryIngest {
   /** The count of closed documents waiting on the search worker at which no new task starts. */
   static maxIndexing = 4;
 
+  /** The most pages automatic recognition queues for one addition. */
+  static autoPageCap = 100;
+
   /**
    * @param {import('./libraryStore.js').LibraryStore} store
    * @param {import('./libraryStore.js').LibraryManifest} manifest - Shared with the caller and mutated in place.
    * @param {Object} callbacks
    * @param {ReturnType<typeof import('./search/searchClient.js').createSearchClient>} callbacks.engine
-   * @param {(state: {done: number, total: number, current: string, kind?: string, pageDone?: number, pageTotal?: number}) => void} [callbacks.onProgress]
-   *    `kind` names the running task; recognition tasks also report page progress.
-   *    `done` and `total` count index and verify tasks together, and recognition tasks separately.
-   *    An empty `current` marks the end of a run and reports the index lanes' counts.
+   * @param {(state: {done: number, total: number, current: string, kind?: string, pageDone?: number, pageTotal?: number, mode?: 'speed'|'quality'}) => void} [callbacks.onProgress]
+   *   `kind` names the running task.
+   *   Recognition tasks also report page progress and `mode`.
+   *   `done` and `total` count index and verify tasks together, and recognition tasks separately.
+   *   An empty `current` marks the end of a run and reports counts for the index lanes.
    * @param {(relPath: string) => void} [callbacks.onDocDone] - Fires after a document reaches a terminal status.
-   * @param {(explicit: boolean) => boolean} [callbacks.recognizeGate] - Permission check before each recognition task.
-   *    `explicit` is true for a request made this session, false for one resumed from the manifest.
-   *    Omitting it disables recognition entirely.
    * @param {() => string[]} [callbacks.langs] - Recognition languages.
-   * @param {() => ('speed'|'quality')} [callbacks.recognizeMode] - Recognition speed, passed to `recognize()` as `mode`.
-   * @param {(hash: string) => (LiveDoc | null | Promise<LiveDoc | null>)} [callbacks.liveDoc] - The copy of a document already open, so recognition runs on it rather than a second copy.
-   *    A tab-owned copy comes with `checkpoint`, which persists it through that tab.
-   *    A copy without one is handed over until `releaseLiveDoc`.
-   * @param {(hash: string, doc: import('../../js/containers/scribeDoc.js').ScribeDoc) => void} [callbacks.releaseLiveDoc] - Hands a copy taken through `liveDoc` back once recognition is over.
+   * @param {() => ?string} [callbacks.activeHash] - Returns the hash of the document in the active viewer tab, which is recognized first.
+   * @param {() => ?string} [callbacks.shownDir] - Returns the path currently shown in the document library view, whose documents are recognized next, or null when none is shown.
+   * @param {(hash: string) => boolean} [callbacks.tabBusy] - Returns true while a tab holds the document in an editing session with unsaved edits, so recognition waits.
+   * @param {() => boolean} [callbacks.autoRecognize] - Whether automatic recognition is on.
+   * @param {(hash: string) => (LiveDoc | null | Promise<LiveDoc | null>)} [callbacks.liveDoc] - Returns an already-open copy so recognition reuses it.
+   *   A tab-owned copy includes `checkpoint` to save results through that tab.
+   *   A copy without `checkpoint` stays borrowed until `releaseLiveDoc` returns it.
+   * @param {(hash: string, doc: import('../../js/containers/scribeDoc.js').ScribeDoc) => void} [callbacks.releaseLiveDoc] - Returns a `liveDoc` copy once recognition ends.
    * @param {(doc: import('../../js/containers/scribeDoc.js').ScribeDoc) => void} [callbacks.redrawLive] - Redraws any viewer tab showing `doc` after an aborted or failed run rolls back.
-   * @param {import('./docSession.js').DocSessions} [callbacks.sessions] - The registry whose stored page thumbnails a copy opened for recognition is given, since a tab can adopt that copy.
+   * @param {import('./docSession.js').DocSessions} [callbacks.sessions] - Session registry providing stored page thumbnails for documents opened for recognition, in case a tab adopts one.
    * @param {(walking: boolean) => void} [callbacks.onWalk] - Fires with true as each walk starts, and with false once none is running or waiting.
    */
   constructor(store, manifest, {
-    engine, onProgress, onDocDone, recognizeGate, langs, recognizeMode, liveDoc, releaseLiveDoc, redrawLive, sessions, onWalk,
+    engine, onProgress, onDocDone, langs, activeHash, shownDir, tabBusy, autoRecognize, liveDoc, releaseLiveDoc, redrawLive, sessions, onWalk,
   }) {
     this.store = store;
     this.manifest = manifest;
@@ -185,17 +191,23 @@ export class LibraryIngest {
      * @type {Map<string, unknown>}
      */
     this.unreadable = new Map();
-    this.recognizeGate = recognizeGate || null;
     this.langs = langs || null;
-    this.recognizeMode = recognizeMode || null;
+    this.activeHash = activeHash || null;
+    this.shownDir = shownDir || null;
+    this.tabBusy = tabBusy || null;
+    this.autoRecognize = autoRecognize || null;
     this.liveDoc = liveDoc || null;
     this.releaseLiveDoc = releaseLiveDoc || null;
     this.redrawLive = redrawLive || null;
     this.sessions = sessions || null;
     /**
-     * The document a recognition task is running on, while one runs.
-     * A viewer tab opening that document mid-run adopts this copy through `adoptRecognizing`, so the run and the tab never hold two copies.
-     * @type {?{hash: string, doc: ?import('../../js/containers/scribeDoc.js').ScribeDoc, inTab: boolean, adopted: boolean, abort: () => void}}
+     * Active recognition state for the document currently being recognized, or null when idle.
+     * One document copy is shared between the recognition run and any viewer tab showing it.
+     * `checkpoint` saves results through the owning tab.
+     * `close` indicates whether the run closes the copy when it finishes.
+     * `settled` is a closing tab's final save promise.
+     * @type {?{hash: string, doc: ?import('../../js/containers/scribeDoc.js').ScribeDoc, checkpoint: ?(() => Promise<void>), close: boolean, adopted: boolean,
+     *   settled: ?Promise<unknown>, abort: () => void}}
      */
     this.recognizing = null;
     /**
@@ -211,8 +223,10 @@ export class LibraryIngest {
     this.userLane = [];
     /** @type {IndexTask[]} Bulk index tasks from scans, index rebuilds, and added files. */
     this.discoveryLane = [];
-    /** @type {Array<{relPath: string, kind: 'recognize', explicit: boolean}>} Text recognition, drained after the index lanes and gated separately. */
+    /** @type {RecognizeTask[]} Queued text-recognition tasks, run one document at a time. */
     this.recognizeLane = [];
+    /** @type {Set<string>} Documents indexed since the index lanes last drained, which automatic recognition takes as one addition. */
+    this.arrived = new Set();
     this.running = false;
     /** Index and verify tasks started since the index lanes last drained. */
     this.done = 0;
@@ -238,7 +252,8 @@ export class LibraryIngest {
      * `workers` is how many PDF workers the document opens with.
      * `leasing` stays true until the document has taken them from the pool.
      * `indexing` is true once the document is closed and only the search worker's add is awaited.
-     * @type {Array<{relPath: string, kind: 'ingest'|'verify'|'recognize', bulk: boolean, size: number, workers: number, leasing: boolean, indexing: boolean, ocrName?: string}>}
+     * @type {Array<{relPath: string, kind: 'ingest'|'verify'|'recognize', bulk: boolean, size: number, workers: number, leasing: boolean, indexing: boolean, ocrName?: string,
+     *   auto?: boolean, urgent?: boolean}>}
      */
     this.inFlight = [];
     /** @type {?(() => void)} Wakes the running loop when new work is queued while tasks are in flight. */
@@ -362,10 +377,25 @@ export class LibraryIngest {
         if (!queued.has(f.relPath)) this.discoveryLane.push({ relPath: f.relPath, kind: 'verify' });
       } else if (entry.status === 'indexed' && entry.hash) {
         current.set(f.relPath, entry.hash);
+        if (entry.pagesToRecognize === undefined) {
+          // Older manifests computed ocrShallow treating every existing OCR layer as replaceable, so documents that may have an OCR layer must re-index.
+          const before = /** @type {typeof entry & {ocrShallow?: number, ocrDeep?: number}} */ (entry);
+          const settled = !!entry.ocrFile || !!entry.portfolio || !!entry.recognizedAt;
+          if (settled || (before.ocrShallow !== undefined && entry.pdfType !== 'ocr' && (entry.pdfType !== 'text' || before.ocrShallow === 0))) {
+            entry.layerTrusted = true;
+            entry.pagesToRecognize = settled ? 0 : before.ocrShallow;
+            delete before.ocrShallow;
+            delete before.ocrDeep;
+          } else if (!queued.has(f.relPath)) {
+            entry.checkHash = true;
+            this.discoveryLane.push({ relPath: f.relPath, kind: 'ingest' });
+          }
+        }
       }
-      // A recognition request survives a reload, so it resumes here as non-explicit work that waits for an idle machine.
-      if (entry?.ocrQueued && !this.recognizeLane.some((r) => r.relPath === f.relPath)) {
-        this.recognizeLane.push({ relPath: f.relPath, kind: 'recognize', explicit: false });
+      if (entry?.ocrQueued && !this.recognizeLane.some((r) => r.relPath === f.relPath) && !this.inFlight.some((t) => t.kind === 'recognize' && t.relPath === f.relPath)) {
+        this.recognizeLane.push({
+          relPath: f.relPath, kind: 'recognize', auto: !!entry.ocrAuto, urgent: false,
+        });
       }
     }
     // A new PDF that cannot be read is listed and queued, so its ingest records the failure.
@@ -451,17 +481,69 @@ export class LibraryIngest {
   }
 
   /**
-   * Queue a document for text recognition. Its manifest flag makes the request survive a reload.
+   * Promote a pending document's index task to the user lane.
+   * Leaves the manifest entry untouched.
    * @param {string} relPath
-   * @param {{writeManifest?: boolean}} [opts]
    */
-  async enqueueRecognize(relPath, { writeManifest = true } = {}) {
+  promoteIndex(relPath) {
+    if (this.userLane.some((t) => t.relPath === relPath) || this.inFlight.some((t) => t.relPath === relPath && t.kind !== 'recognize')) return;
+    const found = this.discoveryLane.findIndex((t) => t.relPath === relPath);
+    this.userLane.push(found >= 0 ? this.discoveryLane.splice(found, 1)[0] : { relPath, kind: 'ingest' });
+  }
+
+  /**
+   * Queue a document for text recognition.
+   * Persists the request in the manifest so it survives a reload.
+   * @param {string} relPath
+   * @param {{writeManifest?: boolean, auto?: boolean, urgent?: boolean, run?: RecognizeTask['run']}} [opts]
+   */
+  async enqueueRecognize(relPath, {
+    writeManifest = true, auto = false, urgent = false, run = undefined,
+  } = {}) {
     const entry = this.manifest.docs[relPath];
     if (!entry || !entry.hash) return;
     entry.ocrQueued = true;
+    if (auto) entry.ocrAuto = true;
+    else delete entry.ocrAuto;
     delete entry.ocrError;
+    delete entry.ocrDeclined;
+    const waiting = this.recognizeLane.find((r) => r.relPath === relPath);
+    if (waiting) {
+      waiting.auto = waiting.auto && auto;
+      waiting.urgent = waiting.urgent || urgent;
+      waiting.run = run ?? waiting.run;
+    } else if (!this.inFlight.some((t) => t.kind === 'recognize' && t.relPath === relPath)) {
+      this.recognizeLane.push({
+        relPath, kind: 'recognize', auto, urgent, run,
+      });
+    }
     if (writeManifest) await this.store.writeManifest(this.manifest);
-    if (!this.recognizeLane.some((r) => r.relPath === relPath)) this.recognizeLane.push({ relPath, kind: 'recognize', explicit: true });
+  }
+
+  /**
+   * The indexed documents among `paths` with pages to recognize that are neither queued, declined nor failed.
+   * @param {Iterable<string>} [paths] - Every document when omitted.
+   */
+  unanswered(paths = Object.keys(this.manifest.docs)) {
+    return [...paths].filter((p) => {
+      const entry = this.manifest.docs[p];
+      return !!entry && entry.status === 'indexed' && !!entry.hash && (entry.pagesToRecognize ?? 0) > 0 && !entry.ocrQueued && !entry.ocrDeclined && !entry.ocrError;
+    });
+  }
+
+  /**
+   * Queue the unanswered documents among `paths` as one automatic batch, when automatic recognition is on and the batch is within its cap.
+   * The caller writes the manifest.
+   * @param {Iterable<string>} [paths] - Every document when omitted.
+   * @returns {boolean} Whether any were queued.
+   */
+  queueWithinCap(paths) {
+    if (!this.autoRecognize?.()) return false;
+    const batch = this.unanswered(paths);
+    const pages = batch.reduce((n, p) => n + (this.manifest.docs[p].pagesToRecognize ?? 0), 0);
+    if (!batch.length || pages > LibraryIngest.autoPageCap) return false;
+    for (const p of batch) this.enqueueRecognize(p, { writeManifest: false, auto: true });
+    return true;
   }
 
   /** Queue every indexed, waiting and failed document for a rebuild of the index. */
@@ -495,19 +577,11 @@ export class LibraryIngest {
   /**
    * Discard every queued lane and abort the recognition in flight.
    * An index or verify in flight still finishes.
+   * The entries keep their recognition requests, which resume when the root folder is next opened.
    */
   cancel() {
     this.userLane.length = 0;
     this.discoveryLane.length = 0;
-    this.cancelRecognize();
-  }
-
-  /** Drop every queued recognition and abort the one in flight. */
-  cancelRecognize() {
-    for (const r of this.recognizeLane) {
-      const entry = this.manifest.docs[r.relPath];
-      if (entry) delete entry.ocrQueued;
-    }
     this.recognizeLane.length = 0;
     this.recognizing?.abort();
   }
@@ -520,7 +594,10 @@ export class LibraryIngest {
   dropRecognize(relPath) {
     this.recognizeLane = this.recognizeLane.filter((r) => r.relPath !== relPath);
     const entry = this.manifest.docs[relPath];
-    if (entry) delete entry.ocrQueued;
+    if (entry) {
+      delete entry.ocrQueued;
+      delete entry.ocrAuto;
+    }
     if (this.recognizing && this.inFlight.some((t) => t.kind === 'recognize' && t.relPath === relPath)) {
       this.recognizing.abort();
       return true;
@@ -572,19 +649,23 @@ export class LibraryIngest {
     for (const t of this.discoveryLane) t.relPath = rekey(t.relPath);
     for (const t of this.recognizeLane) t.relPath = rekey(t.relPath);
     // A task in flight raced the disk move, so it is requeued at its new path in case its read failed.
-    for (const { relPath: oldPath, kind, bulk } of this.inFlight) {
+    for (const {
+      relPath: oldPath, kind, bulk, auto, urgent,
+    } of this.inFlight) {
       const relPath = rekey(oldPath);
       if (relPath === oldPath) continue;
-      if (kind === 'recognize') this.recognizeLane.unshift({ relPath, kind, explicit: true });
-      else (bulk ? this.discoveryLane : this.userLane).unshift({ relPath, kind });
+      if (kind === 'recognize') {
+        this.recognizeLane.unshift({
+          relPath, kind, auto: !!auto, urgent: !!urgent,
+        });
+      } else (bulk ? this.discoveryLane : this.userLane).unshift({ relPath, kind });
     }
     this.dirNames.clear();
     this.missing = null;
   }
 
   /**
-   * Process the lanes: user, then discovery, then recognition (when its gate allows).
-   * Up to `maxInFlight` index and verify tasks run at once, and a recognition runs alone.
+   * Process queued indexing and recognition tasks.
    * Safe to call when already running.
    */
   async start() {
@@ -607,14 +688,18 @@ export class LibraryIngest {
     try {
       let idle = false;
       while (!idle) {
+        if (this.arrived.size && !this.indexing()) {
+          if (this.queueWithinCap(this.arrived)) manifestPending = true;
+          this.arrived.clear();
+        }
         let fits = true;
         while (fits && !this.paused && !this.held) {
-          const lane = this.userLane.length ? this.userLane : (!this.bulkPaused && this.discoveryLane.length ? this.discoveryLane : null);
-          /** @type {IndexTask | {relPath: string, kind: 'recognize', explicit: boolean} | undefined} */
-          let task;
+          const next = this.inFlight.some((t) => t.kind === 'recognize') ? -1 : this.pickRecognize();
+          const lane = next >= 0 ? null : (this.userLane.length ? this.userLane : (!this.bulkPaused && this.discoveryLane.length ? this.discoveryLane : null));
+          /** @type {IndexTask | RecognizeTask | undefined} */
+          let task = next >= 0 ? this.recognizeLane.splice(next, 1)[0] : undefined;
           let size = 0;
-          if (this.inFlight.some((t) => t.kind === 'recognize')) fits = false;
-          else if (lane) {
+          if (lane) {
             size = this.manifest.docs[lane[0].relPath]?.size ?? 0;
             const open = this.inFlight.filter((t) => !t.indexing);
             // Always admit a lone task so files larger than IN_FLIGHT_BYTES still run.
@@ -623,9 +708,7 @@ export class LibraryIngest {
               && this.inFlight.reduce((n, t) => n + (t.leasing ? t.workers : 0), 0) < poolRoom()
               && open.reduce((n, t) => n + t.size, 0) + size <= IN_FLIGHT_BYTES);
             if (fits) task = lane.shift();
-          } else if (!this.inFlight.length && this.recognizeLane.length && this.recognizeGate?.(this.recognizeLane[0].explicit)) {
-            task = this.recognizeLane.shift();
-          } else fits = false;
+          } else if (!task) fits = false;
           if (!task) continue;
           const started = task;
           const recognize = started.kind === 'recognize';
@@ -639,6 +722,8 @@ export class LibraryIngest {
             leasing: started.kind === 'ingest',
             indexing: false,
             ocrName: started.kind === 'ingest' ? started.ocrName : undefined,
+            auto: started.kind === 'recognize' ? started.auto : undefined,
+            urgent: started.kind === 'recognize' ? started.urgent : undefined,
           };
           this.inFlight.push(record);
           if (recognize) this.recognizeDone++;
@@ -648,11 +733,12 @@ export class LibraryIngest {
             total: recognize ? this.recognizeDone + this.recognizeLane.length : this.done + this.pendingCount(),
             current: started.relPath,
             kind: started.kind,
+            mode: started.kind === 'recognize' ? started.run?.mode ?? 'speed' : undefined,
           });
           const run = (async () => {
             try {
               if (started.kind === 'verify') await this._verify(started.relPath);
-              else if (started.kind === 'recognize') await this._recognize(started.relPath);
+              else if (started.kind === 'recognize') await this._recognize(started.relPath, started.run);
               else await this._ingest(started.relPath, !!started.resetSidecar);
             } catch (err) {
               // Each task records its own outcome on the entry; a throw past that point is a close that failed after the fact.
@@ -693,9 +779,9 @@ export class LibraryIngest {
           this.store.trimDue = false;
           await this.store.trimCaches(this.manifest).catch(() => { this.store.trimDue = true; });
         }
-        // A start() call returns at once while this loop runs, so work queued during the writes above is taken up here.
-        // Only work the next pass would take counts, or a recognition held back by its gate or a paused discovery lane would spin the loop.
-        if (this.userLane.length || (!this.bulkPaused && this.discoveryLane.length) || (this.recognizeLane.length && this.recognizeGate?.(this.recognizeLane[0].explicit))) continue;
+        // Re-check after the awaits above because a concurrent start() returns early while this loop still holds this.running.
+        // Match the admission guards so a paused discovery lane or blocked recognition does not spin the loop.
+        if (this.userLane.length || (!this.bulkPaused && this.discoveryLane.length) || this.pickRecognize() >= 0) continue;
         idle = true;
       }
     } finally {
@@ -711,7 +797,6 @@ export class LibraryIngest {
           this.onProgress?.({ done: this.done, total: this.done + this.pendingCount(), current: '' });
         }
       } finally {
-        // Keep the running tally while tasks remain held by a pause or `recognizeGate`.
         if (!this.running) {
           if (!this.pendingCount()) this.done = 0;
           if (!this.recognizeLane.length) this.recognizeDone = 0;
@@ -725,6 +810,50 @@ export class LibraryIngest {
   /** Index and verify tasks waiting in `userLane` and `discoveryLane`. */
   pendingCount() {
     return this.userLane.length + this.discoveryLane.length;
+  }
+
+  /** Whether an index or verify task is in flight or free to start. */
+  indexing() {
+    return this.userLane.length > 0 || (!this.bulkPaused && this.discoveryLane.length > 0) || this.inFlight.some((t) => t.kind !== 'recognize');
+  }
+
+  /**
+   * Return the index in `recognizeLane` of the recognition task the queue would start now, or -1 if none can start.
+   * Prioritizes the active tab, then documents in the shown location, then the rest.
+   * Within each group, documents with no searchable text run before those whose text is incomplete or untrusted, and documents of the same need run in path order.
+   * Does not check whether a recognition task is already in flight, so callers can tell whether another document is ready to follow the current one.
+   */
+  pickRecognize() {
+    if (!this.recognizeLane.length || this.paused || this.held || this.closed) return -1;
+    const waits = !!this.manifest.recognizePaused;
+    const indexing = this.indexing();
+    const active = this.activeHash?.() ?? null;
+    const dir = this.shownDir?.() ?? null;
+    let best = -1;
+    let bestTier = 3;
+    let bestNeed = 2;
+    let bestPath = '';
+    this.recognizeLane.forEach((r, i) => {
+      const entry = this.manifest.docs[r.relPath];
+      // Defer non-indexed documents only while an index task is queued or running, so tasks with no pending index still reach `_recognize` and fail.
+      const indexAhead = this.userLane.some((t) => t.relPath === r.relPath) || this.discoveryLane.some((t) => t.relPath === r.relPath)
+        || this.inFlight.some((t) => t.relPath === r.relPath && t.kind !== 'recognize');
+      if (entry && entry.status !== 'indexed' && indexAhead) return;
+      const front = !!entry?.hash && entry.hash === active;
+      if (!r.urgent && (waits || (indexing && !front))) return;
+      if (entry?.hash && this.tabBusy?.(entry.hash)) return;
+      const cut = r.relPath.lastIndexOf('/');
+      const tier = front ? 0 : ((cut < 0 ? '' : r.relPath.slice(0, cut)) === dir ? 1 : 2);
+      const pages = entry?.pagesToRecognize ?? 0;
+      const need = entry && entry.layerTrusted !== false && pages > 0 && pages >= entry.pageCount ? 0 : 1;
+      if (tier < bestTier || (tier === bestTier && (need < bestNeed || (need === bestNeed && pathCollator.compare(r.relPath, bestPath) < 0)))) {
+        best = i;
+        bestTier = tier;
+        bestNeed = need;
+        bestPath = r.relPath;
+      }
+    });
+    return best;
   }
 
   /**
@@ -888,6 +1017,12 @@ export class LibraryIngest {
         },
       });
       if (task) task.leasing = false;
+      // Estimated on this open, because the reopen below loads no text to estimate from.
+      const layerTrusted = await layerTrustedOf(doc);
+      const pdfType = doc.inputData.pdfType ?? null;
+      const stats = doc.inputData.pageStats;
+      const toRecognize = stats ? selectOcrPages(stats, pdfType, 'autoShallow', recognitionTextPolicy(layerTrusted)).filter(Boolean).length : 0;
+      lastProgress = performance.now();
       if (ocrFile && !entry.ocrFileError) {
         entry.ocrFile = ocrName;
         const match = doc.inputData.ocrPageMatch;
@@ -946,11 +1081,16 @@ export class LibraryIngest {
       if (JSON.stringify(entry.pageEdits ?? null) !== JSON.stringify(keys.pageEdits ?? null)) this.store.trimDue = true;
       if (keys.pageEdits) entry.pageEdits = keys.pageEdits;
       else delete entry.pageEdits;
-      recordTextSignals(entry, doc);
       if (sidecar && doc.sessionMarks.editedAt != null) entry.editedAt = doc.sessionMarks.editedAt;
       else delete entry.editedAt;
       if (sidecar && doc.sessionMarks.recognizedAt != null) entry.recognizedAt = doc.sessionMarks.recognizedAt;
       else delete entry.recognizedAt;
+      entry.pdfType = pdfType;
+      entry.layerTrusted = layerTrusted || entry.recognizedAt !== undefined;
+      entry.pagesToRecognize = entry.recognizedAt !== undefined || entry.ocrFile || entry.portfolio ? 0 : toRecognize;
+      const before = /** @type {typeof entry & {ocrShallow?: number, ocrDeep?: number}} */ (entry);
+      delete before.ocrShallow;
+      delete before.ocrDeep;
 
       if (this.closed) {
         outcome = 'pending';
@@ -1005,6 +1145,7 @@ export class LibraryIngest {
         delete entry.error;
         delete entry.errorKind;
         delete entry.retried;
+        if (outcome === 'indexed') this.arrived.add(relPath);
       }
     } catch (err) {
       if (!this.closed) {
@@ -1024,78 +1165,137 @@ export class LibraryIngest {
   }
 
   /**
-   * Recognize text for one queued document and persist the result the way a viewer edit is persisted.
-   * Page selection is the deep one the viewer's own Recognize uses, so plausible image-borne text is sent to the engine too.
-   * A copy owned by a viewer tab is persisted through that tab's checkpoint instead.
+   * Recognize text for one queued document and save the result.
+   * Reuses an open tab's document or lets a tab adopt the one opened here so a later tab checkpoint cannot overwrite the recognition.
    * @param {string} relPath
+   * @param {NonNullable<RecognizeTask['run']>} [run]
    */
-  async _recognize(relPath) {
+  async _recognize(relPath, run = {}) {
     const entry = this.manifest.docs[relPath];
-    if (!entry) return;
-    delete entry.ocrQueued;
-    if (!entry.hash || entry.status !== 'indexed') return;
+    // Every exit records an outcome, so the view ends the run it began for the document when the task was announced.
+    if (!entry || !entry.ocrQueued) {
+      this.recognized = { relPath, outcome: 'stopped' };
+      return;
+    }
+    if (!entry.hash || entry.status !== 'indexed') {
+      entry.ocrError = entry.error ?? 'Index this document first.';
+      delete entry.ocrQueued;
+      delete entry.ocrAuto;
+      this.recognized = { relPath, outcome: 'failed' };
+      return;
+    }
     const hash = entry.hash;
-    // Whatever copy is already open is the one recognized, so a tab's next checkpoint cannot overwrite the result with a copy that lacks it.
-    // A copy opened here is adoptable by a tab for the same reason.
     const live = (await this.liveDoc?.(hash)) ?? null;
     /** @type {?import('../../js/containers/scribeDoc.js').ScribeDoc} */
     let doc = live?.doc ?? null;
     const controller = new AbortController();
-    this.recognizing = {
-      hash, doc, inTab: !!live?.checkpoint, adopted: false, abort: () => controller.abort(),
+    /** @type {NonNullable<LibraryIngest['recognizing']>} */
+    const held = {
+      hash, doc, checkpoint: live?.checkpoint ?? null, close: !live, adopted: false, settled: null, abort: () => controller.abort(),
     };
+    this.recognizing = held;
+    /** @type {?number} */
+    let timer = null;
+    let stalled = false;
+    /** @type {?Promise<void>} */
+    let work = null;
     try {
       if (!doc) {
         // One PDF worker, like the other background copies, because recognition is bound by the OCR engine rather than by page rendering.
         doc = await openLibraryDoc(this.store, relPath, entry, { skipFontOpt: true, pdfWorkerN: 1, sessions: this.sessions });
-        this.recognizing.doc = doc;
+        held.doc = doc;
       }
-      const stats = doc.inputData.pageStats;
-      const pageTotal = stats ? selectOcrPages(stats, doc.inputData.pdfType, 'autoDeep').filter(Boolean).length : 0;
+      const target = doc;
+      const usePDFText = recognitionTextPolicy(!run.again && entry.layerTrusted !== false);
+      const stats = target.inputData.pageStats;
+      const pageTotal = stats ? selectOcrPages(stats, target.inputData.pdfType, 'autoShallow', usePDFText).filter(Boolean).length : target.inputData.pageCount;
       const seen = new Set();
-      const prevProgress = doc.progressHandler;
-      doc.progressHandler = (msg) => {
+      let lastProgress = performance.now();
+      const prevProgress = target.progressHandler;
+      target.progressHandler = (msg) => {
         prevProgress?.(msg);
+        lastProgress = performance.now();
         if (msg && msg.type === 'convert' && typeof msg.n === 'number') seen.add(msg.n);
         this.onProgress?.({
-          done: this.recognizeDone, total: this.recognizeDone + this.recognizeLane.length, current: relPath, kind: 'recognize', pageDone: seen.size, pageTotal,
+          done: this.recognizeDone,
+          total: this.recognizeDone + this.recognizeLane.length,
+          current: relPath,
+          kind: 'recognize',
+          pageDone: seen.size,
+          pageTotal,
+          mode: run.mode ?? 'speed',
         });
       };
-      try {
-        await doc.recognize({
-          langs: this.langs?.() ?? ['eng'], mode: this.recognizeMode?.(), ocrPages: 'autoDeep', signal: controller.signal,
-        });
-      } finally {
-        doc.progressHandler = prevProgress;
-      }
-      if (live?.checkpoint) {
-        await live.checkpoint(true);
+      // Replacement runs use combineMode 'none' because 'data' keeps existing text as the base in quality mode and only proofreads it.
+      work = target.recognize({
+        langs: this.langs?.() ?? ['eng'],
+        mode: run.mode ?? 'speed',
+        vanillaMode: !!run.vanillaMode,
+        ocrPages: 'autoShallow',
+        usePDFText,
+        combineMode: run.again ? 'none' : 'data',
+        signal: controller.signal,
+      }).finally(() => { target.progressHandler = prevProgress; });
+      let lastTick = performance.now();
+      await Promise.race([
+        work,
+        new Promise((resolve, reject) => {
+          timer = setInterval(() => {
+            const now = performance.now();
+            // A tick this late means the machine slept or the window was suspended, and that time is no stall.
+            if (now - lastTick > 90 * 1000) lastProgress += now - lastTick;
+            lastTick = now;
+            if (now - lastProgress < LibraryIngest.stallTimeoutMs) return;
+            stalled = true;
+            controller.abort();
+            reject(new Error(`No page finished in ${Math.round(LibraryIngest.stallTimeoutMs / 1000)}s.`));
+          }, Math.min(1000, LibraryIngest.stallTimeoutMs));
+        }),
+      ]);
+      // Wait for a closing tab's final save to finish so it cannot overwrite the recognition saved below.
+      if (held.settled) await held.settled;
+      if (held.checkpoint) {
+        await held.checkpoint();
       } else {
-        doc.sessionMarks.recognizedAt = Date.now();
-        const saved = await writeSavedDoc(doc);
+        target.sessionMarks.recognizedAt = Date.now();
+        const saved = await writeSavedDoc(target);
         const sidecar = new Blob(saved.parts);
         await this.store.writeSidecar(hash, sidecar, saved.origins);
         await this.engine.addDoc(hash, /** @type {Blob} */ (await this.store.recordsBlob(hash)), sidecar);
-        entry.recognizedAt = doc.sessionMarks.recognizedAt;
+        entry.recognizedAt = target.sessionMarks.recognizedAt;
+        entry.pagesToRecognize = 0;
+        entry.layerTrusted = true;
       }
       delete entry.ocrError;
+      delete entry.ocrQueued;
+      delete entry.ocrAuto;
       this.recognized = { relPath, outcome: 'done' };
     } catch (err) {
-      if (err instanceof Error && err.name === 'AbortError') {
-        this.recognized = { relPath, outcome: 'stopped' };
-      } else {
-        entry.ocrError = err instanceof Error ? err.message : String(err);
+      if (stalled || !(err instanceof Error && err.name === 'AbortError')) {
+        // controller.abort() runs before the timer rejects, so Promise.race can receive AbortError and lose the timeout message.
+        entry.ocrError = stalled ? `No page finished in ${Math.round(LibraryIngest.stallTimeoutMs / 1000)}s.` : err instanceof Error ? err.message : String(err);
+        delete entry.ocrQueued;
+        delete entry.ocrAuto;
         this.recognized = { relPath, outcome: 'failed' };
+      } else {
+        // Leave ocrQueued and ocrAuto intact here so closing the root folder resumes the run on reopen.
+        // Explicit cancellation clears them itself.
+        this.recognized = { relPath, outcome: 'stopped' };
       }
       // doc.recognize writes completed pages to doc.pageStore mid-run and rolls them back on throw, leaving stale text on any page a tab rendered meanwhile.
-      if (doc && (live?.checkpoint || this.recognizing?.adopted)) this.redrawLive?.(doc);
+      const shown = doc && (held.checkpoint || held.adopted) ? doc : null;
+      if (shown && stalled && work) work.catch(() => {}).then(() => this.redrawLive?.(shown));
+      else if (shown) this.redrawLive?.(shown);
     } finally {
-      const { adopted } = this.recognizing;
+      if (timer !== null) clearInterval(timer);
       this.recognizing = null;
-      if (doc && !live?.checkpoint && !adopted) {
-        if (live) this.releaseLiveDoc?.(hash, doc);
-        // A crashed worker can make close() itself throw; the entry already carries the outcome.
-        else await doc.close().catch(() => {});
+      if (doc && !held.adopted && !held.checkpoint) {
+        const mine = doc;
+        if (!held.close) this.releaseLiveDoc?.(hash, mine);
+        // Defer close() after a stall until work settles, since recognize() is still using the document.
+        // Swallow close() rejections because a crashed worker can make close() throw after the outcome is already recorded.
+        else if (stalled && work) work.catch(() => {}).then(() => mine.close()).catch(() => {});
+        else await mine.close().catch(() => {});
       }
     }
   }
@@ -1108,8 +1308,25 @@ export class LibraryIngest {
    */
   adoptRecognizing(hash) {
     const r = this.recognizing;
-    if (!r || r.hash !== hash || !r.doc || r.inTab || r.adopted) return null;
+    if (!r || r.hash !== hash || !r.doc || r.checkpoint || r.adopted) return null;
     r.adopted = true;
     return r.doc;
+  }
+
+  /**
+   * Take over the copy being recognized from the tab that owned it, as that tab closes.
+   * The run finishes on it, saves the result itself and closes it.
+   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
+   * @param {Promise<unknown>} settled - The closing tab's last save.
+   * @returns {boolean} Whether a run holds `doc`, in which case the caller must leave it open.
+   */
+  keepRecognizing(doc, settled) {
+    const r = this.recognizing;
+    if (!r || r.doc !== doc) return false;
+    r.checkpoint = null;
+    r.adopted = false;
+    r.close = true;
+    r.settled = settled;
+    return true;
   }
 }

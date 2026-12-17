@@ -1125,6 +1125,13 @@ export class ScribeDoc {
     this._textStartPending = false;
 
     /**
+     * Saved-file page table held until the document's page records finish loading.
+     * Per-page `flags` describe page graphics only for a `pdf` layer and are 0 for other layers.
+     * @type {?{layer: ?string, pages: Array<?{flags: number, words: number, nativeWords: number, textSource: ?string}>}}
+     */
+    this._savedTable = null;
+
+    /**
      * Baseline state from the last saved-file load or save, used to diff incremental saves.
      * @type {?{layer: ?string, keys: Array<?number|string>, keyOf: Map<import('./pageStore.js').HeldRecord, number|string>, baseBlocks: Record<string, unknown>, basePages: number}}
      */
@@ -1579,6 +1586,7 @@ export class ScribeDoc {
     this._textReadySettle = null;
     this.textReady = Promise.resolve(null);
     this._saved = null;
+    this._savedTable = null;
     this._savedOrigins = new Map();
     this._textMissing = false;
     this._liftsOwed = { fillText: new Map(), formValues: new Map() };
@@ -1633,6 +1641,7 @@ export class ScribeDoc {
     // In-flight extraction jobs die with the worker pool below and never settle `textReady`, so settle it now to let waiters proceed rather than hang.
     this._textReadySettle?.();
     this._textReadySettle = null;
+    this._savedTable = null;
     await this.images.terminate();
     this.fonts.clear();
     this.pageStore.stopCounting();

@@ -204,7 +204,7 @@ export function createDragReorder({
     const theme = viewer.pdfViewerElem.getAttribute('data-theme');
     if (theme) ghost.setAttribute('data-theme', theme);
     ghost.style.fontFamily = getComputedStyle(viewer.pdfViewerElem).fontFamily;
-    const rowImg = d.cardElem.querySelector(':scope > .nm > img');
+    const rowImg = d.cardElem.querySelector(':scope > .nm > .th > img');
     // A portfolio's cover sheet is never shown, so a row whose image is hidden lifts a chip with the name alone.
     const page = rowImg && rowImg.getBoundingClientRect().width > 0 ? document.createElement('img') : null;
     if (page) {
@@ -244,7 +244,7 @@ export function createDragReorder({
     const range = document.createRange();
     range.selectNodeContents(title);
     const tr = range.getBoundingClientRect();
-    const rowImg = d.cardElem.querySelector(':scope > .nm > img');
+    const rowImg = d.cardElem.querySelector(':scope > .nm > .th > img');
     const pr = rowImg && rowImg.getBoundingClientRect().width > 0 ? rowImg.getBoundingClientRect() : null;
     const hr = ghost.getBoundingClientRect();
     const chipPage = ghost.querySelector('img.pg');
@@ -274,7 +274,7 @@ export function createDragReorder({
     const ghost = /** @type {HTMLElement} */ (d.ghost);
     const page = ghost.querySelector('img.pg');
     const hr = ghost.getBoundingClientRect();
-    const rowImg = d.cardElem.querySelector(':scope > .nm > img');
+    const rowImg = d.cardElem.querySelector(':scope > .nm > .th > img');
     if (page && rowImg && rowImg.getBoundingClientRect().width > 0) {
       const cr = page.getBoundingClientRect();
       const r = rowImg.getBoundingClientRect();

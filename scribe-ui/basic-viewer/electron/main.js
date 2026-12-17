@@ -1,5 +1,5 @@
 const {
-  app, BrowserWindow, ipcMain, powerMonitor, nativeTheme, Menu, shell, protocol, net, screen, session,
+  app, BrowserWindow, ipcMain, powerMonitor, powerSaveBlocker, nativeTheme, Menu, shell, protocol, net, screen, session,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -24,7 +24,8 @@ protocol.registerSchemesAsPrivileged([{
 /**
  * One open window and what the shell tracks about it.
  * @typedef {{win: import('electron').BrowserWindow, shuttingDown: boolean, rendererReady: boolean, closeQuery: boolean,
- *   menuState: ?MenuState, folderId: ?string, finish: ?(() => void), beginTeardown: ?(() => void)}} WindowState
+ *   menuState: ?MenuState, folderId: ?string, finish: ?(() => void), beginTeardown: ?(() => void), holdAwake: boolean}} WindowState
+ *   `holdAwake` is true while the window is running user-initiated text recognition.
  */
 /** @type {Map<number, WindowState>} */
 const windows = new Map();
@@ -63,7 +64,7 @@ const stateOf = (webContents) => {
   const win = BrowserWindow.fromWebContents(webContents);
   return win ? windows.get(win.id) ?? null : null;
 };
-/** @typedef {{'recent-files': Array<{label: string, dir: string}>, 'power-changed': {onBattery: boolean}}} BroadcastPayloads */
+/** @typedef {{'recent-files': Array<{label: string, dir: string}>}} BroadcastPayloads */
 /**
  * @template {keyof BroadcastPayloads} K
  * @param {K} channel
@@ -231,7 +232,7 @@ function createWindow({ fresh = false } = {}) {
   });
   /** @type {WindowState} */
   const state = {
-    win, shuttingDown: false, rendererReady: false, closeQuery: false, menuState: null, folderId: null, finish: null, beginTeardown: null,
+    win, shuttingDown: false, rendererReady: false, closeQuery: false, menuState: null, folderId: null, finish: null, beginTeardown: null, holdAwake: false,
   };
   windows.set(win.id, state);
   if (shellState.isMaximized && !cascade) win.maximize();
@@ -258,6 +259,7 @@ function createWindow({ fresh = false } = {}) {
     // Hiding first keeps the close feeling instant.
     // The failsafe destroys the window regardless, so a stuck renderer cannot turn the close into a hang.
     state.shuttingDown = true;
+    syncSleepBlocker();
     win.hide();
     // A relaunch resumes a single window, the last one standing or, at a quit, the one focused last.
     const resume = quitting ? win.id === lastFocusedId : liveWindows().length === 0;
@@ -335,6 +337,7 @@ function createWindow({ fresh = false } = {}) {
 
   win.on('closed', () => {
     windows.delete(win.id);
+    syncSleepBlocker();
     pushFoldersOpenElsewhere();
     if (quitting || process.platform !== 'darwin' || windows.size) return;
     // No renderer is left to push menu state, so the menu resets here.
@@ -453,6 +456,16 @@ function buildAppMenu(closeLabel, closeTab) {
         { id: 'open-folder', label: 'Open Folder…', enabled: false, click: send('open-folder') },
         { id: 'close-folder', label: closeLabel, enabled: false, click: send('close-folder') },
         { id: 'pause-indexing', label: 'Pause Indexing', enabled: false, click: send('pause-indexing') },
+        { id: 'recognize-all', label: 'Recognize Text', enabled: false, click: send('recognize-all') },
+        {
+          id: 'recognize-auto',
+          label: 'Recognize New Documents Automatically',
+          type: 'checkbox',
+          enabled: false,
+          // The page count is the cap the document library applies, which this process cannot read from the renderer's code.
+          toolTip: 'New documents totaling 100 pages or fewer are recognized as they arrive. Larger additions ask first.',
+          click: send('recognize-auto'),
+        },
         { id: 'library-storage', label: 'Library Storage…', enabled: false, click: send('library-storage') },
         { type: 'separator' },
         ...(closeTab ? [
@@ -562,6 +575,15 @@ function applyMenuState(state) {
   set('dark-mode', { checked: state.darkChecked });
   set('open-folder', { enabled: state.library });
   set('pause-indexing', { enabled: state.libraryConnected && state.indexing !== 'idle', label: state.indexing === 'paused' ? 'Resume Indexing' : 'Pause Indexing' });
+  const recognition = state.recognition ?? { state: 'none', docs: 0, pages: 0 };
+  const counts = `${recognition.docs.toLocaleString()} document${recognition.docs === 1 ? '' : 's'}, ${recognition.pages.toLocaleString()} page${recognition.pages === 1 ? '' : 's'}`;
+  set('recognize-all', {
+    enabled: state.libraryConnected && recognition.state !== 'none',
+    label: recognition.state === 'running' ? 'Pause Text Recognition' : recognition.state === 'paused' ? 'Resume Text Recognition'
+      : recognition.state === 'idle' ? `Recognize Text (${counts})` : 'Recognize Text',
+    toolTip: state.libraryConnected && recognition.state === 'none' ? 'Every document is searchable.' : '',
+  });
+  set('recognize-auto', { enabled: state.libraryConnected && typeof state.recognizeAuto === 'boolean', checked: !!state.recognizeAuto });
   set('library-storage', { enabled: state.libraryConnected });
   set('close-folder', { enabled: state.libraryConnected });
 }
@@ -888,8 +910,23 @@ ipcMain.on('reveal-file', (_event, id, relPath) => {
   shell.showItemInFolder(target);
 });
 
-// Power state feeds the library's warm-lane gate, so speculative rendering never runs on battery.
-ipcMain.handle('power-state', () => ({ onBattery: powerMonitor.isOnBatteryPower() }));
+/** @type {?number} */
+let sleepBlocker = null;
+function syncSleepBlocker() {
+  const wanted = !powerMonitor.isOnBatteryPower() && [...windows.values()].some((s) => s.holdAwake && !s.shuttingDown);
+  if (wanted && sleepBlocker === null) {
+    sleepBlocker = powerSaveBlocker.start('prevent-app-suspension');
+  } else if (!wanted && sleepBlocker !== null) {
+    powerSaveBlocker.stop(sleepBlocker);
+    sleepBlocker = null;
+  }
+}
+ipcMain.on('hold-awake', (event, on) => {
+  const s = stateOf(event.sender);
+  if (!s) return;
+  s.holdAwake = !!on;
+  syncSleepBlocker();
+});
 
 ipcMain.on('window-minimize', (event) => stateOf(event.sender)?.win.minimize());
 ipcMain.on('window-maximize-toggle', (event) => {
@@ -1042,8 +1079,8 @@ if (!gotTheLock) {
       headers.set('Cross-Origin-Resource-Policy', 'same-origin');
       return new Response(res.body, { status: res.status, headers });
     });
-    powerMonitor.on('on-battery', () => broadcast('power-changed', { onBattery: true }));
-    powerMonitor.on('on-ac', () => broadcast('power-changed', { onBattery: false }));
+    powerMonitor.on('on-battery', syncSleepBlocker);
+    powerMonitor.on('on-ac', syncSleepBlocker);
     createWindow();
     app.on('activate', () => {
       if (quitting || liveWindows().length) return;

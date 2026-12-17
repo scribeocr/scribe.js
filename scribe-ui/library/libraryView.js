@@ -24,6 +24,7 @@ import { makeIconButton } from '../js/controls/toolbar.js';
 import { barIcon, slotIcon } from '../js/controls/icons.js';
 import { createDocLoads, openLibraryDoc } from './libraryDocLoads.js';
 import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
+import { gs } from '../../js/generalWorkerMain.js';
 import { writePdf } from '../../js/export/pdf/writePdf.js';
 import { mergePdfs } from '../../js/export/pdf/mergePdfs.js';
 import { PageMetrics } from '../../js/objects/pageMetricsObjects.js';
@@ -75,6 +76,7 @@ const MENU_STORAGE_SVG = slotIcon('drawers16');
 const MENU_CLOSE_SVG = slotIcon('close16');
 const MENU_PAUSE_SVG = slotIcon('pause16');
 const MENU_RESUME_SVG = slotIcon('play16');
+const MENU_RECOGNIZE_SVG = slotIcon('recognize16');
 // eslint-disable-next-line max-len
 const MENU_CHECK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 12.5l4.3 4.3L18.5 7.5"/></svg>';
 const VIEW_GRID_SVG = slotIcon('grid16');
@@ -84,6 +86,16 @@ const VIEW_COMPACT_SVG = slotIcon('compact16');
 const BACK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>';
 
 // ScribeDoc methods that mutate persisted state.
+/** SVG markup for each searchability ring state in a 16-unit viewBox. */
+const TEXT_RING_SVG = {
+  unsearchable: '<circle class="rg" cx="8" cy="8" r="6.25"/><circle class="dot" cx="8" cy="8" r="2.05"/>',
+  failed: '<circle class="rg" cx="8" cy="8" r="6.25"/><path class="stem" d="M8 4.65V8.35"/><circle class="pt" cx="8" cy="10.95" r="0.85"/>',
+  queued: '<circle class="rg" cx="8" cy="8" r="6.25"/><path class="hands" d="M8 4.9V8l2.0 1.25"/><rect class="stop" x="6" y="6" width="4" height="4" rx="0.8"/>',
+  active: '<circle class="trk" cx="8" cy="8" r="6.25"/><circle class="arc" cx="8" cy="8" r="6.25" pathLength="100"/><circle class="dot" cx="8" cy="8" r="1.65"/>'
+    + '<rect class="stop" x="6" y="6" width="4" height="4" rx="0.8"/>',
+  done: '<circle class="rg" cx="8" cy="8" r="6.25"/><path class="chk" d="M5.2 8.2L7.1 10.1L10.9 6.0" pathLength="10"/>',
+};
+
 const MUTATOR_METHODS = [
   'addHighlights', 'addFreeText', 'addShapes', 'addTextAnnots', 'addRedactions', 'removeRedactions',
   'clearHighlights', 'clearShapes', 'clearTextAnnots', 'addLinks', 'removeLinks',
@@ -91,7 +103,7 @@ const MUTATOR_METHODS = [
   'deletePage', 'deletePages', 'movePage', 'movePages', 'copyPages', 'duplicatePages', 'insertPages', 'rotatePages',
   'deleteTextLines', 'replaceTextLine', 'editWords', 'deleteGraphics', 'deleteImages', 'setFormValue',
   'addInk', 'addScribeFillSignImage', 'addFillText', 'syncFillText',
-  'undo', 'redo', 'recognize',
+  'undo', 'redo',
 ];
 
 const COLUMN_STORAGE_KEY = 'scribe-library-column';
@@ -129,23 +141,50 @@ const RESUME_STORAGE_KEY = 'scribe-library-resume';
  */
 
 /**
+ * A document library's recognition status for one of its tabs.
+ * @typedef {Object} RecognitionStatus
+ * @property {?number} pages - Pages a run would send to the engine, or null until the entry is indexed.
+ * @property {number} pageCount
+ * @property {boolean} layerTrusted
+ * @property {boolean} queued
+ * @property {boolean} waiting - Queued and not yet running.
+ * @property {?('index'|'other'|'queue')} waitingOn - What a waiting document waits for: its own index, another document's run, or its turn in the queue.
+ * @property {boolean} recognized - A saved recognition exists.
+ * @property {boolean} textFile - The text came from an OCR file beside the PDF.
+ */
+
+/**
  * @typedef {Object} LibraryInstance
  * @property {'library'|'portfolio'} kind
  * @property {?string} libraryHash
  * @property {?number} libraryOwner
  * @property {() => boolean} visible
  * @property {() => void} focusSearch
- * @property {() => void} [close] Closable surfaces only (a portfolio): close it, as its pinned tab's control does.
- * @property {() => boolean} [connected] Document library only: whether a folder is connected.
- * @property {() => Promise<void>} [openFolder] Document library only: pick a folder and open it as the document library.
- * @property {() => Promise<boolean>} [rebuildIndex] Document library only: re-index every document in the connected folder from an empty index.
+ * @property {() => void} [close] Portfolio views only: close the view.
+ * @property {() => boolean} [connected] Document library only: whether a root folder is connected.
+ * @property {() => Promise<void>} [openFolder] Document library only: pick a root folder and open it as the document library.
+ * @property {() => Promise<boolean>} [rebuildIndex] Document library only: re-index every document in the document library from an empty index.
  * @property {() => ('running'|'paused'|'idle')} [indexingState] Document library only: whether bulk indexing is running, paused, or idle.
  * @property {() => void} [toggleIndexingPause] Document library only: pause or resume bulk indexing.
- * @property {() => void} [openStorage] Document library only: show the Library Storage sheet for the connected folder.
- * @property {() => Promise<void>} [closeFolder] Document library only: close the folder and the documents open from it.
- * @property {(tab: ?Object) => boolean} [ownsTab] Document library only: whether a tab holds a document from the open folder.
- * @property {() => string} [closeFolderLabel] Document library only: the Close Folder command's label, counting the folder's open documents.
- * @property {() => string} [folderName] Document library only: the open folder's name.
+ * @property {() => {state: 'running'|'paused'|'none'|'idle', docs: number, pages: number}} [recognitionMenu]
+ *   Document library only: status and pending document and page counts for the document library recognition menu item.
+ * @property {() => void} [runRecognitionRow] Document library only: run the document library recognition menu action.
+ * @property {() => ?boolean} [autoRecognize] Document library only: whether automatic recognition is on, or null where it is not offered.
+ * @property {() => void} [toggleAutoRecognize] Document library only: turn automatic recognition on or off.
+ * @property {(tab: ViewerTab) => ?RecognitionStatus} [recognitionOf]
+ *   Document library only: recognition status for a tab belonging to this document library, or null for tabs from elsewhere.
+ * @property {(tab: ViewerTab, run?: import('./libraryIngest.js').RecognizeTask['run']) => void} [requestRecognize] Document library only: queue the tab's document ahead of any batch.
+ * @property {(tab: ViewerTab) => void} [cancelRecognize] Document library only: remove the tab's document from the queue and abort its run.
+ * @property {(tab: ViewerTab, saved: Promise<unknown>) => boolean} [keepRecognizing]
+ *   Document library only: hand a closing tab's document over to its active recognition run.
+ *   Returns true when the run took ownership so the caller must not close the document.
+ * @property {(langs: string[]) => void} [setRecognizeLangs] Document library only: save the recognition languages for the open document library.
+ * @property {() => void} [openStorage] Document library only: show the storage sheet for the connected root folder.
+ * @property {() => Promise<void>} [closeFolder] Document library only: close the root folder and any documents open from it.
+ * @property {(tab: ?{libraryOwner?: number, libraryHash?: string, libraryRelPath?: string}) => boolean} [ownsTab]
+ *   Document library only: whether a tab holds a document from the open document library.
+ * @property {() => string} [closeFolderLabel] Document library only: label for the Close Folder command, including the count of open documents.
+ * @property {() => string} [folderName] Document library only: the open root folder's name.
  * @property {() => ?string} [folderId] Document library only: the open root folder's registry id.
  * @property {() => void} [syncFoldersOpenElsewhere] Document library only: reorder and redraw the Recent list once the folders other windows hold change.
  * @property {(tab: Object, toIndex: ?number) => Promise<void>} [copyTabIntoFolder] Document library only: copy a freestanding tab's PDF into the connected folder and associate the tab with that folder.
@@ -158,24 +197,25 @@ const RESUME_STORAGE_KEY = 'scribe-library-resume';
  *   With no such hash it opens the document at `path` and sets `changed`.
  * @property {(tab: {libraryRelPath?: string, libraryHash?: string}) => ?{label: string, disabled: boolean, onPick: () => void}} [fileManagerRow]
  *   Document library only: the row of a tab's context menu that shows the tab's document in the system's file manager.
- * @property {() => void} positionSurface Lay the surface over its area again, after the top bars change.
+ * @property {() => void} positionSurface Reposition the view after the top bars change.
  * @property {() => void} show
  * @property {() => void} hide
- * @property {() => boolean} covering Whether the surface fills the document area, as it does with nothing open.
- * @property {() => number} columnWidth The width the surface takes at the window's left edge as the folder column, 0 while it is not shown as one.
+ * @property {() => boolean} covering Whether the view fills the document area, as it does with no document open.
+ * @property {() => number} columnWidth Width the view takes at the window's left edge as the folder column, or 0 when not shown as a column.
  * @property {(node: Node) => boolean} containsNode
- * @property {(e: DragEvent) => ?{rect: DOMRect, text: string}} fileDropTarget The area and label to light for a dragged file, when a drop at the event's point goes into the folder.
- * @property {(e: DragEvent) => Promise<void>} takeFileDrop Import dropped files accepted by `fileDropTarget` into the current folder.
+ * @property {(e: DragEvent) => ?{rect: DOMRect, text: string}} fileDropTarget Area and label to highlight for a dragged file when dropping at the event's point adds it to the document library.
+ * @property {(e: DragEvent) => Promise<void>} takeFileDrop Import dropped files accepted by `fileDropTarget` into the current location in the document library.
  * @property {() => void} phoneUiChanged
  * @property {() => void} docOpened The viewer put a tab's document on screen.
  * @property {() => void} showingChanged The group to the right showed another document or closed.
+ * @property {() => void} [sessionEnded] Document library only: notify that a tab's editing session was saved or discarded so a waiting recognition run can start.
  * @property {() => void} emptied
  * @property {(tab: ?Object, options?: {lift?: boolean}) => Promise<void>} saveTabIfDirty Checkpoint one tab's saved work unless an active session holds writes back (`lift` overrides the hold).
  * @property {(hash: ?string) => ?string} coverUrlFor The cover image URL a document's card shows, when one is loaded.
  * @property {ReturnType<typeof createSearchClient>} engine
  * @property {?LibraryIngest} ingest
  * @property {(options?: {resume?: boolean}) => Promise<void>} saveAllDirty
- * @property {() => void} [syncResume] Document library only: write this window's folder and tab state to resume storage when this window becomes the active resume target.
+ * @property {() => void} [syncResume] Document library only: write this window's root folder and tab state to resume storage when this window becomes the active resume target.
  * @property {() => Promise<Object>} [searchStats] Return diagnostic counts and index statistics from the search worker.
  * @property {() => void} destroy
  */
@@ -318,7 +358,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-job { display: inline-flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; font-variant-numeric: tabular-nums; }
 .scribe-pdf-viewer .scribe-library-pathbar.held .scribe-library-job { flex: none; margin-left: auto; }
 .scribe-pdf-viewer .scribe-library-job > b { color: var(--scribe-ink); font-weight: 600; white-space: nowrap; }
-.scribe-pdf-viewer .scribe-library-job > .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .scribe-pdf-viewer .scribe-library-job > svg { width: 14px; height: 14px; flex: none; transform: rotate(-90deg); }
 .scribe-pdf-viewer .scribe-library-job .trk { fill: none; stroke: color-mix(in srgb, var(--scribe-ink) 18%, transparent); stroke-width: 2; }
 .scribe-pdf-viewer .scribe-library-job .arc { fill: none; stroke: var(--scribe-accent); stroke-width: 2; stroke-linecap: round; stroke-dasharray: calc(max(var(--f, 0), 0.06) * 100) 100; transition: stroke-dasharray .28s ease; }
@@ -327,6 +366,8 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-job-btn:disabled { color: var(--scribe-ink-3); background: none; cursor: default; }
 .scribe-pdf-viewer .scribe-library-job-btn:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
 .scribe-pdf-viewer .scribe-library-job-hair { position: absolute; left: 0; top: -1px; height: 2px; width: calc(var(--f, 0) * 100%); background: var(--scribe-accent); transition: width .28s ease; pointer-events: none; }
+/* A recognizing job moves the arc and hairline every frame, so their transitions are off until the job ends. */
+.scribe-pdf-viewer .scribe-library-pathbar.live .scribe-library-job .arc, .scribe-pdf-viewer .scribe-library-pathbar.live .scribe-library-job-hair { transition: none; }
 .scribe-pdf-viewer .scribe-library-body { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 16px 18px; scrollbar-gutter: stable; position: relative; }
 .scribe-pdf-viewer .scribe-library-surface.column { right: auto; box-sizing: border-box; border-right: 1px solid var(--scribe-line); }
 .scribe-pdf-viewer .scribe-library-surface.column.closing { opacity: .55; }
@@ -430,36 +471,81 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-card .thumb { width: 100%; aspect-ratio: 3 / 4; object-fit: contain; background: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-canvas)); display: block; }
 .scribe-pdf-viewer .scribe-library-card .body { padding: 8px 10px; }
 .scribe-pdf-viewer .scribe-library-card .title { font-weight: 600; font-size: 13px; line-height: 1.3; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.scribe-pdf-viewer .scribe-library-card .meta { font-size: 12px; opacity: 0.65; margin-top: 3px; display: flex; gap: 6px; align-items: center; white-space: nowrap; overflow: hidden; }
-/* Keep empty .meta one line tall so every card in a grid band matches the single card height measured by placeBands. */
-.scribe-pdf-viewer .scribe-library-card .meta:empty::before { content: '\\200b'; }
-.scribe-pdf-viewer .scribe-library-card.folder .meta > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.scribe-pdf-viewer .scribe-library-card.folder .meta > span:not(:first-child) { flex: none; }
+/* The facts wrap and the one-line height hides the wrapped ones, so a fact the line has no room for leaves it whole instead of ending it in a cut-off word. */
+.scribe-pdf-viewer .scribe-library-card .meta { font-size: 12px; opacity: 0.65; margin-top: 3px; display: flex; flex-wrap: wrap; align-items: center; align-content: flex-start; height: 1lh; white-space: nowrap; overflow: hidden; }
+.scribe-pdf-viewer .scribe-library-card .meta > .fact { flex: none; }
+.scribe-pdf-viewer .scribe-library-card .meta > .fact:first-child { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.scribe-pdf-viewer .scribe-library-card .meta > .fact > .sep { white-space: pre; }
+/* Without vertical padding the pill is one line tall in any font, so the line's fixed height never clips it. */
+.scribe-pdf-viewer .scribe-library-card .meta .scribe-library-badge { padding-top: 0; padding-bottom: 0; }
 .scribe-pdf-viewer .scribe-library-badge { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 8px; background: color-mix(in srgb, var(--scribe-ink) 12%, transparent); color: var(--scribe-ink); white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-badge.warn { background: #c77d0a; color: #fff; }
 .scribe-pdf-viewer .scribe-library-badge.error { background: #b3372f; color: #fff; }
-.scribe-pdf-viewer .scribe-library-badge.done { background: var(--scribe-accent-soft); color: var(--scribe-accent); }
-/* The running document's pill */
-.scribe-pdf-viewer .scribe-library-badge.progress { position: relative; overflow: hidden; }
-.scribe-pdf-viewer .scribe-library-badge.progress > i { position: absolute; left: 0; top: 0; bottom: 0; width: calc(var(--f, 0) * 100%); background: color-mix(in srgb, var(--scribe-accent) 28%, transparent); transition: width .28s ease; }
-.scribe-pdf-viewer .scribe-library-badge > b { position: relative; font-weight: inherit; }
-.scribe-pdf-viewer .scribe-library-badge.progress.alive::after { content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 42%; background: linear-gradient(100deg, transparent, var(--scribe-accent-soft), transparent); animation: scribe-recog-sheen 1.8s ease-in-out infinite; pointer-events: none; }
-.scribe-pdf-viewer .scribe-library-badge.morph { box-sizing: border-box; overflow: hidden; min-width: 0; transition: width .2s ease, background-color .16s ease, color .16s ease; }
-.scribe-pdf-viewer .scribe-library-badge.leaving { opacity: 0; transition: opacity .16s ease; }
-.scribe-pdf-viewer .scribe-library-row.cf .nm .m2.fold { overflow: hidden; transition: height .16s ease, margin-top .16s ease; }
 .scribe-pdf-viewer .scribe-library-retry { border: none; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--scribe-accent); cursor: pointer; -webkit-user-select: none; user-select: none; }
 .scribe-pdf-viewer .scribe-library-card .status { position: absolute; left: 0; right: 0; top: 0; aspect-ratio: 3 / 4; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 4px; padding-bottom: 6.667%; box-sizing: border-box; pointer-events: none; opacity: 0; transition: opacity .12s ease; }
 .scribe-pdf-viewer .scribe-library-card .status.on { opacity: 1; }
 .scribe-pdf-viewer .scribe-library-card .status > * { pointer-events: auto; }
 .scribe-pdf-viewer .scribe-library-card .status .scribe-library-badge { background: color-mix(in srgb, var(--scribe-ink) 10%, var(--scribe-surface)); box-shadow: 0 1px 3px rgba(0, 0, 0, .25); }
 .scribe-pdf-viewer .scribe-library-card .status .scribe-library-badge.warn { background: #c77d0a; }
-.scribe-pdf-viewer .scribe-library-card .status .scribe-library-badge.done { background: var(--scribe-accent-soft); }
 .scribe-pdf-viewer .scribe-library-card .status .scribe-library-badge.error { background: #b3372f; }
-.scribe-pdf-viewer .scribe-library-card .status .scribe-library-retry { font-size: 11px; padding: 1px 8px; border-radius: 8px; background: color-mix(in srgb, var(--scribe-ink) 10%, var(--scribe-surface)); box-shadow: 0 1px 3px rgba(0, 0, 0, .25); }
-.scribe-pdf-viewer .scribe-library-card .status .scribe-library-retry:hover { text-decoration: none; background: var(--scribe-hover); }
 .scribe-pdf-viewer .scribe-library-retry:hover { text-decoration: underline; }
 .scribe-pdf-viewer .scribe-library-retry:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: 1px; border-radius: 3px; }
-@media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-badge.progress.alive::after { content: none; } }
+/* The searchability ring: a 16-unit drawing whose backing disc sits just inside its outer stroke, so no rim shows past the stroke. */
+.scribe-pdf-viewer .scribe-library-ring { --ring-ink: #3c4554; --ring-wait: #9dbbf0; --ring-run: #c9daf7; --ring-ok: #267a4a; position: absolute; z-index: 2; box-sizing: border-box; width: 20px; height: 20px; margin: 0; padding: 0; border: 0; border-radius: 50%; background: none; cursor: pointer; filter: drop-shadow(0 1px 2px rgba(20, 30, 60, .16)); }
+.scribe-pdf-viewer[data-theme="dark"] .scribe-library-ring { --ring-ink: #b8c2d1; --ring-wait: color-mix(in srgb, var(--scribe-accent) 48%, var(--scribe-surface)); --ring-run: color-mix(in srgb, var(--scribe-accent) 28%, var(--scribe-surface)); --ring-ok: var(--scribe-diff-added); filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .5)); }
+/* A transform transition on the button would composite it, which in the folder column re-rasterizes the scaled fold around it for the length of the transition. */
+/* The hover and press therefore grow the drawing by its size. */
+.scribe-pdf-viewer .scribe-library-ring > svg { display: block; width: 100%; height: 100%; overflow: visible; pointer-events: none; transition: width .12s ease, height .12s ease, margin .12s ease; }
+.scribe-pdf-viewer .scribe-library-ring circle, .scribe-pdf-viewer .scribe-library-ring path { fill: none; }
+.scribe-pdf-viewer .scribe-library-ring .bk { fill: var(--scribe-surface); }
+.scribe-pdf-viewer .scribe-library-ring:not(.done):not(.closing):hover > svg { width: 107%; height: 107%; margin: -3.5%; }
+.scribe-pdf-viewer .scribe-library-ring:not(.done):not(.closing):active > svg { width: 94%; height: 94%; margin: 3%; }
+.scribe-pdf-viewer .scribe-library-ring:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: 1px; }
+.scribe-pdf-viewer .scribe-library-ring.unsearchable .rg { stroke: var(--ring-ink); stroke-width: 1.55; }
+.scribe-pdf-viewer .scribe-library-ring.unsearchable .dot { fill: var(--ring-ink); }
+.scribe-pdf-viewer .scribe-library-ring.unsearchable:hover .rg { stroke: var(--scribe-accent); }
+.scribe-pdf-viewer .scribe-library-ring.unsearchable:hover .dot { fill: var(--scribe-accent); }
+.scribe-pdf-viewer .scribe-library-ring.failed .rg { stroke: var(--scribe-danger); stroke-width: 1.5; }
+.scribe-pdf-viewer .scribe-library-ring.failed .stem { stroke: var(--scribe-danger); stroke-width: 1.5; stroke-linecap: round; }
+.scribe-pdf-viewer .scribe-library-ring.failed .pt { fill: var(--scribe-danger); }
+.scribe-pdf-viewer .scribe-library-ring.queued .rg { stroke: var(--ring-wait); stroke-width: 1.55; }
+.scribe-pdf-viewer .scribe-library-ring .hands { stroke: var(--scribe-accent); stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.scribe-pdf-viewer .scribe-library-ring .stop { fill: var(--scribe-accent); display: none; }
+.scribe-pdf-viewer .scribe-library-ring.queued:hover .hands, .scribe-pdf-viewer .scribe-library-ring.active:not(.closing):hover .dot { display: none; }
+.scribe-pdf-viewer .scribe-library-ring.queued:hover .stop, .scribe-pdf-viewer .scribe-library-ring.active:not(.closing):hover .stop { display: inline; }
+.scribe-pdf-viewer .scribe-library-ring.active .trk { stroke: var(--ring-run); stroke-width: 1.75; }
+/* The active arc fills from 12 o'clock across dash 6 to 86; its round caps add 4.71, so the ring reads as open until the close takes it to 100. */
+.scribe-pdf-viewer .scribe-library-ring.active .arc { stroke: var(--scribe-accent); stroke-width: 1.85; stroke-linecap: round; stroke-dashoffset: 25; }
+.scribe-pdf-viewer .scribe-library-ring.active .dot { fill: var(--scribe-accent); }
+.scribe-pdf-viewer .scribe-library-ring.done, .scribe-pdf-viewer .scribe-library-ring.closing { cursor: default; }
+.scribe-pdf-viewer .scribe-library-ring.closing > svg { transform-origin: 50% 50%; }
+.scribe-pdf-viewer .scribe-library-ring.done .rg { stroke: var(--ring-ok); stroke-width: 1.5; }
+.scribe-pdf-viewer .scribe-library-ring .chk { stroke: var(--ring-ok); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 10; }
+@media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-ring > svg { transition: none; } }
+.scribe-pdf-viewer .scribe-library-card > .scribe-library-ring { top: 6px; right: 6px; }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-card > .scribe-library-ring { top: 4px; right: 4px; width: 18px; height: 18px; }
+.scribe-pdf-viewer .scribe-library-fold > .front > .scribe-library-ring { right: 5px; bottom: 5px; width: 18px; height: 18px; }
+/* The column scales the whole fold down, so the ring is sized up by the same factor to stay 16px on screen. */
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-fold > .front > .scribe-library-ring { width: calc(16px / var(--fold-fit, 1)); height: calc(16px / var(--fold-fit, 1)); }
+.scribe-pdf-viewer .scribe-library-row.cf .nm .th { position: relative; display: flex; flex-shrink: 0; }
+.scribe-pdf-viewer .scribe-library-row.cf .nm .th > .scribe-library-ring { right: -4px; bottom: -3px; width: 16px; height: 16px; }
+.scribe-pdf-viewer .scribe-library-fold.mini > .scribe-library-ring { right: -1px; bottom: -1px; width: 15px; height: 15px; z-index: 11; }
+/* The row's cells clip their overflow, so the name cell takes the row's full height to show a ring that hangs past its thumbnail. */
+.scribe-pdf-viewer .scribe-library-row.cf .nm { align-self: stretch; }
+.scribe-pdf-viewer .scribe-library-row:not(.cf) .nm > .scribe-library-ring { position: static; flex: none; margin-left: auto; width: 16px; height: 16px; filter: none; }
+.scribe-pdf-viewer .scribe-library-row.folder:not(.cf) .nm > .scribe-library-ring { width: 15px; height: 15px; }
+/* The backlog strip: the first thing in the list, flush with its edges, which scrolls away with it. */
+.scribe-pdf-viewer .scribe-library-backlog { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; margin: -16px -18px 16px; padding: 8px 18px; background: var(--scribe-sunken); border-bottom: 1px solid var(--scribe-line); font-size: 13px; line-height: 20px; color: var(--scribe-ink); }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-body.grid-mode > .scribe-library-backlog { margin: -10px -10px 10px; padding: 8px 10px; }
+.scribe-pdf-viewer .scribe-library-rlist > .scribe-library-backlog { margin: 0; padding: 8px 18px; }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-rlist > .scribe-library-backlog { padding: 8px 10px; }
+.scribe-pdf-viewer .scribe-library-backlog > .acts { display: inline-flex; flex: none; gap: 14px; white-space: nowrap; }
+.scribe-pdf-viewer .scribe-library-backlog button { border: none; background: none; padding: 0; font: inherit; font-weight: 600; color: var(--scribe-accent); cursor: pointer; -webkit-user-select: none; user-select: none; }
+.scribe-pdf-viewer .scribe-library-backlog button.no { font-weight: 500; color: var(--scribe-ink-2); }
+.scribe-pdf-viewer .scribe-library-backlog button:hover { text-decoration: underline; }
+.scribe-pdf-viewer .scribe-library-backlog button:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: 1px; border-radius: 3px; }
+/* The strip's sentence selects as text, as the search summary's does; the coarse state keeps the touch policy. */
+.scribe-pdf-viewer:not(.scribe-coarse) .scribe-library-backlog { -webkit-user-select: text; user-select: text; }
 /* The list host scrolls in place of the body, so the stable gutter moves to it: its width then holds whether or not the folder scrolls. */
 .scribe-pdf-viewer .scribe-library-body.list-mode { padding: 0; scrollbar-gutter: auto; }
 .scribe-pdf-viewer .scribe-library-lhead { position: sticky; top: 0; z-index: 2; display: grid; grid-template-columns: var(--scribe-library-cols, minmax(240px, 1fr) 70px 80px 110px 110px 120px); min-width: min-content; align-items: stretch; height: 30px; padding: 0 0 0 8px; border-bottom: 1px solid var(--scribe-line); background: var(--scribe-surface); color: var(--scribe-ink-2); font-size: 12px; font-weight: 600; user-select: none; }
@@ -698,8 +784,8 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-card.folder.drop .scribe-library-fold, .scribe-pdf-viewer .scribe-library-row.folder.drop .scribe-library-fold { --fold-back: color-mix(in srgb, var(--scribe-accent) 30%, var(--scribe-surface)); --fold-front: color-mix(in srgb, var(--scribe-accent) 18%, var(--scribe-surface)); --fold-line: var(--scribe-accent); }
 .scribe-pdf-viewer .scribe-library-card.folder.drop .scribe-library-fold .front, .scribe-pdf-viewer .scribe-library-row.folder.drop .scribe-library-fold .front { transform: perspective(260px) rotateX(-12deg); }
 .scribe-pdf-viewer .scribe-library-card.folder.landed, .scribe-pdf-viewer .scribe-library-row.folder.landed { transition: background-color 400ms ease, border-color 400ms ease, box-shadow 400ms ease; }
-/* A drop's undo line that wraps can grow the card while it shows, pushing down everything below. */
-.scribe-pdf-viewer .scribe-library-card.folder .meta.live { opacity: 1; color: var(--scribe-ink-2); flex-wrap: nowrap; white-space: nowrap; }
+/* The undo line never wraps: its text gives way so Undo is not the part the one-line height hides. */
+.scribe-pdf-viewer .scribe-library-card.folder .meta.live { opacity: 1; color: var(--scribe-ink-2); gap: 6px; flex-wrap: nowrap; white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-card.folder .meta.live > .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .scribe-pdf-viewer .scribe-library-card.folder .meta.live > .undo { flex: none; }
 .scribe-pdf-viewer .scribe-library-card.folder .meta .undo, .scribe-pdf-viewer .scribe-library-row.folder .undo { color: var(--scribe-accent); font-weight: 600; cursor: pointer; }
@@ -818,7 +904,7 @@ const addLibraryStyles = () => {
 }
 .scribe-pdf-viewer .scribe-library-menu-head { padding: 5px 10px 3px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--scribe-ink-3); user-select: none; }
 .scribe-pdf-viewer .scribe-library-more-menu .scribe-library-menu-item.ic svg { visibility: visible; color: var(--scribe-ink-2); }
-.scribe-pdf-viewer .scribe-library-card .meta.fb { opacity: 1; }
+.scribe-pdf-viewer .scribe-library-card .meta.fb { opacity: 1; gap: 6px; flex-wrap: nowrap; height: auto; }
 .scribe-pdf-viewer .scribe-library-surface .meta .err, .scribe-pdf-viewer .scribe-library-surface .m2 .err, .scribe-pdf-viewer .scribe-library-row .err { color: var(--scribe-danger); }
 .scribe-pdf-viewer .scribe-library-surface .undo { font: inherit; font-size: 12px; font-weight: 600; line-height: inherit; color: var(--scribe-accent); background: none; border: none; padding: 0 5px; margin: 0; border-radius: 4px; cursor: pointer; vertical-align: baseline; }
 .scribe-pdf-viewer .scribe-library-surface .undo:hover { background: var(--scribe-hover); }
@@ -1767,9 +1853,8 @@ export function createLibraryInstance(viewer, opts) {
 
   const jobElem = document.createElement('span');
   jobElem.className = 'scribe-library-job';
-  jobElem.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle class="trk" cx="8" cy="8" r="6"/><circle class="arc" cx="8" cy="8" r="6" pathLength="100"/></svg><b></b><span class="nm"></span>';
+  jobElem.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><circle class="trk" cx="8" cy="8" r="6"/><circle class="arc" cx="8" cy="8" r="6" pathLength="100"/></svg><b></b>';
   const jobCount = /** @type {HTMLElement} */ (jobElem.querySelector('b'));
-  const jobName = /** @type {HTMLElement} */ (jobElem.querySelector('.nm'));
   /** Action button in the path bar's job strip. */
   const jobBtn = document.createElement('button');
   jobBtn.type = 'button';
@@ -1817,6 +1902,25 @@ export function createLibraryInstance(viewer, opts) {
   searchInsideBtn.hidden = true;
   const body = document.createElement('div');
   body.className = 'scribe-library-body';
+  /** Status banner prompting the user to recognize documents left unrecognized by automatic recognition. */
+  const backlogStrip = document.createElement('div');
+  backlogStrip.className = 'scribe-library-backlog';
+  backlogStrip.setAttribute('role', 'status');
+  const backlogText = document.createElement('span');
+  const backlogActs = document.createElement('span');
+  backlogActs.className = 'acts';
+  const backlogGo = document.createElement('button');
+  backlogGo.type = 'button';
+  backlogGo.textContent = 'Recognize';
+  const backlogNo = document.createElement('button');
+  backlogNo.type = 'button';
+  backlogNo.className = 'no';
+  backlogNo.textContent = 'Not now';
+  backlogActs.append(backlogGo, backlogNo);
+  backlogStrip.append(backlogText, backlogActs);
+  // macOS selects the word under a right-click before `contextmenu` fires, so whether the user had selected text is read at the press.
+  let backlogSelectedAtPress = false;
+  backlogStrip.addEventListener('pointerdown', () => { backlogSelectedAtPress = window.getSelection()?.isCollapsed === false; });
 
   /** @type {?HTMLElement} */
   let barTitle = null;
@@ -1891,6 +1995,7 @@ export function createLibraryInstance(viewer, opts) {
     add: newWrap,
     refresh: refreshBtn,
     more: moreWrap,
+    moreAlways: isLibrary,
     fontOf,
     truncate: midTrunc,
     onFold: (state) => Object.assign(folded, state),
@@ -2448,28 +2553,45 @@ export function createLibraryInstance(viewer, opts) {
     } catch { /* Storage unavailable. */ }
   };
 
-  /** @type {?string} */
-  let recognizingPath = null;
   /**
-   * Displayed progress fraction of the active recognition task.
-   * Capped at 0.9 in Accurate mode while post-page passes run.
+   * The recognition run under way and the fill animation that follows its progress, or null between runs.
+   * `total` starts as an estimate from the entry until the run reports the actual page count.
+   * `finishing` is true once an Accurate run has finished its pages and is in the passes after them, which Cancel cannot interrupt.
+   * @type {?{path: string, mode: 'speed'|'quality', total: number, done: number, finishing: boolean, slots: Array<{start: number, pace: number, first: boolean}>,
+   *   tailStart: ?number, shown: number, velocity: number, frameAt: number}}
    */
-  let recognizeFrac = 0;
-  /** Whether the active recognition is in an indeterminate phase with no per-page progress. */
-  let recognizeAlive = false;
-  let recognizeFinishing = false;
-  /** Stop was pressed and the run's abort has not landed yet. */
-  let recognizeStopping = false;
-  /** Receipts on items whose run ended. @type {Map<string, {outcome: 'done'|'stopped'|'failed', timer: ?number, morphTimer: ?number, morphing: boolean}>} */
-  const receipts = new Map();
+  let activeRun = null;
+  /** Last-frame fill velocity in dash units per ms handed off to the ring closing animation. */
+  let fillHandoff = 0;
+  /**
+   * Estimated milliseconds per page by recognition mode, updated from completed runs.
+   * `first` covers a run's initial wave, including document open and engine warm-up.
+   * `steady` covers the remaining pages.
+   * @type {Record<'speed'|'quality', {first: number, steady: number}>}
+   */
+  const fillPace = { speed: { first: 3500, steady: 2000 }, quality: { first: 7000, steady: 5000 } };
+  /**
+   * Relative paths of documents whose recognition finished while their location was on screen.
+   * Each keeps its check mark until the view switches to another location in the document library.
+   * @type {Set<string>}
+   */
+  const doneHere = new Set();
   /** Relative paths whose recognition was aborted by a revert. @type {Set<string>} */
   const silentStops = new Set();
-  /** Recognition counts and failures accumulated since the queue last drained. @type {{done: number, failed: string[], stopped: boolean}} */
-  let queueRun = { done: 0, failed: [], stopped: false };
+  /**
+   * Create the tracking state for a recognition batch since the queue last drained.
+   * Progress fractions are stored here so they survive list remounts.
+   * @returns {{done: number, failed: string[], donePages: Map<string, number>, folders: Map<string, {shown: number, queued: number, frameAt: number}>, jobShown: number, jobAt: number,
+   *   lastDone: ?string}}
+   */
+  const newQueueRun = () => ({
+    done: 0, failed: [], donePages: new Map(), folders: new Map(), jobShown: 0, jobAt: 0, lastDone: null,
+  });
+  let queueRun = newQueueRun();
   /** Last failure banner shown by this instance. @type {?{run: {done: number, failed: string[]}, final: boolean, text: string}} */
   let failureNotice = null;
-  /** Timer for the delayed post-recognition list rebuild after the queue drains. @type {?number} */
-  let drainRebuildTimer = null;
+  /** Frame request for the post-recognition list rebuild, which waits for a ring to finish closing after the queue drains. */
+  let drainRebuildRaf = 0;
   /** @type {?{relPath: string, phase: 'reverted'|'restored'}} The card's transient post-revert line. */
   let revertFeedback = null;
   /** @type {?number} */
@@ -2489,7 +2611,10 @@ export function createLibraryInstance(viewer, opts) {
     if (!entry) return;
     entry.editedAt = doc.sessionMarks.editedAt ?? Date.now();
     if (recognized) {
+      // Recorded whether or not any page's recognition was kept, so the document is not offered again.
       entry.recognizedAt = doc.sessionMarks.recognizedAt ?? Date.now();
+      entry.pagesToRecognize = 0;
+      entry.layerTrusted = true;
       delete entry.ocrError;
     }
     // A save can delete, insert or rotate pages, and a provisional document lays its pages out from these.
@@ -2676,6 +2801,7 @@ export function createLibraryInstance(viewer, opts) {
     const up = from !== '' && (dirPath === '' || from.startsWith(`${dirPath}/`));
     const came = up ? `${dirPath ? `${dirPath}/` : ''}${from.slice(dirPath ? dirPath.length + 1 : 0).split('/')[0]}/` : '';
     currentDir = dirPath;
+    if (dirPath !== from) doneHere.clear();
     filterAllFolders = false;
     selectedPaths.clear();
     selAnchor = came || null;
@@ -2793,8 +2919,9 @@ export function createLibraryInstance(viewer, opts) {
     if (jobElem.isConnected) {
       textMeasure.font = fontOf(jobCount);
       const ring = 14 + 6;
-      const buttonW = jobBtn.hidden ? 0 : jobBtn.getBoundingClientRect().width + 1;
-      const room = pathBar.clientWidth - 20 - ring - buttonW;
+      // The button's negative right margin takes 5 px off its flow width.
+      const buttonW = jobBtn.hidden ? 0 : jobBtn.getBoundingClientRect().width - 5;
+      const room = pathBar.clientWidth - 20 - ring - buttonW - 10;
       const text = jobTexts.find((t) => textMeasure.measureText(t).width <= room) ?? jobTexts[jobTexts.length - 1];
       jobCount.textContent = text;
       if (!jobResting) {
@@ -2855,7 +2982,8 @@ export function createLibraryInstance(viewer, opts) {
     };
     /**
      * @param {string} label
-     * @param {{on?: boolean, role?: string, icon?: string, disabled?: boolean, hint?: string, hover?: (on: boolean) => void}} how - `hint` says why a row is disabled.
+     * @param {{on?: boolean, role?: string, icon?: string, disabled?: boolean, hint?: string, tip?: string, hover?: (on: boolean) => void}} how - `hint` says why a row is disabled.
+     *   `tip` says what an enabled row does.
      * @param {() => void} act
      */
     const item = (label, how, act) => {
@@ -2870,6 +2998,7 @@ export function createLibraryInstance(viewer, opts) {
         it.setAttribute('aria-disabled', 'true');
         if (how.hint) it.title = how.hint;
       } else {
+        if (how.tip) it.title = how.tip;
         it.addEventListener('click', () => {
           moreDropdown.close();
           act();
@@ -2911,8 +3040,8 @@ export function createLibraryInstance(viewer, opts) {
       item('New PDF from files…', { icon: MENU_PAGES_SVG }, () => newPdfFromFilesItem.click());
       item('Add PDFs…', { icon: MENU_IMPORT_SVG }, () => addPdfsItem.click());
     }
-    // The folder actions carry their own Refresh Folder, so the column's menu does not say it twice.
-    if (folded.refresh && !readOnly && controlsIn === 'bar') {
+    // folderActions already includes Refresh Folder, so skip the folded toolbar item to avoid a duplicate.
+    if (folded.refresh && !readOnly && controlsIn === 'bar' && !folderActions.length) {
       section('');
       item('Refresh folder', { icon: MENU_REFRESH_SVG }, () => refreshBtn.click());
     }
@@ -2921,7 +3050,8 @@ export function createLibraryInstance(viewer, opts) {
       section('');
       item('Filter…', { icon: slotIcon('filter16'), on: fieldFiltersOn() }, () => filterDropdown.open(colMoreBtn));
     }
-    if (controlsIn === 'col' && folderActions.length) {
+    // Listed at every width, since on macOS the window has no app-menu button and this menu is the only one in it.
+    if (folderActions.length) {
       section('');
       for (const row of folderActions) {
         if (row === 'sep') {
@@ -2932,7 +3062,7 @@ export function createLibraryInstance(viewer, opts) {
         }
         const hint = row.disabledHint?.() ?? null;
         item(row.label, {
-          icon: row.svg, disabled: !!hint, hint: hint ?? undefined, hover: row.hover,
+          icon: row.svg || undefined, on: row.checked?.(), role: row.checked ? 'menuitemcheckbox' : undefined, disabled: !!hint, hint: hint ?? undefined, tip: row.tip, hover: row.hover,
         }, row.act);
       }
     }
@@ -3431,6 +3561,7 @@ export function createLibraryInstance(viewer, opts) {
       } else {
         setItems(body.querySelector('[data-band="rows"]'), listItems(shownDirs, shown, shownOthers));
       }
+      syncBacklog();
       placeBands(true);
       if (viewMode !== 'grid') listColsRefit?.();
       reveal();
@@ -3607,6 +3738,7 @@ export function createLibraryInstance(viewer, opts) {
       drag.setMainGrid(null, []);
       const host = renderList(shownDirs, shown, shownOthers);
       if (emptyNote) host.appendChild(buildEmptyNote(emptyNote));
+      syncBacklog();
       placeBands();
       reveal();
       return;
@@ -3691,6 +3823,7 @@ export function createLibraryInstance(viewer, opts) {
       addBand(otherGrid, shownOthers, (p) => p, (p) => p, (p) => buildOtherCard(p), null);
       body.appendChild(otherGrid);
     }
+    syncBacklog();
     placeBands();
     reveal();
   };
@@ -3718,7 +3851,7 @@ export function createLibraryInstance(viewer, opts) {
     }
   };
 
-  const SELECTION_KEEP_SELECTOR = '.scribe-library-card, .scribe-library-row, .scribe-library-lhead, button, input, select';
+  const SELECTION_KEEP_SELECTOR = '.scribe-library-card, .scribe-library-row, .scribe-library-lhead, .scribe-library-backlog, button, input, select';
   body.addEventListener('click', (e) => {
     if (drag.clickSuppressed()) return;
     if (/** @type {Element} */ (e.target).closest(SELECTION_KEEP_SELECTOR)) return;
@@ -4216,6 +4349,17 @@ export function createLibraryInstance(viewer, opts) {
     else openEntryHere(relPath, entryNow);
   });
 
+  // Leave a document card's diagnostic tooltip intact while still updating overflow tooltips that match meta.textContent.
+  body.addEventListener('pointerover', (e) => {
+    const meta = e.target instanceof Element ? /** @type {?HTMLElement} */ (e.target.closest('.scribe-library-card > .body > .meta')) : null;
+    const first = /** @type {?HTMLElement} */ (meta?.firstElementChild ?? null);
+    if (!meta || !first?.classList.contains('fact') || (meta.title && meta.title !== meta.textContent)) return;
+    const bottom = meta.getBoundingClientRect().bottom - 0.5;
+    const hidden = first.scrollWidth > first.clientWidth || [...meta.children].some((fact) => fact.getBoundingClientRect().top >= bottom);
+    if (hidden) meta.title = meta.textContent;
+    else meta.removeAttribute('title');
+  });
+
   body.addEventListener('keydown', (e) => {
     const item = e.target instanceof Element ? /** @type {?HTMLElement} */ (e.target.closest(ITEM_SELECTOR)) : null;
     if (!item || item.classList.contains('other')) return;
@@ -4456,29 +4600,24 @@ export function createLibraryInstance(viewer, opts) {
       });
     };
     /**
-     * Add the Recognize text item for the documents among `docPaths` that recognition can help.
-     * Eligibility keys on the deep page selection, so a document is offered only when at least one of its pages would reach the engine.
+     * Add the Recognize text item for the documents among `docPaths` with pages to recognize.
      * @param {string[]} docPaths
+     * @param {boolean} single - Whether the menu is for one document, whose item carries no counts.
      */
-    const addRecognizeItem = (docPaths) => {
-      const eligible = docPaths.filter((p) => {
-        const e = manifest?.docs[p];
-        return !!e && e.status === 'indexed' && !!e.hash && !e.ocrQueued && p !== recognizingPath
-          && (e.ocrDeep ?? 0) > 0
-          && (!e.recognizedAt || (e.editedAt ?? 0) > e.recognizedAt);
-      });
+    const addRecognizeItem = (docPaths, single) => {
+      const eligible = docPaths.filter(recognizable);
       if (!eligible.length) return;
-      const label = docPaths.length === 1 ? 'Recognize text'
-        : eligible.length === docPaths.length ? `Recognize text (${eligible.length} document${eligible.length === 1 ? '' : 's'})`
-          : `Recognize text (${eligible.length} of ${docPaths.length})`;
-      addItem(label, false, () => queueRecognize(eligible));
+      const pages = eligible.reduce((n, p) => n + (manifest?.docs[p]?.pagesToRecognize ?? 0), 0);
+      const label = single ? 'Recognize text'
+        : `Recognize text (${countFormat.format(eligible.length)} document${eligible.length === 1 ? '' : 's'}, ${countFormat.format(pages)} page${pages === 1 ? '' : 's'})`;
+      addItem(label, false, () => queueRecognize(eligible, { urgent: single }));
     };
     /**
      * Add the Cancel text recognition item for the documents among `docPaths` queued for recognition or being recognized.
      * @param {string[]} docPaths
      */
     const addCancelRecognizeItem = (docPaths) => {
-      const queued = docPaths.filter((p) => !!manifest?.docs[p]?.ocrQueued || p === recognizingPath);
+      const queued = docPaths.filter((p) => !!manifest?.docs[p]?.ocrQueued);
       if (!queued.length) return;
       const label = docPaths.length === 1 ? 'Cancel text recognition'
         : queued.length === docPaths.length ? `Cancel text recognition (${queued.length} document${queued.length === 1 ? '' : 's'})`
@@ -4507,7 +4646,7 @@ export function createLibraryInstance(viewer, opts) {
       if (!readOnly) addItem('Move to…', false, () => openMovePicker(moveSetFor(relPath), card));
       const docsUnder = Object.keys(manifest.docs).filter((p) => p.startsWith(relPath));
       addIndexItem(docsUnder);
-      addRecognizeItem(docsUnder);
+      addRecognizeItem(docsUnder, false);
       addCancelRecognizeItem(docsUnder);
       if (canReveal) addItem(revealLabel, false, () => { if (store) shell.revealFile(store.id, relPath.slice(0, -1)); });
     } else {
@@ -4541,7 +4680,7 @@ export function createLibraryInstance(viewer, opts) {
       addItem(all.length === 1 ? 'Copy name' : 'Copy names', false, () => navigator.clipboard?.writeText(all.map(titleOf).join('\n')).catch(() => { }));
       if (!readOnly && paths.length) addItem('Move to…', false, () => openMovePicker(moveSetFor(relPath), card));
       addIndexItem(paths);
-      addRecognizeItem(paths);
+      addRecognizeItem(paths, paths.length === 1);
       addCancelRecognizeItem(paths);
       if (all.length === 1) addFileManagerItem(all[0]);
       const single = paths.length === 1 && !otherPaths.length ? manifest.docs[paths[0]] : null;
@@ -4575,27 +4714,392 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
-   * Compute the one badge a document's card or row shows.
-   * @param {string} relPath
+   * Return the file and indexing status badge for a document's card or row.
    * @param {import('./libraryStore.js').LibraryDocEntry} entry
-   * @returns {?{html: string, title?: string, retry?: boolean}}
+   * @returns {?{html: string, title?: string}}
    */
-  const badgeFor = (relPath, entry) => {
+  const badgeFor = (entry) => {
     if (entry.status === 'missing') return { html: '<span class="scribe-library-badge error">Missing</span>' };
     if (entry.status === 'changed') return { html: '<span class="scribe-library-badge warn">Changed</span>' };
     if (entry.status === 'error') return { html: '<span class="scribe-library-badge error">Failed</span>', title: entry.error };
     if (entry.status === 'pending') return { html: '<span class="scribe-library-badge">Queued</span>' };
-    if (relPath === recognizingPath) {
-      const alive = recognizeAlive || recognizeStopping;
-      return { html: `<span class="scribe-library-badge progress${alive ? ' alive' : ''}" style="--f:${recognizeFrac.toFixed(4)}"><i></i><b>${recognizeStopping ? 'Stopping…' : 'Recognizing…'}</b></span>` };
-    }
-    const receipt = receipts.get(relPath);
-    if (receipt?.outcome === 'done') return { html: '<span class="scribe-library-badge done">Recognized ✓</span>' };
-    if (receipt?.outcome === 'stopped') return { html: '<span class="scribe-library-badge">Stopped</span>' };
-    if (entry.ocrQueued) return { html: '<span class="scribe-library-badge">Queued</span>' };
-    if (entry.ocrError) return { html: '<span class="scribe-library-badge error">Didn’t finish</span>', title: entry.ocrError, retry: true };
-    if (entry.pdfType === 'image' && !entry.recognizedAt) return { html: '<span class="scribe-library-badge">No text</span>' };
     return null;
+  };
+
+  /**
+   * Display state for a document or folder searchability ring.
+   * `frac` is the fraction currently shown on an active arc, following the run's progress with a short lag.
+   * @typedef {{state: keyof typeof TEXT_RING_SVG, frac: number, tip: string, act: string}} TextRing
+   */
+  /**
+   * Aggregated searchability ring state for all documents under a folder at any depth.
+   * `queued` and `failed` count documents, while `left`, `queuedPages`, `noText`, and `lowQuality` count pages.
+   * `noText` counts pages in documents with no searchable text.
+   * `lowQuality` counts pages in documents with incomplete or untrusted searchable text.
+   * @typedef {{active: boolean, left: number, queued: number, queuedPages: number, failed: number, noText: number, lowQuality: number, done: boolean}} TextTally
+   */
+
+  /**
+   * Pages a queued or running recognition task is expected to send to the engine.
+   * Falls back to `pageCount` when `pagesToRecognize` is 0, such as for a "Recognize again" run or a document awaiting indexing.
+   * @param {import('./libraryStore.js').LibraryDocEntry} entry
+   */
+  const plannedPages = (entry) => entry.pagesToRecognize || entry.pageCount || 0;
+  /** Return the number of recognition engine workers available to process pages concurrently. */
+  const fillWorkers = () => gs.schedulerInner?.getNumWorkers() || 1;
+  /** Whether the recognition batch goes on to another document once the current one ends. */
+  const batchContinues = () => !!ingest && ingest.recognizeLane.length > 0 && ingest.pickRecognize() >= 0;
+  /** Fraction of the remaining distance a smoothed progress value closes over `dt` ms. */
+  const followShare = (dt) => 1 - Math.exp(-Math.min(100, dt) / 180);
+  /**
+   * Estimate the active recognition run's completion fraction at `now`.
+   * @param {number} now
+   */
+  const fillTarget = (now) => {
+    if (!activeRun) return 0;
+    let pages = activeRun.done;
+    for (const slot of activeRun.slots) pages += 1 - Math.exp(-(now - slot.start) / (0.6 * slot.pace));
+    const frac = activeRun.total ? Math.min(1, pages / activeRun.total) : 0;
+    if (activeRun.mode !== 'quality') return frac;
+    return 0.9 * frac + (activeRun.tailStart === null ? 0 : 0.1 * (1 - Math.exp(-(now - activeRun.tailStart) / fillPace.quality.steady)));
+  };
+  /**
+   * Advance the batch fraction a folder's ring shows and return it with the pages finished under the folder in this batch.
+   * @param {string} dirPath
+   * @param {number} queuedPages - Pages of the documents queued under the folder.
+   */
+  const folderFill = (dirPath, queuedPages) => {
+    const now = performance.now();
+    let rec = queueRun.folders.get(dirPath);
+    if (!rec) queueRun.folders.set(dirPath, rec = { shown: 0, queued: queuedPages, frameAt: now });
+    rec.queued = queuedPages;
+    const prefix = `${dirPath}/`;
+    let done = 0;
+    for (const [p, n] of queueRun.donePages) if (p.startsWith(prefix)) done += n;
+    const run = activeRun && activeRun.path.startsWith(prefix) ? activeRun : null;
+    const total = done + (run ? run.total : 0) + rec.queued;
+    const target = total ? (done + (run ? run.shown * run.total : 0)) / total : 0;
+    rec.shown = Math.max(rec.shown, rec.shown + (target - rec.shown) * followShare(now - rec.frameAt));
+    rec.frameAt = now;
+    return { done, shown: rec.shown };
+  };
+  /** The batch's completion fraction across the whole recognition lane, by pages finished, running and queued. */
+  const lanePageFill = () => {
+    let done = 0;
+    for (const n of queueRun.donePages.values()) done += n;
+    let queued = 0;
+    if (ingest && manifest) for (const r of ingest.recognizeLane) queued += manifest.docs[r.relPath] ? plannedPages(manifest.docs[r.relPath]) : 0;
+    const total = done + (activeRun ? activeRun.total : 0) + queued;
+    return total ? (done + (activeRun ? activeRun.shown * activeRun.total : 0)) / total : 0;
+  };
+  let fillRaf = 0;
+  /** Advance and draw one animation frame for active document rings, folder rings, and the path bar strip. */
+  const fillFrame = () => {
+    fillRaf = 0;
+    const now = performance.now();
+    if (activeRun) {
+      const dt = Math.min(100, now - activeRun.frameAt);
+      const was = activeRun.shown;
+      activeRun.shown = Math.max(activeRun.shown, activeRun.shown + (fillTarget(now) - activeRun.shown) * followShare(dt));
+      activeRun.velocity = dt > 0 ? (80 * (activeRun.shown - was)) / dt : 0;
+      activeRun.frameAt = now;
+    }
+    let active = !!activeRun;
+    for (const arc of body.querySelectorAll('.scribe-library-ring.active:not(.closing) .arc')) {
+      const dir = /** @type {?HTMLElement} */ (arc.closest('[data-dir-target]'))?.dataset.dirTarget;
+      let frac;
+      if (dir !== undefined) {
+        const rec = queueRun.folders.get(dir);
+        if (!rec) continue;
+        frac = folderFill(dir, rec.queued).shown;
+      } else if (activeRun) frac = activeRun.shown;
+      else continue;
+      active = true;
+      const len = 6 + 80 * frac;
+      /** @type {SVGElement} */ (arc).style.strokeDasharray = `${len} ${100 - len}`;
+    }
+    if (pathBar.classList.contains('live') && ingest) {
+      const target = lanePageFill();
+      queueRun.jobShown = Math.max(queueRun.jobShown, queueRun.jobShown + (target - queueRun.jobShown) * followShare(now - queueRun.jobAt));
+      queueRun.jobAt = now;
+      jobElem.style.setProperty('--f', queueRun.jobShown.toFixed(4));
+      jobHair.style.setProperty('--f', queueRun.jobShown.toFixed(4));
+      active = true;
+    }
+    if (active) fillRaf = requestAnimationFrame(fillFrame);
+  };
+  /** Start the fill loop unless it is already running. */
+  const fillWake = () => {
+    if (!fillRaf) fillRaf = requestAnimationFrame(fillFrame);
+  };
+
+  /**
+   * Return whether the document can be queued for text recognition.
+   * @param {string} relPath
+   */
+  const recognizable = (relPath) => {
+    const entry = manifest?.docs[relPath];
+    return !!entry && entry.status === 'indexed' && !!entry.hash && !entry.ocrQueued && (entry.pagesToRecognize ?? 0) > 0;
+  };
+
+  /**
+   * Count the pages to recognize across `paths`.
+   * Pages from documents with no searchable text are counted in `noText`.
+   * Pages from documents with incomplete or untrusted searchable text are counted in `lowQuality`.
+   * @param {string[]} paths - Document paths present in the manifest.
+   */
+  const countRecognizePages = (paths) => {
+    let noText = 0;
+    let lowQuality = 0;
+    for (const p of paths) {
+      const entry = /** @type {LibraryDocEntry} */ (manifest?.docs[p]);
+      const n = entry.pagesToRecognize ?? 0;
+      if (entry.layerTrusted === false || n < entry.pageCount) lowQuality += n;
+      else noText += n;
+    }
+    return { noText, lowQuality };
+  };
+
+  /**
+   * The ring a document shows, or null for a document that shows none.
+   * @param {string} relPath
+   * @param {import('./libraryStore.js').LibraryDocEntry} entry
+   * @returns {?TextRing}
+   */
+  const textRingOf = (relPath, entry) => {
+    if (entry.status === 'missing' || entry.status === 'error' || entry.status === 'pending' || entry.portfolio) return null;
+    const pages = entry.pagesToRecognize ?? 0;
+    const pagesText = `${countFormat.format(pages)} page${pages === 1 ? '' : 's'}`;
+    // Canceling clears ocrQueued immediately while the run stays set until the abort finishes.
+    // A finished run stays active from its save until onDocDone draws its check, so its ring is never dropped in between.
+    if (activeRun && relPath === activeRun.path && (entry.ocrQueued || (ingest?.recognized?.relPath === relPath && ingest.recognized.outcome === 'done'))) {
+      return {
+        state: 'active', frac: activeRun.shown, tip: `Recognizing ${activeRun.done} of ${countFormat.format(activeRun.total)} page${activeRun.total === 1 ? '' : 's'}`, act: 'Cancel',
+      };
+    }
+    if (entry.ocrQueued) {
+      const planned = plannedPages(entry);
+      return {
+        state: 'queued', frac: 0, tip: planned ? `Queued · ${countFormat.format(planned)} page${planned === 1 ? '' : 's'}` : 'Queued', act: 'Cancel',
+      };
+    }
+    if (entry.ocrError) {
+      return {
+        state: 'failed', frac: 0, tip: 'Recognition didn’t finish', act: 'Retry',
+      };
+    }
+    if (pages > 0) {
+      const lowQuality = entry.layerTrusted === false || pages < entry.pageCount;
+      return {
+        state: 'unsearchable', frac: 0, tip: `${lowQuality ? 'Incomplete or low-quality text' : 'No searchable text'} · ${pagesText}`, act: 'Recognize',
+      };
+    }
+    return doneHere.has(relPath) ? {
+      state: 'done', frac: 0, tip: 'Searchable', act: '',
+    } : null;
+  };
+
+  /**
+   * Count one document's ring in the tally of a folder above it.
+   * @param {TextTally} tally
+   * @param {TextRing} ring
+   * @param {import('./libraryStore.js').LibraryDocEntry} entry
+   */
+  const tallyTextRing = (tally, ring, entry) => {
+    const pages = entry.pagesToRecognize ?? 0;
+    if (ring.state === 'active') {
+      tally.active = true;
+      if (activeRun) tally.left += Math.max(0, activeRun.total - activeRun.done);
+    } else if (ring.state === 'queued') {
+      tally.queued += 1;
+      tally.left += plannedPages(entry);
+      tally.queuedPages += plannedPages(entry);
+    } else if (ring.state === 'failed') tally.failed += 1;
+    else if (ring.state === 'done') tally.done = true;
+    else if (entry.layerTrusted === false || pages < entry.pageCount) tally.lowQuality += pages;
+    else tally.noText += pages;
+  };
+
+  /**
+   * Return the highest-priority searchability ring for a folder, or null if none applies.
+   * @param {TextTally} tally
+   * @param {string} dirPath
+   * @returns {?TextRing}
+   */
+  const dirTextRing = (tally, dirPath) => {
+    /** @param {number} n */
+    const pagesText = (n) => `${countFormat.format(n)} page${n === 1 ? '' : 's'}`;
+    // A folder with pages finished in this batch and more queued stays active between its documents, and while the batch runs in another folder.
+    const batch = tally.active || tally.queued ? folderFill(dirPath, tally.queuedPages) : null;
+    if (batch && (tally.active || (batch.done && batchContinues()))) {
+      return {
+        state: 'active', frac: batch.shown, tip: `Recognizing · ${pagesText(tally.left)} left`, act: 'Cancel',
+      };
+    }
+    if (tally.queued) {
+      return {
+        state: 'queued', frac: 0, tip: `Queued · ${pagesText(tally.left)}`, act: 'Cancel',
+      };
+    }
+    if (tally.failed) {
+      return {
+        state: 'failed', frac: 0, tip: `Recognition didn’t finish · ${countFormat.format(tally.failed)} document${tally.failed === 1 ? '' : 's'}`, act: 'Retry',
+      };
+    }
+    if (tally.noText || tally.lowQuality) {
+      const kind = tally.noText && tally.lowQuality ? 'Missing or low-quality text' : tally.noText ? 'No searchable text' : 'Incomplete or low-quality text';
+      return {
+        state: 'unsearchable', frac: 0, tip: `${kind} · ${pagesText(tally.noText + tally.lowQuality)}`, act: 'Recognize',
+      };
+    }
+    return tally.done ? {
+      state: 'done', frac: 0, tip: 'Searchable', act: '',
+    } : null;
+  };
+
+  /**
+   * Animate an active searchability ring in place into its completed check mark.
+   * @param {HTMLElement} btn
+   */
+  const closeTextRing = (btn) => {
+    const svg = /** @type {SVGElement} */ (btn.querySelector('svg'));
+    const arc = /** @type {SVGElement} */ (btn.querySelector('.arc'));
+    const dot = /** @type {SVGElement} */ (btn.querySelector('.dot'));
+    let len = parseFloat(arc.style.strokeDasharray) || 6;
+    let carried = Math.max(0, fillHandoff);
+    let last = performance.now();
+    let settledAt = 0;
+    btn.dataset.state = 'done';
+    btn.classList.add('closing');
+    /** @type {?SVGElement} */
+    let rim = null;
+    /** @type {?SVGElement} */
+    let check = null;
+    const step = () => {
+      if (!btn.isConnected || btn.dataset.state !== 'done' || !btn.classList.contains('closing')) return;
+      const now = performance.now();
+      const dt = Math.min(100, now - last);
+      last = now;
+      if (len < 100) {
+        carried *= Math.exp(-dt / 120);
+        len = Math.min(100, len + Math.max((100 - len) * followShare(dt), carried * dt, 0.06 * dt));
+        arc.style.strokeDasharray = `${len} ${100 - len}`;
+        dot.setAttribute('r', String(1.65 * (1 - Math.min(1, Math.max(0, (len - 88) / 12)))));
+        const crest = Math.min(1, Math.max(0, (len - 92) / 8));
+        svg.style.transform = `scale(${1 + 0.056 * crest * crest * (3 - 2 * crest)})`;
+        requestAnimationFrame(step);
+        return;
+      }
+      if (!rim || !check) {
+        svg.innerHTML = `<circle class="bk" cx="8" cy="8" r="6"/>${TEXT_RING_SVG.done}`;
+        rim = /** @type {SVGElement} */ (svg.querySelector('.rg'));
+        check = /** @type {SVGElement} */ (svg.querySelector('.chk'));
+        settledAt = now;
+      }
+      const v = Math.min(1, (now - settledAt) / 440);
+      const settled = 1 - (1 - v) ** 3;
+      const ink = `color-mix(in srgb, var(--scribe-accent) ${100 - 100 * settled}%, var(--ring-ok))`;
+      rim.style.stroke = ink;
+      rim.style.strokeWidth = String(1.85 - 0.35 * settled);
+      check.style.stroke = ink;
+      check.style.strokeDashoffset = String(10 * (1 - settled));
+      svg.style.transform = `scale(${1.056 - 0.056 * settled})`;
+      if (v < 1) {
+        requestAnimationFrame(step);
+        return;
+      }
+      btn.className = 'scribe-library-ring done';
+      svg.style.transform = '';
+      rim.removeAttribute('style');
+      check.removeAttribute('style');
+    };
+    requestAnimationFrame(step);
+  };
+
+  /**
+   * Draw `ring` on `host`, or remove the ring when `ring` is null.
+   * @param {HTMLElement} host - Direct parent element for the ring.
+   * @param {?TextRing} ring
+   * @param {() => void} onPick
+   */
+  const syncTextRing = (host, ring, onPick) => {
+    let btn = /** @type {?HTMLButtonElement} */ (host.querySelector(':scope > .scribe-library-ring'));
+    if (!ring) {
+      btn?.remove();
+      return;
+    }
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.tabIndex = -1;
+      for (const type of ['pointerdown', 'click', 'dblclick']) btn.addEventListener(type, (e) => e.stopPropagation());
+      host.appendChild(btn);
+    }
+    btn.onclick = onPick;
+    btn.dataset.tip = ring.tip;
+    if (ring.act) btn.dataset.tipKey = ring.act;
+    else delete btn.dataset.tipKey;
+    btn.setAttribute('aria-label', ring.act ? `${ring.tip} · ${ring.act}` : ring.tip);
+    const before = btn.dataset.state;
+    if (before !== ring.state) {
+      if (before === 'active' && ring.state === 'done' && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        closeTextRing(btn);
+        return;
+      }
+      btn.dataset.state = ring.state;
+      btn.className = `scribe-library-ring ${ring.state}`;
+      btn.innerHTML = `<svg viewBox="0 0 16 16" aria-hidden="true"><circle class="bk" cx="8" cy="8" r="6"/>${TEXT_RING_SVG[ring.state]}</svg>`;
+    }
+    // The arc is drawn here as well as by the fill loop, so a ring mounted mid-run is right on its first frame.
+    if (ring.state === 'active' && !btn.classList.contains('closing')) {
+      const len = 6 + 80 * ring.frac;
+      /** @type {SVGElement} */ (btn.querySelector('.arc')).style.strokeDasharray = `${len} ${100 - len}`;
+      fillWake();
+    }
+  };
+
+  /**
+   * Queue or cancel recognition for a document when its ring is clicked.
+   * @param {string} relPath
+   */
+  const pickDocRing = (relPath) => {
+    if (manifest?.docs[relPath]?.ocrQueued) cancelRecognition([relPath]);
+    else if (recognizable(relPath)) queueRecognize([relPath], { urgent: true });
+  };
+
+  /**
+   * Act on a click on a folder's ring, for every document under the folder at any depth.
+   * @param {string} dirPath
+   */
+  const pickDirRing = (dirPath) => {
+    if (!manifest) return;
+    const under = Object.keys(manifest.docs).filter((p) => p.startsWith(`${dirPath}/`));
+    const queued = under.filter((p) => manifest?.docs[p]?.ocrQueued);
+    if (queued.length) cancelRecognition(queued);
+    else queueRecognize(under.filter(recognizable));
+  };
+
+  /**
+   * Draw a document's ring on its card or row.
+   * @param {HTMLElement} el
+   * @param {string} relPath
+   * @param {import('./libraryStore.js').LibraryDocEntry} entry
+   */
+  const syncDocRing = (el, relPath, entry) => {
+    const host = el.classList.contains('scribe-library-card') ? el : /** @type {?HTMLElement} */ (el.querySelector(':scope > .nm > .th') ?? el.querySelector(':scope > .nm'));
+    if (host) syncTextRing(host, textRingOf(relPath, entry), () => pickDocRing(relPath));
+  };
+
+  /**
+   * Draw a folder's ring on its card or row.
+   * @param {HTMLElement} el
+   * @param {string} dirPath
+   * @param {TextTally} tally
+   */
+  const syncDirRing = (el, dirPath, tally) => {
+    const fold = el.querySelector(el.classList.contains('scribe-library-card') ? '.scribe-library-fold > .front' : '.scribe-library-fold');
+    const host = /** @type {?HTMLElement} */ (fold ?? el.querySelector(':scope > .nm'));
+    if (host) syncTextRing(host, dirTextRing(tally, dirPath), () => pickDirRing(dirPath));
   };
 
   /**
@@ -4630,6 +5134,33 @@ export function createLibraryInstance(viewer, opts) {
   const itemParts = new WeakMap();
 
   /**
+   * Append `facts` to a card's summary line as separate `.fact` spans.
+   * @param {HTMLElement} host
+   * @param {(string | [text: string, cls: string])[]} facts
+   */
+  const appendFacts = (host, facts) => {
+    facts.forEach((fact, i) => {
+      const el = document.createElement('span');
+      el.className = 'fact';
+      if (i) {
+        const sep = document.createElement('span');
+        sep.className = 'sep';
+        sep.textContent = ' · ';
+        el.appendChild(sep);
+      }
+      if (typeof fact === 'string') {
+        el.appendChild(document.createTextNode(fact));
+      } else {
+        const inner = document.createElement('span');
+        inner.className = fact[1];
+        inner.textContent = fact[0];
+        el.appendChild(inner);
+      }
+      host.appendChild(el);
+    });
+  };
+
+  /**
    * Refresh everything a doc card shows from `entry`, leaving the shell and its listeners in place.
    * @param {HTMLElement} card
    * @param {string} relPath
@@ -4660,24 +5191,21 @@ export function createLibraryInstance(viewer, opts) {
       fillRevertFeedback(meta);
     } else {
       meta.classList.remove('fb');
+      /** @type {(string | [string, string])[]} */
       const facts = [];
-      if (entry.pageCount) facts.push(`${entry.pageCount} page${entry.pageCount === 1 ? '' : 's'}`);
+      if (entry.pageCount) facts.push(`${countFormat.format(entry.pageCount)} page${entry.pageCount === 1 ? '' : 's'}`);
       if (entry.size) facts.push(fmtBytes(entry.size));
-      if (facts.length) meta.appendChild(document.createTextNode(facts.join(' · ')));
       if (entry.ocrFileError) {
-        const err = document.createElement('span');
-        err.className = 'err';
-        err.textContent = 'Text data not used';
-        meta.appendChild(err);
+        facts.push(['Text data not used', 'err']);
         meta.title = entry.ocrFileError;
       } else if (entry.ocrFile) {
-        const src = document.createElement('span');
-        src.textContent = entry.ocrFileNote ? '· Text data auto-aligned' : '· Text data attached';
-        meta.appendChild(src);
+        facts.push(entry.ocrFileNote ? 'Text data auto-aligned' : 'Text data attached');
         meta.title = entry.ocrFileNote || entry.ocrFile;
       }
+      appendFacts(meta, facts);
     }
-    const badge = badgeFor(relPath, entry);
+    syncDocRing(card, relPath, entry);
+    const badge = badgeFor(entry);
     let slot = parts.slot?.parentElement === card ? parts.slot : null;
     if (badge) {
       if (slot?.classList.contains('gone')) { slot.remove(); slot = null; }
@@ -4691,7 +5219,6 @@ export function createLibraryInstance(viewer, opts) {
       }
       slot.innerHTML = badge.html;
       if (badge.title) /** @type {HTMLElement} */ (slot.firstElementChild).title = badge.title;
-      if (badge.retry) slot.appendChild(retryButton(relPath));
       if (fresh && card.isConnected) {
         const s = slot;
         requestAnimationFrame(() => s.classList.add('on'));
@@ -4804,11 +5331,12 @@ export function createLibraryInstance(viewer, opts) {
 
   /**
    * Counts, aggregates, ingest-state tallies, and cover entries over a folder's direct children.
-   * @typedef {{docs: number, subdirs: number, pages: number, bytes: number, added: number, lastOpened: number, failed: number, missing: number, queued: number, changed: number, noText: number, covers: import('./libraryStore.js').LibraryDocEntry[]}} DirStats
+   * @typedef {{docs: number, subdirs: number, pages: number, bytes: number, added: number, lastOpened: number, failed: number,
+   *   missing: number, queued: number, changed: number, text: TextTally, covers: import('./libraryStore.js').LibraryDocEntry[]}} DirStats
    */
   /**
    * A folder's tallies over its direct children.
-   * `bytes` alone covers every depth.
+   * `bytes` and `text` alone cover every depth.
    * @param {string} dirPath
    * @param {import('./libraryStore.js').LibraryDocEntry[]} [except] - Children to leave out.
    * @returns {DirStats}
@@ -4826,7 +5354,9 @@ export function createLibraryInstance(viewer, opts) {
       missing: 0,
       queued: 0,
       changed: 0,
-      noText: 0,
+      text: {
+        active: false, left: 0, queued: 0, queuedPages: 0, failed: 0, noText: 0, lowQuality: 0, done: false,
+      },
       /** @type {import('./libraryStore.js').LibraryDocEntry[]} */
       covers: [],
     };
@@ -4840,7 +5370,7 @@ export function createLibraryInstance(viewer, opts) {
           let found = all.get(dir);
           if (!found) {
             found = {
-              ...stats, covers: [], names: [], first: [], latest: 0, newestNames: [], newest: [], held: coverOrder.has(dir) ? [] : null,
+              ...stats, text: { ...stats.text }, covers: [], names: [], first: [], latest: 0, newestNames: [], newest: [], held: coverOrder.has(dir) ? [] : null,
             };
             all.set(dir, found);
           }
@@ -4876,8 +5406,12 @@ export function createLibraryInstance(viewer, opts) {
           else if (entry.status === 'changed') found.changed++;
           else if (entry.status === 'error') found.failed++;
           else if (entry.status === 'pending') found.queued++;
-          else if (entry.pdfType === 'image' && !entry.recognizedAt) found.noText++;
-          for (let at = cut; at > 0; at = p.lastIndexOf('/', at - 1)) statsFor(p.slice(0, at)).bytes += entry.size || 0;
+          const ring = textRingOf(p, entry);
+          for (let at = cut; at > 0; at = p.lastIndexOf('/', at - 1)) {
+            const above = statsFor(p.slice(0, at));
+            above.bytes += entry.size || 0;
+            if (ring) tallyTextRing(above.text, ring, entry);
+          }
           // Keep 6 by name so at least 3 remain after excluding up to 3 latest drag arrivals.
           const name = cut < 0 ? p : p.slice(cut + 1);
           place(found.names, found.first, name, entry, 6);
@@ -4912,7 +5446,11 @@ export function createLibraryInstance(viewer, opts) {
     const children = [];
     for (const [p, entry] of Object.entries(manifest.docs)) {
       if (except.includes(entry)) continue;
-      if (p.startsWith(`${dirPath}/`)) stats.bytes += entry.size || 0;
+      if (p.startsWith(`${dirPath}/`)) {
+        stats.bytes += entry.size || 0;
+        const ring = textRingOf(p, entry);
+        if (ring) tallyTextRing(stats.text, ring, entry);
+      }
       const cut = p.lastIndexOf('/');
       if ((cut < 0 ? '' : p.slice(0, cut)) !== dirPath) continue;
       children.push([p, entry]);
@@ -4924,7 +5462,6 @@ export function createLibraryInstance(viewer, opts) {
       else if (entry.status === 'changed') stats.changed++;
       else if (entry.status === 'error') stats.failed++;
       else if (entry.status === 'pending') stats.queued++;
-      else if (entry.pdfType === 'image' && !entry.recognizedAt) stats.noText++;
     }
     for (const dir of manifest.dirs ?? []) {
       const cut = dir.lastIndexOf('/');
@@ -5246,21 +5783,38 @@ export function createLibraryInstance(viewer, opts) {
    * @param {HTMLElement} host
    * @param {string} dirPath
    * @param {ReturnType<typeof dirStatsOf>} stats
-   * @param {boolean} [withSize]
+   * @param {boolean} [card] - Whether `host` is a card's line, which lists each fact as its own item and adds the folder's size.
    */
-  const fillFolderLine = (host, dirPath, stats, withSize = false) => {
+  const fillFolderLine = (host, dirPath, stats, card = false) => {
     host.textContent = '';
     host.classList.remove('hasatt', 'live');
+    host.removeAttribute('title');
     if (undoInfo && undoInfo.dir === dirPath) {
       host.classList.add('live');
       const dirs = undoInfo.moves.filter((m) => m.kind === 'dir').length;
       fillUndoLine(host, dirs === undoInfo.moves.length ? `Moved ${dirs} folder${dirs === 1 ? '' : 's'}` : `Moved ${undoInfo.moves.length} here`);
       return;
     }
+    if (card) {
+      // CSS hides wrapped facts past the first line on cards, so problem counts come before subfolder counts and size.
+      const unit = form === 'column' ? 'doc' : 'document';
+      /** @type {(string | [string, string])[]} */
+      const facts = [];
+      if (stats.docs) facts.push(`${countFormat.format(stats.docs)} ${unit}${stats.docs === 1 ? '' : 's'}`);
+      if (stats.failed) facts.push([`${countFormat.format(stats.failed)} failed`, 'att bad']);
+      if (stats.missing) facts.push([`${countFormat.format(stats.missing)} missing`, 'att bad']);
+      if (stats.queued) facts.push([`${countFormat.format(stats.queued)} queued`, 'att']);
+      if (stats.changed) facts.push([`${countFormat.format(stats.changed)} changed`, 'att']);
+      if (stats.subdirs) facts.push(`${countFormat.format(stats.subdirs)} folder${stats.subdirs === 1 ? '' : 's'}`);
+      if (stats.bytes) facts.push(fmtBytes(stats.bytes));
+      if (!facts.length) facts.push('Empty');
+      appendFacts(host, facts);
+      if (stats.failed || stats.missing || stats.queued || stats.changed) host.classList.add('hasatt');
+      return;
+    }
     const parts = [];
     if (stats.docs) parts.push(`${countFormat.format(stats.docs)} document${stats.docs === 1 ? '' : 's'}`);
     if (stats.subdirs) parts.push(`${countFormat.format(stats.subdirs)} folder${stats.subdirs === 1 ? '' : 's'}`);
-    if (withSize && stats.bytes) parts.push(fmtBytes(stats.bytes));
     const base = document.createElement('span');
     base.textContent = parts.length ? parts.join(' · ') : 'Empty';
     host.appendChild(base);
@@ -5270,7 +5824,6 @@ export function createLibraryInstance(viewer, opts) {
     const soft = [];
     if (stats.queued) soft.push(`${countFormat.format(stats.queued)} queued`);
     if (stats.changed) soft.push(`${countFormat.format(stats.changed)} changed`);
-    if (stats.noText) soft.push(`${countFormat.format(stats.noText)} without text`);
     for (const [text, bad] of [[danger.join(' · '), true], [soft.join(' · '), false]]) {
       if (!text) continue;
       const sep = document.createElement('span');
@@ -5303,6 +5856,7 @@ export function createLibraryInstance(viewer, opts) {
       if (!(undoInfo && undoInfo.dir === dirPath) && !card.classList.contains('own')) card.style.minHeight = '';
       morphFold(parts.strip, buildFold(stats.covers));
     }
+    syncDirRing(card, dirPath, stats.text);
     fillFolderLine(parts.meta, dirPath, stats, true);
     // The `.own` state lingers after the drag ends, so an in-place render during that window must not overwrite "Already here".
     if (card.classList.contains('own')) markOwnFolder(card);
@@ -5333,6 +5887,7 @@ export function createLibraryInstance(viewer, opts) {
     if (isCard && !elem.style.minHeight) elem.style.minHeight = `${elem.getBoundingClientRect().height}px`;
     const host = /** @type {HTMLElement} */ (isCard ? elem.querySelector(':scope > .body > .meta') : elem.querySelector(viewMode === 'list' ? '.nm .m2' : '.nm .cnt'));
     host.textContent = '';
+    host.removeAttribute('title');
     host.classList.remove('hasatt');
     host.classList.add('live');
     const t = document.createElement('span');
@@ -5606,7 +6161,7 @@ export function createLibraryInstance(viewer, opts) {
     row.classList.toggle('selected', selectedPaths.has(relPath));
     row.classList.toggle('showing', showingPaths.has(relPath));
     const feedback = !!revertFeedback && revertFeedback.relPath === relPath;
-    const badgeInfo = badgeFor(relPath, entry);
+    const badgeInfo = badgeFor(entry);
     const ocrFileHtml = entry.ocrFileError ? '<span class="err">Text data not used</span>' : entry.ocrFile ? `<span>${entry.ocrFileNote ? 'Text data auto-aligned' : 'Text data attached'}</span>` : '';
     const badge = (badgeInfo ? badgeInfo.html : '') + (!feedback ? ocrFileHtml : '');
     const badgeTitle = badgeInfo?.title || entry.ocrFileError || entry.ocrFileNote || entry.ocrFile;
@@ -5622,8 +6177,9 @@ export function createLibraryInstance(viewer, opts) {
         nm.insertBefore(glyph, nm.firstChild);
         parts.glyph = glyph;
       }
-      if (parts.img) parts.img.style.display = entry.portfolio ? 'none' : '';
+      if (parts.img?.parentElement) parts.img.parentElement.style.display = entry.portfolio ? 'none' : '';
     }
+    syncDocRing(row, relPath, entry);
     if (parts.img && parts.stack) {
       if (!entry.portfolio) setThumbSrc(parts.img, entry);
       parts.note?.remove();
@@ -5634,7 +6190,6 @@ export function createLibraryInstance(viewer, opts) {
         if (badge) {
           meta.innerHTML = badge;
           if (badgeTitle) meta.title = badgeTitle;
-          if (badgeInfo?.retry) meta.appendChild(retryButton(relPath));
         }
         if (feedback) fillRevertFeedback(meta);
         parts.stack.appendChild(meta);
@@ -5695,7 +6250,10 @@ export function createLibraryInstance(viewer, opts) {
       const img = document.createElement('img');
       img.alt = '';
       img.draggable = false;
-      nm.appendChild(img);
+      const thumb = document.createElement('span');
+      thumb.className = 'th';
+      thumb.appendChild(img);
+      nm.appendChild(thumb);
       const stack = document.createElement('span');
       stack.className = 'tt';
       stack.appendChild(title);
@@ -5728,6 +6286,7 @@ export function createLibraryInstance(viewer, opts) {
     } else if (parts.strip) {
       morphFold(parts.strip, buildFold(stats.covers, true));
     }
+    syncDirRing(row, dirPath, stats.text);
     fillFolderLine(parts.meta, dirPath, stats);
     if (row.classList.contains('own')) markOwnFolder(row);
     /** @param {number} t */
@@ -6522,6 +7081,12 @@ export function createLibraryInstance(viewer, opts) {
   // Blank-area right-click is the thumbnail view's create gesture.
   // The list views use the New menu instead.
   body.addEventListener('contextmenu', (e) => {
+    if (/** @type {Element} */ (e.target).closest('.scribe-library-backlog')) {
+      if (backlogSelectedAtPress) return;
+      e.preventDefault();
+      window.getSelection()?.removeAllRanges();
+      return;
+    }
     if (storageOpen) {
       // The browser's menu stays available only for copying selected text.
       const selection = window.getSelection();
@@ -6896,9 +7461,7 @@ export function createLibraryInstance(viewer, opts) {
             viewer._renderTabs();
           }
         }
-        const result = orig.apply(this, args);
-        if (name === 'recognize') Promise.resolve(result).then(() => { if (d._libraryDirtyTarget) d._libraryDirtyTarget.libraryRecognized = true; }).catch(() => { });
-        return result;
+        return orig.apply(this, args);
       };
     }
   };
@@ -7117,6 +7680,7 @@ export function createLibraryInstance(viewer, opts) {
       }
       entry.lastOpened = Date.now();
       saveManifestSoon();
+      if (entry.status === 'pending' && ingest) ingest.promoteIndex(relPath);
       // Opening straight at the target page, since a `lastPage: 0` open followed by a jump would visibly double-paint.
       const tab = await viewer._openDocAsTab(doc, titleOf(relPath), {
         libraryOwner: instanceId,
@@ -7211,38 +7775,47 @@ export function createLibraryInstance(viewer, opts) {
    * Recent and the shelf repeat a document, so there can be more than one.
    */
   const itemElems = (/** @type {string} */ relPath) => /** @type {HTMLElement[]} */ ([...body.querySelectorAll(`[data-rel-path="${CSS.escape(relPath)}"]`)]);
-  /** Redraw one drawn card or row from its entry. */
-  const redrawElem = (/** @type {HTMLElement} */ el, /** @type {string} */ relPath) => {
-    const entry = manifest?.docs[relPath];
-    if (!entry) return;
-    if (el.classList.contains('scribe-library-card')) updateCard(el, relPath, entry);
-    else if (el.classList.contains('scribe-library-row')) updateRow(el, relPath, entry);
+  /**
+   * Return the manifest path for a tab owned by this view, or null if none matches.
+   * @param {ViewerTab} tab
+   */
+  const pathOfTab = (tab) => {
+    if (!ownsTab(tab) || !manifest) return null;
+    if (tab.libraryRelPath && manifest.docs[tab.libraryRelPath]) return tab.libraryRelPath;
+    return Object.keys(manifest.docs).find((p) => manifest?.docs[p].hash === tab.libraryHash) ?? null;
   };
-  /** Redraw every drawn item of `relPath` from its entry. */
-  const redrawItem = (/** @type {string} */ relPath) => {
-    for (const el of itemElems(relPath)) redrawElem(el, relPath);
+  /**
+   * Update all recognition-queue UI indicators, menus, and the desktop sleep hold.
+   */
+  const syncRecognition = () => {
+    syncBacklog();
+    syncJob();
+    results.syncSummary();
+    // The menu-state event also redraws the folder-action rows.
+    viewer._notifyMenuState();
+    shell?.holdAwake?.(!!ingest?.inFlight.some((t) => t.kind === 'recognize' && !t.auto));
+    viewer._syncRecognizePrompt();
+    viewer._syncRecognizeRow();
   };
-  /** Queue `paths` for recognition and start the queue. */
-  const queueRecognize = async (/** @type {string[]} */ paths) => {
-    if (!ingest || !store || !manifest) return;
+  /**
+   * Queue `paths` for recognition at the user's request and start the queue.
+   * @param {string[]} paths
+   * @param {{urgent?: boolean, run?: import('./libraryIngest.js').RecognizeTask['run']}} [how] - `urgent` lets a single-document request start alongside indexing and while paused.
+   */
+  const queueRecognize = async (paths, { urgent = false, run = undefined } = {}) => {
+    if (!ingest || !store || !manifest || !paths.length) return;
     for (const p of paths) {
-      const receipt = receipts.get(p);
-      if (receipt && receipt.timer !== null) window.clearTimeout(receipt.timer);
-      if (receipt && receipt.morphTimer !== null) window.clearTimeout(receipt.morphTimer);
-      receipts.delete(p);
-      if (revertUndo && revertUndo.relPath === p && revertUndo.phase !== 'restoring') {
-        await store.deleteSidecarBackup(revertUndo.hash);
-        revertUndo = null;
-      }
+      doneHere.delete(p);
+      if (manifest.docs[p]?.status === 'pending') ingest.promoteIndex(p);
+      ingest.enqueueRecognize(p, { writeManifest: false, urgent, run });
       if (revertFeedback && revertFeedback.relPath === p && revertFeedback.phase === 'reverted') {
         if (revertFeedbackTimer !== null) window.clearTimeout(revertFeedbackTimer);
         revertFeedbackTimer = null;
         revertFeedback = null;
       }
-      await ingest.enqueueRecognize(p, { writeManifest: false });
+      changedPaths.add(p);
     }
-    await store.writeManifest(manifest);
-    // Refresh the failure banner after enqueueRecognize so its remaining-queue count includes the retried paths.
+    drawChanged();
     const retried = new Set(paths);
     queueRun.failed = queueRun.failed.filter((p) => !retried.has(p));
     if (failureNoticeOpen() && failureNotice) {
@@ -7251,19 +7824,100 @@ export function createLibraryInstance(viewer, opts) {
       if (notice.run.failed.length) noticeFailures(notice.run, notice.final);
       else hideFailureNotice();
     }
-    render();
     ingest.start();
+    syncRecognition();
+    const undone = revertUndo && retried.has(revertUndo.relPath) && revertUndo.phase !== 'restoring' ? revertUndo : null;
+    if (undone) {
+      revertUndo = null;
+      await store.deleteSidecarBackup(undone.hash);
+    }
+    await store.writeManifest(manifest);
   };
   /**
-   * Take documents out of the recognition queue, aborting the run in flight when it is one of them.
+   * Remove `paths` from the recognition queue at the user's request.
+   * Aborts the active run if its document is among `paths`.
    * @param {string[]} paths
    */
   const cancelRecognition = async (paths) => {
     if (!ingest || !store || !manifest) return;
-    for (const p of paths) if (ingest.dropRecognize(p)) recognizeStopping = true;
+    for (const p of paths) {
+      ingest.dropRecognize(p);
+      const entry = manifest.docs[p];
+      if (entry) entry.ocrDeclined = true;
+      changedPaths.add(p);
+    }
+    drawChanged();
+    syncRecognition();
     await store.writeManifest(manifest);
-    syncJob();
-    render();
+  };
+  /**
+   * Pause or resume the recognition queue.
+   * Pausing lets the current document finish before the queue stops.
+   * @param {boolean} paused
+   */
+  const setRecognitionPaused = (paused) => {
+    if (!ingest || !manifest) return;
+    if (paused) manifest.recognizePaused = true;
+    else delete manifest.recognizePaused;
+    saveManifestSoon();
+    if (!paused) ingest.start();
+    syncRecognition();
+  };
+  /** Whether automatic recognition is enabled for newly added documents. */
+  const autoRecognizeOn = () => isLibrary && !!shell && !!manifest && manifest.recognizeAuto !== false;
+  /** Show or hide the recognition backlog strip based on pending pages across the document library. */
+  const syncBacklog = () => {
+    const list = body.querySelector(':scope > .scribe-library-rlist');
+    // The row list scrolls its own items, so place the strip inside it unless the Just added row is already above the list.
+    const host = list ? (list.previousElementSibling && list.previousElementSibling !== backlogStrip ? body : list) : (body.classList.contains('grid-mode') ? body : null);
+    const waiting = host && ingest && manifest && autoRecognizeOn() ? ingest.unanswered() : [];
+    const { noText, lowQuality } = countRecognizePages(waiting);
+    const pages = noText + lowQuality;
+    const shown = backlogStrip.isConnected;
+    if (!host || pages <= LibraryIngest.autoPageCap) {
+      backlogStrip.remove();
+    } else {
+      backlogText.textContent = `${countFormat.format(pages)} pages in ${countFormat.format(waiting.length)} document${waiting.length === 1 ? '' : 's'} have `
+        + `${noText && lowQuality ? 'missing or low-quality' : noText ? 'no' : 'incomplete or low-quality'} searchable text.`;
+      if (host.firstElementChild !== backlogStrip) host.prepend(backlogStrip);
+    }
+    if (shown !== backlogStrip.isConnected) placeBandsSoon();
+  };
+  backlogGo.addEventListener('click', () => { if (ingest) queueRecognize(ingest.unanswered()); });
+  backlogNo.addEventListener('click', () => {
+    if (!ingest || !manifest) return;
+    for (const p of ingest.unanswered()) manifest.docs[p].ocrDeclined = true;
+    saveManifestSoon();
+    syncRecognition();
+  });
+  /** Turn automatic recognition on or off. */
+  const toggleAutoRecognize = () => {
+    if (!ingest || !manifest) return;
+    manifest.recognizeAuto = !autoRecognizeOn();
+    saveManifestSoon();
+    if (manifest.recognizeAuto && ingest.queueWithinCap()) {
+      ingest.start();
+      render();
+    }
+    syncRecognition();
+  };
+  /**
+   * Compute the state of the menu item that recognizes the document library.
+   * @returns {{state: 'running'|'paused'|'none'} | {state: 'idle', paths: string[], pages: number}}
+   */
+  const recognitionRow = () => {
+    if (!ingest || !manifest) return { state: 'none' };
+    if (manifest.recognizePaused && ingest.recognizeLane.length) return { state: 'paused' };
+    if (ingest.recognizeLane.length || ingest.inFlight.some((t) => t.kind === 'recognize')) return { state: 'running' };
+    const paths = Object.keys(manifest.docs).filter(recognizable);
+    if (!paths.length) return { state: 'none' };
+    return { state: 'idle', paths, pages: paths.reduce((n, p) => n + (manifest?.docs[p]?.pagesToRecognize ?? 0), 0) };
+  };
+  /** Run the menu action for recognizing the document library. */
+  const runRecognitionRow = () => {
+    const row = recognitionRow();
+    if (row.state === 'idle') queueRecognize(row.paths);
+    else if (row.state !== 'none') setRecognitionPaused(row.state === 'running');
   };
   /** Show `paths` in the document library. */
   const showInLibrary = (/** @type {string[]} */ paths) => {
@@ -7295,124 +7949,6 @@ export function createLibraryInstance(viewer, opts) {
     selAnchor = first;
     render({ revealSelection: true });
   };
-  const retryButton = (/** @type {string} */ relPath) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'scribe-library-retry';
-    btn.textContent = 'Retry';
-    btn.addEventListener('pointerdown', (e) => e.stopPropagation());
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      queueRecognize([relPath]);
-    });
-    return btn;
-  };
-  /**
-   * Turn the pill of a run that just ended into its receipt.
-   * @param {HTMLElement} pill
-   * @param {'done'|'stopped'|'failed'} outcome
-   */
-  const morphPill = (pill, outcome) => {
-    const words = pill.querySelector('b');
-    const fill = pill.querySelector('i');
-    const target = outcome === 'done' ? { text: 'Recognized ✓', cls: 'scribe-library-badge done' }
-      : outcome === 'stopped' ? { text: 'Stopped', cls: 'scribe-library-badge' } : { text: 'Didn’t finish', cls: 'scribe-library-badge error' };
-    if (!words || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      pill.className = target.cls;
-      pill.textContent = target.text;
-      return;
-    }
-    pill.classList.remove('alive');
-    if (fill && outcome === 'done') {
-      fill.style.transition = 'width .2s ease';
-      pill.style.setProperty('--f', '1');
-    }
-    window.setTimeout(() => {
-      const from = pill.getBoundingClientRect().width;
-      words.style.transition = 'opacity .12s ease';
-      words.style.opacity = '0';
-      if (fill) {
-        fill.style.transition = 'opacity .16s ease';
-        fill.style.opacity = '0';
-      }
-      window.setTimeout(() => {
-        words.textContent = target.text;
-        pill.className = `${target.cls} morph`;
-        fill?.remove();
-        const probe = /** @type {HTMLElement} */ (pill.cloneNode(true));
-        probe.style.cssText = 'position:absolute;visibility:hidden;width:auto;left:-9999px;top:0';
-        pill.parentElement?.appendChild(probe);
-        const to = probe.getBoundingClientRect().width;
-        probe.remove();
-        pill.style.width = `${from}px`;
-        requestAnimationFrame(() => {
-          pill.style.width = `${to}px`;
-          words.style.opacity = '1';
-        });
-        window.setTimeout(() => {
-          pill.style.width = '';
-          pill.classList.remove('morph');
-          words.style.transition = '';
-        }, 280);
-      }, 120);
-    }, outcome === 'done' ? 260 : 0);
-  };
-  /**
-   * Put a receipt on the item whose run just ended.
-   * @param {string} relPath
-   * @param {'done'|'stopped'|'failed'} outcome
-   */
-  const showReceipt = (relPath, outcome) => {
-    const prev = receipts.get(relPath);
-    if (prev && prev.timer !== null) window.clearTimeout(prev.timer);
-    if (prev && prev.morphTimer !== null) window.clearTimeout(prev.morphTimer);
-    /** @type {{outcome: 'done'|'stopped'|'failed', timer: ?number, morphTimer: ?number, morphing: boolean}} */
-    const receipt = {
-      outcome, timer: null, morphTimer: null, morphing: false,
-    };
-    receipts.set(relPath, receipt);
-    const pills = itemElems(relPath).map((el) => el.querySelector('.scribe-library-badge.progress')).filter((pill) => pill instanceof HTMLElement);
-    if (pills.length) {
-      receipt.morphing = true;
-      for (const pill of pills) morphPill(/** @type {HTMLElement} */ (pill), outcome);
-      // morphPill updates only the badge, so redraw afterward to attach a failed item's Retry button and error tooltip.
-      receipt.morphTimer = window.setTimeout(() => {
-        receipt.morphTimer = null;
-        receipt.morphing = false;
-        redrawItem(relPath);
-      }, 640);
-    } else redrawItem(relPath);
-    if (outcome === 'failed') return;
-    receipt.timer = window.setTimeout(() => {
-      receipt.timer = null;
-      receipts.delete(relPath);
-      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      let fading = false;
-      for (const el of itemElems(relPath)) {
-        const badge = el.querySelector('.scribe-library-badge');
-        if (!badge || reduced || el.classList.contains('scribe-library-card')) continue;
-        badge.classList.add('leaving');
-        fading = true;
-      }
-      if (!fading) {
-        redrawItem(relPath);
-        return;
-      }
-      window.setTimeout(() => {
-        for (const el of itemElems(relPath)) {
-          const line = /** @type {?HTMLElement} */ (el.classList.contains('cf') ? el.querySelector('.nm > .tt > .m2') : null);
-          if (!line) continue;
-          line.style.height = `${line.offsetHeight}px`;
-          line.classList.add('fold');
-          requestAnimationFrame(() => {
-            line.style.height = '0px';
-            line.style.marginTop = '0px';
-          });
-        }
-        window.setTimeout(() => redrawItem(relPath), 180);
-      }, 160);
-    }, 10000);
-  };
   /** Whether a walk of the store is under way. */
   let walkRunning = false;
   /** Whether the walk indicator's 300 ms delay has elapsed. */
@@ -7421,7 +7957,7 @@ export function createLibraryInstance(viewer, opts) {
   let walkTimer;
   /** Latest `done` and `total` counts for the index lanes. */
   let indexCounts = { done: 0, total: 0 };
-  /** The running task's counts from the queue's last progress event. */
+  /** The running index task's counts from the queue's last progress event. */
   let taskCounts = { done: 0, total: 0 };
   /** Whether a task has begun since the queue last reported its loop ended. */
   let ranSinceEnd = false;
@@ -7429,6 +7965,16 @@ export function createLibraryInstance(viewer, opts) {
   let jobTexts = [''];
   /** Whether the strip is showing the resting paused control. */
   let jobResting = false;
+  /**
+   * What the path bar's job strip shows for one queue state.
+   * @typedef {{texts: string[], frac: number, alive: boolean, button: ?('pause'|'resume'|'recognize-pause'|'recognize-resume'|'recognize-cancel'),
+   *   disabled: boolean, resting: boolean}} PathBarJob
+   */
+  /**
+   * The last recognizing job shown in the path bar strip.
+   * @type {?PathBarJob}
+   */
+  let jobRecognizing = null;
   /** @type {?string} The indexing state the menus last drew. */
   let menuIndexingState = null;
   /**
@@ -7450,7 +7996,8 @@ export function createLibraryInstance(viewer, opts) {
   };
   /** Take the job's elements out of the path bar. */
   const clearJob = () => {
-    pathBar.classList.remove('busy', 'held');
+    pathBar.classList.remove('busy', 'held', 'live');
+    jobRecognizing = null;
     ringTurn?.cancel();
     ringTurn = null;
     ringCoasting = false;
@@ -7461,45 +8008,66 @@ export function createLibraryInstance(viewer, opts) {
   };
   /** Draw the queue's state in the path bar, or give the bar back to the path. */
   const syncJob = () => {
-    const task = ingest?.current ?? null;
+    // Check ocrQueued so a canceled recognition task leaves the path bar before its in-flight run finishes aborting.
+    // Match finished so a completed run stays in the path bar until onDocDone.
+    const finished = ingest?.recognized?.outcome === 'done' ? ingest.recognized.relPath : null;
+    const recognizing = ingest?.inFlight.find((t) => t.kind === 'recognize' && (!!manifest?.docs[t.relPath]?.ocrQueued || t.relPath === finished)) ?? null;
+    // Exclude queueRun.lastDone because a finished task stays in inFlight with ocrQueued cleared during onDocDone until ingest removes it.
+    const aborting = !recognizing && !!ingest?.inFlight.some((t) => t.kind === 'recognize' && t.relPath !== queueRun.lastDone);
+    const task = ingest?.inFlight.filter((t) => t.kind !== 'recognize').pop() ?? null;
     const bulkInFlight = !!ingest?.inFlight.some((t) => t.bulk);
     const paused = !!ingest?.bulkPaused;
     const left = ingest?.pendingCount() ?? 0;
-    /** @type {?{texts: string[], name: string, frac: number, alive: boolean, button: ?('pause'|'resume'|'stop'), disabled: boolean, resting: boolean}} */
+    const held = !!manifest?.recognizePaused;
+    const waiting = ingest?.recognizeLane.length ?? 0;
+    /** @type {?PathBarJob} */
     let job = null;
-    if (task?.kind === 'recognize') {
-      const { done, total } = taskCounts;
-      const verb = recognizeStopping ? 'Stopping…' : 'Recognizing';
+    let live = false;
+    if (recognizing) {
+      const done = ingest?.recognizeDone ?? 0;
+      const total = done + waiting;
+      // Pausing lets the active document finish and only holds back queued ones, so an urgent run with nothing unpaused behind it shows Cancel.
+      const alone = !!recognizing.urgent && (!waiting || held);
       job = {
-        texts: recognizeStopping ? [verb] : [`${verb} ${done} of ${total}`, `${done} of ${total}`, verb],
-        name: task.relPath.split('/').pop() || task.relPath,
-        frac: total ? (done - 1 + recognizeFrac) / total : 0,
-        alive: recognizeAlive,
-        button: 'stop',
+        texts: [`Recognizing ${done} of ${total}`, `${done} of ${total}`, 'Recognizing'],
+        frac: queueRun.jobShown,
+        alive: false,
+        button: alone ? 'recognize-cancel' : held ? 'recognize-resume' : 'recognize-pause',
         // The Accurate tail cannot be interrupted.
-        disabled: recognizeFinishing || recognizeStopping,
+        disabled: alone && !!activeRun?.finishing,
         resting: false,
       };
+      jobRecognizing = job;
+      live = true;
+    } else if (waiting && jobRecognizing && !aborting && batchContinues()) {
+      // Between two documents of a batch the strip keeps the last document's job, so it is not detached and re-attached within one frame.
+      job = { ...jobRecognizing, frac: queueRun.jobShown };
+      live = true;
     } else if (task) {
       const { done, total } = taskCounts;
       const verb = paused && bulkInFlight ? 'Pausing…' : 'Indexing';
       job = {
         // Omit `done of total` while paused, since `total` includes the paused `discoveryLane` tasks.
         texts: paused ? [verb] : [`${verb} ${done} of ${total}`, `${done} of ${total}`, verb],
-        name: task.relPath.split('/').pop() || task.relPath,
         frac: total ? done / total : 0,
         alive: paused,
         button: paused ? 'resume' : (bulkInFlight || ingest?.discoveryLane.length ? 'pause' : null),
         disabled: false,
         resting: false,
       };
+    } else if (held && waiting) {
+      // Leaving the `live` state stops `fillFrame`, so catch `jobShown` up to the finished-page fraction for the pause.
+      queueRun.jobShown = Math.max(queueRun.jobShown, lanePageFill());
+      job = {
+        texts: [`Paused · ${waiting} left`, `${waiting} left`, 'Paused'], frac: queueRun.jobShown, alive: false, button: 'recognize-resume', disabled: false, resting: true,
+      };
     } else if (paused && left) {
       job = {
-        texts: [`${left} left`], name: '', frac: indexCounts.total ? indexCounts.done / indexCounts.total : 0, alive: false, button: 'resume', disabled: false, resting: true,
+        texts: [`${left} left`], frac: indexCounts.total ? indexCounts.done / indexCounts.total : 0, alive: false, button: 'resume', disabled: false, resting: true,
       };
     } else if (walkShown) {
       job = {
-        texts: ['Looking for PDFs…'], name: '', frac: 0, alive: true, button: null, disabled: false, resting: false,
+        texts: ['Looking for PDFs…'], frac: 0, alive: true, button: null, disabled: false, resting: false,
       };
     }
     jobResting = !!job?.resting;
@@ -7516,18 +8084,25 @@ export function createLibraryInstance(viewer, opts) {
       jobArc.style.transition = 'none';
       jobHair.style.transition = 'none';
     }
+    if (live && ringTurn) {
+      // A recognizing job's ring is anchored at 12 o'clock from its first frame, so a spin left by a walk or a pause ends at once instead of coasting.
+      ringTurn.cancel();
+      ringTurn = null;
+      ringCoasting = false;
+    }
+    pathBar.classList.toggle('live', live);
     spinRing(job.alive);
     jobElem.style.setProperty('--f', job.frac.toFixed(4));
     jobHair.style.setProperty('--f', job.frac.toFixed(4));
+    if (live) fillWake();
     if (fresh) {
       void jobElem.offsetWidth;
       jobArc.style.transition = '';
       jobHair.style.transition = '';
     }
     jobTexts = job.texts;
-    jobName.textContent = job.name;
     jobBtn.hidden = !job.button;
-    jobBtn.textContent = job.button === 'stop' ? 'Stop' : job.button === 'resume' ? 'Resume' : 'Pause';
+    jobBtn.textContent = job.button === 'recognize-cancel' ? 'Cancel' : job.button === 'resume' || job.button === 'recognize-resume' ? 'Resume' : 'Pause';
     jobBtn.dataset.act = job.button ?? '';
     jobBtn.disabled = job.disabled;
     fitPathBar();
@@ -7612,22 +8187,16 @@ export function createLibraryInstance(viewer, opts) {
     failureNotice = null;
   };
   /**
-   * Clear run, receipt, and revert state when leaving the open folder.
-   * Also detaches the current ingest's callbacks.
+   * Clear run and revert state when leaving the store.
+   * Detaches the current ingest's callbacks.
    */
   const resetRunState = () => {
-    for (const receipt of receipts.values()) {
-      if (receipt.timer !== null) window.clearTimeout(receipt.timer);
-      if (receipt.morphTimer !== null) window.clearTimeout(receipt.morphTimer);
-    }
-    receipts.clear();
+    doneHere.clear();
     silentStops.clear();
-    recognizingPath = null;
-    recognizeFrac = 0;
-    recognizeAlive = false;
-    recognizeFinishing = false;
-    recognizeStopping = false;
-    queueRun = { done: 0, failed: [], stopped: false };
+    activeRun = null;
+    queueRun = newQueueRun();
+    backlogStrip.remove();
+    shell?.holdAwake?.(false);
     hideFailureNotice();
     window.clearTimeout(walkTimer);
     walkRunning = false;
@@ -7641,9 +8210,13 @@ export function createLibraryInstance(viewer, opts) {
       window.clearTimeout(ingestRenderTimer);
       ingestRenderTimer = null;
     }
-    if (drainRebuildTimer !== null) {
-      window.clearTimeout(drainRebuildTimer);
-      drainRebuildTimer = null;
+    if (drainRebuildRaf) {
+      cancelAnimationFrame(drainRebuildRaf);
+      drainRebuildRaf = 0;
+    }
+    if (fillRaf) {
+      cancelAnimationFrame(fillRaf);
+      fillRaf = 0;
     }
     if (revertFeedbackTimer !== null) {
       window.clearTimeout(revertFeedbackTimer);
@@ -9017,7 +9590,7 @@ export function createLibraryInstance(viewer, opts) {
     li('Text edits, page changes, form entries, and bookmarks');
     const note = document.createElement('div');
     note.className = 'note';
-    const recog = recognizingPath === relPath ? ' Its text recognition under way will be discarded.' : entry.ocrQueued ? ' Its queued text recognition will be dropped.' : '';
+    const recog = activeRun?.path === relPath ? ' Its text recognition under way will be discarded.' : entry.ocrQueued ? ' Its queued text recognition will be dropped.' : '';
     note.textContent = `The PDF file in your folder is not changed. You can undo this right afterward.${recog}`;
     const foot = document.createElement('div');
     foot.className = 'foot';
@@ -9126,8 +9699,7 @@ export function createLibraryInstance(viewer, opts) {
     getEngineResponse: () => engineResponse,
     getEngineTiers: () => engineTiers,
     getEngineError: () => engineError,
-    indexing: () => !!ingest && (!!ingest.walking || !!ingest.walkAfter || ingest.userLane.length > 0 || (!ingest.bulkPaused && ingest.discoveryLane.length > 0)
-      || (!!ingest.current && ingest.current.kind !== 'recognize')),
+    indexing: () => !!ingest && (!!ingest.walking || !!ingest.walkAfter || ingest.indexing()),
     pausedUnindexed: () => {
       if (!ingest?.bulkPaused || !manifest) return 0;
       const allowed = fieldFiltersOn() ? allowedPaths() : null;
@@ -9136,6 +9708,12 @@ export function createLibraryInstance(viewer, opts) {
       return n;
     },
     resumeIndexing: () => resumeIndexing(),
+    unsearchable: () => {
+      const allowed = fieldFiltersOn() ? allowedPaths() : null;
+      const paths = Object.keys(manifest?.docs ?? {}).filter((p) => recognizable(p) && (!allowed || allowed.has(p)));
+      return { paths, ...countRecognizePages(paths), running: !!ingest?.inFlight.some((t) => t.kind === 'recognize') };
+    },
+    recognize: (paths) => { queueRecognize(paths); },
     openEntry: (relPath, entry, where, keep) => (keep
       ? openEntry(relPath, entry, { ...where, group: where.group ?? targetGroup() })
       : previewEntry(relPath, entry, where)),
@@ -9354,26 +9932,10 @@ export function createLibraryInstance(viewer, opts) {
     if (paths.some((p) => selectedPaths.has(p))) detailsSection.sync();
   };
 
-  const WARM_IDLE_MS = 30 * 1000;
-  let lastInteraction = Date.now();
-  const noteInteraction = () => { lastInteraction = Date.now(); };
-  document.addEventListener('pointerdown', noteInteraction, true);
-  document.addEventListener('keydown', noteInteraction, true);
-  document.addEventListener('wheel', noteInteraction, { capture: true, passive: true });
-  /** @type {?boolean} */
-  let onBattery = null;
-  shell?.getPowerState?.().then((/** @type {any} */ s) => { onBattery = !!s?.onBattery; }).catch(() => { });
-  shell?.onPowerChanged?.((/** @type {any} */ s) => {
-    onBattery = !!s?.onBattery;
-    ingest?.start();
-  });
   const onVisibilityChange = () => {
-    ingest?.start();
     if (document.visibilityState === 'visible') store?.details?.refresh().catch(() => {});
   };
   document.addEventListener('visibilitychange', onVisibilityChange);
-  // The gate opening is not an event, so a slow tick is what resumes queued recognition once the reader goes idle.
-  const warmTimer = window.setInterval(() => { ingest?.start(); }, 15 * 1000);
 
   /** @type {?(() => void)} */
   let releaseFolderLock = null;
@@ -9478,38 +10040,96 @@ export function createLibraryInstance(viewer, opts) {
     }
     // The root folder was closed, or another opened, while this one was being read.
     if (store !== s) return;
+    if (manifest.recognizeLangs?.length) viewer._pickRecognizeLang(manifest.recognizeLangs[0]);
     ingest = new LibraryIngest(store, manifest, {
       engine,
       onProgress: ({
-        done, total, current, kind, pageDone, pageTotal,
+        done, total, current, kind, pageDone, pageTotal, mode,
       }) => {
-        const wasRecognizing = recognizingPath;
-        recognizingPath = current && kind === 'recognize' ? current : null;
-        // Accurate mode ends with passes that report no page number, so page progress fills only the first 90%.
-        const quality = !viewer.scribe.opt.vanillaMode && viewer.scribe.opt.recognizeMode !== 'speed';
-        const pages = pageTotal ? Math.min(1, (pageDone || 0) / pageTotal) : 0;
-        recognizeFrac = quality ? 0.9 * pages : pages;
-        recognizeFinishing = !!recognizingPath && quality && !!pageTotal && (pageDone || 0) >= pageTotal;
-        recognizeAlive = !!recognizingPath && (!pageDone || recognizeFinishing);
+        if (kind === 'recognize') {
+          const before = activeRun?.path ?? null;
+          const now = performance.now();
+          const runMode = mode ?? 'speed';
+          if (!activeRun || activeRun.path !== current) {
+            const entry = manifest?.docs[current];
+            const pages = pageTotal ?? ((entry ? plannedPages(entry) : 0) || 1);
+            activeRun = {
+              path: current, mode: runMode, total: pages, done: 0, finishing: false, slots: [], tailStart: null, shown: 0, velocity: 0, frameAt: now,
+            };
+            for (let i = Math.min(fillWorkers(), pages); i > 0; i--) activeRun.slots.push({ start: now, pace: fillPace[runMode].first, first: true });
+          }
+          if (pageTotal && pageTotal !== activeRun.total) {
+            activeRun.total = pageTotal;
+            const want = Math.max(0, Math.min(fillWorkers(), pageTotal - activeRun.done));
+            activeRun.slots.length = Math.min(activeRun.slots.length, want);
+            while (activeRun.slots.length < want) activeRun.slots.push({ start: now, pace: fillPace[runMode][activeRun.done ? 'steady' : 'first'], first: !activeRun.done });
+          }
+          while (activeRun.done < (pageDone || 0)) {
+            // Retire the oldest slot when a page finishes because progress events lack page IDs and replacing the largest predicted share raises the target least.
+            // Running slots keep the pace recorded at their start so updating fillPace cannot lower their predicted progress.
+            let oldest = -1;
+            for (let i = 0; i < activeRun.slots.length; i++) if (oldest < 0 || activeRun.slots[i].start < activeRun.slots[oldest].start) oldest = i;
+            if (oldest >= 0) {
+              const [gone] = activeRun.slots.splice(oldest, 1);
+              const pace = fillPace[runMode];
+              const wave = gone.first ? 'first' : 'steady';
+              pace[wave] += 0.35 * (Math.min(60000, Math.max(200, now - gone.start)) - pace[wave]);
+            }
+            activeRun.done++;
+            if (activeRun.done + activeRun.slots.length < activeRun.total) activeRun.slots.push({ start: now, pace: fillPace[runMode].steady, first: false });
+          }
+          activeRun.finishing = runMode === 'quality' && !!pageTotal && activeRun.done >= pageTotal;
+          if (activeRun.done >= activeRun.total || activeRun.finishing) {
+            activeRun.slots.length = 0;
+            if (activeRun.tailStart === null) activeRun.tailStart = now;
+          }
+          ranSinceEnd = true;
+          fillWake();
+          syncJobTick();
+          if (manifest && visible && !fullTextResults && !storageOpen) {
+            tallying = true;
+            try {
+              for (const p of new Set([current, before])) {
+                const entry = p ? manifest.docs[p] : null;
+                if (!p || !entry) continue;
+                for (const el of itemElems(p)) syncDocRing(el, p, entry);
+                for (let cut = p.lastIndexOf('/'); cut > 0; cut = p.lastIndexOf('/', cut - 1)) {
+                  const dir = p.slice(0, cut);
+                  for (const el of body.querySelectorAll(`[data-dir-target="${CSS.escape(dir)}"]`)) syncDirRing(/** @type {HTMLElement} */ (el), dir, dirStatsOf(dir).text);
+                }
+              }
+            } finally {
+              tallying = false;
+              dirStatsAll = null;
+            }
+          }
+          const hash = manifest?.docs[current]?.hash;
+          const tab = hash ? viewer._tabs.find((t) => t.libraryHash === hash && ownsTab(t)) : null;
+          if (tab) {
+            viewer._libraryRunProgress(tab.doc, {
+              done: activeRun.done, total: activeRun.total, mode: runMode, cancel: () => { cancelRecognition([current]); },
+            });
+          }
+          if (before !== current) syncRecognition();
+          return;
+        }
         if (current) {
           taskCounts = { done, total };
           ranSinceEnd = true;
         }
-        if (!current || kind !== 'recognize') indexCounts = { done, total };
+        indexCounts = { done, total };
         if (!current) {
           const ran = ranSinceEnd;
           ranSinceEnd = false;
-          recognizeStopping = false;
-          syncJob();
+          activeRun = null;
           if (storageBusy.has('index') && !rebuildPreparing && !ingest?.pendingCount()) {
             storageBusy.delete('index');
             if (storageOpen) openStorage();
           }
           const run = queueRun;
-          // Keep `queueRun` open if `recognizeGate` held remaining recognition tasks when the loop exited.
           if (!ingest?.recognizeLane.length) {
-            queueRun = { done: 0, failed: [], stopped: false };
-            if (!run.stopped && run.failed.length) noticeFailures(run, true);
+            queueRun = newQueueRun();
+            if (run.failed.length) noticeFailures(run, true);
           }
           // Matching saved work needs every document's hash, which exists only once initial indexing finishes.
           if (store?.unrecorded && manifest && !confirmScrim && visible && surface.style.display !== 'none' && !ingest?.pendingCount()) {
@@ -9523,33 +10143,26 @@ export function createLibraryInstance(viewer, opts) {
               results.syncSummary();
               if (fullTextResults) runFullTextSearch(fullTextQuery);
             };
-            // Wait past showReceipt's 640 ms pill morph before rebuilding the list.
-            if (run.done || run.failed.length || run.stopped) {
-              drainRebuildTimer = window.setTimeout(() => {
-                drainRebuildTimer = null;
+            if (run.done) {
+              const since = performance.now();
+              const rebuildWhenClosed = () => {
+                drainRebuildRaf = 0;
+                if (body.querySelector('.scribe-library-ring.closing') && performance.now() - since < 1500) {
+                  drainRebuildRaf = requestAnimationFrame(rebuildWhenClosed);
+                  return;
+                }
                 rebuild();
-              }, 700);
+              };
+              drainRebuildRaf = requestAnimationFrame(rebuildWhenClosed);
             } else rebuild();
           } else {
             // Rasters stored meanwhile can fill result rows that were blank at pump time.
             results.repump();
           }
+          syncRecognition();
           return;
         }
         syncJobTick();
-        for (const rp of new Set([recognizingPath, wasRecognizing])) {
-          if (!rp || receipts.get(rp)?.morphing) continue;
-          for (const el of itemElems(rp)) {
-            // Mutate the live pill rather than calling redrawElem, which replaces innerHTML and resets the fill's width transition.
-            const pill = rp === recognizingPath ? el.querySelector('.scribe-library-badge.progress') : null;
-            if (pill instanceof HTMLElement) {
-              pill.style.setProperty('--f', recognizeFrac.toFixed(4));
-              pill.classList.toggle('alive', recognizeAlive || recognizeStopping);
-              const words = pill.querySelector('b');
-              if (words) words.textContent = recognizeStopping ? 'Stopping…' : 'Recognizing…';
-            } else redrawElem(el, rp);
-          }
-        }
       },
       onDocDone: (relPath) => {
         const doneEntry = manifest?.docs[relPath];
@@ -9559,16 +10172,29 @@ export function createLibraryInstance(viewer, opts) {
         const recognized = ingest?.recognized?.relPath === relPath ? ingest.recognized : null;
         if (recognized && ingest) {
           ingest.recognized = null;
-          recognizeStopping = false;
-          // A run a revert superseded leaves no receipt, count or notice, including one that finished because the abort came after its last page.
-          if (silentStops.delete(relPath)) redrawItem(relPath);
-          else {
+          const run = activeRun?.path === relPath ? activeRun : null;
+          if (run) {
+            fillHandoff = run.velocity;
+            activeRun = null;
+          }
+          // Skip completion and failure updates for runs superseded by a revert, even if the abort arrived after the last page and reported 'done'.
+          if (!silentStops.delete(relPath)) {
             if (recognized.outcome === 'done') {
               queueRun.done++;
-            } else if (recognized.outcome === 'failed' && !queueRun.failed.includes(relPath)) queueRun.failed.push(relPath);
-            showReceipt(relPath, recognized.outcome);
-            if (recognized.outcome === 'failed') noticeFailures(queueRun, false);
+              queueRun.donePages.set(relPath, (queueRun.donePages.get(relPath) ?? 0) + (run?.total ?? 0));
+              queueRun.lastDone = relPath;
+              if (visible && !fullTextResults && !storageOpen && inReach(relPath) && !(doneEntry?.pagesToRecognize ?? 0)) doneHere.add(relPath);
+            } else if (recognized.outcome === 'failed') {
+              if (!queueRun.failed.includes(relPath)) queueRun.failed.push(relPath);
+              noticeFailures(queueRun, false);
+            }
           }
+          const tab = doneEntry?.hash ? viewer._tabs.find((t) => t.libraryHash === doneEntry.hash && ownsTab(t)) : null;
+          if (tab) viewer._libraryRunEnded(tab.doc, recognized.outcome === 'done');
+          // Redraw immediately instead of waiting for the 300 ms batch timer so the ring closes into its check mark from its current arc position.
+          changedPaths.add(relPath);
+          drawChanged();
+          syncRecognition();
         }
         if (revertUndo && revertUndo.relPath === relPath) {
           if (revertUndo.phase === 'reverting') {
@@ -9586,17 +10212,18 @@ export function createLibraryInstance(viewer, opts) {
           ingestRenderTimer = window.setTimeout(() => {
             ingestRenderTimer = null;
             drawChanged();
-          }, recognized ? 700 : 300);
+          }, 300);
         }
       },
-      // A request made this session runs while the user watches; one resumed after a reload waits for an idle machine.
-      recognizeGate: (explicit) => {
-        if (document.visibilityState !== 'visible') return false;
-        if (onBattery === true) return false;
-        return explicit || Date.now() - lastInteraction >= WARM_IDLE_MS;
-      },
       langs: () => viewer.scribe.opt.langs || ['eng'],
-      recognizeMode: () => viewer.scribe.opt.recognizeMode,
+      activeHash: () => {
+        const shown = viewer._activeViewer().doc;
+        const tab = shown ? viewer._tabs.find((t) => t.doc === shown && ownsTab(t)) : null;
+        return tab?.libraryHash ?? null;
+      },
+      shownDir: () => (visible && !fullTextResults && !storageOpen ? currentDir : null),
+      tabBusy: (hash) => viewer._tabs.some((t) => t.libraryHash === hash && ownsTab(t) && !!viewer._modes?.dirty(t)),
+      autoRecognize: autoRecognizeOn,
       liveDoc: async (hash) => {
         const tab = viewer._tabs.find((t) => t.libraryHash === hash && ownsTab(t));
         if (tab) {
@@ -9604,14 +10231,9 @@ export function createLibraryInstance(viewer, opts) {
           if (viewer._tabs.includes(tab) && !tab.doc._textMissing) {
             return {
               doc: tab.doc,
-              checkpoint: async (recognized) => {
+              checkpoint: async () => {
                 tab.libraryDirty = true;
-                if (recognized) {
-                  tab.libraryRecognized = true;
-                  // The viewer redraws and syncs only after a run of its own, so a run from this queue does both here.
-                  viewer._redrawRecognized(tab.doc).catch(() => { });
-                  viewer._syncDocGatedControls();
-                }
+                tab.libraryRecognized = true;
                 await saveTabIfDirty(tab);
               },
             };
@@ -9752,6 +10374,7 @@ export function createLibraryInstance(viewer, opts) {
       return;
     }
     if (destroyed || store !== s) return;
+    if (ingest.queueWithinCap()) saveManifestSoon();
     render();
     ingest.start();
   };
@@ -10203,10 +10826,15 @@ export function createLibraryInstance(viewer, opts) {
   const pauseRow = isLibrary ? {
     svg: MENU_PAUSE_SVG, label: 'Pause Indexing', act: toggleIndexingPause, disabledHint: () => (indexingState() === 'idle' ? 'Nothing is being indexed.' : null),
   } : null;
+  const recognizeRow = isLibrary ? {
+    svg: MENU_RECOGNIZE_SVG, label: 'Recognize Text', act: runRecognitionRow, disabledHint: () => (recognitionRow().state === 'none' ? 'Every document is searchable.' : null),
+  } : null;
+  const autoTip = `New documents totaling ${LibraryIngest.autoPageCap} pages or fewer are recognized as they arrive. Larger additions ask first.`;
   /**
-   * The folder actions the column's actions menu lists.
+   * Document-library actions listed in the actions menus.
    * A row's `disabledHint` returns why it cannot run now, or null.
-   * @type {Array<'sep' | {svg: string, label: string, act: () => void, disabledHint?: () => ?string, hover?: (on: boolean) => void}>}
+   * A row with `checked` renders as a checkbox.
+   * @type {Array<'sep' | {svg: string, label: string, act: () => void, disabledHint?: () => ?string, hover?: (on: boolean) => void, checked?: () => boolean, tip?: string}>}
    */
   const folderActions = [];
   if (isLibrary && shell?.revealFolder) {
@@ -10218,12 +10846,16 @@ export function createLibraryInstance(viewer, opts) {
       disabledHint: () => (store && !folderDirs.has(store.id) ? REVEAL_UNKNOWN_HINT : null),
     });
   }
-  if (closeFolderRow && pauseRow) {
+  if (closeFolderRow && pauseRow && recognizeRow) {
     folderActions.push(
       { svg: MENU_FOLDER_SVG, label: 'Open Another Folder…', act: () => openFolder() },
       'sep',
       { svg: MENU_REFRESH_SVG, label: 'Refresh Folder', act: () => refreshBtn.click() },
       pauseRow,
+      recognizeRow,
+      ...(shell ? [{
+        svg: '', label: 'Recognize New Documents Automatically', act: toggleAutoRecognize, checked: autoRecognizeOn, tip: autoTip,
+      }] : []),
       { svg: MENU_STORAGE_SVG, label: 'Library Storage…', act: () => openStorage() },
       'sep',
       closeFolderRow,
@@ -10241,6 +10873,10 @@ export function createLibraryInstance(viewer, opts) {
   let pauseItem = null;
   /** @type {?HTMLElement} */
   let storageItem = null;
+  /** @type {?HTMLElement} */
+  let recognizeItem = null;
+  /** @type {?ReturnType<NonNullable<typeof viewer._appMenu>['addToggle']>} */
+  let autoToggle = null;
   if (viewer._appMenu && isLibrary) {
     openFolderItem = viewer._appMenu.addAction('Open folder', MENU_FOLDER_SVG, openFolder);
     // Sits directly under "Open file".
@@ -10251,8 +10887,15 @@ export function createLibraryInstance(viewer, opts) {
     closeFolderItem.addEventListener('mouseleave', () => previewClose(false));
     pauseItem = viewer._appMenu.addAction('Pause indexing', MENU_PAUSE_SVG, toggleIndexingPause);
     viewer._appMenu.menuElem.insertBefore(pauseItem, closeFolderItem.nextSibling);
+    recognizeItem = viewer._appMenu.addAction('Recognize text', MENU_RECOGNIZE_SVG, runRecognitionRow);
+    viewer._appMenu.menuElem.insertBefore(recognizeItem, pauseItem.nextSibling);
+    if (shell) {
+      autoToggle = viewer._appMenu.addToggle('Recognize new documents automatically', MENU_RECOGNIZE_SVG, autoRecognizeOn, toggleAutoRecognize);
+      autoToggle.item.title = autoTip;
+      viewer._appMenu.menuElem.insertBefore(autoToggle.item, recognizeItem.nextSibling);
+    }
     storageItem = viewer._appMenu.addAction('Library storage…', MENU_STORAGE_SVG, () => { if (store) openStorage(); });
-    viewer._appMenu.menuElem.insertBefore(storageItem, pauseItem.nextSibling);
+    viewer._appMenu.menuElem.insertBefore(storageItem, (autoToggle?.item ?? recognizeItem).nextSibling);
   }
   const folderDocCount = () => viewer._tabs.filter((t) => ownsTab(t) && (t.libraryHash || t.libraryRelPath)).length;
   const closeFolderLabel = () => {
@@ -10275,9 +10918,26 @@ export function createLibraryInstance(viewer, opts) {
       const glyph = pauseItem.querySelector('.scribe-app-menu-ic');
       if (glyph) glyph.innerHTML = paused ? MENU_RESUME_SVG : MENU_PAUSE_SVG;
     }
-    for (const item of [closeFolderItem, pauseItem, storageItem]) {
+    const recognition = recognitionRow();
+    const counts = recognition.state !== 'idle' ? ''
+      : ` (${countFormat.format(recognition.paths.length)} document${recognition.paths.length === 1 ? '' : 's'}, ${countFormat.format(recognition.pages)} page${recognition.pages === 1 ? '' : 's'})`;
+    const rowSvg = recognition.state === 'running' ? MENU_PAUSE_SVG : recognition.state === 'paused' ? MENU_RESUME_SVG : MENU_RECOGNIZE_SVG;
+    if (recognizeRow) {
+      recognizeRow.label = recognition.state === 'running' ? 'Pause Text Recognition' : recognition.state === 'paused' ? 'Resume Text Recognition' : `Recognize Text${counts}`;
+      recognizeRow.svg = rowSvg;
+    }
+    if (recognizeItem) {
+      const text = [...recognizeItem.childNodes].find((c) => c.nodeType === Node.TEXT_NODE);
+      if (text) text.textContent = recognition.state === 'running' ? 'Pause text recognition' : recognition.state === 'paused' ? 'Resume text recognition' : `Recognize text${counts}`;
+      const slot = recognizeItem.querySelector('.scribe-app-menu-ic');
+      if (slot) slot.innerHTML = rowSvg;
+      if (recognition.state === 'none' && store) recognizeItem.dataset.why = 'Every document is searchable.';
+      else delete recognizeItem.dataset.why;
+    }
+    autoToggle?.sync();
+    for (const item of [closeFolderItem, pauseItem, storageItem, recognizeItem, autoToggle?.item]) {
       if (!item) continue;
-      const on = !!store && (item !== pauseItem || indexingState() !== 'idle');
+      const on = !!store && (item !== pauseItem || indexingState() !== 'idle') && (item !== recognizeItem || recognition.state !== 'none');
       item.classList.toggle('disabled', !on);
       item.ariaDisabled = on ? 'false' : 'true';
       item.tabIndex = on ? 0 : -1;
@@ -10574,13 +11234,11 @@ export function createLibraryInstance(viewer, opts) {
       pauseIndexing();
     } else if (act === 'resume') {
       resumeIndexing();
-    } else if (act === 'stop') {
-      queueRun.stopped = true;
-      ingest.cancelRecognize();
-      saveManifestSoon();
-      if (recognizingPath) recognizeStopping = true;
-      syncJob();
-      render();
+    } else if (act === 'recognize-pause' || act === 'recognize-resume') {
+      setRecognitionPaused(act === 'recognize-pause');
+    } else if (act === 'recognize-cancel') {
+      const running = ingest.inFlight.find((t) => t.kind === 'recognize');
+      if (running) cancelRecognition([running.relPath]);
     }
   });
 
@@ -10906,6 +11564,50 @@ export function createLibraryInstance(viewer, opts) {
       rebuildIndex,
       indexingState,
       toggleIndexingPause,
+      recognitionMenu: () => {
+        const row = recognitionRow();
+        return { state: row.state, docs: row.state === 'idle' ? row.paths.length : 0, pages: row.state === 'idle' ? row.pages : 0 };
+      },
+      runRecognitionRow,
+      autoRecognize: () => (shell && store ? autoRecognizeOn() : null),
+      toggleAutoRecognize,
+      recognitionOf: (tab) => {
+        const relPath = pathOfTab(tab);
+        const entry = relPath ? manifest?.docs[relPath] : null;
+        if (!entry || !ingest) return null;
+        const indexed = entry.status === 'indexed' && entry.pagesToRecognize !== undefined;
+        const queued = !!entry.ocrQueued;
+        const running = ingest.inFlight.some((t) => t.kind === 'recognize' && t.relPath === relPath);
+        const otherRunning = ingest.inFlight.some((t) => t.kind === 'recognize' && t.relPath !== relPath);
+        const urgent = ingest.recognizeLane.some((r) => r.relPath === relPath && r.urgent);
+        // Leave waiting false for non-urgent documents while the queue is paused so the viewer still offers Start to run them immediately.
+        const waiting = queued && !running && (urgent || !manifest.recognizePaused);
+        return {
+          pages: indexed ? /** @type {number} */ (entry.pagesToRecognize) : null,
+          pageCount: entry.pageCount,
+          layerTrusted: entry.layerTrusted !== false,
+          queued,
+          waiting,
+          waitingOn: !waiting ? null : !indexed ? 'index' : otherRunning ? 'other' : 'queue',
+          recognized: entry.recognizedAt !== undefined,
+          textFile: !!entry.ocrFile,
+        };
+      },
+      requestRecognize: (tab, run) => {
+        const relPath = pathOfTab(tab);
+        if (relPath) queueRecognize([relPath], { urgent: true, run });
+      },
+      cancelRecognize: (tab) => {
+        const relPath = pathOfTab(tab);
+        if (relPath) cancelRecognition([relPath]);
+      },
+      keepRecognizing: (tab, saved) => ownsTab(tab) && !!ingest?.keepRecognizing(tab.doc, saved),
+      sessionEnded: () => { ingest?.start(); },
+      setRecognizeLangs: (langs) => {
+        if (!manifest || manifest.recognizeLangs?.join() === langs.join()) return;
+        manifest.recognizeLangs = langs;
+        saveManifestSoon();
+      },
       openStorage,
       closeFolder,
       ownsTab: (/** @type {?{libraryHash?: string, libraryRelPath?: string}} */ tab) => ownsTab(tab) && !!(tab?.libraryHash || tab?.libraryRelPath),
@@ -10937,6 +11639,8 @@ export function createLibraryInstance(viewer, opts) {
     },
     docOpened: () => {
       syncShowingUI();
+      // A queued document is recognized next once its tab is the one in front.
+      ingest?.start();
       if (!visible) {
         syncColumnToggle();
         return;
@@ -11057,14 +11761,10 @@ export function createLibraryInstance(viewer, opts) {
       colsObserver?.disconnect();
       cancelAnimationFrame(colProjectRaf);
       window.clearInterval(autosaveTimer);
-      window.clearInterval(warmTimer);
-      document.removeEventListener('pointerdown', noteInteraction, true);
-      document.removeEventListener('keydown', noteInteraction, true);
       document.removeEventListener('keydown', onNavShortcut, true);
       pathBarObserver.disconnect();
       titleDropdown.destroy();
       colsDropdown.destroy();
-      document.removeEventListener('wheel', noteInteraction, { capture: true });
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
       document.removeEventListener('keydown', onFindShortcut, true);
@@ -11093,6 +11793,8 @@ export function createLibraryInstance(viewer, opts) {
       openFolderItem?.remove();
       closeFolderItem?.remove();
       pauseItem?.remove();
+      recognizeItem?.remove();
+      autoToggle?.remove();
       storageItem?.remove();
       sortDropdown.destroy();
       newDropdown.destroy();

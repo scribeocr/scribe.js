@@ -1092,6 +1092,12 @@ export async function importFiles(doc, files, options = {}) {
     if (saved.slots.length !== (saved.layer === null ? 0 : doc.inputData.pageCount)) throw new Error('The saved files do not hold the pages this document has.');
     doc._textMissing = true;
     if (options.saved.text === false) return;
+    doc._savedTable = {
+      layer: saved.layer,
+      pages: saved.slots.map((slot) => (slot ? {
+        flags: slot.row[4], words: slot.row[5], nativeWords: slot.row[6], textSource: slot.row[7],
+      } : null)),
+    };
     doc.textReady = new Promise((resolve) => {
       const settle = () => resolve(null);
       doc._textReadySettle = settle;
@@ -1125,6 +1131,7 @@ export async function importFiles(doc, files, options = {}) {
           layer: saved.layer, keys: saved.slots.map((slot) => (slot ? slot.key : null)), keyOf, baseBlocks: saved.baseBlocks, basePages: saved.basePages,
         };
         doc._textMissing = false;
+        doc._savedTable = null;
         for (const [row, { n, swept }] of doc._liftsOwed.fillText) {
           const placed = (doc.annotations.pages[n] || []).includes(row);
           const contents = row.contents;
@@ -1150,6 +1157,7 @@ export async function importFiles(doc, files, options = {}) {
         (err) => {
           if (doc._textReadySettle !== settle) return;
           doc._textReadySettle = null;
+          doc._savedTable = null;
           if (onError) onError(err);
           else doc.errorHandler({ message: `The document's saved text could not be read: ${err instanceof Error ? err.message : err}` });
           resolve(null);

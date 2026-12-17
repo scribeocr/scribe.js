@@ -190,6 +190,12 @@ export class ScribeViewer {
      * @type {?((kw: import('./js/viewerWordObjects.js').UiOcrWord, travel: number) => void)}
      */
     this.proofFollow = null;
+    /**
+     * Callback invoked when a press on empty page space becomes a drag, or null.
+     * Receives the page index `n` and whether the page has no text at all.
+     * @type {?((n: number, textless: boolean) => void)}
+     */
+    this.onTextlessDrag = null;
     /** Proofread Text's Text only view is on, so the scan peek shows the scan it hides. */
     this.proofTextOnly = false;
     /** Whether a click selects a recognized word and a double-click edits it. */

@@ -69,6 +69,11 @@ const SLOT = {
   close16: { size: 16, paths: '<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>' },
   pause16: { size: 16, paths: '<path d="M5.5 3.5v9M10.5 3.5v9"/>' },
   play16: { size: 16, paths: '<path d="M5 3.5v9l7.5-4.5Z"/>' },
+  recognize16: {
+    size: 16,
+    paths: '<path d="M2.5 5.5v-2a1 1 0 0 1 1-1h2M10.5 2.5h2a1 1 0 0 1 1 1v2M13.5 10.5v2a1 1 0 0 1-1 1h-2M5.5 13.5h-2a1 1 0 0 1-1-1v-2"/>'
+      + '<path d="M6.5 10.5v-4h3v4M6.5 8.5h3"/>',
+  },
   folderPlus16: { size: 16, paths: '<path d="M2.5 4.5a1 1 0 0 1 1-1h2l1 1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1Z"/><path d="M7.5 6.5v4M5.5 8.5h4"/>' },
   page16: { size: 16, paths: '<path d="M4.5 2.5h5l3 3v8h-8z"/><path d="M9.5 2.5v3h3"/>' },
   pages16: { size: 16, paths: '<path d="M6.5 2.5h4l3 3v6h-7z"/><path d="M10.5 2.5v3h3"/><path d="M4.5 5.5h-2v8h6v-2"/>' },

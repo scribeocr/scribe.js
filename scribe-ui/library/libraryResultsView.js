@@ -28,7 +28,7 @@ const PARTIAL_SUMMARY = 'Partial results — narrow your search';
 const IDLE_CALLBACK_TIMEOUT_MS = 100;
 
 /**
- * Own the search-results view: one retained build at a time, plus the thumbnail pump and warm lane behind it.
+ * Create the document library's full-text search results view controller.
  * @param {Object} deps
  * @param {() => HTMLElement} deps.host
  * @param {import('./docSession.js').DocSessions} deps.sessions
@@ -36,28 +36,33 @@ const IDLE_CALLBACK_TIMEOUT_MS = 100;
  * @param {() => ?import('./libraryStore.js').LibraryStore} deps.getStore
  * @param {() => ?import('./libraryStore.js').LibraryManifest} deps.getManifest
  * @param {() => Array<{hash: string, pages: number[]}>} deps.getResults
- * @param {() => ?Set<string>} deps.getAllowed - The paths a filter on the documents' details lets through, or null while none is on.
+ * @param {() => ?Set<string>} deps.getAllowed - Paths permitted by the active filter, or null when no filter is active.
  * @param {() => string} deps.getQuery
  * @param {(relPath: string, entry: import('./libraryStore.js').LibraryDocEntry,
  *   target: {pageN: number, query: string, near: import('./libraryDocLoads.js').NearMatches, group?: number}, keep: boolean) => Promise<void>} deps.openEntry
- *   Show the hit's page: a preview the next selection replaces, or, with `keep`, a tab that stays.
+ *   Open the matched page as a replaceable preview, or keep the tab open when `keep` is true.
  *   `target.group` is the editor group to open in.
- *   Left out, the page opens where a click would open it.
+ *   When omitted, the page opens where a click would open it.
  * @param {(clientX: number, clientY: number, relPath: string, anchor: HTMLElement, openHit: (group: number) => void) => void} deps.openCardMenu
  *   Open a search result's context menu at the pointer.
- * @param {() => void} deps.focusField - Put the keyboard back in the search field.
+ * @param {() => void} deps.focusField
  * @param {() => ReturnType<typeof import('./search/searchClient.js').createSearchClient>} deps.getEngine
  * @param {() => ?import('./search/searchClient.js').SearchResponse} deps.getEngineResponse
- * @param {() => ?import('./search/searchClient.js').SearchResponse|undefined} deps.getEngineTiers - The ranked pass's answer.
- *   Undefined while the pass runs, null once none will come.
+ * @param {() => ?import('./search/searchClient.js').SearchResponse|undefined} deps.getEngineTiers - Ranked-pass response.
+ *   Returns undefined while the pass is running and null when no ranked response will arrive.
  * @param {() => ?string} deps.getEngineError
  * @param {() => boolean} deps.indexing - Whether documents are still being indexed.
  * @param {() => number} deps.pausedUnindexed - Unindexed documents matching the active filter while bulk indexing is paused, or 0 otherwise.
  * @param {() => void} deps.resumeIndexing
+ * @param {() => {paths: string[], noText: number, lowQuality: number, running: boolean}} deps.unsearchable
+ *   Filtered documents needing recognition and whether recognition is running.
+ *   `noText` counts pages in documents with no searchable text.
+ *   `lowQuality` counts pages in documents with incomplete or untrusted searchable text.
+ * @param {(paths: string[]) => void} deps.recognize - Queue documents for recognition.
  */
 export function createResultsView({
   host, sessions, loads, getStore, getManifest, getResults, getAllowed, getQuery, openEntry, openCardMenu, focusField,
-  getEngine, getEngineResponse, getEngineTiers, getEngineError, indexing, pausedUnindexed, resumeIndexing,
+  getEngine, getEngineResponse, getEngineTiers, getEngineError, indexing, pausedUnindexed, resumeIndexing, unsearchable, recognize,
 }) {
   /**
    * The retained search-results view: the built DOM plus its interaction state.
@@ -523,6 +528,28 @@ export function createResultsView({
         });
         summaryN.append(` · ${unindexed}${noun ? ` ${noun}${unindexed === 1 ? '' : 's'}` : ''} not indexed `, resume);
       };
+      /** Append the count of pages recognition would process and the Recognize button, or the active recognition status. */
+      const noteUnsearchable = () => {
+        const {
+          paths, noText, lowQuality, running,
+        } = unsearchable();
+        if (running) {
+          summaryN.append(' · recognizing…');
+          return;
+        }
+        const pages = noText + lowQuality;
+        if (!pages) return;
+        const go = document.createElement('button');
+        go.type = 'button';
+        go.className = 'scribe-library-retry';
+        go.textContent = 'Recognize';
+        go.addEventListener('click', (e) => {
+          e.stopPropagation();
+          recognize(paths);
+        });
+        const kind = noText && lowQuality ? 'missing or low-quality text' : noText ? 'no searchable text' : 'incomplete or low-quality text';
+        summaryN.append(` · ${pages} page${pages === 1 ? '' : 's'} with ${kind} `, go);
+      };
       // The "Searching" line gives way to the counts, so it is set as they are.
       summary.classList.toggle('count', counted || (!partial && second === undefined));
       if (partial) {
@@ -530,7 +557,10 @@ export function createResultsView({
       } else if (!counted) {
         const queryShown = /["“”„‟＂]/.test(fullTextQuery) ? fullTextQuery : `“${fullTextQuery}”`;
         summaryN.textContent = second === undefined ? 'Searching…' : `No matches for ${queryShown}${stillIndexing ? ' yet · indexing…' : ''}`;
-        if (second !== undefined) notePaused('document');
+        if (second !== undefined) {
+          notePaused('document');
+          noteUnsearchable();
+        }
       } else {
         const matches = document.createElement('b');
         matches.textContent = response.bounded ? `${response.bound}+` : String(total);
@@ -543,6 +573,7 @@ export function createResultsView({
           ` document${docCount === 1 ? '' : 's'}${!response.bounded && second === undefined ? ' · searching…' : ''}${stillIndexing ? ' · indexing…' : ''}`,
         );
         notePaused('');
+        noteUnsearchable();
       }
     };
 
