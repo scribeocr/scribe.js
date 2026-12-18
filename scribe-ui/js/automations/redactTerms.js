@@ -25,13 +25,13 @@ const trimPunct = (text) => text.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''
 
 /**
  * Endings accepted after a term's final word in `variants` mode.
- * A plural possessive needs no entry, because edge punctuation is trimmed before the comparison.
  */
-const VARIANT_SUFFIXES = ['s', 'es', "'s", '’s'];
+const VARIANT_SUFFIXES = ['s', 'es', "'s"];
 
 /**
  * Every non-overlapping occurrence of `term` on a page, as runs of matched words.
- * Multi-word terms match consecutive words in reading order, like the find bar.
+ * Multi-word terms match consecutive words in reading order.
+ * Typographic punctuation replaced by `asciiPunctuation` is ignored.
  * @param {OcrPage} page
  * @param {string} term
  * @param {RedactionTermRecord['mode']} mode
@@ -39,7 +39,7 @@ const VARIANT_SUFFIXES = ['s', 'es', "'s", '’s'];
  * @returns {Array<Array<OcrWord>>}
  */
 function findOccurrences(page, term, mode, matchCase) {
-  const norm = (s) => (matchCase ? s : s.toLowerCase());
+  const norm = (s) => scribe.utils.ocr.asciiPunctuation(matchCase ? s : s.toLowerCase());
   const termTokens = norm(term.trim()).split(/\s+/);
   if (!termTokens.length || !termTokens[0]) return [];
   const words = scribe.utils.ocr.getPageWords(page);
@@ -290,7 +290,8 @@ export function buildRedactionsWorkspace(host, container) {
     if (!term) return;
     e.preventDefault();
     e.stopPropagation();
-    if (store().terms.some((t) => !t.removed && t.term.toLowerCase() === term.toLowerCase())) {
+    const folded = scribe.utils.ocr.asciiPunctuation(term.toLowerCase());
+    if (store().terms.some((t) => !t.removed && scribe.utils.ocr.asciiPunctuation(t.term.toLowerCase()) === folded)) {
       showReceipt('info', `“${term}” is already listed`, null);
       return;
     }

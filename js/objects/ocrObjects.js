@@ -1183,11 +1183,12 @@ function getQuoteRuns(text, ocrPage) {
 
 /**
  * Gets words in a line that match the provided text.
+ * Case and the typographic punctuation `asciiPunctuation` replaces are ignored.
  * @param {string} text
  * @param {OcrLine} line
  */
 function getMatchingWordsInLine(text, line) {
-  text = text.trim().toLowerCase();
+  text = asciiPunctuation(text.trim().toLowerCase());
 
   if (!text) return [];
   const textArr = text.split(' ');
@@ -1199,10 +1200,10 @@ function getMatchingWordsInLine(text, line) {
   for (let i = 0; i <= wordArr.length - textArr.length; i++) {
     const word = wordArr[i];
 
-    if (!word.text.toLowerCase().includes(textArr[0])) continue;
+    if (!asciiPunctuation(word.text.toLowerCase()).includes(textArr[0])) continue;
 
     const candArr = wordArr.slice(i, i + textArr.length);
-    const candText = candArr.map((x) => x.text).join(' ').toLowerCase();
+    const candText = asciiPunctuation(candArr.map((x) => x.text).join(' ').toLowerCase());
 
     if (candText.includes(text)) {
       matchArr.push(...candArr);
@@ -1214,11 +1215,12 @@ function getMatchingWordsInLine(text, line) {
 
 /**
  * Gets word IDs that match the provided text.
+ * Case and the typographic punctuation `asciiPunctuation` replaces are ignored.
  * @param {string} text
  * @param {OcrPage} ocrPage
  */
 function getMatchingWordIds(text, ocrPage) {
-  text = text.trim().toLowerCase();
+  text = asciiPunctuation(text.trim().toLowerCase());
 
   if (!text) return [];
   const textArr = text.split(' ');
@@ -1230,10 +1232,10 @@ function getMatchingWordIds(text, ocrPage) {
   for (let i = 0; i < wordArr.length - (textArr.length - 1); i++) {
     const word = wordArr[i];
 
-    if (!word.text.toLowerCase().includes(textArr[0])) continue;
+    if (!asciiPunctuation(word.text.toLowerCase()).includes(textArr[0])) continue;
 
     const candArr = wordArr.slice(i, i + textArr.length);
-    const candText = candArr.map((x) => x.text).join(' ').toLowerCase();
+    const candText = asciiPunctuation(candArr.map((x) => x.text).join(' ').toLowerCase());
 
     if (candText.toLowerCase().includes(text)) {
       matchIdArr.push(...candArr.map((x) => x.id));
@@ -1245,13 +1247,14 @@ function getMatchingWordIds(text, ocrPage) {
 
 /**
  * Gets every match of `text` across all pages, in reading order, as one entry per non-overlapping occurrence.
+ * Case and the typographic punctuation `asciiPunctuation` replaces are ignored.
  * Each entry's `wordIds[0]` is the occurrence's first (anchor) word.
  * @param {string} text
  * @param {Array<?{n: number, lines: Array<{words: Array<{id: string, text: string}>}>}>} ocrPages
  * @returns {Array<{pageN: number, wordIds: Array<string>}>}
  */
 function getDocMatches(text, ocrPages) {
-  text = text.trim().toLowerCase();
+  text = asciiPunctuation(text.trim().toLowerCase());
 
   if (!text) return [];
   const textArr = text.split(' ');
@@ -1267,10 +1270,10 @@ function getDocMatches(text, ocrPages) {
     for (let i = 0; i <= wordArr.length - textArr.length; i++) {
       const word = wordArr[i];
 
-      if (!word.text.toLowerCase().includes(textArr[0])) continue;
+      if (!asciiPunctuation(word.text.toLowerCase()).includes(textArr[0])) continue;
 
       const candArr = wordArr.slice(i, i + textArr.length);
-      const candText = candArr.map((x) => x.text).join(' ').toLowerCase();
+      const candText = asciiPunctuation(candArr.map((x) => x.text).join(' ').toLowerCase());
 
       if (candText.includes(text)) {
         matches.push({ pageN: page.n, wordIds: candArr.map((x) => x.id) });

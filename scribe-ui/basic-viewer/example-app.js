@@ -58,11 +58,10 @@ window.addEventListener('vite:preloadError', () => {
   pdfViewer._showToast('This page is out of date — reload to keep using it.', { actionLabel: 'Reload', onAction: () => window.location.reload() });
 });
 
-const tabsByPath = new Map();
 /**
- * Open `file` in a tab at `page`, or switch to its tab if it is already open.
- * @param {string} file
- * @param {number} page
+ * Open `file` in a tab at `page`, or bring its tab forward if it is already open.
+ * @param {string} file - Absolute path, the identity a later load of the same file is matched by.
+ * @param {number} page - 0-based page index to show.
  * @param {(file: string) => Promise<{buffer: ArrayBuffer | Uint8Array, name: string}>} readFileFn
  * @param {{onOpenFailed?: (name: string) => void}} [options] - `onOpenFailed` is called in place of the viewer's toast when the file's bytes could not be opened.
  */
@@ -70,22 +69,24 @@ async function handleLoadFile(file, page, readFileFn, { onOpenFailed } = {}) {
   if (!pdfViewer) throw new Error('handleLoadFile requires the auto-instantiated viewer. Use ScribePDFViewer + openFiles directly when embedding.');
   if (pdfViewer.dropZone) pdfViewer.dropZone.style.display = 'none';
 
-  const openTab = tabsByPath.get(file);
-  const openIdx = openTab ? pdfViewer._tabs.indexOf(openTab) : -1;
-  if (openIdx >= 0) {
-    if (openIdx !== pdfViewer._activeTab) await pdfViewer._activateTab(openIdx);
-    await pdfViewer.scribe.displayPage(page, true, false);
+  const openTab = pdfViewer._tabs.find((t) => t.filePath === file);
+  if (openTab) {
+    await pdfViewer._activateTab(pdfViewer._tabs.indexOf(openTab));
+    pdfViewer._setActiveGroup(openTab.group || 0);
+    await (pdfViewer._viewerShowing(openTab.doc) ?? pdfViewer.scribe).displayPage(page, true, false);
     return;
   }
   const { buffer, name } = await readFileFn(file);
   // The type decides how the viewer opens the file, so a .scribe session file must not be labeled a PDF.
   const fileObj = new File([buffer], name, { type: /\.pdf$/i.test(name) ? 'application/pdf' : '' });
-  const before = pdfViewer._tabs.length;
-  await pdfViewer.openFiles([fileObj], { onOpenFailed });
-  if (pdfViewer._tabs.length > before) {
-    tabsByPath.set(file, pdfViewer._tabs[pdfViewer._tabs.length - 1]);
-    if (page) await pdfViewer.scribe.displayPage(page, true, false);
-  }
+  const [tab] = await pdfViewer.openFiles([fileObj], { onOpenFailed });
+  if (!tab) return;
+  tab.filePath = file;
+  // openFiles creates the tab before awaiting textReady, so by the time it resolves the tab may be closed, no longer shown, or in the other group.
+  if (!page || !pdfViewer._tabs.includes(tab)) return;
+  const shown = pdfViewer._viewerShowing(tab.doc);
+  if (shown) await shown.displayPage(page, true, false);
+  else if (page < tab.doc.inputData.pageCount) tab.lastPage = page;
 }
 
 async function handleHighlights(highlights) {

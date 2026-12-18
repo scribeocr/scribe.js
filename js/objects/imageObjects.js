@@ -47,7 +47,7 @@ export class ImageWrapper {
 }
 
 /**
- * The pixel size of an image, from its bitmap or its encoded header.
+ * Pixel dimensions of an image after EXIF orientation, read from its bitmap or encoded header.
  * @param {ImageWrapper} img
  * @returns {dims}
  */
@@ -58,7 +58,7 @@ const getDims = (img) => {
     } else if (img.format === 'jpeg') {
       const frame = parseJpegHeader(/** @type {Uint8Array} */ (img.bytes));
       if (!frame) throw new Error('The JPEG has no frame header.');
-      img._dims = { width: frame.width, height: frame.height };
+      img._dims = frame.orientation >= 5 ? { width: frame.height, height: frame.width } : { width: frame.width, height: frame.height };
     } else if (img.format === 'webp') {
       img._dims = getWebpDimensions(/** @type {Uint8Array} */ (img.bytes));
     } else {

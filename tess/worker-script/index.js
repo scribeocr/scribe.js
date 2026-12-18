@@ -1,6 +1,7 @@
 import {
   PSM, imageType, defaultParams, defaultOutput,
 } from '../constants.js';
+import { parseJpegHeader } from '../../js/utils/imageUtils.js';
 
 /**
  * Loosely validate a URL `string`.
@@ -83,7 +84,8 @@ const cache = {
  * @access public
  */
 const setImage = (TessModule, api, image, angle = 0, upscale = false) => {
-  const exif = parseInt(image.slice(0, 500).join(' ').match(/1 18 0 3 0 0 0 1 0 (\d)/)?.[1], 10) || 1;
+  // The core decodes a JPEG's stored pixels and turns them by its EXIF orientation itself.
+  const exif = image[0] === 0xFF && image[1] === 0xD8 ? (parseJpegHeader(image)?.orientation ?? 1) : 1;
 
   TessModule.FS.writeFile('/input', image);
 

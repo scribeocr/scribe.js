@@ -1,5 +1,5 @@
 // These ops are only correct inside the caller's overlay `cm`, which applies px-to-pt scaling and page rotation.
-import { createImageObjects } from './writePdfImages.js';
+import { createImageObjects, drawImageCommands } from './writePdfImages.js';
 import { base64ToBytes } from '../../utils/imageUtils.js';
 
 /**
@@ -47,10 +47,12 @@ export async function buildFillItemOps({
       continue;
     }
     let objNum;
+    let orientation = 1;
     try {
       const made = await createImageObjects(base64ToBytes(item.imageData), allocObjNum, { alpha: 'smask', humanReadable });
       for (const o of made.objects) pushObj(o);
       objNum = made.objNum;
+      orientation = made.orientation;
     } catch (err) {
       if (typeof warningHandler === 'function') warningHandler(`A placed image could not be embedded (${err instanceof Error ? err.message : String(err)}); it was left out of the export.`);
       continue;
@@ -60,7 +62,7 @@ export async function buildFillItemOps({
     const {
       left, top, right, bottom,
     } = item.bbox;
-    ops += `q\n${fmt(right - left)} 0 0 ${fmt(bottom - top)} ${fmt(left)} ${fmt(pixH - bottom)} cm\n/${name} Do\nQ\n`;
+    ops += drawImageCommands(name, left, pixH - bottom, right - left, bottom - top, 0, orientation);
   }
 
   if (!ops) return null;

@@ -51,6 +51,21 @@ describe('Check stylistic ligatures are normalized in PDF text extraction.', () 
     expect(refs.map((word) => page.pars.find((par) => par.id === word.footnoteParId)?.type), 'a footnote reference names a paragraph that is not a note').toEqual(['footnote', 'footnote', 'footnote']);
   });
 
+  test('A quote typed with a straight apostrophe highlights the word printed with a curly one', () => {
+    const quoted = doc.addHighlights([{ page: 0, text: "firm's" }]);
+    expect(quoted.groups.map((group) => group.bbox), 'a quote typed "firm\'s" does not highlight the word printed "firm’s"')
+      .toEqual([{
+        left: 759, top: 1119.11, right: 862, bottom: 1153.98,
+      }]);
+    const narrowed = doc.addHighlights([{
+      page: 0, startLine: 17, endLine: 17, text: "firm's auditor, bankers,",
+    }]);
+    expect(narrowed.groups[0].bbox, 'a quote typed with a straight apostrophe does not narrow line 17 to the words it quotes')
+      .toEqual({
+        left: 759, top: 1119.11, right: 1185, bottom: 1153.98,
+      });
+  });
+
   afterAll(async () => {
     await scribe.terminate();
   });
@@ -87,6 +102,14 @@ describe('Trailing punctuation across italic/roman style boundaries (070823vanli
     expect(re.getPage(0).lines.map((l) => l.words.map((w) => w.text).join(' ')), 'the cover\'s two lines must re-import as the source draws them')
       .toEqual(['Exhibit 4–Public Version of the', 'Expert Report of Kent Van Liere, Ph.D.']);
     await re.close();
+  });
+
+  test('A quote typed with a curly apostrophe highlights the word printed with a straight one', () => {
+    const { groups } = doc.addHighlights([{ page: 32, text: 'Lloyd’s' }]);
+    expect(groups.map((group) => group.bbox), 'a quote typed "Lloyd’s" does not highlight the word printed "Lloyd\'s"')
+      .toEqual([{
+        left: 1765, top: 2654, right: 1912, bottom: 2696,
+      }]);
   });
 
   afterAll(async () => {

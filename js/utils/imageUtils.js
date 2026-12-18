@@ -108,29 +108,54 @@ export function getPngIHDRInfo(bytes) {
 }
 
 /**
- * The frame header of a JPEG, and whether an Adobe APP14 segment precedes it.
+ * The frame header of a JPEG, its EXIF orientation, and whether an Adobe APP14 segment is present.
  * @param {Uint8Array} bytes
- * @returns {?{ width: number, height: number, components: number, adobe: boolean }}
+ * @returns {?{ width: number, height: number, components: number, adobe: boolean, orientation: number }}
+ *   `orientation` is the EXIF Orientation value, 1 to 8, and 1 when the tag is absent or out of range.
+ *   Null when no frame header is found.
  */
 export function parseJpegHeader(bytes) {
+  /** @type {?{ width: number, height: number, components: number }} */
+  let frame = null;
   let adobe = false;
+  let orientation = 1;
+  let exifSeen = false;
   let i = 2;
-  while (i + 9 < bytes.length) {
+  while (i + 3 < bytes.length) {
     if (bytes[i] !== 0xFF) { i++; continue; }
     const marker = bytes[i + 1];
     if (marker === 0xFF) { i++; continue; }
     if (marker === 0xD8 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) { i += 2; continue; }
-    if (marker === 0xDA || marker === 0xD9) return null;
+    if (marker === 0xDA || marker === 0xD9) break;
     const length = (bytes[i + 2] << 8) | bytes[i + 3];
-    if (marker === 0xEE && bytes[i + 4] === 0x41 && bytes[i + 5] === 0x64 && bytes[i + 6] === 0x6F && bytes[i + 7] === 0x62 && bytes[i + 8] === 0x65) adobe = true;
-    if (marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC) {
-      return {
-        height: (bytes[i + 5] << 8) | bytes[i + 6], width: (bytes[i + 7] << 8) | bytes[i + 8], components: bytes[i + 9], adobe,
-      };
+    const end = i + 2 + length;
+    if (length < 2 || end > bytes.length) break;
+    if (marker === 0xEE && length >= 7 && bytes[i + 4] === 0x41 && bytes[i + 5] === 0x64 && bytes[i + 6] === 0x6F && bytes[i + 7] === 0x62 && bytes[i + 8] === 0x65) {
+      adobe = true;
+    } else if (marker === 0xE1 && !exifSeen && length >= 16
+      && bytes[i + 4] === 0x45 && bytes[i + 5] === 0x78 && bytes[i + 6] === 0x69 && bytes[i + 7] === 0x66 && bytes[i + 8] === 0 && bytes[i + 9] === 0) {
+      exifSeen = true;
+      const tiff = i + 10;
+      const little = bytes[tiff] === 0x49 && bytes[tiff + 1] === 0x49;
+      if (little || (bytes[tiff] === 0x4D && bytes[tiff + 1] === 0x4D)) {
+        const u16 = (/** @type {number} */ p) => (little ? bytes[p] | (bytes[p + 1] << 8) : (bytes[p] << 8) | bytes[p + 1]);
+        const ifd = tiff + ((little ? bytes[tiff + 4] | (bytes[tiff + 5] << 8) | (bytes[tiff + 6] << 16) | (bytes[tiff + 7] << 24)
+          : (bytes[tiff + 4] << 24) | (bytes[tiff + 5] << 16) | (bytes[tiff + 6] << 8) | bytes[tiff + 7]) >>> 0);
+        const entries = ifd + 2 <= end ? u16(ifd) : 0;
+        for (let e = ifd + 2; e + 12 <= end && e < ifd + 2 + entries * 12; e += 12) {
+          if (u16(e) === 0x0112) {
+            const value = u16(e + 2) === 3 ? u16(e + 8) : 0;
+            if (value >= 1 && value <= 8) orientation = value;
+            break;
+          }
+        }
+      }
+    } else if (!frame && marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC && length >= 8) {
+      frame = { height: (bytes[i + 5] << 8) | bytes[i + 6], width: (bytes[i + 7] << 8) | bytes[i + 8], components: bytes[i + 9] };
     }
-    i += 2 + length;
+    i = end;
   }
-  return null;
+  return frame ? { ...frame, adobe, orientation } : null;
 }
 
 /**

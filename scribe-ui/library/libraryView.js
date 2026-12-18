@@ -10531,6 +10531,9 @@ export function createLibraryInstance(viewer, opts) {
       return;
     }
     justAdded.unshift({ relPath, from: '' });
+    // Clear filePath so reopening the original file from the desktop shell opens a new tab instead of focusing this document library copy.
+    const { filePath } = tab;
+    delete tab.filePath;
     tab.libraryOwner = instanceId;
     tab.libraryRelPath = relPath;
     // The ingest fills in the hash later.
@@ -10547,22 +10550,24 @@ export function createLibraryInstance(viewer, opts) {
     ingest.start();
     viewer._tabStrip?.showTabNote(viewer._stripIndex(tab), 'Copied into the folder', {
       actionLabel: 'Undo',
-      onAction: () => { undoCopyIntoFolder(tab, relPath, fromIndex).catch(() => { }); },
+      onAction: () => { undoCopyIntoFolder(tab, relPath, fromIndex, filePath).catch(() => { }); },
     });
   };
 
   /**
-   * Reverse a copy into the folder.
+   * Reverse a copy into the document library.
    * @param {Object} tab
    * @param {string} relPath
    * @param {number} fromIndex
+   * @param {string} [filePath] - Original file path from the desktop shell to restore on the tab.
    */
-  const undoCopyIntoFolder = async (tab, relPath, fromIndex) => {
+  const undoCopyIntoFolder = async (tab, relPath, fromIndex, filePath) => {
     if (tab.libraryRelPath === relPath) {
       tab.libraryDirty = false;
       delete tab.libraryOwner;
       delete tab.libraryRelPath;
       delete tab.libraryHash;
+      if (filePath) tab.filePath = filePath;
       const at = viewer._tabs.indexOf(tab);
       if (at >= 0) viewer._moveTab(at, Math.min(fromIndex, viewer._tabs.length - 1));
       viewer._renderTabs();

@@ -2,8 +2,10 @@ import {
   describe, test, expect, beforeAll, afterAll,
 } from 'vitest';
 import scribe from '../../scribe.js';
-import { ASSETS_PATH, LANG_PATH } from './_paths.js';
+import { ca } from '../../js/canvasAdapter.js';
+import { ASSETS_PATH, LANG_PATH, readAssetBytes } from './_paths.js';
 import { docPages } from './_pages.js';
+import { orientedJpeg } from './_exifJpeg.js';
 
 /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
 let doc;
@@ -530,6 +532,50 @@ describe('Check that the font evaluation follows the recognized pages.', () => {
 
   afterAll(async () => {
     await scribe.terminate();
+  });
+});
+
+describe('Check that a JPEG with an EXIF orientation reads as the page every viewer shows.', () => {
+  /** @type {Array<{ label: string, taggedDoc: import('../../js/containers/scribeDoc.js').ScribeDoc }>} */
+  const tagged = [];
+
+  beforeAll(async () => {
+    const upright = await ca.createImageBitmapFromData(await readAssetBytes(`${ASSETS_PATH}/simple.jpg`));
+    for (const littleEndian of [false, true]) {
+      const jpeg = await orientedJpeg(upright, 6, { littleEndian });
+      const taggedDoc = await scribe.openDocument({ imageFiles: [jpeg.buffer] });
+      await taggedDoc.recognize({ langs: ['eng'] });
+      tagged.push({ label: littleEndian ? 'little-endian EXIF' : 'big-endian EXIF', taggedDoc });
+    }
+    ca.closeDrawable(upright);
+  });
+
+  test('The page takes the displayed size', () => {
+    for (const { label, taggedDoc } of tagged) {
+      expect(taggedDoc.pageMetrics[0].dims, `${label}: the page size is the stored frame, not the displayed frame`).toEqual({ width: 320, height: 180 });
+    }
+  });
+
+  test('The text reads upright and its box lands where the untagged picture puts it', async () => {
+    for (const { label, taggedDoc } of tagged) {
+      expect(await taggedDoc.exportData('txt'), `${label}: the engine did not read the page upright`).toBe('Tesseract.js');
+      const words = docPages(taggedDoc)[0]?.lines.flatMap((line) => line.words) ?? [];
+      expect(words.map((word) => word.text), `${label}: the page does not hold its one word`).toEqual(['Tesseract.js']);
+      expect(edgeDiff(words[0].bbox, [82, 76, 216, 99]), `${label}: the word box is not in the displayed page's frame`).toBeLessThanOrEqual(2);
+    }
+  });
+
+  test('The black-and-white page is made in the displayed frame', async () => {
+    for (const { label, taggedDoc } of tagged) {
+      const binary = /** @type {import('../../js/objects/imageObjects.js').ImageWrapper} */ (await taggedDoc.images.getBinary(0));
+      const bitmap = await ca.createImageBitmapFromData(/** @type {Uint8Array} */ (binary.bytes));
+      expect([bitmap.width, bitmap.height], `${label}: the black-and-white page is in the stored frame`).toEqual([320, 180]);
+      ca.closeDrawable(bitmap);
+    }
+  });
+
+  afterAll(async () => {
+    for (const { taggedDoc } of tagged) await taggedDoc.close();
   });
 });
 

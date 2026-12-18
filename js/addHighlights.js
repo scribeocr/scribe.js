@@ -117,7 +117,8 @@ export function addHighlights(doc, highlights) {
         totalLinesHighlighted++;
       }
     } else if (highlight.text) {
-      const matchWords = ocr.getMatchingWords(highlight.text, pageObj);
+      const matchIds = new Set(ocr.getDocMatches(highlight.text, [pageObj]).flatMap((match) => match.wordIds));
+      const matchWords = ocr.getPageWords(pageObj).filter((word) => matchIds.has(word.id));
       markedWords.push(...matchWords);
       if (matchWords.length > 0) totalLinesHighlighted++;
     }

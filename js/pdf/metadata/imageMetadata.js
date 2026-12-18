@@ -20,12 +20,17 @@ const JPEG_DROP_MARKERS = new Set([
   0xFE, // COM - free-text comment
 ]);
 
+/** JPEG marker set containing only the APP1 marker (EXIF/XMP). */
+export const JPEG_APP1_MARKERS = new Set([0xE1]);
+
 /**
- * Strip metadata marker segments from a JPEG codestream. Returns the input unchanged if it is not a parseable JPEG or if nothing was dropped.
+ * Strip metadata marker segments from a JPEG codestream.
+ * Returns the input unchanged if it is not a parseable JPEG or if nothing was dropped.
  * @param {Uint8Array} bytes
+ * @param {Set<number>} [markers=JPEG_DROP_MARKERS] - The marker codes to drop.
  * @returns {Uint8Array}
  */
-export function stripJpegMetadata(bytes) {
+export function stripJpegMetadata(bytes, markers = JPEG_DROP_MARKERS) {
   if (!bytes || bytes.length < 4 || bytes[0] !== 0xFF || bytes[1] !== 0xD8) return bytes;
   const out = [];
   out.push(bytes.subarray(0, 2)); // SOI
@@ -54,7 +59,7 @@ export function stripJpegMetadata(bytes) {
     if (segLen < 2 || segEnd > bytes.length) { // malformed length; bail unchanged
       return dropped ? concatBytes(out.concat([bytes.subarray(i)])) : bytes;
     }
-    if (JPEG_DROP_MARKERS.has(marker)) dropped = true;
+    if (markers.has(marker)) dropped = true;
     else out.push(bytes.subarray(i, segEnd));
     i = segEnd;
   }

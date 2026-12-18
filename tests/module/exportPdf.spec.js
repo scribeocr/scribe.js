@@ -13,7 +13,8 @@ import { getMetadata } from '../../js/pdf/metadata/metadataInspect.js';
 import { bboxToPageSpace } from '../../js/objects/ocrObjects.js';
 import { ca } from '../../js/canvasAdapter.js';
 import { renderPdfPage } from '../_renderPdfPage.js';
-import { ASSETS_PATH, LANG_PATH } from './_paths.js';
+import { ASSETS_PATH, LANG_PATH, readAssetBytes } from './_paths.js';
+import { orientedJpeg } from './_exifJpeg.js';
 import { strayFields } from './_ocrFields.js';
 import { docPages, expectSamePage } from './_pages.js';
 
@@ -60,16 +61,6 @@ function wordsUnderMarkup(page, annot) {
     }
   });
   return found;
-}
-
-/** @param {string} pdfPath */
-async function readPdfBytes(pdfPath) {
-  if (isNode) {
-    const { readFile } = await import('node:fs/promises');
-    return new Uint8Array(await readFile(pdfPath));
-  }
-  const response = await fetch(pdfPath);
-  return new Uint8Array(await response.arrayBuffer());
 }
 
 /**
@@ -866,7 +857,7 @@ describe('Check export for .pdf files.', () => {
   });
 
   test('subsetPdf keeps arbitrary pages and drops unreferenced resource objects', async () => {
-    const originalBytes = (await readPdfBytes(`${ASSETS_PATH}/Iris (plant) - Wikipedia_123.pdf`)).buffer;
+    const originalBytes = (await readAssetBytes(`${ASSETS_PATH}/Iris (plant) - Wikipedia_123.pdf`)).buffer;
 
     // Case 1: keep pages 0 and 2, drop the middle page.
     const subsetBytes02 = /** @type {ArrayBuffer} */ (await subsetPdf(originalBytes, [0, 2]));
@@ -902,7 +893,7 @@ describe('Check export for .pdf files.', () => {
   });
 
   test('mergePdfs concatenates pages from two input PDFs into one output', async () => {
-    const originalBytes = (await readPdfBytes(`${ASSETS_PATH}/Iris (plant) - Wikipedia_123.pdf`)).buffer;
+    const originalBytes = (await readAssetBytes(`${ASSETS_PATH}/Iris (plant) - Wikipedia_123.pdf`)).buffer;
 
     const mergedBytes = /** @type {ArrayBuffer} */ (await mergePdfs([originalBytes, originalBytes]));
     expect(mergedBytes.byteLength).toBeGreaterThan(1000);
@@ -1382,20 +1373,20 @@ describe('Check export for .pdf files.', () => {
     scribe.ScribeDoc.defaults.usePDFText.native.main = true;
     scribe.ScribeDoc.defaults.keepPDFTextAlways = true;
 
-    const originalMeta = getMetadata(await readPdfBytes(`${ASSETS_PATH}/border_patrol_tables.pdf`));
+    const originalMeta = getMetadata(await readAssetBytes(`${ASSETS_PATH}/border_patrol_tables.pdf`));
     expect(originalMeta.info?.Author, 'fixture must carry an /Info author for the strip test to be meaningful').toBe('U.S. Border Patrol');
     expect(!!originalMeta.xmp.catalog, 'fixture must carry a document XMP packet').toBe(true);
     expect(originalMeta.docId, 'fixture must carry an /ID file identifier').toBe('<D718250D51E0394A8877AAF82E487583>');
     expect(originalMeta.priorRevisions, 'a linearized file with two incremental saves holds two prior saves').toBe(2);
     expect(originalMeta.marked, 'a catalog that sets /MarkInfo /Marked true reads as marked').toBe(true);
 
-    expect(getMetadata(await readPdfBytes(`${ASSETS_PATH}/academic_article_1.pdf`)).priorRevisions, 'a file saved once holds no prior save').toBe(0);
-    const linearizedMeta = getMetadata(await readPdfBytes(`${ASSETS_PATH}/fti_filing_p25.pdf`));
+    expect(getMetadata(await readAssetBytes(`${ASSETS_PATH}/academic_article_1.pdf`)).priorRevisions, 'a file saved once holds no prior save').toBe(0);
+    const linearizedMeta = getMetadata(await readAssetBytes(`${ASSETS_PATH}/fti_filing_p25.pdf`));
     expect(linearizedMeta.priorRevisions, 'a linearized file saved once holds no prior save').toBe(0);
     expect(linearizedMeta.marked, 'a catalog without /MarkInfo reads as not marked').toBe(false);
-    expect(getMetadata(await readPdfBytes(`${ASSETS_PATH}/TSLA-Q4-2020-Update.pdf`)).priorRevisions,
+    expect(getMetadata(await readAssetBytes(`${ASSETS_PATH}/TSLA-Q4-2020-Update.pdf`)).priorRevisions,
       'a Microsoft Office file, whose one save ends in an empty cross-reference table, holds no prior save').toBe(0);
-    expect(getMetadata(await readPdfBytes(`${ASSETS_PATH}/high-risk_protection_order_application_for_and_declaration_in_support_of_mandatory_use.pdf`)).priorRevisions,
+    expect(getMetadata(await readAssetBytes(`${ASSETS_PATH}/high-risk_protection_order_application_for_and_declaration_in_support_of_mandatory_use.pdf`)).priorRevisions,
       'a file with one incremental save holds one prior save').toBe(1);
 
     doc = await scribe.openDocument([`${ASSETS_PATH}/border_patrol_tables.pdf`]);
@@ -2631,6 +2622,122 @@ describe('Check page-subset export of an image-input document keeps each page\'s
 
 // The overlay export wrapped the invisible text layer in a scale-only cm while keeping the page's /Rotate, so the layer sat 90 degrees out of alignment and body text selected bottom-to-top.
 // Page 1 of the fixture is the reported shape: upright body text on a /Rotate 90 page, plus a genuinely sideways margin line.
+describe('Check that EXIF-oriented JPEG pages export upright at their displayed size.', () => {
+  const CORNER_COLORS = ['red', 'green', 'blue', 'yellow'];
+  const NAMED_COLORS = {
+    red: [255, 0, 0], green: [0, 255, 0], blue: [0, 0, 255], yellow: [255, 255, 0], white: [255, 255, 255],
+  };
+  const PAGES = [
+    { orientation: 2 }, { orientation: 3 }, { orientation: 4 }, { orientation: 5 }, { orientation: 6 }, { orientation: 7 }, { orientation: 8 },
+    { orientation: 6, fill: 2 },
+    { orientation: 8, afterSof: true },
+  ];
+  /** @type {Array<Uint8Array>} */
+  const fixtures = [];
+  /** @type {Array<dims>} */
+  let importedDims = [];
+  /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
+  let outDoc;
+
+  /**
+   * Create a white `w` by `h` canvas with a distinct colored block in each corner.
+   * @param {number} w
+   * @param {number} h
+   */
+  const paintCorners = async (w, h) => {
+    const canvas = await ca.createCanvas(w, h);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    const blocks = [['#ff0000', 0, 0], ['#00ff00', (w * 3) / 4, 0], ['#0000ff', 0, (h * 2) / 3], ['#ffff00', (w * 3) / 4, (h * 2) / 3]];
+    for (const [color, x, y] of blocks) {
+      ctx.fillStyle = /** @type {string} */ (color);
+      ctx.fillRect(/** @type {number} */ (x), /** @type {number} */ (y), w / 4, h / 3);
+    }
+    return canvas;
+  };
+
+  /**
+   * Return the nearest named color for each corner of the `w` by `h` region at `x0`, `y0` in `bytes`.
+   * @param {Uint8Array} bytes
+   * @param {number} x0
+   * @param {number} y0
+   * @param {number} w
+   * @param {number} h
+   */
+  const cornerNames = async (bytes, x0, y0, w, h) => {
+    const bitmap = await ca.createImageBitmapFromData(bytes);
+    const canvas = ca.makeCanvas(bitmap.width, bitmap.height);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bitmap, 0, 0);
+    const centers = [[x0 + w / 8, y0 + h / 6], [x0 + (w * 7) / 8, y0 + h / 6], [x0 + w / 8, y0 + (h * 5) / 6], [x0 + (w * 7) / 8, y0 + (h * 5) / 6]];
+    const names = centers.map(([x, y]) => {
+      const [r, g, b] = ctx.getImageData(Math.round(x), Math.round(y), 1, 1).data;
+      const dist = (/** @type {Array<number>} */ c) => (c[0] - r) ** 2 + (c[1] - g) ** 2 + (c[2] - b) ** 2;
+      return Object.keys(NAMED_COLORS).sort((p, q) => dist(NAMED_COLORS[p]) - dist(NAMED_COLORS[q]))[0];
+    });
+    ca.closeDrawable(bitmap);
+    ca.closeDrawable(canvas);
+    return names;
+  };
+
+  beforeAll(async () => {
+    const picture = await paintCorners(96, 72);
+    for (const page of PAGES) fixtures.push(await orientedJpeg(picture, page.orientation, page));
+    ca.closeDrawable(picture);
+
+    const imageDoc = await scribe.openDocument({ imageFiles: fixtures.map((jpeg) => jpeg.buffer) });
+    importedDims = imageDoc.pageMetrics.map((pm) => ({ ...pm.dims }));
+    const freshPdf = /** @type {ArrayBuffer} */ (await imageDoc.exportData('pdf'));
+    await imageDoc.close();
+
+    // Placed images are written by the overlay writer alone, so the placed JPEG goes onto the re-imported PDF and through a second export.
+    const pdfDoc = await scribe.openDocument({ pdfFiles: [freshPdf] });
+    const small = await paintCorners(48, 36);
+    const placed = await orientedJpeg(small, 6);
+    ca.closeDrawable(small);
+    pdfDoc.addScribeFillSignImage(0, {
+      bbox: {
+        left: 100, top: 75, right: 300, bottom: 225,
+      },
+      imageData: `data:image/jpeg;base64,${btoa(Array.from(placed, (byte) => String.fromCharCode(byte)).join(''))}`,
+    });
+    const overlayPdf = /** @type {ArrayBuffer} */ (await pdfDoc.exportData('pdf'));
+    await pdfDoc.close();
+    outDoc = await scribe.openDocument({ pdfFiles: [overlayPdf] });
+  });
+
+  test('Each fixture decodes upright, so the checks below read the frame every decoder shows', async () => {
+    for (const [i, jpeg] of fixtures.entries()) {
+      expect(await cornerNames(jpeg, 0, 0, 96, 72), `fixture ${i} (orientation ${PAGES[i].orientation}) does not decode upright`).toEqual(CORNER_COLORS);
+    }
+  });
+
+  test('An oriented JPEG page takes its displayed size', () => {
+    expect(importedDims, 'the page size follows the stored frame instead of the displayed frame').toEqual(PAGES.map(() => ({ width: 96, height: 72 })));
+  });
+
+  test('Every exported page is the displayed size and renders upright', async () => {
+    expect(outDoc.pageCount, 'the round trip changed the page count').toBe(PAGES.length);
+    for (const [i, page] of PAGES.entries()) {
+      const label = `page ${i} (orientation ${page.orientation}${page.fill ? ', fill bytes before APP1' : ''}${page.afterSof ? ', APP1 after SOF' : ''})`;
+      expect(outDoc.pageMetrics[i].dims, `${label} is not 96 by 72 points`).toEqual({ width: 400, height: 300 });
+      const render = await outDoc.renderPageImage(i, { dpi: 72 });
+      expect(render.ok, `${label} did not render`).toBe(true);
+      expect(await cornerNames(/** @type {Uint8Array} */ (render.bytes), 0, 0, 96, 72), `${label} does not render upright`).toEqual(CORNER_COLORS);
+    }
+  });
+
+  test('A placed JPEG with an orientation draws upright inside its box', async () => {
+    const render = await outDoc.renderPageImage(0, { dpi: 72 });
+    expect(await cornerNames(/** @type {Uint8Array} */ (render.bytes), 24, 18, 48, 36), 'the placed JPEG does not draw upright').toEqual(CORNER_COLORS);
+  });
+
+  afterAll(async () => {
+    if (outDoc) await outDoc.close();
+  });
+});
+
 describe('Check invisible text layer orientation on source pages with /Rotate.', () => {
   const lineText = (line) => line.words.map((x) => x.text).join(' ');
 

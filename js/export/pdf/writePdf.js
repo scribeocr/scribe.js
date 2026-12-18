@@ -100,6 +100,8 @@ export async function writePdf({
   /** @type {Array<string | import('./writePdfStreams.js').PdfBinaryObject>} */
   const pdfImageObjStrArr = [];
   const imageObjIndices = [];
+  /** @type {Array<number>} EXIF orientation for each full-page image, in `imageObjIndices` order. */
+  const imageOrientations = [];
 
   const fullPageImages = includeImages && images && images.length > 0 ? images : null;
 
@@ -112,21 +114,24 @@ export async function writePdf({
       });
     }
   }
-  /** @type {Map<number, Array<{objIndex: number, bbox: bbox, rotation: number}>>} */
+  /** @type {Map<number, Array<{objIndex: number, bbox: bbox, rotation: number, orientation: number}>>} */
   const regionPlacementsByPage = new Map();
 
   if (fullPageImages || regionImageArr.length > 0) {
     const allocObjNum = () => objectI++;
     for (const image of fullPageImages || []) {
-      const { objNum, objects } = await createImageObjects(/** @type {Uint8Array} */ (image.bytes), allocObjNum, { alpha: 'flatten', humanReadable });
+      const { objNum, orientation, objects } = await createImageObjects(/** @type {Uint8Array} */ (image.bytes), allocObjNum, { alpha: 'flatten', humanReadable });
       for (const o of objects) pdfImageObjStrArr.push(o.content);
       imageObjIndices.push(objNum);
+      imageOrientations.push(orientation);
     }
     for (const r of regionImageArr) {
-      const { objNum, objects } = await createImageObjects(/** @type {Uint8Array} */ (r.image.bytes), allocObjNum, { alpha: 'smask', humanReadable });
+      const { objNum, orientation, objects } = await createImageObjects(/** @type {Uint8Array} */ (r.image.bytes), allocObjNum, { alpha: 'smask', humanReadable });
       for (const o of objects) pdfImageObjStrArr.push(o.content);
       if (!regionPlacementsByPage.has(r.i)) regionPlacementsByPage.set(r.i, []);
-      regionPlacementsByPage.get(r.i)?.push({ objIndex: objNum, bbox: r.bbox, rotation: r.rotation });
+      regionPlacementsByPage.get(r.i)?.push({
+        objIndex: objNum, bbox: r.bbox, rotation: r.rotation, orientation,
+      });
     }
   }
 
@@ -168,6 +173,7 @@ export async function writePdf({
       imageObjIndices: pageImageObjIndices,
       imageName,
       imageAngle: hasImage ? images[k % images.length].angle || 0 : 0,
+      imageOrientation: hasImage ? imageOrientations[k % images.length] : 1,
       regionImages,
       // `type == null` is a legacy highlight (UI/consolidated annots omit `type`).
       // Never emit 'redact' as an annotation; its marks are applied destructively at export instead.
@@ -374,7 +380,8 @@ ${xrefOffset}
  * @param {Array<number>} [params.imageObjIndices=[]] - Array of image object indices
  * @param {?string} [params.imageName=null]
  * @param {number} [params.imageAngle=0] - Angle the full-page image was already deskewed by, in degrees.
- * @param {Array<{objIndex: number, bbox: bbox, rotation: number}>} [params.regionImages=[]] - Sub-page images drawn at their bboxes under the text content.
+ * @param {number} [params.imageOrientation=1] - EXIF orientation of the full-page image's stored pixels.
+ * @param {Array<{objIndex: number, bbox: bbox, rotation: number, orientation: number}>} [params.regionImages=[]] - Sub-page images drawn at their bboxes under the text content.
  * @param {number} [params.pageRotation=0] - User rotation (multiple of 90) written as the page's /Rotate.
  * @param {Array<Annotation>} [params.pageAnnotations=[]] - Annotations (highlights + FreeText) for this page
  * @param {boolean} [params.humanReadable=false]
@@ -400,6 +407,7 @@ async function ocrPageToPDF({
   imageObjIndices = [],
   imageName = null,
   imageAngle = 0,
+  imageOrientation = 1,
   regionImages = [],
   pageAnnotations = [],
   humanReadable = false,
@@ -458,14 +466,14 @@ async function ocrPageToPDF({
         y = (outputDims.width - outputDims.height) / 2;
       }
 
-      imageContentObjStr += drawImageCommands(imageName, x, y, outputDims.width, outputDims.height, rotation);
+      imageContentObjStr += drawImageCommands(imageName, x, y, outputDims.width, outputDims.height, rotation, imageOrientation);
     }
 
     // Resource names are positional in the combined index list, so region names start after the full-page entries.
     regionImages.forEach((r, j) => {
       const w = r.bbox.right - r.bbox.left;
       const h = r.bbox.bottom - r.bbox.top;
-      imageContentObjStr += drawImageCommands(`Im${imageObjIndices.length + j}`, r.bbox.left, outputDims.height - r.bbox.bottom, w, h, r.rotation);
+      imageContentObjStr += drawImageCommands(`Im${imageObjIndices.length + j}`, r.bbox.left, outputDims.height - r.bbox.bottom, w, h, r.rotation, r.orientation);
     });
 
     if (noTextContent) {

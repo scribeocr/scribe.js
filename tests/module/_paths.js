@@ -23,3 +23,16 @@ if (isNode) {
 }
 
 export { ASSETS_PATH, LANG_PATH };
+
+/**
+ * Read the raw bytes of a test asset in Node or the browser.
+ * @param {string} assetPath
+ * @returns {Promise<Uint8Array>}
+ */
+export async function readAssetBytes(assetPath) {
+  if (isNode) {
+    const { readFile } = await import('node:fs/promises');
+    return new Uint8Array(await readFile(assetPath));
+  }
+  return new Uint8Array(await (await fetch(assetPath)).arrayBuffer());
+}

@@ -270,7 +270,7 @@ export const VERBS = [
   },
   {
     name: 'search_document',
-    description: 'Find every occurrence of a phrase across the whole document (case-insensitive, consecutive words in reading order). '
+    description: 'Find every occurrence of a phrase across the whole document (ignoring case and the style of quotes and dashes, consecutive words in reading order). '
       + 'Returns up to 50 matches as {page, line, lineText}. Use find_text instead when the user should see the matches in the find bar.',
     params: {
       type: 'object',
@@ -525,7 +525,7 @@ export const VERBS = [
     name: 'redact_text',
     description: 'Stage redaction marks over every occurrence of an exact quote on a page. '
       + 'Marks are reviewable annotations, undoable and deletable until export; every export then removes the marked content. '
-      + 'quote must exist on the page exactly as written; occurrence matching is case-insensitive.',
+      + 'quote must exist on the page exactly as written; occurrence matching ignores case and the style of quotes and dashes.',
     params: {
       type: 'object',
       properties: {

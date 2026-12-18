@@ -635,6 +635,7 @@ function attachSheetDrag(sheet, handle, {
  * @property {?string} [mode] - Active or suspended tool-mode key.
  * @property {?import('../js/controls/modes.js').ModeSession} [session]
  * @property {?import('../../js/containers/scribeDoc.js').ScribeDoc} [modePair] - Second document compared against `doc` in Compare Versions.
+ * @property {string} [filePath] - Absolute path of the file on disk, set by a desktop shell when opening the tab from disk.
  * @property {number} [libraryOwner] - Instance id of the document library or portfolio that owns the tab.
  * @property {string} [libraryRelPath] - Path relative to the owning store's root.
  * @property {string} [libraryHash] - Content hash in the owning store.
@@ -2701,18 +2702,21 @@ class ScribePDFViewer {
   }
 
   /**
-   * Open one or more files as tabs. Each PDF becomes its own document/tab.
+   * Open one or more files as tabs.
+   * Each PDF becomes its own document/tab.
    * All non-PDF files (images, OCR, `.scribe`) are opened together into a single document/tab, the way the core import combines them.
    * The last opened tab becomes active.
    * @param {File[] | FileList} files
    * @param {{group?: 0|1, onOpenFailed?: (name: string) => void}} [options] - `group` is the editor group the tabs open in, which becomes the active group.
    *   The tabs open in the lane without it, and the active group stays as it is.
    *   `onOpenFailed` is called in place of the viewer's toast, with the name of a file whose bytes could not be opened.
-   * @returns {Promise<void>}
+   * @returns {Promise<ViewerTab[]>} The tabs opened, in file order.
+   *   Files that could not be opened add no tab.
+   *   A PDF portfolio opens in the document library view instead of creating a tab.
    */
   async openFiles(files, { group, onOpenFailed } = {}) {
     const list = Array.from(files || []);
-    if (list.length === 0) return;
+    if (list.length === 0) return [];
 
     /** @param {File} f */
     const extOf = (f) => ((f.name || '').match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
@@ -2824,11 +2828,13 @@ class ScribePDFViewer {
         else this._showToast(`Couldn't open ${label} — ${single ? 'the file' : 'they'} couldn't be loaded.`);
       }
     }
-    if (opened.length === 0) return;
+    if (opened.length === 0) return [];
 
     const tabGroup = group === 1 && !this._phoneUi && this._tabStrip ? 1 : 0;
     if (tabGroup === 1 && !this._rightGroup) this._openGroup({ program: true });
-    for (const t of opened) this._tabs.push({ ...this._newTab(t.doc, t.name), notice: t.notice || null, group: tabGroup });
+    /** @type {ViewerTab[]} */
+    const tabs = opened.map((t) => ({ ...this._newTab(t.doc, t.name), notice: t.notice || null, group: tabGroup }));
+    this._tabs.push(...tabs);
     await this._activateTab(this._tabs.length - 1);
     if (group !== undefined) this._setActiveGroup(tabGroup);
     // The active tab has asked for its first screen, so the parse pumps may start behind it.
@@ -2837,6 +2843,7 @@ class ScribePDFViewer {
     await Promise.all(opened.map((t) => t.doc.textReady));
     // Bulk-opened documents were skipped by the demotion policy while their text extraction was in flight; now it can run.
     this._applyTabResourcePolicy();
+    return tabs;
   }
 
   /**

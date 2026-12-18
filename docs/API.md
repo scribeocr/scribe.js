@@ -492,6 +492,7 @@ OcrWord  { text, conf, bbox, style, chars, ... }
 
 Per-page geometry in `doc.pageMetrics[n]`: page `dims` (`{ width, height }`) and rotation
 `angle`.
+For a page made from an image file, `dims` is the picture's displayed size, with any EXIF orientation applied.
 
 ### InputData
 

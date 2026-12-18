@@ -10,6 +10,7 @@ let engine = null;
 
 /**
  * Deflated per-page word lists for unindexed search, keyed by run hash.
+ * Words are lowercased and folded by `asciiPunctuation`.
  * @type {Map<string, Array<?{words: Uint8Array, spaced: boolean}>>}
  */
 const runWords = new Map();
@@ -170,7 +171,7 @@ globalThis.addEventListener('message', (e) => {
         const pages = [];
         for (const record of /** @type {Array<?{bytes: Uint8Array, deflated: boolean}>} */ (args.records)) {
           const page = record ? decodePageRecord(record.deflated ? inflateRecord(record.bytes) : record.bytes) : null;
-          const words = page ? page.lines.flatMap((line) => line.words.map((word) => word.text.toLowerCase().replaceAll('\n', '\u0000'))) : [];
+          const words = page ? page.lines.flatMap((line) => line.words.map((word) => ocr.asciiPunctuation(word.text.toLowerCase()).replaceAll('\n', '\u0000'))) : [];
           pages.push(words.length
             ? { words: await deflateRecord(utf8Encoder.encode(words.join('\n'))), spaced: words.some((word) => word.includes(' ')) }
             : null);
@@ -180,7 +181,7 @@ globalThis.addEventListener('message', (e) => {
         runWords.delete(args.hash);
       } else if (op === 'findRuns') {
         const matches = [];
-        const typedLines = args.query.trim().toLowerCase().replaceAll(' ', '\n');
+        const typedLines = ocr.asciiPunctuation(args.query.trim().toLowerCase()).replaceAll(' ', '\n');
         for (const run of args.runs) {
           const pages = runWords.get(run.hash);
           if (!pages) throw new Error(`The run ${run.hash} is not held.`);

@@ -1,4 +1,5 @@
 import { upFilterRows } from '../utils/imageUtils.js';
+import { JPEG_APP1_MARKERS, stripJpegMetadata } from './metadata/imageMetadata.js';
 import { parsePageImages, parseImageObject, parseIndexedColorSpace } from './parsePdfImages.js';
 import {
   parseSeparationTint, parseTintColorSpace,
@@ -481,35 +482,6 @@ const pdfBlendToCanvas = {
 };
 
 /**
- * Strip EXIF APP1 markers from JPEG data to prevent browser EXIF orientation.
- * PDF CTM already handles image placement; EXIF rotation would be applied twice.
- * @param {Uint8Array} data
- */
-function stripJpegExif(data) {
-  if (data.length < 4 || data[0] !== 0xFF || data[1] !== 0xD8) return data;
-  // Walk markers after SOI, removing APP1 (FF E1) segments
-  const out = [0xFF, 0xD8];
-  let pos = 2;
-  while (pos < data.length - 1) {
-    if (data[pos] !== 0xFF) break;
-    const marker = data[pos + 1];
-    if (marker === 0xDA) break; // SOS — rest is image data
-    const segLen = (data[pos + 2] << 8) | data[pos + 3];
-    if (marker === 0xE1) {
-      // Skip APP1 (EXIF)
-      pos += 2 + segLen;
-      continue;
-    }
-    // Copy this marker segment
-    for (let i = 0; i < 2 + segLen; i++) out.push(data[pos + i]);
-    pos += 2 + segLen;
-  }
-  // Copy the rest (SOS + image data + EOI)
-  for (let i = pos; i < data.length; i++) out.push(data[i]);
-  return new Uint8Array(out);
-}
-
-/**
  * @param {Uint8Array} rawData - Raw JPEG bytes or already-decoded pixel data
  */
 async function decodeSmaskJpeg(rawData) {
@@ -973,7 +945,7 @@ async function imageInfoToBitmap(imageInfo, objCache, maxW = 0, maxH = 0, roi = 
         jpegBytes = f;
       }
       try {
-        const labBitmap = await ca.createImageBitmapFromData(stripJpegExif(jpegBytes));
+        const labBitmap = await ca.createImageBitmapFromData(stripJpegMetadata(jpegBytes, JPEG_APP1_MARKERS));
         const w = labBitmap.width;
         const h = labBitmap.height;
         const tmp = ca.makeCanvas(w, h);
@@ -1006,7 +978,8 @@ async function imageInfoToBitmap(imageInfo, objCache, maxW = 0, maxH = 0, roi = 
       fixed[jpegData.length + 1] = 0xD9;
       jpegData = fixed;
     }
-    jpegData = stripJpegExif(jpegData);
+    // Strip APP1 so createImageBitmap does not apply EXIF orientation, which PDF ignores in favor of the page transform matrix.
+    jpegData = stripJpegMetadata(jpegData, JPEG_APP1_MARKERS);
     let jpegBitmap;
     try {
       jpegBitmap = await ca.createImageBitmapFromData(jpegData);

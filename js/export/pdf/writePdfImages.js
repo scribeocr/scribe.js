@@ -4,6 +4,7 @@ import {
   detectImageFormat, getPngIHDRInfo, parseJpegHeader, upFilterRows,
 } from '../../utils/imageUtils.js';
 import { hex } from './writePdfFonts.js';
+import { JPEG_APP1_MARKERS, stripJpegMetadata } from '../../pdf/metadata/imageMetadata.js';
 
 /**
  * @param {number} x
@@ -114,7 +115,8 @@ export async function imageDataToObjects(imageData, allocObjNum, { alpha, gray =
  * @param {object} options
  * @param {'flatten'|'smask'} options.alpha - `'flatten'` composites transparent images onto white, while `'smask'` preserves transparency under a soft mask.
  * @param {boolean} options.humanReadable
- * @returns {Promise<{ objNum: number, objects: ImageObject[] }>} Image XObjects in `allocObjNum` allocation order.
+ * @returns {Promise<{ objNum: number, orientation: number, objects: ImageObject[] }>} Image XObjects in `allocObjNum` allocation order.
+ *   `orientation` is the EXIF orientation to apply when drawing the image, or 1 for non-JPEGs and untagged JPEGs.
  */
 export async function createImageObjects(bytes, allocObjNum, { alpha, humanReadable }) {
   const format = detectImageFormat(bytes);
@@ -125,8 +127,10 @@ export async function createImageObjects(bytes, allocObjNum, { alpha, humanReada
     if (!colorSpace) throw new Error(`Unsupported JPEG component count: ${frame.components}`);
     // Adobe writes CMYK samples inverted, which the Decode array undoes.
     const decode = frame.components === 4 && frame.adobe ? '/Decode [1 0 1 0 1 0 1 0]\n' : '';
+    // Strip APP1 when the draw matrix applies EXIF orientation so EXIF-aware decoders do not apply it twice.
+    const stream = frame.orientation === 1 ? bytes : stripJpegMetadata(bytes, JPEG_APP1_MARKERS);
     const objNum = allocObjNum();
-    return { objNum, objects: [imageObject(objNum, `/Width ${frame.width}\n/Height ${frame.height}\n/ColorSpace /${colorSpace}\n/BitsPerComponent 8\n${decode}`, bytes, 'DCTDecode', null, humanReadable)] };
+    return { objNum, orientation: frame.orientation, objects: [imageObject(objNum, `/Width ${frame.width}\n/Height ${frame.height}\n/ColorSpace /${colorSpace}\n/BitsPerComponent 8\n${decode}`, stream, 'DCTDecode', null, humanReadable)] };
   }
   const ihdr = format === 'png' ? getPngIHDRInfo(bytes) : null;
   if (ihdr) {
@@ -135,7 +139,7 @@ export async function createImageObjects(bytes, allocObjNum, { alpha, humanReada
       const colors = ihdr.colorType === 2 ? 3 : 1;
       const objNum = allocObjNum();
       // FlateDecode /BitsPerComponent defaults to 8 and does not inherit from the image dictionary, so non-8-bit PNGs need it repeated here.
-      return { objNum, objects: [imageObject(objNum, `/Width ${ihdr.width}\n/Height ${ihdr.height}\n/ColorSpace /${colors === 3 ? 'DeviceRGB' : 'DeviceGray'}\n/BitsPerComponent ${ihdr.bitDepth}\n`, idat, 'FlateDecode', `<</Predictor 15 /Colors ${colors} /BitsPerComponent ${ihdr.bitDepth} /Columns ${ihdr.width} >>`, humanReadable)] };
+      return { objNum, orientation: 1, objects: [imageObject(objNum, `/Width ${ihdr.width}\n/Height ${ihdr.height}\n/ColorSpace /${colors === 3 ? 'DeviceRGB' : 'DeviceGray'}\n/BitsPerComponent ${ihdr.bitDepth}\n`, idat, 'FlateDecode', `<</Predictor 15 /Colors ${colors} /BitsPerComponent ${ihdr.bitDepth} /Columns ${ihdr.width} >>`, humanReadable)] };
     }
   }
   const bitmap = await ca.createImageBitmapFromData(bytes);
@@ -150,7 +154,7 @@ export async function createImageObjects(bytes, allocObjNum, { alpha, humanReada
   const imageData = ctx.getImageData(0, 0, width, height);
   ca.closeDrawable(bitmap);
   ca.closeDrawable(canvas);
-  return imageDataToObjects(imageData, allocObjNum, { alpha, gray: !!ihdr && (ihdr.colorType === 0 || ihdr.colorType === 4), humanReadable });
+  return { orientation: 1, ...await imageDataToObjects(imageData, allocObjNum, { alpha, gray: !!ihdr && (ihdr.colorType === 0 || ihdr.colorType === 4), humanReadable }) };
 }
 
 /**
@@ -170,17 +174,23 @@ export function createImageResourceDict(imageObjIndices) {
   return resourceStr;
 }
 
+/** PDF unit-square `cm` matrices that transform stored JPEG pixels to upright display orientation, keyed by EXIF orientation (2-8). */
+const EXIF_ORIENTATION_CM = {
+  2: '-1 0 0 1 1 0', 3: '-1 0 0 -1 1 1', 4: '1 0 0 -1 0 1', 5: '0 -1 -1 0 1 1', 6: '0 -1 1 0 0 1', 7: '0 1 1 0 0 0', 8: '0 1 -1 0 1 0',
+};
+
 /**
- * Generates PDF drawing commands to place an image on a page with optional rotation
+ * Generates PDF drawing commands to place an image on a page with optional rotation.
  * @param {string} imageName
  * @param {number} x - X position
  * @param {number} y - Y position
  * @param {number} width - Display width
  * @param {number} height - Display height
  * @param {number} rotation - Rotation angle in degrees (default: 0)
+ * @param {number} [orientation=1] - EXIF orientation (1-8) of the stored pixels, applied inside the display box.
  * @returns {string} PDF drawing commands
  */
-export function drawImageCommands(imageName, x, y, width, height, rotation = 0) {
+export function drawImageCommands(imageName, x, y, width, height, rotation = 0, orientation = 1) {
   const angle = (rotation * Math.PI) / 180;
 
   const centerX = x + width / 2;
@@ -197,5 +207,6 @@ export function drawImageCommands(imageName, x, y, width, height, rotation = 0) 
   const e = centerX - (width * cos - height * sin) / 2;
   const f = centerY - (width * sin + height * cos) / 2;
 
-  return `q\n${formatNum(a)} ${formatNum(b)} ${formatNum(c)} ${formatNum(d)} ${formatNum(e)} ${formatNum(f)} cm\n/${imageName} Do\nQ\n`;
+  const turn = EXIF_ORIENTATION_CM[orientation] ? `${EXIF_ORIENTATION_CM[orientation]} cm\n` : '';
+  return `q\n${formatNum(a)} ${formatNum(b)} ${formatNum(c)} ${formatNum(d)} ${formatNum(e)} ${formatNum(f)} cm\n${turn}/${imageName} Do\nQ\n`;
 }
