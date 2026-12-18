@@ -312,11 +312,25 @@ export function selectFillItem(viewer, n, row) {
  * Re-render page `n`'s placed items after they changed, and report the edit to the viewer.
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {number} n
+ * @param {boolean} [wordsChanged=false] - Whether a typed-text item changed the page's words, triggering a refresh of word objects and the selection index.
  */
-function refreshItems(viewer, n) {
+function refreshItems(viewer, n, wordsChanged = false) {
   viewer.renderFillItems(n);
   // A placed item can cover an unsigned signature field, whose sign-here affordance then drops.
   viewer.renderFormFields(n);
+  if (wordsChanged) {
+    // Skip `renderWords` for unrendered pages so they are not eagerly built and pinned.
+    if (viewer.textGroupsRenderIndices.includes(n)) viewer.renderWords(n);
+    else {
+      viewer._wordObjs[n] = [];
+      viewer._wordObjMaps[n] = null;
+    }
+    if (viewer.textSel) {
+      viewer.textSel.invalidatePage(n);
+      // Clear any selection on the page instead of redrawing it, since changing lifted words shifts character offsets onto different text.
+      if (viewer.textSel.pages().has(n)) viewer.textSel.clear();
+    }
+  }
   if (viewer._rebuildCommentsPanel) viewer._rebuildCommentsPanel();
   viewer.annotationsEdited(n);
   if (viewer.onEditCallback) viewer.onEditCallback();
@@ -394,7 +408,7 @@ export function deleteSelectedFillItem(viewer) {
   selectionByViewer.delete(viewer);
   // The page raster paints a stamp annotation, so a deleted one leaves the page only through a render.
   if (sel.row.type === 'stamp') viewer.refreshPageRaster(sel.n);
-  refreshItems(viewer, sel.n);
+  refreshItems(viewer, sel.n, isText);
   return true;
 }
 
@@ -430,7 +444,7 @@ export function closeFillTextEditor(viewer) {
     viewer.doc.syncFillText(editing.n, editing.row, prevBbox);
     selectionByViewer.set(viewer, { n: editing.n, row: editing.row });
   }
-  refreshItems(viewer, editing.n);
+  refreshItems(viewer, editing.n, true);
 }
 
 /**
@@ -757,7 +771,8 @@ function wireItemPointer(viewer, n, row, el) {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       if (moved) {
-        if (row.type === 'freetext' && isFillTextRow(row)) {
+        const isText = row.type === 'freetext' && isFillTextRow(row);
+        if (isText) {
           // A typed-text item's lifted words move through the sync path, which a field-level undo entry would not replay.
           viewer.doc.syncFillText(n, row, startBbox);
         } else {
@@ -779,7 +794,7 @@ function wireItemPointer(viewer, n, row, el) {
             viewer.renderFillItems(n);
           });
         }
-        refreshItems(viewer, n);
+        refreshItems(viewer, n, isText);
       } else {
         selectFillItem(viewer, n, row);
       }

@@ -25,6 +25,18 @@ export function deleteSelectedWord(viewer) {
     }
   });
 
+  // Clear any selection on an edited page instead of redrawing it, since deleting words shifts character offsets onto different text.
+  const textSel = _viewer.textSel;
+  if (textSel) {
+    const pages = Object.keys(selectedIds).map(Number);
+    for (const n of pages) {
+      textSel.invalidatePage(n);
+      _viewer.scheduleMarkRepaint(n);
+    }
+    const touched = textSel.pages();
+    if (pages.some((n) => touched.has(n))) textSel.clear();
+  }
+
   _viewer.destroyControls();
 
   if (_viewer.opt.outlineLines || _viewer.opt.outlinePars) _viewer.displayPage(_viewer.state.cp.n);

@@ -439,7 +439,7 @@ export class UiText {
 
   set highlightOpacity(v) { this._highlightOpacity = v; }
 
-  /** Remove the element from the DOM and drop this word from the viewer's per-page registry. */
+  /** Remove the element from the DOM and drop this word from the viewer's per-page registries. */
   destroy() {
     // The registry that `getUiWords` reads must never hold a destroyed word.
     // A lingering entry whose element is now null crashes any later pass that calls `getClientRect` on it.
@@ -450,6 +450,8 @@ export class UiText {
       const i = pageWords.findIndex((w) => w === this);
       if (i >= 0) pageWords.splice(i, 1);
     }
+    const byId = (n !== undefined && this.viewer) ? this.viewer._wordObjMaps[n] : undefined;
+    if (byId && byId.get(this.word.id) === this) byId.delete(this.word.id);
     if (this.el && this.el.parentNode) this.el.parentNode.removeChild(this.el);
     this.el = /** @type {any} */ (null);
     this._destroyed = true;
