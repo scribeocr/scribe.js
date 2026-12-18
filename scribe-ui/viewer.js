@@ -785,6 +785,8 @@ export class ScribeViewer {
 
   set doc(value) {
     const prev = this._doc;
+    // Commit any open word edit in this viewer before replacing this._doc, because UiText.inputRemove uses viewer.doc to verify the page and record undo.
+    if (prev && prev !== value && UiText.inputWord?.viewer === this && UiText.inputRemove) UiText.inputRemove();
     this._doc = value;
     if (prev && prev !== value) prev.pageStore.pin(this, []);
     if (prev && prev !== value && this.scrollContainer) this.clear();
@@ -792,6 +794,8 @@ export class ScribeViewer {
 
   /** Remove every per-page DOM container (raster, text, overlay) and reset the page-group bookkeeping. */
   _clearPageDom() {
+    // Commit any open word edit in this viewer before removing the page containers, because Firefox does not fire blur when a focused element is removed.
+    if (UiText.inputWord?.viewer === this && UiText.inputRemove) UiText.inputRemove();
     for (const pc of this.pageContainerArr) {
       if (!pc) continue;
       // A detached canvas keeps its pixels until GC, so release them before removing the page.
@@ -2696,6 +2700,8 @@ export class ScribeViewer {
     const imageMissing = false;
     const pdfMissing = false;
 
+    // Commit any open word edit on this page before clearing the text groups, because Firefox fires no blur on replaceChildren and Chrome fires it mid-clear.
+    if (UiText.inputWord?.viewer === this && UiText.inputWord.word.line.page.n === n && UiText.inputRemove) UiText.inputRemove();
     if (this._textGroups[n]) {
       for (const group of Object.values(this._textGroups[n])) {
         // The Edit Text tool's line editor and ink-preview canvases outlive a word rebuild; the tool removes them itself.
@@ -2719,9 +2725,6 @@ export class ScribeViewer {
     this._wordObjs[n] = [];
     this._wordObjMaps[n] = null;
 
-    if (UiText.inputWord && UiText.inputWord.word.line.page.n === n && UiText.inputRemove) {
-      UiText.inputRemove();
-    }
     this.CanvasSelection.deselectAllWords(n);
 
     // Guard sits after the clears, not at the function top, so disabling the overlay still sheds its stale groups and words.
@@ -3850,7 +3853,7 @@ export class ScribeViewer {
 
     if (deselect) this.CanvasSelection.deselectAll();
 
-    if (UiText.inputRemove) UiText.inputRemove();
+    if (UiText.inputWord?.viewer === this && UiText.inputRemove) UiText.inputRemove();
 
     this.destroyControlsCallback(deselect);
   }
@@ -3887,6 +3890,8 @@ export class ScribeViewer {
     for (let i = 0; i < this.textGroupsRenderIndices.length; i++) {
       const n = this.textGroupsRenderIndices[i];
       if (Math.abs(n - this.state.cp.n) > ScribeViewer.textRetainPages || !outsideViewOnly) {
+        // Commit any open word edit on this page before clearing its text groups, because Firefox fires no blur on replaceChildren.
+        if (UiText.inputWord?.viewer === this && UiText.inputWord.word.line.page.n === n && UiText.inputRemove) UiText.inputRemove();
         for (const group of Object.values(this._textGroups[n])) {
           group.replaceChildren();
         }

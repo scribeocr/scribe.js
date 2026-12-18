@@ -1849,6 +1849,8 @@ class ScribePDFViewer {
       (this._phoneUi ? this._inspectSheetHandle : this._automatePanel?.inspectWorkspace?.())?.docEdited?.();
       this._syncUndoState();
     };
+    // Word edits committed by blur or teardown have no following key or pointer release, so sync the undo controls and proofreading count here.
+    this.scribe.onWordTextChange = () => this._syncUndoState();
 
     // Every page-structure or rotation edit must refresh the passive mirrors that render pages by index, or the filmstrip and the bookmarks/comments panels keep showing the pre-edit pages.
     this.scribe.onPageEditCallback = (kind) => {
@@ -3545,6 +3547,7 @@ class ScribePDFViewer {
       }
       this._syncUndoState();
     };
+    viewer.onWordTextChange = () => this._syncUndoState();
     viewer.onPageEditCallback = (kind) => {
       if (kind === 'rotate' && side.thumbnails) side.thumbnails.refit();
       if (side.bookmarks) side.bookmarks.rebuild();
@@ -5925,17 +5928,18 @@ class ScribePDFViewer {
           const laneEdit = sv.onEditCallback;
           const laneWord = sv.onWordTextChange;
           const paneEdit = v.onEditCallback;
+          const paneWord = v.onWordTextChange;
           const toPane = mirror(v);
           const toLane = mirror(sv);
           sv.onEditCallback = (pages) => { if (laneEdit) laneEdit(pages); toPane(pages); };
           sv.onWordTextChange = (obj) => { if (laneWord) laneWord(obj); toPane([obj.word.line.page.n]); };
           v.onEditCallback = (pages) => { if (paneEdit) paneEdit(pages); toLane(pages); this._syncUndoState(); };
-          v.onWordTextChange = (obj) => { toLane([obj.word.line.page.n]); this._syncProofreadRow(); };
+          v.onWordTextChange = (obj) => { if (paneWord) paneWord(obj); toLane([obj.word.line.page.n]); };
           restore = () => {
             sv.onEditCallback = laneEdit;
             sv.onWordTextChange = laneWord;
             v.onEditCallback = paneEdit;
-            v.onWordTextChange = null;
+            v.onWordTextChange = paneWord;
             restore = null;
           };
           v.destroyText(false);

@@ -89,7 +89,10 @@ export class UiText {
   /** @type {?UiText} */
   static inputWord = null;
 
-  /** @type {?Function} */
+  /**
+   * Closes the open editor, committing its text unless `discard` is true.
+   * @type {?((discard?: boolean) => void)}
+   */
   static inputRemove = null;
 
   static enableEditing = false;
@@ -935,10 +938,11 @@ export class UiText {
       };
     }
 
-    UiText.inputRemove = () => {
+    UiText.inputRemove = (discard = false) => {
       if (!UiText.input) return;
+      const input = UiText.input;
 
-      let textNew = scribe.utils.ocr.replaceLigatures(UiText.input.textContent || '').trim();
+      let textNew = discard ? '' : scribe.utils.ocr.replaceLigatures(input.textContent || '').trim();
 
       if (UiText.smartQuotes) textNew = scribe.utils.replaceSmartQuotes(textNew);
 
@@ -968,21 +972,27 @@ export class UiText {
         }
       }
       UiText.updateWordCanvas(itext);
-      UiText.input.remove();
+      // Clear the editor statics before removing the input, since Chrome fires blur synchronously on removal and the blur listener calls UiText.inputRemove.
       UiText.input = null;
       UiText.inputRemove = null;
       UiText.inputWord = null;
       UiText.inputInnerHTMLLast = '';
       UiText.inputCursorLast = 0;
+      input.remove();
       readingsListSync(getViewer(itext));
       // This runs after the input is gone, because a callback that re-renders the page would otherwise re-enter this removal through `renderWords`.
       if (textNew && itext.changeTextCallback) itext.changeTextCallback(itext);
     };
 
-    UiText.input.addEventListener('blur', () => (UiText.inputRemove));
+    // Ignore blur during scan peek, because hiding the text layer blurs the editor until scan peek ends and refocuses it.
+    // Also ignore blur when the window loses focus, so switching windows does not commit a half-typed word.
+    UiText.input.addEventListener('blur', () => {
+      if (!UiText.inputRemove || getViewer(itext).textOverlayHidden || !document.hasFocus()) return;
+      UiText.inputRemove();
+    });
     UiText.input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && UiText.inputRemove) {
-        UiText.inputRemove();
+      if ((e.key === 'Enter' || e.key === 'Escape') && UiText.inputRemove) {
+        UiText.inputRemove(e.key === 'Escape');
         e.preventDefault();
         e.stopPropagation();
       }

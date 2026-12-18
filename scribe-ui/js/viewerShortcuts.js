@@ -35,11 +35,13 @@ const scrollIntoView = (viewer, kw, from = null) => {
  */
 export function selectNextWord(viewer) {
   const _viewer = viewer || ScribeViewer.getDefault();
+  const edited = UiText.inputWord instanceof UiOcrWord ? UiText.inputWord : null;
+  if (UiText.inputRemove) UiText.inputRemove();
   const words = _viewer.getUiWords();
   const selectedWords = _viewer.CanvasSelection.getUiWords();
-  if (selectedWords.length !== 1) return;
+  const selectedWord = selectedWords.length === 1 ? selectedWords[0] : edited;
+  if (!selectedWord) return;
   let nextWord;
-  const selectedWord = selectedWords[0];
   const selectedWordIndex = selectedWord.word.line.words.findIndex((word) => word.id === selectedWord.word.id);
   if (selectedWordIndex + 1 < selectedWord.word.line.words.length) {
     nextWord = selectedWord.word.line.words[selectedWordIndex + 1];
@@ -67,11 +69,13 @@ export function selectNextWord(viewer) {
  */
 export function selectPrevWord(viewer) {
   const _viewer = viewer || ScribeViewer.getDefault();
+  const edited = UiText.inputWord instanceof UiOcrWord ? UiText.inputWord : null;
+  if (UiText.inputRemove) UiText.inputRemove();
   const words = _viewer.getUiWords();
   const selectedWords = _viewer.CanvasSelection.getUiWords();
-  if (selectedWords.length !== 1) return;
+  const selectedWord = selectedWords.length === 1 ? selectedWords[0] : edited;
+  if (!selectedWord) return;
   let prevWord;
-  const selectedWord = selectedWords[0];
   const selectedWordIndex = selectedWord.word.line.words.findIndex((word) => word.id === selectedWord.word.id);
   if (selectedWordIndex - 1 >= 0) {
     prevWord = selectedWord.word.line.words[selectedWordIndex - 1];
@@ -140,11 +144,14 @@ export function wordsToCheck(doc) {
 export async function selectNextToCheck(viewer, dir) {
   const _viewer = viewer || ScribeViewer.getDefault();
   if (!_viewer.doc) return;
+  // Commit any open word edit before building the list, because a text change raises the word's confidence to 100 and removes it from wordsToCheck.
+  const edited = UiText.inputWord instanceof UiOcrWord ? UiText.inputWord : null;
+  if (UiText.inputRemove) UiText.inputRemove();
   const lists = wordsToCheck(_viewer.doc);
   if (!lists.some((list) => list.length > 0)) return;
   const selected = _viewer.CanvasSelection.getUiWords();
   // Taken before the deselect below empties the selection's own array.
-  const from = selected.length === 1 ? selected[0] : null;
+  const from = selected.length === 1 ? selected[0] : edited;
   let n = _viewer.state.cp.n;
   let k = dir > 0 ? 0 : (lists[n] || []).length - 1;
   if (from) {
@@ -377,10 +384,9 @@ export function handleKeyboardEvent(viewer, event) {
   // With Option held a Mac reports the key as a non-breaking space, so the physical key is checked too.
   const peekChord = (event.ctrlKey || (IS_MAC && event.altKey))
     && (event.code === 'Space' || event.key === ' ' || event.key === '\u00a0');
-  // Never steal keystrokes destined for a text-editing control: a host `<input>`/`<textarea>`,
-  // a `contenteditable` host, or the viewer's own word-edit box, so typing there is unaffected.
-  // The peek chord is the one exception, in the word-edit box only, since on a Mac it would otherwise type a non-breaking space into the word.
-  if (activeElem && !(peekChord && activeElem === UiText.input) && (activeElem instanceof HTMLInputElement
+  // Let scan peek through from the word editor so Option+Space on macOS does not type a non-breaking space into the word.
+  // Let Tab through from the word editor so the Tab branch below commits and steps, preventing the browser from moving focus out of the document.
+  if (activeElem && !((peekChord || event.key === 'Tab') && activeElem === UiText.input) && (activeElem instanceof HTMLInputElement
     || activeElem instanceof HTMLTextAreaElement
     || activeElem.isContentEditable)) return;
   if (activeElem && activeElem instanceof HTMLSelectElement
