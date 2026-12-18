@@ -11,9 +11,10 @@ import {
   goToCitation as goToCitationImpl, showCitedWords, clearCitation, syncDocRuns,
 } from '../js/viewerSearch.js';
 import { resolveDocAddress } from '../../js/docAddress.js';
+import { isFillTextRow } from '../../js/fillSign.js';
 import { getHighlightFields, setHighlightFields, docHasFormFields } from '../js/viewerFormFields.js';
 import {
-  signIntoField, selectedFillItem, deleteSelectedFillItem, deselectFillItem,
+  signIntoField, selectedFillItem, deleteSelectedFillItem, deselectFillItem, openFillTextEditor,
 } from '../js/viewerFillSign.js';
 import {
   destroyContextMenu, graphicsDeleteLabel, CM_COPY_SVG, CM_EDIT_SVG, CM_BOLD_SVG, CM_ITALIC_SVG, CM_TRASH_SVG,
@@ -6386,7 +6387,9 @@ class ScribePDFViewer {
       const sessionOn = kind === 'text' && editing;
       p.undo.style.display = '';
       p.redo.style.display = '';
-      p.edit.style.display = kind === 'text' && !sessionOn ? '' : 'none';
+      const fillSel = kind === 'fill' ? selectedFillItem(sv) : null;
+      const fillText = !!fillSel && fillSel.row.type === 'freetext' && isFillTextRow(fillSel.row);
+      p.edit.style.display = (kind === 'text' && !sessionOn) || fillText ? '' : 'none';
       p.bold.style.display = kind === 'text' ? '' : 'none';
       p.italic.style.display = kind === 'text' ? '' : 'none';
       p.copy.style.display = kind === 'text' && !sessionOn ? '' : 'none';
@@ -6400,6 +6403,7 @@ class ScribePDFViewer {
       p.done.style.display = sessionOn ? '' : 'none';
       if (kind === 'fill') {
         // The bar only appears for a picked item, so its verbs are always live.
+        p.edit.disabled = false;
         p.del.disabled = false;
         p.deselect.disabled = false;
         p.del.title = 'Delete';
@@ -7980,7 +7984,16 @@ class ScribePDFViewer {
     const vDone = vb('Done', null, 'accent');
     vUndo.addEventListener('click', () => this._doUndo(false));
     vRedo.addEventListener('click', () => this._doUndo(true));
-    vEdit.addEventListener('click', () => this.scribe._editTextOpenSelected?.());
+    vEdit.addEventListener('click', () => {
+      const sel = this._fillSignTool?.isOpen() ? selectedFillItem(this.scribe) : null;
+      if (sel && sel.row.type === 'freetext' && isFillTextRow(sel.row)) {
+        openFillTextEditor(this.scribe, sel.n, sel.row);
+        this._syncUndoState();
+        this._syncPhoneVerbBar();
+        return;
+      }
+      this.scribe._editTextOpenSelected?.();
+    });
     vBold.addEventListener('click', () => {
       if (this.scribe._editTextLineEditor?.isOpen()) this.scribe._editTextLineEditor.toggleStyle('bold');
       else this.scribe._editTextToggleStyle?.('bold');

@@ -2386,7 +2386,7 @@ export class ScribeViewer {
       if (event.shiftKey || event.altKey) return;
       if (this.state.layoutMode || this.enableCanvasSelection) return;
       if (event.target instanceof Element
-        && event.target.closest('.scribe-hl-cmark, .scribe-note-icon, .scribe-cmt-card, .scribe-hl-seed, .scribe-redact-tab, [contenteditable]')) return;
+        && event.target.closest('.scribe-hl-cmark, .scribe-note-icon, .scribe-cmt-card, .scribe-hl-seed, .scribe-field, .scribe-item, .scribe-redact-tab, [contenteditable]')) return;
       if (this.useCustomSelection) {
         if (this._lastPrimaryPointerType !== 'touch') return;
         if (this.textSel && !this.textSel.isEmpty()) return;

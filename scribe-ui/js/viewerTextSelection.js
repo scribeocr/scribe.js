@@ -1684,6 +1684,8 @@ export class TextSelection {
 
   /** @param {KeyboardEvent} event */
   _onKeyDown(event) {
+    const t = event.target;
+    if (t instanceof HTMLElement && (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t.isContentEditable)) return;
     const mod = event.ctrlKey || event.metaKey;
     if (mod && (event.key === 'c' || event.key === 'C')) {
       if (this.isEmpty()) return;

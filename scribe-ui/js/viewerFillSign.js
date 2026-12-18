@@ -190,6 +190,8 @@ const stampDragByViewer = new WeakMap();
 
 /** @type {WeakMap<object, {n: number, row: FillItemRow}>} Selected item per viewer. */
 const selectionByViewer = new WeakMap();
+/** @type {WeakSet<object>} Viewers whose Fill & Sign palette is open. */
+const fillSignOpenViewers = new WeakSet();
 
 /** @type {WeakMap<Element, {n: number, row: FillItemRow}>} Rendered item element -> its row, for right-click targeting. */
 const itemElems = new WeakMap();
@@ -304,6 +306,7 @@ export function fillItemFromTarget(target) {
 export function selectFillItem(viewer, n, row) {
   const prev = selectionByViewer.get(viewer);
   selectionByViewer.set(viewer, { n, row });
+  viewer._modeSelectionChanged?.();
   if (prev && prev.n !== n) viewer.renderFillItems(prev.n);
   viewer.renderFillItems(n);
 }
@@ -353,6 +356,7 @@ export function deselectFillItem(viewer) {
   const sel = selectionByViewer.get(viewer);
   if (!sel) return;
   selectionByViewer.delete(viewer);
+  viewer._modeSelectionChanged?.();
   viewer.renderFillItems(sel.n);
 }
 
@@ -406,6 +410,7 @@ export function deleteSelectedFillItem(viewer) {
     });
   }
   selectionByViewer.delete(viewer);
+  viewer._modeSelectionChanged?.();
   // The page raster paints a stamp annotation, so a deleted one leaves the page only through a render.
   if (sel.row.type === 'stamp') viewer.refreshPageRaster(sel.n);
   refreshItems(viewer, sel.n, isText);
@@ -416,11 +421,14 @@ export function deleteSelectedFillItem(viewer) {
 
 const FILL_TEXT_PT = 11;
 
-/** @type {WeakMap<object, {n: number, row: AnnotationFreeText, el: HTMLDivElement, onOutside: (e: Event) => void}>} Open editor per viewer. */
+/** @typedef {import('../../js/containers/scribeDoc.js').DocHistoryEntry} DocHistoryEntry */
+
+/** @type {WeakMap<object, {n: number, row: AnnotationFreeText, el: HTMLDivElement, onOutside: (e: Event) => void, added: ?DocHistoryEntry}>} Open editor per viewer. */
 const editingByViewer = new WeakMap();
 
 /**
- * Commit the open typed-text editor by writing its text back to the row and re-lifting its words, or delete the row when the text is empty.
+ * Commit and close the open typed-text editor.
+ * Deletes the row when the text is empty.
  * @param {import('../viewer.js').ScribeViewer} viewer
  */
 export function closeFillTextEditor(viewer) {
@@ -430,34 +438,74 @@ export function closeFillTextEditor(viewer) {
   document.removeEventListener('pointerdown', editing.onOutside, true);
   const contents = (editing.el.isConnected ? editing.el.innerText : editing.row.contents).replace(/\s+$/, '');
   editing.el.remove();
-  const prevBbox = { ...editing.row.bbox };
+  const { n, row, added } = editing;
+  const { doc } = viewer;
+  const history = doc.docHistory;
   if (contents.trim().length === 0) {
-    editing.row.contents = '';
-    viewer.doc.syncFillText(editing.n, editing.row);
-    const rows = viewer.doc.annotations.pages[editing.n] || [];
-    const idx = rows.indexOf(editing.row);
+    if (!added) {
+      selectionByViewer.set(viewer, { n, row });
+      deleteSelectedFillItem(viewer);
+      return;
+    }
+    if (history.undoStack[history.undoStack.length - 1] === added) history.undoStack.pop();
+    row.contents = '';
+    doc.syncFillText(n, row);
+    const rows = doc.annotations.pages[n] || [];
+    const idx = rows.indexOf(row);
     if (idx >= 0) rows.splice(idx, 1);
     const sel = selectionByViewer.get(viewer);
-    if (sel && sel.row === editing.row) selectionByViewer.delete(viewer);
-  } else {
-    editing.row.contents = contents;
-    viewer.doc.syncFillText(editing.n, editing.row, prevBbox);
-    selectionByViewer.set(viewer, { n: editing.n, row: editing.row });
+    if (sel && sel.row === row) selectionByViewer.delete(viewer);
+    viewer._modeSelectionChanged?.();
+    refreshItems(viewer, n);
+    return;
   }
-  refreshItems(viewer, editing.n, true);
+  selectionByViewer.set(viewer, { n, row });
+  viewer._modeSelectionChanged?.();
+  if (contents === row.contents) {
+    viewer.renderFillItems(n);
+    return;
+  }
+  const prevContents = row.contents;
+  const prevBbox = { ...row.bbox };
+  row.contents = contents;
+  doc.syncFillText(n, row, prevBbox);
+  if (!added) {
+    const nextBbox = { ...row.bbox };
+    history.record({
+      surface: 'annot',
+      label: 'Edited text',
+      undo: () => {
+        const leaving = { ...row.bbox };
+        row.contents = prevContents;
+        row.bbox = { ...prevBbox };
+        doc.syncFillText(n, row, leaving);
+        return [n];
+      },
+      redo: () => {
+        const leaving = { ...row.bbox };
+        row.contents = contents;
+        row.bbox = { ...nextBbox };
+        doc.syncFillText(n, row, leaving);
+        return [n];
+      },
+    });
+  }
+  refreshItems(viewer, n, true);
 }
 
 /**
- * Open the in-place editor over a typed-text row (new or existing).
+ * Open the in-place editor over a typed-text row.
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {number} n
  * @param {AnnotationFreeText} row
+ * @param {?DocHistoryEntry} [added] - Placement undo entry when `row` was just placed.
  */
-export function openFillTextEditor(viewer, n, row) {
+export function openFillTextEditor(viewer, n, row, added = null) {
   closeFillTextEditor(viewer);
   const group = viewer.getItemsGroup(n);
   if (!group) return;
   selectionByViewer.delete(viewer);
+  viewer._modeSelectionChanged?.();
   const ed = document.createElement('div');
   ed.className = 'scribe-item scribe-item-text scribe-item-text-editing';
   try {
@@ -483,7 +531,7 @@ export function openFillTextEditor(viewer, n, row) {
     closeFillTextEditor(viewer);
   };
   const editing = {
-    n, row, el: ed, onOutside,
+    n, row, el: ed, onOutside, added,
   };
   editingByViewer.set(viewer, editing);
   // renderPageFillItems replaces the layer's children, so the editor is appended after it.
@@ -689,22 +737,20 @@ export function renderPageFillItems(viewer, n) {
 }
 
 /**
- * Wire the pointer gestures on one placed item: click selects, drag moves, corner dots resize, and double-click edits a typed-text item.
+ * Wire pointer gestures on a placed item.
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {number} n
  * @param {FillItemRow} row
  * @param {HTMLDivElement} el
  */
 function wireItemPointer(viewer, n, row, el) {
-  if (row.type === 'freetext') {
-    el.addEventListener('dblclick', () => openFillTextEditor(viewer, n, row));
-  }
   el.addEventListener('pointerdown', (down) => {
     if (down.button !== 0) return;
     down.stopPropagation();
     const corner = down.target instanceof HTMLElement ? down.target.dataset.corner : null;
     const startX = down.clientX;
     const startY = down.clientY;
+    const dragPx = down.pointerType === 'touch' ? 10 : 3;
     const startBbox = { ...row.bbox };
     const startFontSize = row.type === 'freetext' ? row.fontSize : 0;
     const startStrokes = row.type === 'ink' ? row.strokes.map((s) => s.map(([x, y]) => /** @type {[number, number]} */ ([x, y]))) : null;
@@ -716,7 +762,7 @@ function wireItemPointer(viewer, n, row, el) {
     const onMove = (mv) => {
       let dx = (mv.clientX - startX) * pxPerClient;
       let dy = (mv.clientY - startY) * pxPerClient;
-      if (!moved && Math.abs(mv.clientX - startX) + Math.abs(mv.clientY - startY) < 3) return;
+      if (!moved && Math.hypot(mv.clientX - startX, mv.clientY - startY) < dragPx) return;
       if (!moved && row.type === 'stamp') {
         // Hide the stamp annotation only past the drag threshold so a plain click triggers no page re-render.
         stampDragByViewer.set(viewer, { n, row });
@@ -726,6 +772,7 @@ function wireItemPointer(viewer, n, row, el) {
       moved = true;
       if (selectionByViewer.get(viewer)?.row !== row) {
         selectionByViewer.set(viewer, { n, row });
+        viewer._modeSelectionChanged?.();
       }
       if (!corner) {
         if (pageDims) {
@@ -775,6 +822,26 @@ function wireItemPointer(viewer, n, row, el) {
         if (isText) {
           // A typed-text item's lifted words move through the sync path, which a field-level undo entry would not replay.
           viewer.doc.syncFillText(n, row, startBbox);
+          const endBbox = { ...row.bbox };
+          const endFontSize = row.fontSize;
+          viewer.doc.docHistory.record({
+            surface: 'annot',
+            label: 'Moved item',
+            undo: () => {
+              const leaving = { ...row.bbox };
+              row.bbox = { ...startBbox };
+              row.fontSize = startFontSize;
+              viewer.doc.syncFillText(n, row, leaving);
+              return [n];
+            },
+            redo: () => {
+              const leaving = { ...row.bbox };
+              row.bbox = { ...endBbox };
+              row.fontSize = endFontSize;
+              viewer.doc.syncFillText(n, row, leaving);
+              return [n];
+            },
+          });
         } else {
           // Restore pre-drag geometry first so recordAnnotFields snapshots startBbox before applying the final geometry.
           const endBbox = row.bbox;
@@ -795,6 +862,11 @@ function wireItemPointer(viewer, n, row, el) {
           });
         }
         refreshItems(viewer, n, isText);
+      } else if (row.type === 'freetext' && isFillTextRow(row) && selectionByViewer.get(viewer)?.row === row
+        && !(viewer._phoneUi && fillSignOpenViewers.has(viewer))) {
+        // Clicking an already-selected typed-text item opens the editor without a double-click window, matching Edit Text.
+        // In the phone UI with Fill & Sign open, the docked bar opens the editor, so tapping only selects.
+        openFillTextEditor(viewer, n, row);
       } else {
         selectFillItem(viewer, n, row);
       }
@@ -1134,11 +1206,12 @@ export function createFillSignPalette(app) {
       disarm();
     } else if (armed.kind === 'text') {
       const fontSize = FILL_TEXT_PT * r;
+      const history = viewer.doc.docHistory;
       const row = viewer.doc.addFillText(pt.n, {
         x: pt.x, y: pt.y - fontSize * 0.6, contents: '', fontSize,
       });
       disarm();
-      openFillTextEditor(viewer, pt.n, row);
+      openFillTextEditor(viewer, pt.n, row, history.undoStack[history.undoStack.length - 1]);
     } else {
       const t = snapTargetNear(pt.n, pt.x, pt.y);
       if (t) {
@@ -1169,10 +1242,11 @@ export function createFillSignPalette(app) {
       const r = pxPerPt(viewer, n);
       const fontSize = Math.min(FILL_TEXT_PT * r, hit.bbox.bottom - hit.bbox.top);
       // Anchored so the text baseline sits just above the blank's drawn line, where handwriting would go.
+      const history = viewer.doc.docHistory;
       const row = viewer.doc.addFillText(n, {
         x: hit.bbox.left + 0.5 * r, y: hit.bbox.bottom - fontSize * 0.93, contents: '', fontSize,
       });
-      openFillTextEditor(viewer, n, row);
+      openFillTextEditor(viewer, n, row, history.undoStack[history.undoStack.length - 1]);
     }
   };
 
@@ -1292,12 +1366,10 @@ export function createFillSignPalette(app) {
       if (selectedFillItem(viewer)) {
         e.preventDefault();
         deselectFillItem(viewer);
-        app._syncPhoneVerbBar?.();
       }
     } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedFillItem(viewer)) {
       e.preventDefault();
       deleteSelectedFillItem(viewer);
-      app._syncPhoneVerbBar?.();
     }
   };
 
@@ -1325,6 +1397,7 @@ export function createFillSignPalette(app) {
 
   const show = () => {
     pal.style.display = '';
+    fillSignOpenViewers.add(viewer);
     app._syncUndoState?.();
     // Registered in the capture phase because this palette is created after the mode-exit handler, and its Escape ladder must run first.
     document.addEventListener('keydown', onKey, true);
@@ -1334,6 +1407,7 @@ export function createFillSignPalette(app) {
   };
   const hide = () => {
     pal.style.display = 'none';
+    fillSignOpenViewers.delete(viewer);
     disarm();
     closeMenu();
     closeFillTextEditor(viewer);
