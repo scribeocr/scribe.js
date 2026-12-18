@@ -59,9 +59,10 @@ window.addEventListener('vite:preloadError', () => {
 });
 
 /**
- * Open `file` in a tab at `page`, or bring its tab forward if it is already open.
- * @param {string} file - Absolute path, the identity a later load of the same file is matched by.
- * @param {number} page - 0-based page index to show.
+ * Open `file` in a tab, or bring its tab forward if it is already open.
+ * @param {string} file - Absolute path used to match later loads of the same file.
+ * @param {?number} page - 0-based page index to show.
+ *   When null, a new tab opens at its first page and an already-open tab keeps its current page.
  * @param {(file: string) => Promise<{buffer: ArrayBuffer | Uint8Array, name: string}>} readFileFn
  * @param {{onOpenFailed?: (name: string) => void}} [options] - `onOpenFailed` is called in place of the viewer's toast when the file's bytes could not be opened.
  */
@@ -73,20 +74,17 @@ async function handleLoadFile(file, page, readFileFn, { onOpenFailed } = {}) {
   if (openTab) {
     await pdfViewer._activateTab(pdfViewer._tabs.indexOf(openTab));
     pdfViewer._setActiveGroup(openTab.group || 0);
-    await (pdfViewer._viewerShowing(openTab.doc) ?? pdfViewer.scribe).displayPage(page, true, false);
+    const shown = pdfViewer._viewerShowing(openTab.doc) ?? pdfViewer.scribe;
+    if (page != null && shown.state.cp.n !== page) await shown.displayPage(page, true, false);
     return;
   }
   const { buffer, name } = await readFileFn(file);
   // The type decides how the viewer opens the file, so a .scribe session file must not be labeled a PDF.
   const fileObj = new File([buffer], name, { type: /\.pdf$/i.test(name) ? 'application/pdf' : '' });
-  const [tab] = await pdfViewer.openFiles([fileObj], { onOpenFailed });
-  if (!tab) return;
-  tab.filePath = file;
-  // openFiles creates the tab before awaiting textReady, so by the time it resolves the tab may be closed, no longer shown, or in the other group.
-  if (!page || !pdfViewer._tabs.includes(tab)) return;
-  const shown = pdfViewer._viewerShowing(tab.doc);
-  if (shown) await shown.displayPage(page, true, false);
-  else if (page < tab.doc.inputData.pageCount) tab.lastPage = page;
+  const [tab] = await pdfViewer.openFiles([fileObj], { onOpenFailed, initialPage: page ?? 0 });
+  // The user can copy the tab into the document library while openFiles awaits textReady.
+  // Leave filePath unset then so reopening the original file does not activate the document library copy.
+  if (tab && tab.libraryOwner == null) tab.filePath = file;
 }
 
 async function handleHighlights(highlights) {

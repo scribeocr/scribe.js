@@ -395,11 +395,13 @@ function sendArgsToRenderer(args, target = targetWindow()) {
   fs.promises.readFile(file).then((bytes) => {
     if (win.isDestroyed()) return;
     recordRecentFile(file);
+    // Send null instead of 0 when no page is specified so the renderer keeps an already-open tab on its current page.
+    const page = args.page === undefined ? NaN : Number(args.page);
     win.webContents.send('load-file', {
       file,
       name: path.basename(file),
       bytes,
-      page: parseInt(args.page || '0', 10),
+      page: Number.isInteger(page) ? page : null,
     });
   }).catch((err) => {
     if (!isGone(err)) {

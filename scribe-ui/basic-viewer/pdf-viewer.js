@@ -2707,14 +2707,15 @@ class ScribePDFViewer {
    * All non-PDF files (images, OCR, `.scribe`) are opened together into a single document/tab, the way the core import combines them.
    * The last opened tab becomes active.
    * @param {File[] | FileList} files
-   * @param {{group?: 0|1, onOpenFailed?: (name: string) => void}} [options] - `group` is the editor group the tabs open in, which becomes the active group.
+   * @param {{group?: 0|1, onOpenFailed?: (name: string) => void, initialPage?: number}} [options] - `group` is the editor group the tabs open in, which becomes the active group.
    *   The tabs open in the lane without it, and the active group stays as it is.
    *   `onOpenFailed` is called in place of the viewer's toast, with the name of a file whose bytes could not be opened.
+   *   `initialPage` is the 0-based starting page index for each opened document, clamped to its page range and defaulting to 0.
    * @returns {Promise<ViewerTab[]>} The tabs opened, in file order.
    *   Files that could not be opened add no tab.
    *   A PDF portfolio opens in the document library view instead of creating a tab.
    */
-  async openFiles(files, { group, onOpenFailed } = {}) {
+  async openFiles(files, { group, onOpenFailed, initialPage } = {}) {
     const list = Array.from(files || []);
     if (list.length === 0) return [];
 
@@ -2832,8 +2833,11 @@ class ScribePDFViewer {
 
     const tabGroup = group === 1 && !this._phoneUi && this._tabStrip ? 1 : 0;
     if (tabGroup === 1 && !this._rightGroup) this._openGroup({ program: true });
+    const startPage = initialPage !== undefined && Number.isFinite(initialPage) && initialPage > 0 ? Math.floor(initialPage) : 0;
     /** @type {ViewerTab[]} */
-    const tabs = opened.map((t) => ({ ...this._newTab(t.doc, t.name), notice: t.notice || null, group: tabGroup }));
+    const tabs = opened.map((t) => ({
+      ...this._newTab(t.doc, t.name), notice: t.notice || null, group: tabGroup, lastPage: Math.min(startPage, Math.max(0, t.doc.inputData.pageCount - 1)),
+    }));
     this._tabs.push(...tabs);
     await this._activateTab(this._tabs.length - 1);
     if (group !== undefined) this._setActiveGroup(tabGroup);

@@ -10567,7 +10567,7 @@ export function createLibraryInstance(viewer, opts) {
       delete tab.libraryOwner;
       delete tab.libraryRelPath;
       delete tab.libraryHash;
-      if (filePath) tab.filePath = filePath;
+      if (filePath && !viewer._tabs.some((t) => t.filePath === filePath)) tab.filePath = filePath;
       const at = viewer._tabs.indexOf(tab);
       if (at >= 0) viewer._moveTab(at, Math.min(fromIndex, viewer._tabs.length - 1));
       viewer._renderTabs();
