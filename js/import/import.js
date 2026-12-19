@@ -84,6 +84,12 @@ async function isSessionJson(file) {
   return /^﻿?\s*\{\s*"(?:ocr|scribeSegments)"\s*:/.test(new TextDecoder().decode(head));
 }
 
+/** File extensions of the image formats `importFiles` reads, lowercase and without the dot. */
+export const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp'];
+
+/** MIME types of the image formats `importFiles` reads. */
+export const IMAGE_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+
 /**
  * Sorts single array of files into pdf, image, ocr, and unsupported files.
  * Used for browser interface, where files of multiple types may be uploaded using the same input.
@@ -110,11 +116,7 @@ export async function sortInputFiles(files) {
 
     if (fileNameLower.endsWith('.scribe.json') || (fileExt === 'json' && await isSessionJson(file))) {
       scribeFilesAll.push(file);
-    // TODO: Investigate whether other file formats are supported (without additional changes)
-    // Tesseract.js definitely supports more formats, so if the .pdfs we make also support a format,
-    // then we should be able to expand the list of supported types without issue.
-    // Update: It looks like .bmp does not work.
-    } else if (['png', 'jpeg', 'jpg', 'webp'].includes(fileExt)) {
+    } else if (IMAGE_EXTENSIONS.includes(fileExt)) {
       imageFilesAll.push(file);
       // All .gz files are assumed to be OCR data (xml) since all other file types can be compressed already
     } else if (['hocr', 'xml', 'html', 'gz', 'stext', 'json', 'txt', 'docx', 'md'].includes(fileExt)) {
@@ -592,6 +594,8 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
 
 /**
  * Import files into `doc`.
+ * Rejects with `No supported files found.` when no file has a supported type.
+ * Unsupported files alongside supported ones are skipped with a warning.
  * @param {ScribeDoc} doc
  * @param {Array<File>|FileList|Array<string>|SortedInputFiles} files - Flat inputs are sorted by extension, with strings treated as URLs in browsers and file paths in Node.js.
  * @param {Object} [options]
@@ -682,10 +686,9 @@ export async function importFiles(doc, files, options = {}) {
   }
 
   if (pdfFiles.length === 0 && imageFiles.length === 0 && ocrFiles.length === 0 && scribeFiles.length === 0) {
-    const errorText = 'No supported files found.';
-    doc.errorHandler({ message: errorText });
-    return;
-  } if (pdfFiles.length > 0 && imageFiles.length > 0) {
+    throw new Error('No supported files found.');
+  }
+  if (pdfFiles.length > 0 && imageFiles.length > 0) {
     const errorText = 'PDF and image files cannot be imported together. Only first PDF file will be imported.';
     doc.warningHandler({ message: errorText });
     pdfFiles.length = 1;

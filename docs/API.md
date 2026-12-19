@@ -64,7 +64,8 @@ can be open at once; each operates on its own state.
 | --- | --- | --- |
 | `files` | `Array<File>` \| `FileList` \| `Array<string>` \| [`SortedInputFiles`](#sortedinputfiles) | Files to import. A single array is sorted by extension; `ArrayBuffer` inputs require a `SortedInputFiles` object. |
 
-Returns `Promise<ScribeDoc>`.
+Returns `Promise<ScribeDoc>`. Rejects with `No supported files found.` when no file is of a supported
+type (see [Supported input types](./guide.md#supported-input-types)).
 
 ### `scribe.extractText(files, langs?, outputFormat?, options?)`
 

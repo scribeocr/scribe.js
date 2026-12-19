@@ -1,6 +1,7 @@
 
 import scribeLib from '../../scribe.js';
 import { saveAs } from '../../js/utils/miscUtils.js';
+import { IMAGE_EXTENSIONS, IMAGE_MIME_TYPES } from '../../js/import/import.js';
 import { TEXT_MARKUP_ANNOT_TYPES } from '../../js/addHighlights.js';
 import { filesFromDropEvent } from '../js/dragAndDrop.js';
 import { shortcutLabel } from '../js/platform.js';
@@ -1848,7 +1849,7 @@ export function createLibraryInstance(viewer, opts) {
   const newPdfInput = document.createElement('input');
   newPdfInput.type = 'file';
   newPdfInput.multiple = true;
-  newPdfInput.accept = 'application/pdf,.pdf,image/png,image/jpeg,.png,.jpg,.jpeg';
+  newPdfInput.accept = ['application/pdf', '.pdf', ...IMAGE_MIME_TYPES, ...IMAGE_EXTENSIONS.map((ext) => `.${ext}`)].join(',');
   newPdfInput.style.display = 'none';
 
   const jobElem = document.createElement('span');
@@ -10380,7 +10381,7 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /** @param {string} name */
-  const isImageName = (name) => /\.(png|jpe?g)$/i.test(name || '');
+  const isImageName = (name) => IMAGE_EXTENSIONS.includes(((name || '').match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase());
 
   let creatingPdf = false;
 
@@ -11552,7 +11553,7 @@ export function createLibraryInstance(viewer, opts) {
       let otherN = 0;
       for (const item of e.dataTransfer?.items ?? []) {
         if (item.kind !== 'file') continue;
-        if (item.type === 'image/png' || item.type === 'image/jpeg') imageN += 1;
+        if (IMAGE_MIME_TYPES.includes(item.type)) imageN += 1;
         else otherN += 1;
       }
       const rect = surface.getBoundingClientRect();

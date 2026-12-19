@@ -1,5 +1,6 @@
 import scribe from '../../scribe.js';
 import { fillShapeFlags } from '../../js/containers/pageStore.js';
+import { IMAGE_EXTENSIONS, IMAGE_MIME_TYPES } from '../../js/import/import.js';
 import { ScribeViewer } from '../viewer.js';
 import { viewerClaimsKeystroke, getActiveViewer, setActiveViewer } from '../js/viewerRuntime.js';
 // Both engines are imported so `ScribeViewer.customSelection` can toggle between them at runtime.
@@ -311,7 +312,19 @@ const BANNER_CLOSE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentCo
  * File extensions the viewer can open.
  * `gz` is for gzipped OCR files such as Archive.org's `_abbyy.gz`.
  */
-const SUPPORTED_OPEN_EXT = new Set(['pdf', 'png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'tif', 'tiff', 'hocr', 'xml', 'html', 'htm', 'stext', 'gz', 'json', 'scribe']);
+const SUPPORTED_OPEN_EXT = new Set(['pdf', ...IMAGE_EXTENSIONS, 'hocr', 'xml', 'html', 'htm', 'stext', 'gz', 'json', 'scribe']);
+
+/**
+ * `accept` attribute value for file pickers that insert pages.
+ * Includes MIME types alongside extensions for pickers that filter by type.
+ */
+const INSERT_ACCEPT = ['application/pdf', '.pdf', ...IMAGE_MIME_TYPES, ...IMAGE_EXTENSIONS.map((ext) => `.${ext}`)].join(',');
+
+/**
+ * The lowercase extension of a file, without the dot, or '' when it has none.
+ * @param {File} f
+ */
+const extOf = (f) => ((f.name || '').match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
 
 /**
  * Duration (ms) of the left-sidebar open/close/switch animation.
@@ -2723,19 +2736,14 @@ class ScribePDFViewer {
     if (list.length === 0) return [];
 
     /** @param {File} f */
-    const extOf = (f) => ((f.name || '').match(/\.([a-z0-9]+)$/i)?.[1] || '').toLowerCase();
+    const isPdf = (f) => extOf(f) === 'pdf';
+    // Check extensions only because sortInputFiles classifies files by extension, so a MIME-type fallback admits files that import rejects.
     /** @param {File} f */
-    const isPdf = (f) => extOf(f) === 'pdf' || f.type === 'application/pdf';
-    /**
-     * Return the lowercase file extension of a file, without the leading dot.
-     * @param {File} f
-     * @returns {string}
-     */
-    const isSupported = (f) => isPdf(f) || SUPPORTED_OPEN_EXT.has(extOf(f)) || (f.type || '').startsWith('image/');
+    const isSupported = (f) => SUPPORTED_OPEN_EXT.has(extOf(f));
 
     // Reject unsupported types up front so a `.py`/`.docx`/... does not open as an empty tab.
     for (const f of list.filter((x) => !isSupported(x))) {
-      this._showToast(`Can't open “${f.name || 'this file'}”: only PDFs, images, and scanned-text files can be opened.`);
+      this._showToast(`Can't open “${f.name || 'this file'}”: only PDFs, PNG, JPEG or WebP images, and scanned-text files can be opened.`);
     }
     const supported = list.filter(isSupported);
     const pdfs = supported.filter(isPdf);
@@ -2820,7 +2828,7 @@ class ScribePDFViewer {
       try {
         doc = await scribe.openDocument(others);
         if (!doc || doc.inputData.pageCount === 0) throw new Error('no pages');
-        if (others.some((f) => !(f.type || '').startsWith('image/') && extOf(f) !== 'scribe')) this._textFileDocs.add(doc);
+        if (others.some((f) => !IMAGE_EXTENSIONS.includes(extOf(f)) && extOf(f) !== 'scribe')) this._textFileDocs.add(doc);
         const name = others.length === 1 ? others[0].name : `${others[0].name} +${others.length - 1}`;
         opened.push({ doc, name });
       } catch (err) {
@@ -3175,7 +3183,7 @@ class ScribePDFViewer {
   _pickFilesToInsert(index, group = 0) {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.pdf,image/*';
+    input.accept = INSERT_ACCEPT;
     input.multiple = true;
     input.style.display = 'none';
     input.addEventListener('change', async () => {
@@ -3197,13 +3205,18 @@ class ScribePDFViewer {
   async insertPagesFromFiles(files, index, group = 0) {
     const list = Array.from(files || []);
     if (list.length === 0) return;
+    /** @param {File} f */
+    const isPdf = (f) => extOf(f) === 'pdf';
+    for (const f of list.filter((x) => !isPdf(x) && !IMAGE_EXTENSIONS.includes(extOf(x)))) {
+      this._showToast(`Can't insert “${f.name || 'this file'}”: only PDFs and PNG, JPEG or WebP images can be inserted.`);
+    }
+    const pdfs = list.filter(isPdf);
+    const images = list.filter((f) => IMAGE_EXTENSIONS.includes(extOf(f)));
+    if (pdfs.length === 0 && images.length === 0) return;
     const g = group === 1 ? this._rightGroup : null;
     const viewer = g ? g.viewer : this.scribe;
     if (!(await viewer._awaitPageEditable())) return;
     const targetDoc = viewer.doc;
-    const isPdf = (f) => /\.pdf$/i.test(f.name || '') || f.type === 'application/pdf';
-    const pdfs = list.filter(isPdf);
-    const images = list.filter((f) => !isPdf(f));
     const at0 = Math.max(0, Math.min(index, targetDoc.pageMetrics.length));
     let at = at0;
     /** @type {Array<import('../../js/containers/scribeDoc.js').ScribeDoc>} */
@@ -9167,7 +9180,7 @@ class ScribePDFViewer {
         hint: EMPTY_DOC_HINT,
         loadingLabel: 'Adding…',
       });
-      zone.openFileInputElem.accept = '.pdf,image/*';
+      zone.openFileInputElem.accept = INSERT_ACCEPT;
       this.pdfViewerElem.appendChild(zone.dropZone);
       this._emptyDocZone = zone.dropZone;
       this._relayout();

@@ -35,3 +35,23 @@ describe('extractText function can be used with .xml imports.', () => {
     await scribe.terminate();
   });
 });
+
+describe('Files of unsupported types are refused.', () => {
+  test('Opening only GIF, BMP and TIFF files rejects instead of resolving an empty document', async () => {
+    /** @type {string[]} */
+    const warnings = [];
+    const warningHandler0 = scribe.opt.warningHandler;
+    scribe.opt.warningHandler = (message) => warnings.push(message);
+    try {
+      await expect(scribe.openDocument([`${ASSETS_PATH}/testocr.gif`, `${ASSETS_PATH}/testocr_crop.bmp`, `${ASSETS_PATH}/testocr.tif`]),
+        'an open with no readable file rejects rather than yielding a zero-page document').rejects.toThrow('No supported files found.');
+    } finally {
+      scribe.opt.warningHandler = warningHandler0;
+    }
+    expect(warnings, 'the refused extensions are named in one warning').toEqual(['Import includes unsupported file types: gif, bmp, tif']);
+  });
+
+  afterAll(async () => {
+    await scribe.terminate();
+  });
+});

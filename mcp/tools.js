@@ -26,8 +26,9 @@ const {
   canonicalKey, matchesWhere, parseWhere, valueFromText,
 } = await import(pathToFileURL(resolve(__dirname, '..', 'js', 'docDetails.js')).href);
 const { findRoot, initDetails, openDetails } = await import(pathToFileURL(resolve(__dirname, '..', 'js', 'docDetailsNode.js')).href);
+const { IMAGE_EXTENSIONS } = await import(pathToFileURL(resolve(__dirname, '..', 'js', 'import', 'import.js')).href);
 
-const SUPPORTED_EXTENSIONS = ['.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tiff', '.tif'];
+const SUPPORTED_EXTENSIONS = ['.pdf', ...IMAGE_EXTENSIONS.map((/** @type {string} */ ext) => `.${ext}`)];
 const DATA_EXTENSIONS = ['.scribe.json', '.json', '.json.gz', '.hocr', '.xml', '.stext', '.txt', '.docx', '.md'];
 
 // The MCP session operates on one current document at a time. Operations are serialized so that one

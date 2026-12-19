@@ -1,5 +1,7 @@
 
-const supportedExtensions = new Set(['.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tiff', '.tif']);
+import { IMAGE_EXTENSIONS } from './import/import.js';
+
+const supportedExtensions = new Set(['.pdf', ...IMAGE_EXTENSIONS.map((ext) => `.${ext}`)]);
 
 // Each output file's extension is its format's name.
 const FORMATS = ['pdf', 'hocr', 'docx', 'xlsx', 'txt', 'html', 'md', 'scribe', 'json'];

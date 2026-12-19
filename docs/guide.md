@@ -233,7 +233,7 @@ Alongside the OCR text, a document carries:
 
 | Category | Extensions |
 | --- | --- |
-| Images | `.png`, `.jpg`, `.jpeg` |
+| Images | `.png`, `.jpg`, `.jpeg`, `.webp` |
 | PDF | `.pdf` |
 | OCR data | `.hocr`, `.xml` (Abbyy/ALTO), `.html`, `.stext`, `.json` (AWS Textract / Google Vision), `.txt`, `.docx`, `.md`, `.gz` (gzipped XML) |
 | Sessions | `.scribe`, `.json` (uncompressed Scribe JSON; `.scribe.json` also accepted) |
@@ -241,6 +241,8 @@ Alongside the OCR text, a document carries:
 Notes:
 
 - A PDF and image files cannot be imported together, and only one PDF is imported at a time.
+- A file of any other type is skipped with a warning, and an import with no supported file rejects
+  with `No supported files found.`
 - Importing an image together with an OCR file (e.g. a `.png` plus its `.hocr`) loads the text
   over the image without re-running OCR.
 - `.txt`, `.docx`, and `.md` have no pages of their own, so they are laid out onto US Letter pages
