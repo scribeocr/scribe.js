@@ -370,6 +370,8 @@ const addLibraryStyles = () => {
 /* A recognizing job moves the arc and hairline every frame, so their transitions are off until the job ends. */
 .scribe-pdf-viewer .scribe-library-pathbar.live .scribe-library-job .arc, .scribe-pdf-viewer .scribe-library-pathbar.live .scribe-library-job-hair { transition: none; }
 .scribe-pdf-viewer .scribe-library-body { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 16px 18px; scrollbar-gutter: stable; position: relative; }
+/* The windowed grid and list pin their own scroll anchor in placeBands, which the browser's would fight; the search results keep the browser's. */
+.scribe-pdf-viewer .scribe-library-body.grid-mode, .scribe-pdf-viewer .scribe-library-rlist { overflow-anchor: none; }
 .scribe-pdf-viewer .scribe-library-surface.column { right: auto; box-sizing: border-box; border-right: 1px solid var(--scribe-line); }
 .scribe-pdf-viewer .scribe-library-surface.column.closing { opacity: .55; }
 .scribe-pdf-viewer .scribe-library-colhead { flex: none; background: var(--scribe-canvas); }
@@ -2126,6 +2128,7 @@ export function createLibraryInstance(viewer, opts) {
     let closing = false;
     colSash.classList.add('drag');
     viewer.pdfViewerElem.classList.add('scribe-group-drag');
+    viewer._beginSidebarResize();
     const onMove = (/** @type {PointerEvent} */ ev) => {
       const want = startW + ev.clientX - startX;
       // Without a toolbar there is no toggle to reopen a thrown-closed column.
@@ -2141,6 +2144,7 @@ export function createLibraryInstance(viewer, opts) {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      viewer._endSidebarResize();
       if (closing) {
         columnW = chosenW;
         columnOpen = false;
@@ -2326,13 +2330,6 @@ export function createLibraryInstance(viewer, opts) {
     e.preventDefault();
     searchInput.focus({ preventScroll: true });
   });
-  const fitFolds = () => {
-    const grid = /** @type {?HTMLElement} */ (body.querySelector('[data-band="folders-grid"]'));
-    if (!grid) return;
-    const card = /** @type {?HTMLElement} */ (grid.querySelector(':scope > .scribe-library-card'));
-    if (form !== 'column' || !card) grid.style.removeProperty('--fold-fit');
-    else grid.style.setProperty('--fold-fit', Math.min(1, Math.max(0.2, (card.clientWidth - 12) / 150)).toFixed(3));
-  };
   const positionSurface = () => {
     const column = visible && form === 'column';
     surface.style.top = `${column ? (viewer._phoneUi ? 0 : viewer.toolbarHeight) : viewer._topBarsHeight()}px`;
@@ -2340,7 +2337,6 @@ export function createLibraryInstance(viewer, opts) {
     surface.style.width = column ? `${columnShown()}px` : '';
     surface.style.right = column ? 'auto' : '';
     if (visible && !colHead.hidden) fitColBar();
-    if (column) fitFolds();
   };
   const resizeObserver = new ResizeObserver(positionSurface);
   resizeObserver.observe(viewer.pdfViewerElem);
@@ -3574,6 +3570,7 @@ export function createLibraryInstance(viewer, opts) {
     listColsRefit = null;
     listRowsDrawn = null;
     bands = [];
+    pins.clear();
     // The teardown below destroys any card the open menu is anchored to.
     closeCardMenu();
     colsDropdown.close();
@@ -3583,7 +3580,6 @@ export function createLibraryInstance(viewer, opts) {
     body.classList.remove('results-mode', 'list-mode', 'grid-mode');
     if (store && manifest && !fullTextResults && !storageOpen && viewMode === 'grid') {
       body.classList.add('grid-mode');
-      if (form === 'column') requestAnimationFrame(fitFolds);
     }
     if (!fullTextResults) results.dispose();
     syncColumnHead();
@@ -4070,28 +4066,32 @@ export function createLibraryInstance(viewer, opts) {
    */
   const syncKeyedChildren = (host, items, keyOf, build, update) => {
     const byKey = new Map();
-    const stale = [];
-    for (const el of host.children) {
+    for (const el of [...host.children]) {
       const key = /** @type {HTMLElement} */ (el).dataset.key;
-      if (key === undefined) {
-        if (!el.classList.contains('scribe-library-insert-line')) stale.push(el);
-      } else byKey.set(key, el);
+      if (key !== undefined) byKey.set(key, el);
+      else if (!el.classList.contains('scribe-library-insert-line')) el.remove();
+    }
+    // Remove dropped nodes first so kept nodes stay aligned with `cursor` and skip `insertBefore`.
+    // Re-inserting an existing node drops focus and restarts its CSS transitions.
+    const keys = items.map(keyOf);
+    const keep = new Set(keys);
+    for (const [key, el] of byKey) {
+      if (!keep.has(key)) {
+        el.remove();
+        byKey.delete(key);
+      }
     }
     let cursor = host.firstElementChild;
-    for (const item of items) {
-      const key = keyOf(item);
-      let node = /** @type {?HTMLElement} */ (byKey.get(key));
-      if (node) {
-        byKey.delete(key);
-        update?.(node, item);
-      } else {
-        node = build(item);
+    for (let i = 0; i < items.length; i++) {
+      while (cursor && /** @type {HTMLElement} */ (cursor).dataset.key === undefined) cursor = cursor.nextElementSibling;
+      const node = /** @type {?HTMLElement} */ (byKey.get(keys[i]));
+      if (!node) host.insertBefore(build(items[i]), cursor);
+      else {
+        update?.(node, items[i]);
+        if (node === cursor) cursor = node.nextElementSibling;
+        else host.insertBefore(node, cursor);
       }
-      if (node === cursor) cursor = node.nextElementSibling;
-      else host.insertBefore(node, cursor);
     }
-    for (const el of stale) el.remove();
-    for (const el of byKey.values()) el.remove();
   };
 
   /**
@@ -4124,6 +4124,67 @@ export function createLibraryInstance(viewer, opts) {
   const BAND_OVERSCAN_PX = 600;
   /** How many items a band draws while the view is hidden and nothing can be measured. */
   const BAND_UNMEASURED_ITEMS = 60;
+  /**
+   * Scroll anchor recording what sits on the vertical center line of a scroller's viewport.
+   * `item` is the index of the item or row start on that line, and `frac` is how far into the row it falls.
+   * `above` is the pixel distance above `band` when the center line falls before the band starts.
+   * `mid` is the center line's distance from the viewport top when recorded.
+   * Restore reuses `mid` so a height-only resize does not scroll.
+   * `null` means no anchor when the scroller is at the top or past every band.
+   * @typedef {{band: ItemBand<unknown>, item: number, frac: number, mid: number} | {band: ItemBand<unknown>, above: number, mid: number} | null} ScrollPin
+   */
+  /** @type {Map<HTMLElement, {pin: ScrollPin, at: number}>} Each scroller's pin and the scroll offset it was taken at or restored to. */
+  const pins = new Map();
+  /**
+   * Update the scroll pin for each scroller whose scroll offset changed externally.
+   * Leaves existing pins intact for hidden or unmeasured scrollers so hiding the document library view does not clear them.
+   */
+  const pinMoved = () => {
+    for (const scroller of new Set(bands.map((band) => /** @type {HTMLElement} */ (band.host.closest('.scribe-library-rlist') ?? body)))) {
+      const at = scroller.scrollTop;
+      const held = pins.get(scroller);
+      if (held && Math.abs(held.at - at) < 0.5) continue;
+      const own = bands.filter((band) => band.cols && band.items.length && (band.host.closest('.scribe-library-rlist') ?? body) === scroller);
+      if (!own.length || !scroller.clientHeight) continue;
+      /** @type {ScrollPin} */
+      let pin = null;
+      if (at > 0) {
+        const half = scroller.clientHeight / 2;
+        const line = scroller.getBoundingClientRect().top + half;
+        for (const band of own) {
+          const rect = band.host.getBoundingClientRect();
+          const y = line - rect.top;
+          if (y < 0) {
+            pin = { band, above: -y, mid: half };
+            break;
+          }
+          if (y >= rect.height) continue;
+          if (band.tops) {
+            let lo = 0;
+            let hi = band.items.length - 1;
+            while (lo < hi) {
+              const mid = (lo + hi + 1) >> 1;
+              if (band.tops[mid] <= y) lo = mid;
+              else hi = mid - 1;
+            }
+            const h = band.tops[lo + 1] - band.tops[lo];
+            pin = { band, item: lo, frac: h ? (y - band.tops[lo]) / h : 0, mid: half };
+          } else {
+            // Measure a rendered card when one exists because a stale cached pitch, such as after a font loads, picks the wrong row.
+            const lead = /** @type {?HTMLElement} */ (band.host.querySelector(':scope > [data-key]'));
+            const leadRect = lead?.getBoundingClientRect();
+            const live = leadRect ? leadRect.height + band.pitch - band.itemH : band.pitch;
+            const leadRow = leadRect ? Math.floor(band.first / band.cols) : 0;
+            const leadTop = leadRect ? leadRect.top - rect.top : 0;
+            const row = Math.max(0, Math.min(Math.ceil(band.items.length / band.cols) - 1, leadRow + Math.floor((y - leadTop) / live)));
+            pin = { band, item: row * band.cols, frac: (y - leadTop - (row - leadRow) * live) / live, mid: half };
+          }
+          break;
+        }
+      }
+      pins.set(scroller, { pin, at });
+    }
+  };
 
   /**
    * Register a band of the page being built.
@@ -4161,18 +4222,38 @@ export function createLibraryInstance(viewer, opts) {
    */
   const placeBands = (refresh = false) => {
     if (renameEditing && !refresh) return;
+    pinMoved();
     tallying = true;
     try {
+      /** @type {Set<ItemBand<unknown>>} Bands that had a sample element appended for measurement. */
+      const sampled = new Set();
       for (const band of bands) {
-        if (band.cols || !band.items.length) continue;
+        if (!band.items.length) continue;
         const { host } = band;
         const { heading } = band;
-        const sample = /** @type {HTMLElement} */ ([...host.children].find((el) => /** @type {HTMLElement} */ (el).dataset.key !== undefined && !el.classList.contains('scribe-library-lgroup'))
-          ?? host.appendChild(band.build(band.items[heading ? Math.max(0, band.items.findIndex((item) => !heading(item))) : 0])));
-        const rect = sample.getBoundingClientRect();
-        if (!rect.height) continue;
+        let sample = /** @type {?HTMLElement} */ ([...host.children]
+          .find((el) => /** @type {HTMLElement} */ (el).dataset.key !== undefined && !el.classList.contains('scribe-library-lgroup')) ?? null);
+        if (band.cols) {
+          // Card height can change without a width change, for example when a font loads.
+          // List rows have fixed heights.
+          if (band.tops || !sample || Math.abs(sample.getBoundingClientRect().height - band.itemH) < 0.5) continue;
+          band.cols = 0;
+        }
+        if (!sample) {
+          sample = host.appendChild(band.build(band.items[heading ? Math.max(0, band.items.findIndex((item) => !heading(item))) : 0]));
+          sampled.add(band);
+        }
         const style = getComputedStyle(host);
         const tracks = style.display === 'grid' ? style.gridTemplateColumns.split(' ').filter(Boolean) : [];
+        // Set `--fold-fit` before measuring `sample` because it changes the folder card's height.
+        // The 14px offset subtracts the card's borders and 6px of strip padding on each side.
+        if (host.dataset.band === 'folders-grid') {
+          const track = parseFloat(tracks[0]);
+          if (form !== 'column' || !(track > 0)) host.style.removeProperty('--fold-fit');
+          else host.style.setProperty('--fold-fit', Math.min(1, Math.max(0.2, (track - 14) / 150)).toFixed(3));
+        }
+        const rect = sample.getBoundingClientRect();
+        if (!rect.height) continue;
         const gapX = parseFloat(style.columnGap) || 0;
         band.itemH = rect.height;
         band.itemW = rect.width;
@@ -4202,6 +4283,23 @@ export function createLibraryInstance(viewer, opts) {
         } else {
           host.style.height = items.length ? `${Math.ceil(items.length / band.cols) * band.pitch - (band.pitch - band.itemH)}px` : '';
         }
+      }
+      for (const [scroller, held] of pins) {
+        const { pin } = held;
+        if (!pin || !pin.band.cols || !scroller.clientHeight || !bands.includes(pin.band)) continue;
+        const { band } = pin;
+        const hostTop = band.host.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+        let target;
+        if ('above' in pin) target = hostTop - pin.above - pin.mid;
+        else if (!band.items.length) continue;
+        else {
+          const item = Math.min(pin.item, band.items.length - 1);
+          target = (band.tops ? hostTop + band.tops[item] + pin.frac * (band.tops[item + 1] - band.tops[item])
+            : hostTop + (Math.floor(item / band.cols) + pin.frac) * band.pitch) - pin.mid;
+        }
+        if (Math.abs(target - scroller.scrollTop) < 0.5) continue;
+        scroller.scrollTop = target;
+        held.at = scroller.scrollTop;
       }
       /** @type {Map<HTMLElement, DOMRect>} */
       const views = new Map();
@@ -4253,14 +4351,15 @@ export function createLibraryInstance(viewer, opts) {
           last = -1;
           pad = 0;
         }
-        if (!refresh && first === band.first && last === band.last && host.childElementCount) continue;
+        // Update paddingTop before the early return because a resize can change row pitch without changing first and last.
+        host.style.paddingTop = pad ? `${pad}px` : '';
+        if (!refresh && !sampled.has(band) && first === band.first && last === band.last && host.childElementCount) continue;
         band.first = first;
         band.last = last;
         if (band.tops) listDrawn = true;
         const focused = /** @type {?HTMLElement} */ (document.activeElement?.closest('[data-key]') ?? null);
         const focusedHere = focused?.parentElement === host;
         syncKeyedChildren(host, items.slice(first, last + 1), band.keyOf, band.build, refresh ? band.update : null);
-        host.style.paddingTop = pad ? `${pad}px` : '';
         if (focused && focusedHere && !focused.isConnected) {
           heldFocus = { host, key: focused.dataset.key ?? '' };
           focusHold.focus({ preventScroll: true });
@@ -4278,6 +4377,7 @@ export function createLibraryInstance(viewer, opts) {
       tallying = false;
       dirStatsAll = null;
     }
+    pinMoved();
     if (menuTargetElem && !menuTargetElem.isConnected) closeCardMenu();
   };
 
@@ -4299,8 +4399,18 @@ export function createLibraryInstance(viewer, opts) {
       return;
     }
     bandWidth = width;
+    if (!width) {
+      for (const band of bands) band.cols = 0;
+      placeBandsSoon();
+      return;
+    }
+    // Pin any pending scroll using the pre-resize row geometry before resetting band.cols and re-measuring.
+    pinMoved();
+    cancelAnimationFrame(bandPlaceRaf);
+    bandPlaceRaf = 0;
     for (const band of bands) band.cols = 0;
-    placeBandsSoon();
+    // Place synchronously inside ResizeObserver so the first paint at the new width already shows the re-anchored rows.
+    if (!destroyed) placeBands();
   });
   bandObserver.observe(body);
 
