@@ -830,6 +830,8 @@ export class ScribeViewer {
     this._redactPreviewOn = false;
     this.overlayGroupsRenderIndices.length = 0;
     this._selectGroups.length = 0;
+    // `destroyText` evicts only the pages `textGroupsRenderIndices` lists, emptied above, so word objects left here would never be dropped.
+    this._wordObjs.length = 0;
     this._wordObjMaps.length = 0;
     // Runs on every document swap, page reorder, rotation, and teardown, so drop the selection's now-stale cached geometry and range.
     this.textSel?.invalidateAll();
