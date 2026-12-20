@@ -5,7 +5,8 @@ import scribe from '../../scribe.js';
 import { extractPDFTextDirect } from '../../js/pdf/parsePdfDoc.js';
 import { writeHtmlFragment } from '../../js/export/writeHtml.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
-import { strayFields } from './_ocrFields.js';
+import { NO_PARAGRAPH_FAULTS, paragraphFaults, strayFields } from './_ocrFields.js';
+import { detectHeadingBookmarks } from '../../js/objects/outlineObjects.js';
 import { docPages } from './_pages.js';
 
 const isNode = typeof process !== 'undefined' && process.versions && process.versions.node;
@@ -91,6 +92,7 @@ describe('Trailing punctuation across italic/roman style boundaries (070823vanli
 
     // This PDF has bookmarks, so its heading anchors are what once landed on the pages in a previous, bugged version.
     expect(strayFields(doc).page, 'parse-time data was written onto OcrPage, so it serializes into every .scribe export').toEqual([]);
+    expect(paragraphFaults(doc), 'the import links a line and its paragraph on one side only').toEqual(NO_PARAGRAPH_FAULTS);
   });
 
   test('A one-page export of the sparse cover re-imports with its text active', async () => {
@@ -736,6 +738,9 @@ describe('PDF internal link capture (econometrica_example.pdf).', () => {
   /** @type {Array<Array<AnnotationLink>>} */ let afterDelete;
   /** @type {Array<Array<AnnotationLink>>} */ let afterUndo;
   /** @type {Object<string, Array<number>>} */ let cross;
+  /** @type {Object<string, {faults: object, heading: string}>} */ let deletedLine;
+  /** @type {Object<string, {paragraphs: number, heading: string, faults: object}>} */ let replacedLines;
+  /** @type {Object<string, unknown>} */ let sessionEdit;
   /** @type {Array<Array<AnnotationLink>>} */ let restoredClean;
   /** @type {Array<Array<AnnotationLink>>} */ let restoredAfterDelete;
   /** @type {Array<Array<AnnotationLink>>} */ let pdfRoundTrip;
@@ -747,7 +752,7 @@ describe('PDF internal link capture (econometrica_example.pdf).', () => {
   beforeAll(async () => {
     doc = await scribe.openDocument([LINKS_FIXTURE]);
     parsed = linkPages(doc);
-    const scribeClean = /** @type {ArrayBuffer} */ (await doc.exportData('scribe'));
+    const scribeClean = /** @type {ArrayBuffer} */ (await doc.exportData('scribe', { scribeSession: true }));
     const pdfExported = /** @type {ArrayBuffer} */ (await doc.exportData('pdf'));
 
     doc.duplicatePages([0], 0);
@@ -760,13 +765,16 @@ describe('PDF internal link capture (econometrica_example.pdf).', () => {
     afterUndo = linkPages(doc);
 
     const snap = () => [doc.pageMetrics.length, doc.annotations.pages[0].length, doc.getPage(0).lines.length];
+    const firstHeading = () => detectHeadingBookmarks(doc).find((h) => h.pageIndex === 0)?.title ?? '';
     cross = { start: snap() };
     doc.duplicatePages([0], 0);
     doc.addHighlights([{ page: 0, startLine: 0 }]);
     await doc.deleteTextLines([doc.getPage(0).lines[2]]);
     cross.afterEdits = snap();
+    deletedLine = { afterDelete: { faults: paragraphFaults(doc), heading: firstHeading() } };
     doc.undo();
     cross.afterUndo1 = snap();
+    deletedLine.afterUndo = { faults: paragraphFaults(doc), heading: firstHeading() };
     doc.undo();
     cross.afterUndo2 = snap();
     doc.undo();
@@ -791,8 +799,43 @@ describe('PDF internal link capture (econometrica_example.pdf).', () => {
     cross.groupRedone = snap();
     doc.undo();
 
+    const lineText = (/** @type {OcrLine} */ line) => line.words.map((w) => w.text).join(' ');
+    const paragraphState = async () => ({
+      paragraphs: /** @type {string} */ (await doc.exportData('md', { minPage: 0, maxPage: 0 })).split(/\n\s*\n/).filter((p) => p.trim()).length,
+      heading: detectHeadingBookmarks(doc).filter((h) => h.pageIndex === 0).at(-1)?.title ?? '',
+      faults: paragraphFaults(doc),
+    });
+    replacedLines = { start: await paragraphState() };
+    await doc.replaceTextLine(/** @type {OcrLine} */ (doc.getPage(0).lines.find((line) => lineText(line) === '1. INTRODUCTION')), 'EDITED HEADING');
+    await doc.replaceTextLine(/** @type {OcrLine} */ (doc.getPage(0).lines.find((line) => lineText(line).startsWith('goods and labor market power'))), 'EDITED body line');
+    replacedLines.afterEdits = await paragraphState();
+    doc.undo();
+    doc.undo();
+    replacedLines.afterUndo = await paragraphState();
+    doc.redo();
+    doc.redo();
+    replacedLines.afterRedo = await paragraphState();
+    doc.undo();
+    doc.undo();
+    replacedLines.restored = await paragraphState();
+
     let reopened = await scribe.openDocument({ scribeFiles: [scribeClean], pdfFiles: [LINKS_FIXTURE] });
     restoredClean = linkPages(reopened);
+    // The reopened session puts the PDF text on 'User Upload', where native-text lookup does not load character boxes.
+    const charCounts = () => {
+      const words = reopened.getPage(0, { detail: true }).lines.flatMap((line) => line.words);
+      return [words.filter((word) => word.chars && word.chars.length > 0).length, words.length];
+    };
+    sessionEdit = { layer: reopened.activeLayer };
+    await reopened.replaceTextLine(/** @type {OcrLine} */ (reopened.getPage(0).lines.find((line) => lineText(line).startsWith('goods and labor market power'))), 'EDITED one two');
+    sessionEdit.afterEdit = charCounts();
+    reopened.undo();
+    sessionEdit.afterUndo = charCounts();
+    reopened.redo();
+    sessionEdit.afterRedo = charCounts();
+    reopened.undo();
+    sessionEdit.afterSecondUndo = charCounts();
+    sessionEdit.faults = paragraphFaults(reopened);
     reopened = await scribe.openDocument({ scribeFiles: [scribeAfterDelete], pdfFiles: [LINKS_FIXTURE] });
     restoredAfterDelete = linkPages(reopened);
     reopened = await scribe.openDocument({ pdfFiles: [pdfExported] });
@@ -868,6 +911,36 @@ describe('PDF internal link capture (econometrica_example.pdf).', () => {
     expect(cross.groupAfter, 'the grouped highlight additions did not land as expected').toEqual([1, 5, 51]);
     expect(cross.groupUndone, 'one undo must remove everything the grouped edit added').toEqual([1, 3, 51]);
     expect(cross.groupRedone, 'one redo must restore everything the grouped edit added').toEqual([1, 5, 51]);
+  });
+
+  test('A deleted line leaves its paragraph, and an undone deletion rejoins it', () => {
+    expect(deletedLine.afterDelete, 'deleting a heading line left its paragraph listing a line the page no longer has, or the bookmark still reads it')
+      .toEqual({ faults: NO_PARAGRAPH_FAULTS, heading: 'WALRAS–BOWLEY LECTURE: Shubhdeep Deb' });
+    expect(deletedLine.afterUndo, 'the undone deletion restored the line outside its paragraph, so the heading bookmark lacks it')
+      .toEqual({ faults: NO_PARAGRAPH_FAULTS, heading: 'WALRAS–BOWLEY LECTURE: MARKET POWER AND WAGE INEQUALITY Shubhdeep Deb' });
+  });
+
+  test('A text edit on a reopened session keeps the page\'s character boxes through its undo and redo', () => {
+    expect(sessionEdit, 'editing a line of the User Upload layer dropped the other words\' character boxes, or the undo or redo lost them or split a paragraph')
+      .toEqual({
+        layer: 'User Upload',
+        afterEdit: [505, 505],
+        afterUndo: [516, 516],
+        afterRedo: [505, 505],
+        afterSecondUndo: [516, 516],
+        faults: NO_PARAGRAPH_FAULTS,
+      });
+  });
+
+  test('Undoing and redoing text replacements keeps each line in its paragraph', () => {
+    const original = { paragraphs: 17, heading: '1. INTRODUCTION', faults: NO_PARAGRAPH_FAULTS };
+    const edited = { paragraphs: 17, heading: 'EDITED HEADING', faults: NO_PARAGRAPH_FAULTS };
+    expect(replacedLines.start, 'fixture drifted: expected 17 Markdown paragraphs and the "1. INTRODUCTION" heading on page 0').toEqual(original);
+    expect(replacedLines.afterEdits, 'replacing a heading line and a body line changed the paragraph structure or the heading bookmark').toEqual(edited);
+    expect(replacedLines.afterUndo, 'an undone replacement restored the line outside its paragraph, splitting the paragraph in reflowed exports and leaving the edited heading in the bookmarks')
+      .toEqual(original);
+    expect(replacedLines.afterRedo, 'a redone replacement restored the edited line outside its paragraph').toEqual(edited);
+    expect(replacedLines.restored, 'a second undo left the paragraphs split').toEqual(original);
   });
 
   test('Lifted internal links survive a PDF export -> re-import round-trip', () => {

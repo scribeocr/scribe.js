@@ -3,8 +3,9 @@ import {
   getPageObjects, collectPageTreeObjNums, findRootObjNum,
 } from '../../pdf/parsePdfUtils.js';
 import {
-  extractDict, parseDictEntries, bytesToLatin1, decodePdfName, mergeResources, findTopLevelKeyIndex,
+  extractDict, parseDictEntries, bytesToLatin1, decodePdfName, mergeResources, findTopLevelKeyIndex, resolveArrayValue,
 } from '../../pdf/pdfPrimitives.js';
+import { reconcileStructTree } from '../../pdf/structTree.js';
 import { scanResourceOps } from './resourceOpScan.js';
 import { ObjectCache } from '../../pdf/objectCache.js';
 import { createEmbeddedFontType0 } from './writePdfFonts.js';
@@ -442,6 +443,8 @@ export async function rebuildPdfSubset({
 
   /** @type {Map<number, string>} */
   const replacementPageTexts = new Map();
+  /** The `/Resources` dict text written for each kept page, by page object number. @type {Map<number, string>} */
+  const outputResourcesByPage = new Map();
 
   // Appearance streams the flatten bake references, so synthesized ones still ship when the widgets that owned them do not.
   /** @type {Set<number>} */
@@ -810,6 +813,7 @@ export async function rebuildPdfSubset({
 
       // The rebuilt resources text rides along because the trace resolves refs only against the original file and would otherwise never reach the original fonts/xobjects the page still needs.
       replacementPageTexts.set(pageInfo.objNum, pageResourcesTraceStr ? `${newPageObj}\n${pageResourcesTraceStr}` : newPageObj);
+      outputResourcesByPage.set(pageInfo.objNum, pageResourcesTraceStr || prunePageResources(pageInfo.objText, objCache));
     }
 
     for (const pdfFont of pdfFontsUsed) {
@@ -864,6 +868,7 @@ export async function rebuildPdfSubset({
     }
 
     const prunedRes = prunePageResources(pageInfo.objText, objCache);
+    outputResourcesByPage.set(pageInfo.objNum, prunedRes);
     pageText = replacePageResources(pageText, prunedRes);
     pageText = dropOrphanLinkAnnots(pageText, objCache, keptPageObjNums);
     if (pageMetricsArr?.[i]?.rotation) pageText = composePageRotation(pageText, pageMetricsArr[i].rotation, objCache);
@@ -884,6 +889,57 @@ export async function rebuildPdfSubset({
   if (conversionState && Array.isArray(conversionState.redactTraceTexts)) {
     for (const t of conversionState.redactTraceTexts) tracingTexts.push(t);
   }
+
+  let structTreeExclude = null;
+  if (catalogKeep.some((k) => k.name === 'StructTreeRoot')) {
+    /** The annotation object numbers a page dict lists. @param {string} text */
+    const annotsOf = (text) => {
+      const dictStart = text.indexOf('<<');
+      const list = dictStart === -1 ? null : resolveArrayValue(extractDict(text, dictStart), 'Annots', objCache);
+      return new Set((list ? list.match(/\d+\s+\d+\s+R/g) || [] : []).map((ref) => parseInt(ref, 10)));
+    };
+    /** @type {Map<number, Set<number>>} */
+    const outputAnnotsByPage = new Map();
+    const identity = keptPageObjNums.size === pages.length;
+    let annotDropped = false;
+    if (identity) {
+      for (const i of pageIndices) {
+        if (i >= pages.length) continue;
+        const pg = pages[i];
+        const outputAnnots = annotsOf(rewrittenPageTexts.get(pg.objNum) || replacementPageTexts.get(pg.objNum) || pg.objText);
+        outputAnnotsByPage.set(pg.objNum, outputAnnots);
+        if ([...annotsOf(pg.objText)].some((n) => !outputAnnots.has(n))) {
+          annotDropped = true;
+          break;
+        }
+      }
+    }
+    if (!identity || annotDropped) {
+      for (const i of pageIndices) {
+        if (i >= pages.length || outputAnnotsByPage.has(pages[i].objNum)) continue;
+        const pg = pages[i];
+        outputAnnotsByPage.set(pg.objNum, annotsOf(rewrittenPageTexts.get(pg.objNum) || replacementPageTexts.get(pg.objNum) || pg.objText));
+      }
+      const res = reconcileStructTree(objCache, catBody0, {
+        keptPageObjNums, allPageObjNums: new Set(pages.map((p) => p.objNum)), outputAnnotsByPage, resourcesByPage: outputResourcesByPage, allocObjNum, scrubDictText: scrub ? scrubPageDictText : null,
+      });
+      if (res.action === 'drop') {
+        catalogKeep = catalogKeep.filter((k) => k.name !== 'StructTreeRoot' && k.name !== 'MarkInfo');
+      } else if (res.action === 'rewrite') {
+        for (const o of res.objects) {
+          allOutputObjects.push(o);
+          tracingTexts.push(o.content);
+        }
+        const entry = catalogKeep.find((k) => k.name === 'StructTreeRoot');
+        if (entry) {
+          entry.valueText = `${res.rootObjNum} 0 R`;
+          entry.tracing = '';
+        }
+        structTreeExclude = res.excludeObjNums;
+      }
+    }
+  }
+  const traceExclude = structTreeExclude ? new Set([...pageTreeObjNums, ...structTreeExclude]) : pageTreeObjNums;
 
   // Preserve the catalog's /OCProperties (optional-content configuration) on the rebuilt catalog.
   // Without this, ObjectCache.getOffOCGs() finds no OFF groups and every OFF layer (e.g. alternate values or registration/crop marks) paints.
@@ -936,7 +992,7 @@ export async function rebuildPdfSubset({
   // so the trace skips refs under those keys (e.g. a StructElem's /Info to a document-properties dict)
   // and their targets orphan instead of being copied verbatim.
   const referencedObjNums = traceReferencedObjects(
-    tracingTexts, objCache, pageTreeObjNums, scrub ? scrubPageDictText : null,
+    tracingTexts, objCache, traceExclude, scrub ? scrubPageDictText : null,
   );
 
   for (const i of pageIndices) {

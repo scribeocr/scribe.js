@@ -1018,8 +1018,6 @@ export class ImageStore {
     if (src) src.pinned = pinned;
   };
 
-  loadCount = 0;
-
   pageCount = 0;
 
   /**
@@ -1441,7 +1439,6 @@ export class ImageStore {
     this.inputModes.pdf = false;
     this.pageCount = 0;
     this.pdfDims300.length = 0;
-    this.loadCount = 0;
     this.renderDrawMs.length = 0;
     this.#editFontCache.clear();
     this.#editFontResolved.clear();

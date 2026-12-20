@@ -877,8 +877,9 @@ export class ViewerImageCache {
   }
 
   /**
-   * The pages to render for a view on `curr`: the rows on screen, `curr` first, and `radius` rows beyond the screen on each side, nearest first and the side the reader is moving toward first.
-   * Pages outside the loaded range are left out.
+   * Return the on-screen and look-ahead pages to render around `curr`.
+   * `onScreen` lists the visible rows with `curr` first.
+   * `beyond` lists `radius` rows past each edge of the viewport, nearest first with the travel direction ahead of the trailing side.
    * @param {number} curr
    * @param {number} radius - Rows beyond the screen on each side.
    * @param {?number} viewTop - Content-space top of the viewport once the view lands; the current scroll position when null.
@@ -887,7 +888,7 @@ export class ViewerImageCache {
    */
   _windowPages(curr, radius, viewTop, dir) {
     const viewer = this._viewer();
-    const count = viewer.doc.images.loadCount;
+    const count = viewer.doc.images.pageCount;
     const onScreen = [curr];
     const beyond = [];
     const push = (list, n) => {

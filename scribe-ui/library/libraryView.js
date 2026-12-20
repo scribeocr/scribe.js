@@ -269,19 +269,21 @@ const nameCollator = new Intl.Collator(undefined, { numeric: true });
 const listDateFormat = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 
 /**
- * A byte count as display text.
+ * Format a byte count as display text.
  * @param {number} n
+ * @param {2 | 3} [digits] - Maximum significant digits for MB and GB sizes under 100.
  */
-const fmtBytes = (n) => {
+const fmtBytes = (n, digits = 3) => {
   /** @param {string} s */
   const trim = (s) => (s.includes('.') ? s.replace(/0+$/, '').replace(/\.$/, '') : s);
   // 1000-byte units match what Finder shows for the same file.
   if (n < 999500) return `${n ? Math.max(1, Math.round(n / 1000)) : 0} KB`;
   if (n < 999500000) {
     const mb = n / 1e6;
-    return `${mb < 99.95 ? trim(mb.toFixed(1)) : Math.round(mb)} MB`;
+    return `${mb < (digits === 2 ? 9.95 : 99.95) ? trim(mb.toFixed(1)) : Math.round(mb)} MB`;
   }
   const gb = n / 1e9;
+  if (digits === 2) return `${gb < 9.95 ? trim(gb.toFixed(1)) : Math.round(gb)} GB`;
   return `${gb < 9.995 ? trim(gb.toFixed(2)) : gb < 99.95 ? trim(gb.toFixed(1)) : Math.round(gb)} GB`;
 };
 /** Formats page counts and folder tallies with the locale's thousands grouping. */
@@ -396,28 +398,28 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-card .meta { font-size: 11px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-section-label { margin: 2px 0 8px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-card.folder .fstrip { min-height: 0; padding: 8px 6px 7px; }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-card.folder .scribe-library-fold { transform: scale(var(--fold-fit, 1)); transform-origin: center; margin: calc(-68px * (1 - var(--fold-fit, 1)) / 2) calc(-150px * (1 - var(--fold-fit, 1)) / 2); }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-card.folder .fstrip::before { transform: scale(var(--fold-fit, 1)); transform-origin: center; top: 8px; }
+/* Sized by the card, so a narrow card's fold never waits on a script measurement. */
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-card.folder .scribe-library-fold { width: 100%; height: auto; max-width: 150px; aspect-ratio: 150 / 68; }
 .scribe-pdf-viewer .scribe-library-colglyph { display: inline-flex; width: 16px; height: 16px; flex-shrink: 0; color: var(--scribe-ink-2); margin-right: 4px; }
 .scribe-pdf-viewer .scribe-library-colname { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; }
 .scribe-pdf-viewer .scribe-library-colhead .scribe-library-hicon { width: 24px; height: 24px; padding: 2px; border-radius: 6px; flex-shrink: 0; }
 .scribe-pdf-viewer .scribe-library-colup { margin-left: -4px; }
 .scribe-pdf-viewer .scribe-library-colbar .scribe-library-field { position: absolute; right: 32px; top: 6px; width: 24px; height: 24px; margin: 0; padding: 0 4px; border-radius: 6px; border-color: transparent; background: none; opacity: 0; visibility: hidden; overflow: clip; cursor: text; pointer-events: none; }
-.scribe-pdf-viewer .scribe-library-colbar:has(> .scribe-library-colmore[hidden]) .scribe-library-field { right: 8px; }
+.scribe-pdf-viewer .scribe-library-colbar:not(.searching):has(> .scribe-library-colmore[hidden]) .scribe-library-field { right: 4px; }
 .scribe-pdf-viewer .scribe-library-colbar .scribe-library-search { width: 100%; min-width: 0; flex: 1; opacity: 0; }
 .scribe-pdf-viewer .scribe-library-colbar .scribe-library-clear { display: block; opacity: 0; }
-.scribe-pdf-viewer .scribe-library-colbar.searching .scribe-library-field { width: calc(100% - 40px); height: 28px; top: 4px; padding: 0 8px; border-radius: 5px; border-color: var(--scribe-line-strong); background: var(--scribe-sunken); opacity: 1; visibility: visible; pointer-events: auto; }
+.scribe-pdf-viewer .scribe-library-colbar.searching .scribe-library-field { right: 8px; width: calc(100% - 16px); height: 28px; top: 4px; padding: 0 8px; border-radius: 5px; border-color: var(--scribe-line-strong); background: var(--scribe-sunken); opacity: 1; visibility: visible; pointer-events: auto; }
 .scribe-pdf-viewer .scribe-library-colbar.searching .scribe-library-field:focus-within { border-color: var(--scribe-accent); }
 .scribe-pdf-viewer .scribe-library-colbar.searching .scribe-library-search, .scribe-pdf-viewer .scribe-library-colbar.searching .scribe-library-clear { opacity: 1; }
-.scribe-pdf-viewer .scribe-library-colbar.searching > :not(.scribe-library-field):not(.scribe-library-colmore) { opacity: 0; visibility: hidden; pointer-events: none; }
+.scribe-pdf-viewer .scribe-library-colbar.searching > :not(.scribe-library-field) { opacity: 0; visibility: hidden; pointer-events: none; }
 @media (prefers-reduced-motion: no-preference) {
   .scribe-pdf-viewer .scribe-library-colbar { --col-move: 220ms cubic-bezier(.333333, 0, .666667, 1); --col-fade: cubic-bezier(.333333, 0, .666667, 1); }
-  .scribe-pdf-viewer .scribe-library-colbar:not(.still) .scribe-library-field { transition: width var(--col-move), height var(--col-move), top var(--col-move), padding var(--col-move), background-color var(--col-move), border-color var(--col-move), border-radius var(--col-move), opacity 160ms var(--col-fade), visibility 0s 220ms; }
-  .scribe-pdf-viewer .scribe-library-colbar:not(.still).searching .scribe-library-field { transition: width var(--col-move), height var(--col-move), top var(--col-move), padding var(--col-move), background-color var(--col-move), border-color var(--col-move), border-radius var(--col-move), opacity 160ms var(--col-fade), visibility 0s; }
+  .scribe-pdf-viewer .scribe-library-colbar:not(.still) .scribe-library-field { transition: width var(--col-move), right var(--col-move), height var(--col-move), top var(--col-move), padding var(--col-move), background-color var(--col-move), border-color var(--col-move), border-radius var(--col-move), opacity 160ms var(--col-fade), visibility 0s 220ms; }
+  .scribe-pdf-viewer .scribe-library-colbar:not(.still).searching .scribe-library-field { transition: width var(--col-move), right var(--col-move), height var(--col-move), top var(--col-move), padding var(--col-move), background-color var(--col-move), border-color var(--col-move), border-radius var(--col-move), opacity 160ms var(--col-fade), visibility 0s; }
   .scribe-pdf-viewer .scribe-library-colbar:not(.still) .scribe-library-search, .scribe-pdf-viewer .scribe-library-colbar:not(.still) .scribe-library-clear { transition: opacity 120ms var(--col-fade); }
   .scribe-pdf-viewer .scribe-library-colbar:not(.still).searching .scribe-library-search, .scribe-pdf-viewer .scribe-library-colbar:not(.still).searching .scribe-library-clear { transition: opacity 160ms var(--col-fade) 80ms; }
-  .scribe-pdf-viewer .scribe-library-colbar:not(.still) > :not(.scribe-library-field):not(.scribe-library-colmore) { transition: opacity 160ms var(--col-fade) 80ms, visibility 0s; }
-  .scribe-pdf-viewer .scribe-library-colbar:not(.still).searching > :not(.scribe-library-field):not(.scribe-library-colmore) { transition: opacity 120ms var(--col-fade), visibility 0s 120ms; }
+  .scribe-pdf-viewer .scribe-library-colbar:not(.still) > :not(.scribe-library-field) { transition: opacity 160ms var(--col-fade) 80ms, visibility 0s; }
+  .scribe-pdf-viewer .scribe-library-colbar:not(.still).searching > :not(.scribe-library-field) { transition: opacity 120ms var(--col-fade), visibility 0s 120ms; }
   .scribe-pdf-viewer .scribe-library-colbar:not(.still).searching > .scribe-library-colsearch-btn { transition: opacity 160ms var(--col-fade), visibility 0s 160ms; }
 }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-search-inside { height: 22px; padding: 0 18px 0 39px; gap: 6px; border-bottom: none; background: none; color: var(--scribe-ink-2); font-size: 12px; }
@@ -441,11 +443,10 @@ const addLibraryStyles = () => {
 /* Border-box so placeBands can set both full band height and top spacer padding without adding them together. */
 .scribe-pdf-viewer .scribe-library-grid, .scribe-pdf-viewer .scribe-library-rlist > [data-band="rows"] { box-sizing: border-box; }
 .scribe-pdf-viewer .scribe-library-focus-hold { position: absolute; width: 0; height: 0; outline: none; }
-/* Border-box, because script pins a folder card's measured height, border included, as its min-height when a drag hovers it. */
-.scribe-pdf-viewer .scribe-library-card { border: 1px solid color-mix(in srgb, var(--scribe-ink) 14%, transparent); border-radius: 8px; background: var(--scribe-surface); cursor: pointer; overflow: hidden; display: flex; flex-direction: column; position: relative; touch-action: pan-y; user-select: none; box-sizing: border-box; }
+.scribe-pdf-viewer .scribe-library-card { border: 1px solid color-mix(in srgb, var(--scribe-ink) 14%, transparent); border-radius: 8px; background: var(--scribe-surface); cursor: pointer; overflow: hidden; display: flex; flex-direction: column; position: relative; touch-action: pan-y; user-select: none; }
 .scribe-pdf-viewer .scribe-library-card:not(.folder)::before { content: ''; position: absolute; left: 0; top: 0; width: 100%; aspect-ratio: 3 / 4; z-index: 1; background: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-canvas)); outline: 1.5px dashed var(--scribe-accent); outline-offset: -7.5px; border-radius: 2px; opacity: 0; pointer-events: none; }
 .scribe-pdf-viewer .scribe-library-card.dragging::before { opacity: 1; transition: opacity 140ms ease; }
-@media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-card.dragging::before, .scribe-pdf-viewer .scribe-library-card.folder.dragging .fstrip::before { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-card.dragging::before, .scribe-pdf-viewer .scribe-library-card.folder.dragging .scribe-library-fold::after { transition: none; } }
 .scribe-pdf-viewer .scribe-library-row.dragging { opacity: .3; }
 /* A drag's stage holds its ghost and return flight; a clip-path set at release keeps the flight under the bars. */
 .scribe-library-stage { position: fixed; inset: 0; z-index: 9999; pointer-events: none; }
@@ -496,8 +497,6 @@ const addLibraryStyles = () => {
 /* The searchability ring: a 16-unit drawing whose backing disc sits just inside its outer stroke, so no rim shows past the stroke. */
 .scribe-pdf-viewer .scribe-library-ring { --ring-ink: #3c4554; --ring-wait: #9dbbf0; --ring-run: #c9daf7; --ring-ok: #267a4a; position: absolute; z-index: 2; box-sizing: border-box; width: 20px; height: 20px; margin: 0; padding: 0; border: 0; border-radius: 50%; background: none; cursor: pointer; filter: drop-shadow(0 1px 2px rgba(20, 30, 60, .16)); }
 .scribe-pdf-viewer[data-theme="dark"] .scribe-library-ring { --ring-ink: #b8c2d1; --ring-wait: color-mix(in srgb, var(--scribe-accent) 48%, var(--scribe-surface)); --ring-run: color-mix(in srgb, var(--scribe-accent) 28%, var(--scribe-surface)); --ring-ok: var(--scribe-diff-added); filter: drop-shadow(0 1px 2px rgba(0, 0, 0, .5)); }
-/* A transform transition on the button would composite it, which in the folder column re-rasterizes the scaled fold around it for the length of the transition. */
-/* The hover and press therefore grow the drawing by its size. */
 .scribe-pdf-viewer .scribe-library-ring > svg { display: block; width: 100%; height: 100%; overflow: visible; pointer-events: none; transition: width .12s ease, height .12s ease, margin .12s ease; }
 .scribe-pdf-viewer .scribe-library-ring circle, .scribe-pdf-viewer .scribe-library-ring path { fill: none; }
 .scribe-pdf-viewer .scribe-library-ring .bk { fill: var(--scribe-surface); }
@@ -527,9 +526,9 @@ const addLibraryStyles = () => {
 @media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-ring > svg { transition: none; } }
 .scribe-pdf-viewer .scribe-library-card > .scribe-library-ring { top: 6px; right: 6px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-card > .scribe-library-ring { top: 4px; right: 4px; width: 18px; height: 18px; }
-.scribe-pdf-viewer .scribe-library-fold > .front > .scribe-library-ring { right: 5px; bottom: 5px; width: 18px; height: 18px; }
-/* The column scales the whole fold down, so the ring is sized up by the same factor to stay 16px on screen. */
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-fold > .front > .scribe-library-ring { width: calc(16px / var(--fold-fit, 1)); height: calc(16px / var(--fold-fit, 1)); }
+/* The inset is 5px of the native 150x30 flap as shares, so it shrinks with the fold in a narrow column. */
+.scribe-pdf-viewer .scribe-library-fold > .front > .scribe-library-ring { right: 3.3333%; bottom: 16.6667%; width: 18px; height: 18px; }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-fold > .front > .scribe-library-ring { width: 16px; height: 16px; }
 .scribe-pdf-viewer .scribe-library-row.cf .nm .th { position: relative; display: flex; flex-shrink: 0; }
 .scribe-pdf-viewer .scribe-library-row.cf .nm .th > .scribe-library-ring { right: -4px; bottom: -3px; width: 16px; height: 16px; }
 .scribe-pdf-viewer .scribe-library-fold.mini > .scribe-library-ring { right: -1px; bottom: -1px; width: 15px; height: 15px; z-index: 11; }
@@ -770,15 +769,17 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-pathitem.drop { background: color-mix(in srgb, var(--scribe-accent) 16%, var(--scribe-surface)); box-shadow: inset 0 0 0 1.5px var(--scribe-accent); color: var(--scribe-ink); }
 .scribe-pdf-viewer .scribe-library-pathbar .sep { color: var(--scribe-ink-3); padding: 0 3px; }
 .scribe-pdf-viewer .scribe-library-card.folder .fstrip { display: flex; justify-content: center; align-items: center; min-height: 89px; box-sizing: border-box; padding: 11px 10px 10px; }
-.scribe-pdf-viewer .scribe-library-fold { position: relative; display: block; flex: none; --fold-back: color-mix(in srgb, var(--scribe-ink) 12%, var(--scribe-surface)); --fold-front: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-surface)); --fold-line: color-mix(in srgb, var(--scribe-ink) 22%, transparent); }
-.scribe-pdf-viewer .scribe-library-fold > svg { position: absolute; left: 0; top: 0; display: block; overflow: visible; }
-.scribe-pdf-viewer .scribe-library-fold > svg path { fill: var(--fold-back); stroke: var(--fold-line); stroke-width: 1; }
+/* The fold's parts sit at shares of its 150x68 drawing (40x32 mini), so a size set by CSS scales them; the strokes stay 1px like the flap's border. */
+.scribe-pdf-viewer .scribe-library-fold { position: relative; display: block; flex: none; width: 150px; height: 68px; --fold-back: color-mix(in srgb, var(--scribe-ink) 12%, var(--scribe-surface)); --fold-front: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-surface)); --fold-line: color-mix(in srgb, var(--scribe-ink) 22%, transparent); }
+.scribe-pdf-viewer .scribe-library-fold.mini { width: 40px; height: 32px; }
+.scribe-pdf-viewer .scribe-library-fold > svg { position: absolute; left: 0; top: 0; display: block; width: 100%; height: 100%; overflow: visible; }
+.scribe-pdf-viewer .scribe-library-fold > svg path { fill: var(--fold-back); stroke: var(--fold-line); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .scribe-pdf-viewer .scribe-library-fold .paper { position: absolute; background: #fff; box-shadow: 0 0 0 1px var(--scribe-line-strong); overflow: hidden; isolation: isolate; transition: left 140ms ease, top 140ms ease, opacity 140ms ease, box-shadow 140ms ease; }
 .scribe-pdf-viewer .scribe-library-fold .paper img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; transition: opacity 140ms ease, filter 140ms ease; }
 .scribe-pdf-viewer .scribe-library-fold .paper::after { content: ''; position: absolute; inset: 0; box-sizing: border-box; pointer-events: none; opacity: 0; transition: opacity 140ms ease; }
 /* Keep the folder flap above stacked and fading-out .paper elements. */
-.scribe-pdf-viewer .scribe-library-fold .front { position: absolute; left: 0; right: 0; bottom: 0; height: 30px; box-sizing: border-box; z-index: 10; background: var(--fold-front); border: 1px solid var(--fold-line); border-radius: 2px 2px 4px 4px; transform-origin: 50% 100%; transition: transform 160ms ease; }
-.scribe-pdf-viewer .scribe-library-fold.mini .front { height: 14px; border-radius: 1.5px 1.5px 2.5px 2.5px; }
+.scribe-pdf-viewer .scribe-library-fold .front { position: absolute; left: 0; right: 0; bottom: 0; height: 44.1176%; box-sizing: border-box; z-index: 10; background: var(--fold-front); border: 1px solid var(--fold-line); border-radius: 2px 2px 4px 4px; transform-origin: 50% 100%; transition: transform 160ms ease; }
+.scribe-pdf-viewer .scribe-library-fold.mini .front { height: 43.75%; border-radius: 1.5px 1.5px 2.5px 2.5px; }
 .scribe-pdf-viewer .scribe-library-fold.mini .paper { box-shadow: 0 0 0 .5px var(--scribe-line-strong); }
 .scribe-pdf-viewer .scribe-library-fold .paper.reserved { box-shadow: 0 0 0 1px transparent; }
 .scribe-pdf-viewer .scribe-library-fold .paper.reserved img { opacity: .4; filter: grayscale(.5); }
@@ -787,6 +788,9 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-card.folder.drop .scribe-library-fold, .scribe-pdf-viewer .scribe-library-row.folder.drop .scribe-library-fold { --fold-back: color-mix(in srgb, var(--scribe-accent) 30%, var(--scribe-surface)); --fold-front: color-mix(in srgb, var(--scribe-accent) 18%, var(--scribe-surface)); --fold-line: var(--scribe-accent); }
 .scribe-pdf-viewer .scribe-library-card.folder.drop .scribe-library-fold .front, .scribe-pdf-viewer .scribe-library-row.folder.drop .scribe-library-fold .front { transform: perspective(260px) rotateX(-12deg); }
 .scribe-pdf-viewer .scribe-library-card.folder.landed, .scribe-pdf-viewer .scribe-library-row.folder.landed { transition: background-color 400ms ease, border-color 400ms ease, box-shadow 400ms ease; }
+/* A folder card's size sits against the right edge with no dot before it, at least 2px from the count; the dot stays in the text, hidden, so the overflow tooltip reads as a line. */
+.scribe-pdf-viewer .scribe-library-card.folder .meta > .fact + .fact { margin-left: auto; padding-left: 2px; }
+.scribe-pdf-viewer .scribe-library-card.folder .meta > .fact > .sep { display: none; }
 /* The undo line never wraps: its text gives way so Undo is not the part the one-line height hides. */
 .scribe-pdf-viewer .scribe-library-card.folder .meta.live { opacity: 1; color: var(--scribe-ink-2); gap: 6px; flex-wrap: nowrap; white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-card.folder .meta.live > .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -794,9 +798,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-card.folder .meta .undo, .scribe-pdf-viewer .scribe-library-row.folder .undo { color: var(--scribe-accent); font-weight: 600; cursor: pointer; }
 .scribe-pdf-viewer .scribe-library-card.folder .meta .undo:hover, .scribe-pdf-viewer .scribe-library-row.folder .undo:hover { text-decoration: underline; }
 @media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-fold .paper, .scribe-pdf-viewer .scribe-library-fold .paper img, .scribe-pdf-viewer .scribe-library-fold .paper::after, .scribe-pdf-viewer .scribe-library-fold .front { transition: none; } }
-.scribe-pdf-viewer .scribe-library-card.folder .meta.hasatt { opacity: 1; color: var(--scribe-ink-3); }
-.scribe-pdf-viewer .scribe-library-card.folder .meta .att, .scribe-pdf-viewer .scribe-library-row.folder .att { color: var(--scribe-ink-2); font-weight: 600; }
-.scribe-pdf-viewer .scribe-library-card.folder .meta .att.bad, .scribe-pdf-viewer .scribe-library-row.folder .att.bad { color: var(--scribe-danger); }
 .scribe-pdf-viewer .scribe-library-row.folder .roll { color: var(--scribe-ink-3); font-variant-numeric: tabular-nums; font-size: 12.5px; }
 .scribe-pdf-viewer .scribe-library-row.folder .roll.pg { font-size: 13px; }
 /* A zero flex basis makes the tally yield its whole width before the name yields any. */
@@ -811,10 +812,10 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-row.folder.drop { background: color-mix(in srgb, var(--scribe-accent) 14%, var(--scribe-surface)); box-shadow: inset 0 0 0 2px var(--scribe-accent); }
 .scribe-pdf-viewer .scribe-library-card.folder.own { background: color-mix(in srgb, var(--scribe-ink) 3%, var(--scribe-surface)); border-color: color-mix(in srgb, var(--scribe-ink) 38%, transparent); box-shadow: none; }
 .scribe-pdf-viewer .scribe-library-row.folder.own { background: color-mix(in srgb, var(--scribe-ink) 3%, var(--scribe-surface)); box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--scribe-ink) 38%, transparent); }
-.scribe-pdf-viewer .scribe-library-card.folder .fstrip { position: relative; }
-.scribe-pdf-viewer .scribe-library-card.folder .fstrip::before { content: ''; position: absolute; left: calc(50% - 75px); top: 11px; width: 150px; height: 68px; box-sizing: border-box; border: 1.5px dashed var(--scribe-accent); border-radius: 4px; background: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-canvas)); opacity: 0; pointer-events: none; }
-.scribe-pdf-viewer .scribe-library-card.folder.dragging .fstrip::before { opacity: 1; transition: opacity 140ms ease; }
-.scribe-pdf-viewer .scribe-library-card.folder.dragging .fstrip > .scribe-library-fold { visibility: hidden; }
+/* While its card is dragged, the fold itself shows as a dashed slot, so the slot has the fold's size and place in any card. */
+.scribe-pdf-viewer .scribe-library-card.folder .scribe-library-fold::after { content: ''; position: absolute; inset: 0; box-sizing: border-box; border: 1.5px dashed var(--scribe-accent); border-radius: 4px; background: color-mix(in srgb, var(--scribe-ink) 5%, var(--scribe-canvas)); opacity: 0; pointer-events: none; }
+.scribe-pdf-viewer .scribe-library-card.folder.dragging .scribe-library-fold::after { opacity: 1; transition: opacity 140ms ease; }
+.scribe-pdf-viewer .scribe-library-card.folder.dragging .scribe-library-fold > * { visibility: hidden; }
 .scribe-pdf-viewer .scribe-library-card.folder.vacated { border-style: dashed; cursor: default; }
 .scribe-pdf-viewer .scribe-library-card.folder.vacated:hover { border-color: color-mix(in srgb, var(--scribe-ink) 14%, transparent); }
 .scribe-pdf-viewer .scribe-library-card.folder.vacated .scribe-library-fold, .scribe-pdf-viewer .scribe-library-row.folder.vacated .scribe-library-fold { opacity: .35; }
@@ -2130,10 +2131,13 @@ export function createLibraryInstance(viewer, opts) {
     viewer.pdfViewerElem.classList.add('scribe-group-drag');
     viewer._beginSidebarResize();
     const onMove = (/** @type {PointerEvent} */ ev) => {
-      const want = startW + ev.clientX - startX;
+      const want = Math.round(startW + ev.clientX - startX);
       // Without a toolbar there is no toggle to reopen a thrown-closed column.
-      closing = !!colToggle && want < COLUMN_MIN_W - 60;
-      columnW = Math.max(COLUMN_MIN_W, Math.min(columnMax(), want));
+      const close = !!colToggle && want < COLUMN_MIN_W - 60;
+      const width = Math.max(COLUMN_MIN_W, Math.min(columnMax(), want));
+      if (width === columnW && close === closing) return;
+      closing = close;
+      columnW = width;
       surface.classList.toggle('closing', closing);
       layoutColumn();
     };
@@ -2220,16 +2224,8 @@ export function createLibraryInstance(viewer, opts) {
   };
   const fitColBar = () => {
     if (colHead.hidden || colBar.hidden || viewSeg.parentElement !== colBar) return;
-    // Unhide before the colSearchOpen early return and before need() sums visible child widths.
+    // Unhidden before need() sums visible child widths.
     colMoreBtn.hidden = false;
-    // CSS fades the bar controls out while searching, so fold them into the menu without setting `hidden`, which snaps them to `display: none`.
-    if (colSearchOpen) {
-      folded.view = true;
-      folded.sort = true;
-      folded.new = !readOnly;
-      folded.refresh = !readOnly;
-      return;
-    }
     viewSeg.hidden = false;
     colViewBtn.hidden = true;
     sortBtn.classList.remove('icon-only');
@@ -2272,8 +2268,8 @@ export function createLibraryInstance(viewer, opts) {
     let width;
     if (searchField.parentElement === colBar) {
       if (!colSearchOpen) return;
-      // .searching transitions to width: calc(100% - 40px) and padding: 0 8px, so searchField reaches its open size only after the animation.
-      width = colBar.clientWidth - 40 - parseFloat(style.borderLeftWidth) - parseFloat(style.borderRightWidth) - 16;
+      // .searching transitions to width: calc(100% - 16px) and padding: 0 8px, so searchField reaches its open size only after the animation.
+      width = colBar.clientWidth - 16 - parseFloat(style.borderLeftWidth) - parseFloat(style.borderRightWidth) - 16;
     } else {
       if (searchField.getAnimations().length) return;
       width = searchField.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
@@ -2308,6 +2304,7 @@ export function createLibraryInstance(viewer, opts) {
   };
   const openColSearch = ({ focus = true, still = false } = {}) => {
     if (storageOpen) closeStorage();
+    for (const dropdown of [moreDropdown, sortDropdown, viewDropdown, newDropdown, filterDropdown]) dropdown.close();
     if (!colSearchOpen) setColSearch(true, { still });
     if (!focus) return;
     searchInput.focus({ preventScroll: true });
@@ -3041,11 +3038,6 @@ export function createLibraryInstance(viewer, opts) {
     if (folded.refresh && !readOnly && controlsIn === 'bar' && !folderActions.length) {
       section('');
       item('Refresh folder', { icon: MENU_REFRESH_SVG }, () => refreshBtn.click());
-    }
-    // The open search field fades the funnel out with the other bar controls.
-    if (controlsIn === 'col' && colSearchOpen && filterable()) {
-      section('');
-      item('Filter…', { icon: slotIcon('filter16'), on: fieldFiltersOn() }, () => filterDropdown.open(colMoreBtn));
     }
     // Listed at every width, since on macOS the window has no app-menu button and this menu is the only one in it.
     if (folderActions.length) {
@@ -4245,13 +4237,6 @@ export function createLibraryInstance(viewer, opts) {
         }
         const style = getComputedStyle(host);
         const tracks = style.display === 'grid' ? style.gridTemplateColumns.split(' ').filter(Boolean) : [];
-        // Set `--fold-fit` before measuring `sample` because it changes the folder card's height.
-        // The 14px offset subtracts the card's borders and 6px of strip padding on each side.
-        if (host.dataset.band === 'folders-grid') {
-          const track = parseFloat(tracks[0]);
-          if (form !== 'column' || !(track > 0)) host.style.removeProperty('--fold-fit');
-          else host.style.setProperty('--fold-fit', Math.min(1, Math.max(0.2, (track - 14) / 150)).toFixed(3));
-        }
         const rect = sample.getBoundingClientRect();
         if (!rect.height) continue;
         const gapX = parseFloat(style.columnGap) || 0;
@@ -4392,8 +4377,9 @@ export function createLibraryInstance(viewer, opts) {
   };
   body.addEventListener('scroll', placeBandsSoon, { passive: true });
   let bandWidth = 0;
-  const bandObserver = new ResizeObserver(() => {
-    const width = body.clientWidth;
+  const bandObserver = new ResizeObserver(([entry]) => {
+    // CSS grid column counts follow the fractional width, so a sub-pixel resize can change columns while clientWidth stays unchanged.
+    const width = entry.contentRect.width;
     if (width === bandWidth) {
       placeBandsSoon();
       return;
@@ -5441,9 +5427,10 @@ export function createLibraryInstance(viewer, opts) {
   const coverOrder = new Map();
 
   /**
-   * Counts, aggregates, ingest-state tallies, and cover entries over a folder's direct children.
-   * @typedef {{docs: number, subdirs: number, pages: number, bytes: number, added: number, lastOpened: number, failed: number,
-   *   missing: number, queued: number, changed: number, text: TextTally, covers: import('./libraryStore.js').LibraryDocEntry[]}} DirStats
+   * Counts, aggregates, the searchability tally, and cover entries for a folder.
+   * `bytes` and `text` cover every depth, while the other fields cover direct children only.
+   * @typedef {{docs: number, subdirs: number, pages: number, bytes: number, added: number, lastOpened: number,
+   *   text: TextTally, covers: import('./libraryStore.js').LibraryDocEntry[]}} DirStats
    */
   /**
    * A folder's tallies over its direct children.
@@ -5461,10 +5448,6 @@ export function createLibraryInstance(viewer, opts) {
       bytes: 0,
       added: 0,
       lastOpened: 0,
-      failed: 0,
-      missing: 0,
-      queued: 0,
-      changed: 0,
       text: {
         active: false, left: 0, queued: 0, queuedPages: 0, failed: 0, noText: 0, lowQuality: 0, done: false,
       },
@@ -5513,10 +5496,6 @@ export function createLibraryInstance(viewer, opts) {
           found.pages += entry.pageCount || 0;
           if (entry.added > found.added) found.added = entry.added;
           if (entry.lastOpened > found.lastOpened) found.lastOpened = entry.lastOpened;
-          if (entry.status === 'missing') found.missing++;
-          else if (entry.status === 'changed') found.changed++;
-          else if (entry.status === 'error') found.failed++;
-          else if (entry.status === 'pending') found.queued++;
           const ring = textRingOf(p, entry);
           for (let at = cut; at > 0; at = p.lastIndexOf('/', at - 1)) {
             const above = statsFor(p.slice(0, at));
@@ -5569,10 +5548,6 @@ export function createLibraryInstance(viewer, opts) {
       stats.pages += entry.pageCount || 0;
       if (entry.added > stats.added) stats.added = entry.added;
       if (entry.lastOpened > stats.lastOpened) stats.lastOpened = entry.lastOpened;
-      if (entry.status === 'missing') stats.missing++;
-      else if (entry.status === 'changed') stats.changed++;
-      else if (entry.status === 'error') stats.failed++;
-      else if (entry.status === 'pending') stats.queued++;
     }
     for (const dir of manifest.dirs ?? []) {
       const cut = dir.lastIndexOf('/');
@@ -5615,8 +5590,6 @@ export function createLibraryInstance(viewer, opts) {
     const papers = [...covers.slice(0, (mini ? 2 : 3) - incoming.length), ...incoming];
     const fold = document.createElement('span');
     fold.className = mini ? 'scribe-library-fold mini' : 'scribe-library-fold';
-    fold.style.width = `${w}px`;
-    fold.style.height = `${h}px`;
     // The back panel and its tab are one path, so the tab's shoulder meets the panel without a seam.
     const r = mini ? 2.5 : 4;
     const tabLen = Math.round(w * 0.29) - r - 4;
@@ -5634,7 +5607,9 @@ export function createLibraryInstance(viewer, opts) {
         unhashedPaperKeys.set(entry, key);
       }
       paper.dataset.paper = key;
-      paper.style.cssText = `left:${left0 + i * (pw + gap)}px;top:${lift[i]}px;width:${pw}px;height:${ph}px;`;
+      const x = ((left0 + i * (pw + gap)) / w) * 100;
+      const y = (lift[i] / h) * 100;
+      paper.style.cssText = `left:${x.toFixed(4)}%;top:${y.toFixed(4)}%;width:${((pw / w) * 100).toFixed(4)}%;height:${((ph / h) * 100).toFixed(4)}%;`;
       const img = document.createElement('img');
       img.alt = '';
       img.draggable = false;
@@ -5890,15 +5865,16 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
-   * Fill a folder's summary slot with its tallies, or with the undo line while its last drop can still be taken back.
+   * Fill a folder's summary line with its tallies.
+   * Shows the undo line instead when a recent drop into `dirPath` can still be undone.
    * @param {HTMLElement} host
    * @param {string} dirPath
    * @param {ReturnType<typeof dirStatsOf>} stats
-   * @param {boolean} [card] - Whether `host` is a card's line, which lists each fact as its own item and adds the folder's size.
+   * @param {boolean} [card] - Format for a folder card, showing count and size.
    */
   const fillFolderLine = (host, dirPath, stats, card = false) => {
     host.textContent = '';
-    host.classList.remove('hasatt', 'live');
+    host.classList.remove('live');
     host.removeAttribute('title');
     if (undoInfo && undoInfo.dir === dirPath) {
       host.classList.add('live');
@@ -5907,20 +5883,11 @@ export function createLibraryInstance(viewer, opts) {
       return;
     }
     if (card) {
-      // CSS hides wrapped facts past the first line on cards, so problem counts come before subfolder counts and size.
-      const unit = form === 'column' ? 'doc' : 'document';
-      /** @type {(string | [string, string])[]} */
       const facts = [];
-      if (stats.docs) facts.push(`${countFormat.format(stats.docs)} ${unit}${stats.docs === 1 ? '' : 's'}`);
-      if (stats.failed) facts.push([`${countFormat.format(stats.failed)} failed`, 'att bad']);
-      if (stats.missing) facts.push([`${countFormat.format(stats.missing)} missing`, 'att bad']);
-      if (stats.queued) facts.push([`${countFormat.format(stats.queued)} queued`, 'att']);
-      if (stats.changed) facts.push([`${countFormat.format(stats.changed)} changed`, 'att']);
-      if (stats.subdirs) facts.push(`${countFormat.format(stats.subdirs)} folder${stats.subdirs === 1 ? '' : 's'}`);
-      if (stats.bytes) facts.push(fmtBytes(stats.bytes));
-      if (!facts.length) facts.push('Empty');
-      appendFacts(host, facts);
-      if (stats.failed || stats.missing || stats.queued || stats.changed) host.classList.add('hasatt');
+      if (stats.docs) facts.push(`${countFormat.format(stats.docs)} ${form === 'column' ? 'doc' : 'document'}${stats.docs === 1 ? '' : 's'}`);
+      else if (stats.subdirs) facts.push(`${countFormat.format(stats.subdirs)} folder${stats.subdirs === 1 ? '' : 's'}`);
+      if (stats.bytes) facts.push(fmtBytes(stats.bytes, 2));
+      appendFacts(host, facts.length ? facts : ['Empty']);
       return;
     }
     const parts = [];
@@ -5929,23 +5896,6 @@ export function createLibraryInstance(viewer, opts) {
     const base = document.createElement('span');
     base.textContent = parts.length ? parts.join(' · ') : 'Empty';
     host.appendChild(base);
-    const danger = [];
-    if (stats.failed) danger.push(`${countFormat.format(stats.failed)} failed`);
-    if (stats.missing) danger.push(`${countFormat.format(stats.missing)} missing`);
-    const soft = [];
-    if (stats.queued) soft.push(`${countFormat.format(stats.queued)} queued`);
-    if (stats.changed) soft.push(`${countFormat.format(stats.changed)} changed`);
-    for (const [text, bad] of [[danger.join(' · '), true], [soft.join(' · '), false]]) {
-      if (!text) continue;
-      const sep = document.createElement('span');
-      sep.textContent = '·';
-      host.appendChild(sep);
-      const att = document.createElement('span');
-      att.className = bad ? 'att bad' : 'att';
-      att.textContent = /** @type {string} */ (text);
-      host.appendChild(att);
-    }
-    if (danger.length || soft.length) host.classList.add('hasatt');
   };
 
   /**
@@ -5964,7 +5914,6 @@ export function createLibraryInstance(viewer, opts) {
       card.classList.add('drop');
       previewFolder(card, dirPath, inFlight);
     } else {
-      if (!(undoInfo && undoInfo.dir === dirPath) && !card.classList.contains('own')) card.style.minHeight = '';
       morphFold(parts.strip, buildFold(stats.covers));
     }
     syncDirRing(card, dirPath, stats.text);
@@ -5980,9 +5929,6 @@ export function createLibraryInstance(viewer, opts) {
    */
   const previewFolder = (elem, dirPath, entries) => {
     const isCard = elem.classList.contains('scribe-library-card');
-    // The card keeps at least its resting height from the hover until the undo line goes.
-    // Shrinking it would shift the cards below when the undo line appears.
-    if (isCard && !elem.style.minHeight) elem.style.minHeight = `${elem.getBoundingClientRect().height}px`;
     const stats = dirStatsOf(dirPath);
     const strip = /** @type {?HTMLElement} */ (isCard ? elem.querySelector(':scope > .fstrip') : elem.querySelector('.nm > .fthumb'));
     if (strip) morphFold(strip, buildFold(stats.covers.filter((entry) => !entries.includes(entry)), !isCard, entries));
@@ -5994,12 +5940,9 @@ export function createLibraryInstance(viewer, opts) {
    */
   const markOwnFolder = (elem) => {
     const isCard = elem.classList.contains('scribe-library-card');
-    // A two-line tally collapsing to the one-line "Already here" would shrink the card and shift the cards below.
-    if (isCard && !elem.style.minHeight) elem.style.minHeight = `${elem.getBoundingClientRect().height}px`;
     const host = /** @type {HTMLElement} */ (isCard ? elem.querySelector(':scope > .body > .meta') : elem.querySelector(viewMode === 'list' ? '.nm .m2' : '.nm .cnt'));
     host.textContent = '';
     host.removeAttribute('title');
-    host.classList.remove('hasatt');
     host.classList.add('live');
     const t = document.createElement('span');
     t.className = 't';
@@ -9876,8 +9819,8 @@ export function createLibraryInstance(viewer, opts) {
         // Offsets and sizes mirror the CSS for row left padding, card border and thumbnail ratio, and folder fold size and padding.
         if (band.tops) return new DOMRect(left + 8, top, band.itemW - 8, band.tops[at + 1] - band.tops[at]);
         if (!relPath.endsWith('/')) return new DOMRect(left + 1, top + 1, band.itemW - 2, ((band.itemW - 2) * 4) / 3);
-        const fit = parseFloat(band.host.style.getPropertyValue('--fold-fit')) || 1;
-        return new DOMRect(left + 1 + (band.itemW - 2 - 150 * fit) / 2, top + 1 + (form === 'column' ? 8 : 11), 150 * fit, 68 * fit);
+        const foldW = form === 'column' ? Math.min(150, band.itemW - 14) : 150;
+        return new DOMRect(left + 1 + (band.itemW - 2 - foldW) / 2, top + 1 + (form === 'column' ? 8 : 11), foldW, (foldW * 68) / 150);
       }
       return null;
     },

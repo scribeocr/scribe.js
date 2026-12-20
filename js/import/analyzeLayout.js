@@ -676,13 +676,15 @@ function profileDocument(pages, opts, feats, carryOut) {
         || (Math.abs(f.size - bodySize) <= bodySize * 0.1 && !f.allCaps && f.nChar >= 4);
       if (!bodyLike) continue;
       let above = null; let below = null; // nearest in-column (horizontally overlapping) neighbours
-      for (let j = i - 1; j >= 0; j--) {
+      // Equal-top entries are always skipped by the same-row check below, so jumping past them is exact.
+      // Keep the adjacent equal-top guard because binary search is slower than a short walk on pages without equal-top rows.
+      for (let j = (i > 0 && arr[i - 1].top === f.top ? firstOfSameTop(arr, i) : i) - 1; j >= 0; j--) {
         const g = arr[j];
         if (f.top - g.top <= bodySize * 0.2) continue; // same row, other column
         if (f.top - g.top > nbWindow) break;
         if (g.left < f.right && f.left < g.right) { above = g; break; }
       }
-      for (let j = i + 1; j < arr.length; j++) {
+      for (let j = (i + 1 < arr.length && arr[i + 1].top === f.top ? lastOfSameTop(arr, i) : i) + 1; j < arr.length; j++) {
         const g = arr[j];
         if (g.top - f.top <= bodySize * 0.2) continue;
         if (g.top - f.top > nbWindow) break;
@@ -1984,13 +1986,15 @@ function classifyLineRoles(pages, opts, feats, profile, notes, carryOut) {
       f.gapAbove = Infinity;
       f.belowFeat = null;
       f.aboveFeat = null;
-      for (let j = i - 1; j >= 0 && i - j <= 80; j--) {
+      // Equal-top entries are always skipped by the same-row check below, and the 80-entry cap counts them so results match scanning from i.
+      // Keep the adjacent equal-top guard because binary search is slower than a short walk on pages without equal-top rows.
+      for (let j = (i > 0 && arr[i - 1].top === f.top ? firstOfSameTop(arr, i) : i) - 1; j >= 0 && i - j <= 80; j--) {
         const g = arr[j];
         if (f.top - g.top <= Math.min(f.height, g.height) * 0.5) continue; // same row (other column/fragment)
         if (f.top - g.top > leading * 3.5) break;
         if (g.left < f.right && f.left < g.right) { f.gapAbove = f.top - g.bottom; f.aboveFeat = g; break; }
       }
-      for (let j = i + 1; j < arr.length && j - i <= 80; j++) {
+      for (let j = (i + 1 < arr.length && arr[i + 1].top === f.top ? lastOfSameTop(arr, i) : i) + 1; j < arr.length && j - i <= 80; j++) {
         const g = arr[j];
         if (g.top - f.top <= Math.min(f.height, g.height) * 0.5) continue;
         if (g.top - f.top > leading * 3.5) break;
@@ -3434,9 +3438,9 @@ function geometricBreak(f, prev, model, curParFirst) {
   // A hanging marker starts a new paragraph even after a full prior line, where the justified ends-early rule cannot fire.
   if (f.hangMarker) return { newPar: true, reason: 'hanging marker' };
 
-  // A drawn line in the vertical gap between prev and f is a block boundary the geometry alone misses.
   // The strict line.y > prev.bottom bound excludes text underlines, which sit inside their line's bbox rather than in the gap.
-  if (prev.page === f.page) {
+  // Keep the redundant f.top > prev.bottom guard, because without it the loop scans every graphic line for each touching or overlapping cell pair on dense grid pages and dominates parse time.
+  if (prev.page === f.page && f.top > prev.bottom) {
     const graphicLines = model.pageGraphicLines && model.pageGraphicLines.get(f.page);
     if (graphicLines) {
       const spanLeft = Math.min(prev.left, f.left);
@@ -4174,6 +4178,32 @@ function gapThreshold(pitches, fallbackLeading, sorted) {
 const LN_LEADER = '·•∙⋅‧․'; // middle dot, bullet, bullet-operator, dot-operator, hyphenation point, one-dot leader
 const LN_LEADER_RE = new RegExp(`^[${LN_LEADER}]+$`);
 const LN_INT_RE = new RegExp(`^[${LN_LEADER}]*(\\d{1,4})[${LN_LEADER}]*$`);
+/**
+ * Index of the first entry of the top-sorted array whose top equals that of entry `i`.
+ * @param {Array<LineFeat>} arr
+ * @param {number} i
+ */
+function firstOfSameTop(arr, i) {
+  const top = arr[i].top;
+  let lo = 0;
+  let hi = i;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid].top < top) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
+/**
+ * Index of the last entry of the top-sorted array whose top equals that of entry `i`.
+ * @param {Array<LineFeat>} arr
+ * @param {number} i
+ */
+function lastOfSameTop(arr, i) {
+  const top = arr[i].top;
+  let lo = i;
+  let hi = arr.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid].top <= top) lo = mid + 1; else hi = mid; }
+  return lo - 1;
+}
+
 /**
  * Leading line-number of a line, tolerating leader dots that decorate transcript line numbers.
  * prefixWords counts the leading dots, the integer, and any trailing dots, so words[prefixWords] is the first body word.

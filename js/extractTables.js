@@ -97,14 +97,20 @@ export function extractSingleTableContent(pageObj, boxes, rowBounds = null, opts
   // Unlike when exporting to text, anything not in a rectangle is excluded by default
   // priorityArr.fill(boxesArr.length+1);
 
-  // When the page angle is within 0.05 degrees of zero, `rotateLine` is a no-op, so the original bbox can be tested before cloning.
+  // Matches the 0.05-degree no-op threshold in ocr.rotateLine.
+  // Nothing below mutates a line or its words, so unrotated pages skip cloning.
   const unrotated = Math.abs(pageObj.angle) <= 0.05;
   const outsideTable = (/** @type {bbox} */ b) => b.left > tableBox.right || b.right < tableBox.left || b.top > tableBox.bottom || b.bottom < tableBox.top;
 
+  const lastWantedBottom = rowBounds && maxRows < rowBounds.length ? rowBounds[maxRows - 1] : Infinity;
   for (let i = 0; i < pageObj.lines.length; i++) {
     if (unrotated && outsideTable(pageObj.lines[i].bbox)) continue;
-    const lineObj = ocr.cloneLine(pageObj.lines[i]);
-    ocr.rotateLine(lineObj, pageObj.angle * -1, pageObj.dims);
+    if (unrotated && pageObj.lines[i].bbox.top > lastWantedBottom) continue;
+    let lineObj = pageObj.lines[i];
+    if (!unrotated) {
+      lineObj = ocr.cloneLine(lineObj);
+      ocr.rotateLine(lineObj, pageObj.angle * -1, pageObj.dims);
+    }
 
     // Skip lines that are entirely outside the table
     if (outsideTable(lineObj.bbox)) continue;
@@ -169,15 +175,8 @@ export function extractSingleTableContent(pageObj, boxes, rowBounds = null, opts
   // Split lines into separate arrays for each column
   // let lastCol = -1;
   /** @type {Array<Array<{word: OcrWord, box: bbox}>>} */
-  const colArr = [];
-  for (let i = 0; i < boxesArr.length; i++) {
-    colArr.push([]);
-    for (let j = 0; j < wordPriorityArr.length; j++) {
-      if (wordPriorityArr[j] === i) {
-        colArr[colArr.length - 1].push({ word: wordArr[j], box: boxArr[j] });
-      }
-    }
-  }
+  const colArr = boxesArr.map(() => []);
+  for (let j = 0; j < wordPriorityArr.length; j++) colArr[wordPriorityArr[j]].push({ word: wordArr[j], box: boxArr[j] });
 
   // For each array, sort all words by lower bound.
   // The following steps assume that the words are ordered.

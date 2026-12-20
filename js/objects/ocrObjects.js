@@ -430,7 +430,17 @@ const deletePageWords = (page, ids) => {
         j--;
         // If there are no words left in this line, delete the line
         if (page.lines[i].words.length === 0) {
+          const line = page.lines[i];
           page.lines.splice(i, 1);
+          const par = line.par;
+          if (par) {
+            const at = par.lines.indexOf(line);
+            if (at >= 0) par.lines.splice(at, 1);
+            if (par.lines.length === 0) {
+              const k = page.pars.indexOf(par);
+              if (k >= 0) page.pars.splice(k, 1);
+            }
+          }
           i--;
           break;
         // If there are still words in this line, re-calculate the line bounding box.

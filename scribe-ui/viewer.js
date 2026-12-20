@@ -661,6 +661,8 @@ export class ScribeViewer {
     this._modeStatus = null;
     /** @type {?(open: boolean) => void} Fired when the Edit Text line editor opens or closes. */
     this._editTextEditorOpenChanged = null;
+    /** @type {?() => void} Re-derives the Edit Text mode's selection frames after lines were replaced. */
+    this._editTextRefreshFrames = null;
 
     /**
      * Pointer type ('mouse' | 'touch' | 'pen') of the most recent canvas pointerdown.
@@ -1593,6 +1595,7 @@ export class ScribeViewer {
     if (!res) return false;
     if (res.surface === 'page' || !res.pages) {
       this._rebuildPages(Math.max(0, Math.min(this.state.cp.n, this.doc.pageMetrics.length - 1)));
+      this._editTextRefreshFrames?.();
       if (this.onEditCallback) this.onEditCallback(null);
       if (this.onPageEditCallback) this.onPageEditCallback();
       return true;
@@ -1601,8 +1604,8 @@ export class ScribeViewer {
     // A layout repaint replaces the overlay DOM, so live selection handles go stale and are dropped first.
     const layoutRepaint = (n) => (this.state.layoutMode && this.rowDistance(n, this.state.cp.n) < 2) || this.overlayGroupsRenderIndices.includes(n);
     if ([...pageSet].some(layoutRepaint)) this.destroyControls();
-    // A word rebuild replaces the spans a selection's handles hang on, so the selection is dropped with them.
-    if (res.surface === 'words') this.destroyControls();
+    // Word edits and restored pages replace the word spans that selection handles attach to, so drop the selection first.
+    if (res.surface === 'words' || res.surface === 'content') this.destroyControls();
     for (const n of pageSet) {
       this.refreshPageRaster(n);
       this.renderWords(n);
@@ -1624,6 +1627,7 @@ export class ScribeViewer {
     }
     // The tools rebuild the comments panel directly after annotation edits, so undo makes the same call.
     if (this._rebuildCommentsPanel) this._rebuildCommentsPanel();
+    this._editTextRefreshFrames?.();
     if (this.onEditCallback) this.onEditCallback(res.pages);
     return true;
   }

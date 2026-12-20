@@ -15,7 +15,7 @@ import { ca } from '../../js/canvasAdapter.js';
 import { renderPdfPage } from '../_renderPdfPage.js';
 import { ASSETS_PATH, LANG_PATH, readAssetBytes } from './_paths.js';
 import { orientedJpeg } from './_exifJpeg.js';
-import { strayFields } from './_ocrFields.js';
+import { NO_PARAGRAPH_FAULTS, paragraphFaults, strayFields } from './_ocrFields.js';
 import { docPages, expectSamePage } from './_pages.js';
 
 /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
@@ -816,6 +816,9 @@ describe('Check export for .pdf files.', () => {
       .toBe('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36');
     expect(subsetMeta.lang, 'catalog /Lang lost on a rebuild export').toBe('en');
     expect(subsetMeta.structTree, 'catalog /StructTreeRoot lost on a rebuild export').toBe(true);
+    const subsetText = new TextDecoder('latin1').decode(new Uint8Array(exportedPdf));
+    expect((subsetText.match(/\/wiki\/Iris_sibirica/g) || []).length, 'a page-subset export carried a link address of an omitted page').toBe(0);
+    expect(getMetadata(new Uint8Array(reorderedPdf)).structTree, 'a full-length reorder export lost the structure tree').toBe(true);
     expect(subsetMeta.viewerPreferences, 'catalog /ViewerPreferences lost on a rebuild export').toBe(true);
 
     // A subset export writes twice: the rebuild mints an identifier, then the overlay updates its changing element.
@@ -1764,6 +1767,7 @@ describe('Check native text line deletion and replacement survive .scribe persis
   /** @type {ArrayBuffer} */
   let noCharsPdf;
   let strays;
+  let parFaults;
   let standardObj;
   let sessionObj;
   /** @type {string} */
@@ -1796,6 +1800,7 @@ describe('Check native text line deletion and replacement survive .scribe persis
       kind: 'path',
     }]);
     strays = strayFields(srcDoc);
+    parFaults = paragraphFaults(srcDoc);
     srcDoc.assistantChats.chats.push({
       id: 'c-test-1',
       title: 'Highlight the key passages',
@@ -1862,6 +1867,7 @@ describe('Check native text line deletion and replacement survive .scribe persis
   test('Edited pages leave no undeclared fields on OCR words or chars', () => {
     expect(strays.word, 'edit-time data was written onto OcrWord, so it serializes into every .scribe export').toEqual([]);
     expect(strays.char, 'edit-time data was written onto OcrChar, so it serializes into every .scribe export').toEqual([]);
+    expect(parFaults, 'a text edit left a paragraph listing a line the page no longer has').toEqual(NO_PARAGRAPH_FAULTS);
   });
 
   test('Standard .scribe carries no app session data while the session save carries it all', () => {

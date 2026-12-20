@@ -306,7 +306,7 @@ export function detectTableRegions(pageObj, paths, scale, visualHeightPts, boxOr
   const provisionalGrids = strictAllGrids.filter((t) => t.provisionalTopOpen);
   const strictGrids = strictAllGrids.filter((t) => !t.provisionalTopOpen && t.detectionMethod === 'grid-strong');
   const columnDividerTables = strictAllGrids.filter((t) => t.detectionMethod === 'column-divider');
-  const segGrids = detectSegmentedHLineGrids(pageObj, paths, scale, visualHeightPts, boxOriginX, boxOriginY, textUnderlines);
+  const segGrids = detectSegmentedHLineGrids(pageObj, paths, scale, visualHeightPts, boxOriginX, boxOriginY, textUnderlines, pathData);
   const gridTables = [...strictGrids];
   for (const st of segGrids) {
     let blocked = false;
@@ -933,20 +933,24 @@ function makeRowBandCandidates(rbr, baseCand, lines) {
 function groupLinesIntoRows(lines) {
   /** @type {Array<{y: number, lineIndices: number[]}>} */
   const rows = [];
+  /** Running sum of line top coordinates for each row. */
+  const sums = [];
   for (let i = 0; i < lines.length; i++) {
     const top = lines[i].bbox.top;
     let added = false;
-    for (const row of rows) {
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
       if (Math.abs(top - row.y) <= 5) {
         row.lineIndices.push(i);
-        // Update average y
-        row.y = row.lineIndices.reduce((sum, idx) => sum + lines[idx].bbox.top, 0) / row.lineIndices.length;
+        sums[r] += top;
+        row.y = sums[r] / row.lineIndices.length;
         added = true;
         break;
       }
     }
     if (!added) {
       rows.push({ y: top, lineIndices: [i] });
+      sums.push(top);
     }
   }
   rows.sort((a, b) => a.y - b.y);
@@ -1470,17 +1474,15 @@ function classifyPaths(paths, scale, visualHeightPts, pageObj, boxOriginX = 0, b
   }
 
   // An hLine whose x-extent matches a single text line just above it is that line's underline, not a table border.
+  const linesByBottom = pageObj.lines.map((line) => line.bbox).sort((a, b) => a.bottom - b.bottom);
   const filteredHLines = hLinesKept.filter((hl) => {
     if (underlineRowMembers.has(hl)) return true;
-    for (const line of pageObj.lines) {
-      const lineBottom = line.bbox.bottom;
-      const yDist = Math.abs(hl.y - lineBottom);
-      if (yDist > 5) continue;
-      const lineLeft = line.bbox.left;
-      const lineRight = line.bbox.right;
-      if (Math.abs(hl.left - lineLeft) < 10 && Math.abs(hl.right - lineRight) < 10) {
-        return false;
-      }
+    let lo = 0;
+    let hi = linesByBottom.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (linesByBottom[mid].bottom < hl.y - 5) lo = mid + 1; else hi = mid; }
+    for (let k = lo; k < linesByBottom.length && linesByBottom[k].bottom <= hl.y + 5; k++) {
+      const b = linesByBottom[k];
+      if (Math.abs(hl.left - b.left) < 10 && Math.abs(hl.right - b.right) < 10) return false;
     }
     return true;
   });
@@ -2435,15 +2437,21 @@ function detectStrictGrids(pageObj, paths, scale, visualHeightPts, boxOriginX = 
   };
   const union = (a, b) => { const ra = find(a); const rb = find(b); if (ra !== rb) parent[ra] = rb; };
 
-  for (let i = 0; i < hLines.length; i++) {
+  const hOrder = Array.from(hLines, (_, i) => i).sort((p, q) => hLines[p].y - hLines[q].y || p - q);
+  for (let oi = 0; oi < hOrder.length; oi++) {
+    const i = hOrder[oi];
     const a = hLines[i];
-    for (let j = i + 1; j < hLines.length; j++) {
+    for (let oj = oi + 1; oj < hOrder.length; oj++) {
+      const j = hOrder[oj];
       const b = hLines[j];
-      if (Math.abs(a.y - b.y) <= TOL
-          && Math.min(a.right, b.right) >= Math.max(a.left, b.left) - TOL) {
+      if (b.y - a.y > TOL) break;
+      if (Math.min(a.right, b.right) >= Math.max(a.left, b.left) - TOL) {
         union(i, j);
       }
     }
+  }
+  for (let i = 0; i < hLines.length; i++) {
+    const a = hLines[i];
     for (let j = 0; j < vLines.length; j++) {
       const v = vLines[j];
       // Crossing is decided by the two ink rectangles touching, not by midline proximity.
@@ -3006,12 +3014,18 @@ function tryDetectColumnDividerTable(hs, vs, pageObj) {
   const rows = [];
   let headerBandBottom = spanTop;
   let inHeader = true;
+  /** @type {Array<Array<number>>} */
+  const bandMembers = Array.from({ length: bandEdges.length - 1 }, () => []);
+  for (const i of regionLineIdxs) {
+    const l = lines[i];
+    const baseline = l.bbox.bottom - (l.bbox.bottom - l.bbox.top) * 0.2;
+    let lo = 0;
+    let hi = bandEdges.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (bandEdges[mid] <= baseline) lo = mid + 1; else hi = mid; }
+    if (lo >= 1 && lo < bandEdges.length) bandMembers[lo - 1].push(i);
+  }
   for (let bi = 0; bi + 1 < bandEdges.length; bi++) {
-    const bandIdxs = regionLineIdxs.filter((i) => {
-      const l = lines[i];
-      const baseline = l.bbox.bottom - (l.bbox.bottom - l.bbox.top) * 0.2;
-      return baseline >= bandEdges[bi] && baseline < bandEdges[bi + 1];
-    });
+    const bandIdxs = bandMembers[bi];
     if (bandIdxs.length === 0) continue;
     let logical = null;
     if (inHeader) {
@@ -3062,19 +3076,23 @@ function tryDetectColumnDividerTable(hs, vs, pageObj) {
   if (colFillCount.filter((c) => c === 0).length > (colBounds.length - 1) * 0.1) return null;
   // A line crossed by text row after row is a diagram connector running through box labels, not a column boundary.
   // Spanner and title rows legitimately cross one, which is what the tolerance allows for.
-  for (const sx of separators) {
-    let crossingRows = 0;
-    for (const r of rows) {
-      let crosses = false;
-      for (const li of r.lineIndices) {
-        for (const w of lines[li].words) {
-          if (w.bbox.left < sx - 2 && w.bbox.right > sx + 2) { crosses = true; break; }
-        }
-        if (crosses) break;
+  const sepSorted = [...separators].sort((a, b) => a - b);
+  const crossingRowsBySep = new Int32Array(sepSorted.length);
+  const crossedInRow = new Uint8Array(sepSorted.length);
+  for (const r of rows) {
+    crossedInRow.fill(0);
+    for (const li of r.lineIndices) {
+      for (const w of lines[li].words) {
+        let lo = 0;
+        let hi = sepSorted.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (sepSorted[mid] <= w.bbox.left + 2) lo = mid + 1; else hi = mid; }
+        for (let k = lo; k < sepSorted.length && sepSorted[k] < w.bbox.right - 2; k++) crossedInRow[k] = 1;
       }
-      if (crosses) crossingRows++;
     }
-    if (crossingRows > rows.length * 0.25) return null;
+    for (let k = 0; k < sepSorted.length; k++) if (crossedInRow[k]) crossingRowsBySep[k]++;
+  }
+  for (let k = 0; k < sepSorted.length; k++) {
+    if (crossingRowsBySep[k] > rows.length * 0.25) return null;
   }
 
   /** @type {{columnAnchors: number[], bandTop: number, bandBottom: number, confidence: 'strong'} | null} */
@@ -3190,10 +3208,11 @@ function tryDetectColumnDividerTable(hs, vs, pageObj) {
  * @param {number} [boxOriginX=0]
  * @param {number} [boxOriginY=0]
  * @param {Array<{left: number, right: number, y: number}>} [textUnderlines] - thin bars the word matcher consumed as text underlines; excluded from line segments.
+ * @param {?ReturnType<typeof classifyPaths>} [classified] - The page's classified paths when the caller already has them.
  * @returns {DetectedTable[]}
  */
-function detectSegmentedHLineGrids(pageObj, paths, scale, visualHeightPts, boxOriginX = 0, boxOriginY = 0, textUnderlines = []) {
-  const pathData = classifyPaths(paths, scale, visualHeightPts, pageObj, boxOriginX, boxOriginY, textUnderlines);
+function detectSegmentedHLineGrids(pageObj, paths, scale, visualHeightPts, boxOriginX = 0, boxOriginY = 0, textUnderlines = [], classified = null) {
+  const pathData = classified || classifyPaths(paths, scale, visualHeightPts, pageObj, boxOriginX, boxOriginY, textUnderlines);
   if (pathData.hLines.length < 3) return [];
 
   const hLineClusters = clusterHLinesByXExtent(pathData.hLines);

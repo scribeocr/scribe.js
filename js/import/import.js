@@ -760,7 +760,6 @@ export async function importFiles(doc, files, options = {}) {
     await doc.images.openMainPDF(pdfFiles[0], { usePdfSharedBuffer, pdfWorkerN: options.pdfWorkerN, pinned: options.pinned });
 
     pageCountImage = doc.images.pageCount;
-    doc.images.loadCount = doc.images.pageCount;
   } else if (doc.inputData.imageMode) {
     pageCountImage = imageFiles.length;
   }
@@ -1019,7 +1018,6 @@ export async function importFiles(doc, files, options = {}) {
       const imgWrapper = new ImageWrapper(i, bytes, 'native');
       doc.pageMetrics[i] = new PageMetrics(imageUtils.getDims(imgWrapper));
       doc.images.nativeSrc[i] = imgWrapper;
-      doc.images.loadCount++;
       doc.progressHandler({ n: i, type: 'importImage', info: { } });
     }
   }
@@ -1071,7 +1069,6 @@ export async function importFiles(doc, files, options = {}) {
         });
         doc.inputData.pageCount = savedOrder.length;
         doc.images.pageCount = savedOrder.length;
-        doc.images.loadCount = savedOrder.length;
       } else {
         doc.warningHandler({ message: 'The session refers to pages the source file does not have, so the source page order is kept.' });
       }

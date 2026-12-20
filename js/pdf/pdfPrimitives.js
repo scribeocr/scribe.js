@@ -463,54 +463,109 @@ export function parseDictEntries(dictBody) {
   const len = dictBody.length;
   let i = 0;
 
+  // White space is the regex class `\s`: ASCII by code, and anything above 0x7F through the class itself.
   while (i < len) {
-    while (i < len && /\s/.test(dictBody[i])) i++;
+    let c = dictBody.charCodeAt(i);
+    while (i < len && (c === 0x20 || (c >= 0x09 && c <= 0x0D) || (c > 0x7F && /\s/.test(dictBody[i])))) c = dictBody.charCodeAt(++i);
     if (i >= len) break;
-    if (dictBody[i] !== '/') { i++; continue; }
-    i++;
-    let name = '';
-    while (i < len && !/[\s/<>[\](){}%]/.test(dictBody[i])) { name += dictBody[i]; i++; }
-    while (i < len && /\s/.test(dictBody[i])) i++;
+    if (c !== 0x2F) { i++; continue; }
+    const nameStart = ++i;
+    for (; i < len; i++) {
+      c = dictBody.charCodeAt(i);
+      if (c === 0x20 || (c >= 0x09 && c <= 0x0D) || c === 0x2F || c === 0x3C || c === 0x3E || c === 0x5B || c === 0x5D
+        || c === 0x28 || c === 0x29 || c === 0x7B || c === 0x7D || c === 0x25 || (c > 0x7F && /\s/.test(dictBody[i]))) break;
+    }
+    const name = dictBody.slice(nameStart, i);
+    c = dictBody.charCodeAt(i);
+    while (i < len && (c === 0x20 || (c >= 0x09 && c <= 0x0D) || (c > 0x7F && /\s/.test(dictBody[i])))) c = dictBody.charCodeAt(++i);
     if (i >= len) break;
 
     const valueStart = i;
-    const ch = dictBody[i];
-    if (ch === '<' && dictBody[i + 1] === '<') {
-      const sub = extractDict(dictBody, i);
-      i += sub.length;
-    } else if (ch === '[') {
-      let depth = 1; i++;
-      while (i < len && depth > 0) {
-        if (dictBody[i] === '[') depth++;
-        else if (dictBody[i] === ']') depth--;
-        i++;
-      }
-    } else if (ch === '(') {
-      let depth = 1; i++;
-      while (i < len && depth > 0) {
-        if (dictBody[i] === '\\') { i += 2; continue; }
-        if (dictBody[i] === '(') depth++;
-        else if (dictBody[i] === ')') depth--;
-        i++;
-      }
-    } else if (ch === '<') {
-      while (i < len && dictBody[i] !== '>') i++;
-      if (i < len) i++;
-    } else if (ch === '/') {
-      i++;
-      while (i < len && !/[\s/<>[\](){}%]/.test(dictBody[i])) i++;
-    } else {
-      const indirectMatch = /^(\d+)\s+(\d+)\s+R/.exec(dictBody.slice(i));
-      if (indirectMatch) {
-        i += indirectMatch[0].length;
-      } else {
-        while (i < len && !/[\s/<>[\]]/.test(dictBody[i])) i++;
-      }
-    }
+    i = dictValueEnd(dictBody, i);
     entries.push({ name, valueText: dictBody.slice(valueStart, i) });
   }
 
   return entries;
+}
+
+/**
+ * Return the index just past the dict value starting at `i`.
+ * @param {string} body - Dict text without the outer `<<` / `>>`.
+ * @param {number} i - Index of the value's first non-whitespace character.
+ * @returns {number}
+ */
+export function dictValueEnd(body, i) {
+  const len = body.length;
+  const c = body.charCodeAt(i);
+  if (c === 0x3C && body.charCodeAt(i + 1) === 0x3C) return i + extractDict(body, i).length;
+  if (c === 0x5B) {
+    let depth = 1;
+    i++;
+    while (i < len && depth > 0) {
+      const cc = body.charCodeAt(i);
+      if (cc === 0x28) {
+        i += readLiteralToken(body, i).length;
+        continue;
+      }
+      if (cc === 0x25) {
+        while (i < len && body.charCodeAt(i) !== 0x0A && body.charCodeAt(i) !== 0x0D) i++;
+        continue;
+      }
+      if (cc === 0x5B) depth++;
+      else if (cc === 0x5D) depth--;
+      i++;
+    }
+    return i;
+  }
+  if (c === 0x28) {
+    let depth = 1;
+    i++;
+    while (i < len && depth > 0) {
+      const cc = body.charCodeAt(i);
+      if (cc === 0x5C) {
+        i += 2;
+        continue;
+      }
+      if (cc === 0x28) depth++;
+      else if (cc === 0x29) depth--;
+      i++;
+    }
+    return i;
+  }
+  if (c === 0x3C) {
+    const close = body.indexOf('>', i);
+    return close === -1 ? len : close + 1;
+  }
+  if (c === 0x2F) {
+    for (i++; i < len; i++) {
+      const cc = body.charCodeAt(i);
+      if (cc === 0x20 || (cc >= 0x09 && cc <= 0x0D) || cc === 0x2F || cc === 0x3C || cc === 0x3E || cc === 0x5B || cc === 0x5D
+        || cc === 0x28 || cc === 0x29 || cc === 0x7B || cc === 0x7D || cc === 0x25 || (cc > 0x7F && /\s/.test(body[i]))) break;
+    }
+    return i;
+  }
+  // An indirect reference is digits, white space, digits, white space and `R`; the classes are disjoint, so no scan needs to back off.
+  let j = i;
+  while (j < len && body.charCodeAt(j) >= 0x30 && body.charCodeAt(j) <= 0x39) j++;
+  const numEnd = j;
+  for (; j < len; j++) {
+    const cc = body.charCodeAt(j);
+    if (!(cc === 0x20 || (cc >= 0x09 && cc <= 0x0D) || (cc > 0x7F && /\s/.test(body[j])))) break;
+  }
+  const genStart = j;
+  while (j < len && body.charCodeAt(j) >= 0x30 && body.charCodeAt(j) <= 0x39) j++;
+  const genEnd = j;
+  for (; j < len; j++) {
+    const cc = body.charCodeAt(j);
+    if (!(cc === 0x20 || (cc >= 0x09 && cc <= 0x0D) || (cc > 0x7F && /\s/.test(body[j])))) break;
+  }
+  if (numEnd > i && genStart > numEnd && genEnd > genStart && j > genEnd && body.charCodeAt(j) === 0x52) return j + 1;
+  for (; i < len; i++) {
+    const cc = body.charCodeAt(i);
+    if (cc === 0x20 || (cc >= 0x09 && cc <= 0x0D) || cc === 0x2F || cc === 0x3C || cc === 0x3E || cc === 0x5B || cc === 0x5D
+      || (cc > 0x7F && /\s/.test(body[i]))) break;
+  }
+  return i;
 }
 
 /**

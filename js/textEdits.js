@@ -10,20 +10,17 @@ import { EDIT_FACE_FAMILIES, EDIT_FACE_FAMILY_NAMES } from './pdf/textPatch.js';
 /** @typedef {import('./objects/ocrObjects.js').OcrPage} OcrPage */
 
 /**
- * Snapshot a line for undo.
- * A restored clone gets `page` re-attached but keeps `par` null.
- * Paragraphs are derived state and are not re-derived here.
- * @param {OcrLine} line
+ * Restore a page snapshot on `layer` and re-share it with other layers borrowing its PDF text.
+ * @param {import('./containers/pageStore.js').PageStore} store
+ * @param {number} n
+ * @param {string} layer
+ * @param {import('./containers/pageStore.js').PageSnapshot} snap
  */
-function snapshotLine(line) {
-  const { page, par } = line;
-  line.page = null;
-  line.par = null;
-  try {
-    return structuredClone(line);
-  } finally {
-    line.page = page;
-    line.par = par;
+function restorePage(store, n, layer, snap) {
+  store.restore(n, layer, snap);
+  for (const name of store.names) {
+    if (name === layer || !store.hasPage(n, name) || !store.snapshot(n, name)?.borrowed) continue;
+    if (store.pageCounts(n, name)?.textSource === 'pdf') store.sharePage(n, layer, name);
   }
 }
 
@@ -191,6 +188,7 @@ export async function deleteTextLines(doc, lines, label = 'Deleted text') {
   const refused = [];
   let k = 0;
   let sliceLeft = 20;
+  const layer = /** @type {string} */ (doc.pageStore.active);
   for (const [n, kept] of byPage) {
     const res = results[k];
     k += 1;
@@ -204,7 +202,9 @@ export async function deleteTextLines(doc, lines, label = 'Deleted text') {
     }
     sliceLeft -= 1;
     const entryPage = doc.pageStore.held(() => {
-      const page = /** @type {OcrPage} */ (doc.getPage(n));
+      const before = doc.pageStore.snapshot(n, layer);
+      // Load character boxes before deleting words, because the detail record matches them to words by position.
+      const page = /** @type {OcrPage} */ (doc.pageStore.getPage(n, layer, true));
       const nt = nativeTextForPage(doc, page);
       /** @type {Map<string, OcrLine>} */
       const lineOfFirstWord = new Map();
@@ -218,8 +218,6 @@ export async function deleteTextLines(doc, lines, label = 'Deleted text') {
       }
       /** @type {Array<string>} */
       const wordIds = [];
-      /** @type {Array<{index: number, snap: OcrLine}>} */
-      const lineSnaps = [];
       /** @type {Array<bbox>} */
       const deletedWordBoxes = [];
       for (const line of pageLines) {
@@ -227,10 +225,8 @@ export async function deleteTextLines(doc, lines, label = 'Deleted text') {
           wordIds.push(w.id);
           deletedWordBoxes.push(bboxToPageSpace(w.bbox, line.orientation, page.dims));
         }
-        lineSnaps.push({ index: page.lines.indexOf(line), snap: snapshotLine(line) });
       }
       const deletedIdSet = new Set(wordIds);
-      const twinLines = new Set();
       for (const t of res.twins || []) {
         for (const line of page.lines) {
           if (pageLines.includes(line)) continue;
@@ -241,15 +237,10 @@ export async function deleteTextLines(doc, lines, label = 'Deleted text') {
             wordIds.push(w.id);
             deletedIdSet.add(w.id);
             deletedWordBoxes.push(bboxToPageSpace(w.bbox, line.orientation, page.dims));
-            if (!twinLines.has(line)) {
-              twinLines.add(line);
-              lineSnaps.push({ index: page.lines.indexOf(line), snap: snapshotLine(line) });
-            }
           }
         }
       }
       const annots = removeMarkupOnBoxes(doc, n, deletedWordBoxes);
-      lineSnaps.sort((a, b) => a.index - b.index);
       const replacedRecords = installRecords(doc, n, /** @type {Array<TextPatch>} */ (res.records), res.foldedIds);
       ocr.deletePageWords(page, wordIds.slice());
       /** @type {Record<string, NativeTextWord>} */
@@ -262,7 +253,7 @@ export async function deleteTextLines(doc, lines, label = 'Deleted text') {
         }
       }
       return {
-        n, records: res.records, wordIds, lineSnaps, annots, replacedRecords, ntRemoved,
+        n, layer, before, records: res.records, annots, replacedRecords, ntRemoved,
       };
     });
     if (entryPage) entryPages.push(entryPage);
@@ -337,6 +328,7 @@ export async function replaceTextLine(doc, lineIn, newText, opts) {
 
     const page = line.page;
     const n = page.n;
+    const layer = /** @type {string} */ (doc.pageStore.active);
     const groupId = getRandomAlphanum(10);
     const res = await doc.images.applyTextEdit(n, {
       kind: 'replace',
@@ -348,10 +340,10 @@ export async function replaceTextLine(doc, lineIn, newText, opts) {
     }, groupId);
     if (res.unchanged) return null;
     if (!res.records || !res.lineWords) return { refused: res.refused || 'The worker returned no records.' };
-    if (doc.getPage(n) !== page || !page.lines.includes(line)) return { refused: 'The line changed while it was being edited.' };
-
-    const lineIndex = page.lines.indexOf(line);
-    const lineSnaps = [{ index: lineIndex, snap: snapshotLine(line) }];
+    const before = doc.pageStore.snapshot(n, layer);
+    if (doc.pageStore.readOnlyPage(n, layer) !== page || !page.lines.includes(line)) return { refused: 'The line changed while it was being edited.' };
+    // Load character boxes before replacing words, because the detail record matches them to words by position.
+    doc.pageStore.getPage(n, layer, true);
     const replacedRecords = installRecords(doc, n, res.records, res.foldedIds);
     const byId = new Map(oldWords.map((w) => [w.id, w]));
     /** @type {Array<OcrWord>} */
@@ -391,11 +383,9 @@ export async function replaceTextLine(doc, lineIn, newText, opts) {
       ntPage[nextWords[li].id] = lw.entry;
       ntAdded[nextWords[li].id] = structuredClone(lw.entry);
     });
-    const lineAfterSnaps = [{ index: lineIndex, snap: snapshotLine(line) }];
-    const sweepIds = [...new Set([...oldWords.map((w) => w.id), ...nextWords.map((w) => w.id)])];
     doc.contentEditHistory.record({
       pages: [{
-        n, records: res.records, lineSnaps, lineAfterSnaps, sweepIds, annots, replacedRecords, ntRemoved, ntAdded,
+        n, layer, before, records: res.records, annots, replacedRecords, ntRemoved, ntAdded,
       }],
     }, 'Edited text');
     return { pages: [n], groupId };
@@ -456,11 +446,7 @@ export function deleteImages(doc, items) {
   return deleteGraphics(doc, items.map((it) => ({ n: it.n, rect: it.rect, kind: /** @type {'image'} */ ('image') })));
 }
 
-/**
- * Bounded undo/redo for content edits (native text, images, and paths).
- * Page structure ops have a separate `PageHistory`.
- * Its snapshots carry the record arrays, so content-edit records survive page undo/redo.
- */
+/** Bounded undo/redo for content edits (native text, images, and paths). */
 export class ContentEditHistory {
   static LIMIT = 100;
 
@@ -517,26 +503,14 @@ export class ContentEditHistory {
           for (const { index, record } of p.replacedRecords) recs.splice(Math.min(index, recs.length), 0, record);
         }
       }
-      this.doc.pageStore.held(() => {
-        // Load detail before splicing page.lines, since decodeDetailRecord matches character boxes to words positionally.
-        const page = this.doc.getPage(p.n, { detail: true });
-        if (!page) return;
-        // Remove surviving versions of snapshotted lines, catching partially deleted twin lines via snap.words and new replacement word IDs via sweepIds.
-        const snapWordIds = new Set();
-        for (const { snap } of p.lineSnaps) for (const w of snap.words) snapWordIds.add(w.id);
-        for (const id of p.sweepIds || []) snapWordIds.add(id);
-        for (let i = page.lines.length - 1; i >= 0; i--) {
-          if (page.lines[i].words.some((w) => snapWordIds.has(w.id))) page.lines.splice(i, 1);
-        }
-        for (const { index, snap } of p.lineSnaps) {
-          const restored = structuredClone(snap);
-          restored.page = page;
-          page.lines.splice(Math.min(index, page.lines.length), 0, restored);
-        }
+      if (!p.after) p.after = this.doc.pageStore.snapshot(p.n, p.layer);
+      restorePage(this.doc.pageStore, p.n, p.layer, p.before);
+      // For the 'pdf' layer, native-text entries are stored in the page's detail record and already restored above.
+      if (p.layer !== 'pdf') {
         const ntPage = this.doc.nativeText.pages[p.n] || (this.doc.nativeText.pages[p.n] = {});
         for (const id of Object.keys(p.ntAdded || {})) delete ntPage[id];
         for (const [id, e] of Object.entries(p.ntRemoved)) ntPage[id] = structuredClone(e);
-      });
+      }
       const pageAnnots = this.doc.annotations?.pages?.[p.n];
       if (pageAnnots && p.annots) {
         for (const { index, record } of p.annots) {
@@ -569,25 +543,12 @@ export class ContentEditHistory {
         }
       }
       for (const rec of p.records || [p.record]) recs.push(rec);
-      this.doc.pageStore.held(() => {
-        const page = this.doc.getPage(p.n, { detail: true });
-        if (!page) return;
-        if (p.lineAfterSnaps?.length) {
-          const sweep = new Set(p.sweepIds || []);
-          for (let i = page.lines.length - 1; i >= 0; i--) {
-            if (page.lines[i].words.some((w) => sweep.has(w.id))) page.lines.splice(i, 1);
-          }
-          for (const { index, snap } of p.lineAfterSnaps) {
-            const restored = structuredClone(snap);
-            restored.page = page;
-            page.lines.splice(Math.min(index, page.lines.length), 0, restored);
-          }
-        }
-        if (p.wordIds) ocr.deletePageWords(page, p.wordIds.slice());
+      restorePage(this.doc.pageStore, p.n, p.layer, p.after);
+      if (p.layer !== 'pdf') {
         const ntPage = this.doc.nativeText.pages[p.n] || (this.doc.nativeText.pages[p.n] = {});
         for (const id of Object.keys(p.ntRemoved)) delete ntPage[id];
         for (const [id, e] of Object.entries(p.ntAdded || {})) ntPage[id] = structuredClone(e);
-      });
+      }
       const pageAnnots = this.doc.annotations?.pages?.[p.n];
       if (pageAnnots && p.annots) {
         for (const { record } of p.annots) {

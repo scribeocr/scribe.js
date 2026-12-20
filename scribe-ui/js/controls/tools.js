@@ -3675,8 +3675,12 @@ export function createEditTextTool(initialViewer) {
     // The context menu and touch callout offer "Delete Lines" through these while the mode is on.
     scribe._editTextSelectedLines = eligibleSelectedLines;
     scribe._editTextDeleteSelection = deleteSelectedLines;
-    // A phone-layout flip mid-mode decides whether the lines get hairline boxes at all, so the app re-derives them through this.
-    scribe._editTextRefreshFrames = renderFrames;
+    // Called by the viewer after undo or redo replaces line objects.
+    // The viewer app also calls it when toggling the phone UI, which changes whether lines show hairline boxes.
+    scribe._editTextRefreshFrames = () => {
+      validateSelection();
+      renderFrames();
+    };
 
     /** @param {'bold'|'italic'} prop */
     const selectionStyleState = (prop) => {
@@ -4764,10 +4768,8 @@ export function createEditTextTool(initialViewer) {
         const redo = ev.key === 'y' || ev.shiftKey;
         scribe.clearTextSelection();
         hideHover();
-        if (redo ? scribe.redo() : scribe.undo()) {
-          validateSelection();
-          renderFrames();
-        }
+        if (redo) scribe.redo();
+        else scribe.undo();
         return;
       }
       if (mod && (ev.key === 'c' || ev.key === 'C')) {

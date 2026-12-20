@@ -73,11 +73,18 @@ const REPEAT_FORM_DRAW_TOKENS = 50;
 
 // A filter miss means the exact map or ring lookup behind it would also miss.
 // A filter hit can be a false positive, so it must fall through to that lookup.
-const DEDUP_FILTER_BITS = 20;
-const DEDUP_FILTER_MASK = (1 << DEDUP_FILTER_BITS) - 1;
+let dedupFilterBits = 20;
+let dedupFilterMask = (1 << dedupFilterBits) - 1;
 class PresenceFilter {
   constructor() {
-    this.slots = new Uint16Array(1 << DEDUP_FILTER_BITS);
+    this.slots = new Uint16Array(1 << dedupFilterBits);
+    this.gen = 0;
+  }
+
+  /** Resize the slot table to match `dedupFilterBits`. */
+  resize() {
+    if (this.slots.length === 1 << dedupFilterBits) return;
+    this.slots = new Uint16Array(1 << dedupFilterBits);
     this.gen = 0;
   }
 
@@ -96,7 +103,21 @@ class PresenceFilter {
 let dedupBucketFilter = null;
 /** @type {?PresenceFilter} */
 let dedupTmFilter = null;
-const dedupHash = (a, b, c) => (Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(c, 83492791)) & DEDUP_FILTER_MASK;
+const dedupHash = (a, b, c) => (Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(c, 83492791)) & dedupFilterMask;
+/**
+ * Grow the deduplication presence filters to fit the page's glyph count.
+ * Each filter is capped at 2^22 slots (8 MB) because larger tables measured slower, with extra cache misses costing more than the lookups avoided.
+ * @param {number} glyphCount
+ */
+function sizeDedupFilters(glyphCount) {
+  let bits = 20;
+  while ((1 << bits) < glyphCount * 8 && bits < 22) bits++;
+  if (bits === dedupFilterBits) return;
+  dedupFilterBits = bits;
+  dedupFilterMask = (1 << bits) - 1;
+  if (dedupBucketFilter) dedupBucketFilter.resize();
+  if (dedupTmFilter) dedupTmFilter.resize();
+}
 const SAME_TM_LOOKBACK = 500;
 const sameTmRing = new Float64Array(SAME_TM_LOOKBACK);
 let anchorBaselineScratch = new Float64Array(512);
@@ -1521,6 +1542,7 @@ export function parseSinglePage(page, objCache, n, dpi, type3GlyphMappings, dest
     // The dedup bucket scales with font size because narrow adjacent chars can sit less than 1 unit apart.
     const DEDUP_COORD_OFF = 33554432; // 2^25, biases bucket indices non-negative and sits above any index the 0.25 minimum bucket size can produce
     const DEDUP_COORD_MUL = 67108864; // 2^26, spaces the x bucket above the y bucket so the two never overlap
+    sizeDedupFilters(pageChars.length);
     if (!dedupBucketFilter) dedupBucketFilter = new PresenceFilter();
     const bucketFilter = dedupBucketFilter;
     bucketFilter.next();
@@ -3245,7 +3267,21 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
   // 1-byte or mixed-width codespace ranges (e.g. OneByteIdentityH).
   const isCID = font.type0 || font.isCIDFont;
   const csRanges = font.codespaceRanges;
-  for (const { charCode, numBytes } of decodeTextCodes(str, isCID ? csRanges : null, isCID ? 2 : 1)) {
+  const fixedWidth = isCID && csRanges ? 0 : (isCID ? 2 : 1);
+  const codeIter = fixedWidth ? null : decodeTextCodes(str, csRanges, 2);
+  for (let pos = 0; ; pos += fixedWidth) {
+    let charCode;
+    let numBytes;
+    if (fixedWidth) {
+      if (pos + fixedWidth > str.length) break;
+      charCode = fixedWidth === 2 ? (str.charCodeAt(pos) << 8) | str.charCodeAt(pos + 1) : str.charCodeAt(pos);
+      numBytes = fixedWidth;
+    } else {
+      const step = codeIter.next();
+      if (step.done) break;
+      charCode = step.value.charCode;
+      numBytes = step.value.numBytes;
+    }
     const codeByte = byteOff;
     byteOff += numBytes;
     const toUnicodeValue = font.toUnicode.get(charCode);
@@ -3505,9 +3541,12 @@ export function groupCharsIntoPage(
     const result = [];
     const POS_OFF = 4194304; // 2^22, biases the rounded coordinates non-negative (above any |round(px*100)| on a real page)
     const POS_MUL = 67108864; // 2^26, spaces the x field above the packed (y, orientation) so the fields never overlap
+    sizeDedupFilters(chars.length);
     if (!dedupTmFilter) dedupTmFilter = new PresenceFilter();
     const tmFilter = dedupTmFilter;
     tmFilter.next();
+    const ringLeft = new Float64Array(8);
+    const ringRight = new Float64Array(8);
     for (let i = 0; i < chars.length; i++) {
       const ch = chars[i];
       const xr = Math.round(ch.x * 100);
@@ -3524,7 +3563,9 @@ export function groupCharsIntoPage(
         }
       }
       if (dupeIdx < 0) {
+        const chRight = ch.x + ch.width;
         for (let j = result.length - 1; j >= Math.max(0, result.length - 8); j--) {
+          if (ringRight[j & 7] <= ch.x || ringLeft[j & 7] >= chRight) continue;
           const prev = result[j];
           if (prev.text !== ch.text
               || prev.fontInfo.baseName !== ch.fontInfo.baseName
@@ -3552,11 +3593,15 @@ export function groupCharsIntoPage(
           prev.y = ch.y;
           prev.width = ch.width;
           prev.fontSize = ch.fontSize;
+          ringLeft[dupeIdx & 7] = ch.x;
+          ringRight[dupeIdx & 7] = ch.x + ch.width;
         }
         continue;
       }
       sameTmRing[result.length % SAME_TM_LOOKBACK] = posNum;
       tmFilter.add(tmHash);
+      ringLeft[result.length & 7] = ch.x;
+      ringRight[result.length & 7] = ch.x + ch.width;
       result.push(ch);
     }
     return result;
