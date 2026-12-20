@@ -110,7 +110,6 @@ export function parsePageImages(pageObjText, objCache, options = {}) {
 function extractXObjectsFromResources(objText, objCache, prefix, images, forms, depth, visitedFormObjNums, options) {
   if (depth > options.maxDepth) return;
 
-  // Resolve Resources (may be inline or an indirect reference)
   let resourcesText = objText;
   const resRefMatch = /\/Resources\s+(\d+)\s+\d+\s+R/.exec(objText);
   if (resRefMatch) {

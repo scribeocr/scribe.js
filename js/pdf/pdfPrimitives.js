@@ -893,10 +893,7 @@ export function decodePdfName(name) {
   return name.replace(/#([0-9A-Fa-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
 }
 
-/**
- * PDF whitespace bytes per spec §3.1.1: NUL, HT, LF, FF, CR, SP.
- * @param {number} b
- */
+/** @param {number} b */
 export function isPdfWhitespace(b) {
   return b === 0x20 || b === 0x09 || b === 0x0A || b === 0x0D || b === 0x0C || b === 0x00;
 }

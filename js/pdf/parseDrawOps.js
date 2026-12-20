@@ -2008,7 +2008,6 @@ export function parseDrawOps(
       case 'f': case 'F': // fill (non-zero winding)
         if (operandStack.length > 0) pathAnomalyCount++;
         if (pathAnomalyCount >= corruptionThreshold) { streamCorrupted = true; currentPath = []; operandStack.length = 0; break; }
-        // Per PDF spec §4.4.3, W/W* before a paint operator establishes the clip
         if (pendingClip && currentPath.length > 0) {
           clipStack.push({
             path: currentPath.slice(), ctm: ctm.slice(), evenOdd: pendingClipEvenOdd, textClip: undefined, fromFormObjNum: undefined,

@@ -2,8 +2,9 @@ import {
   findXrefOffset, parseXref, extractRawStreamBytes, findRootObjNum,
   getPageObjects, collectPageTreeObjNums,
 } from '../../pdf/parsePdfUtils.js';
-import { bytesToLatin1, byteIndexOf } from '../../pdf/pdfPrimitives.js';
+import { bytesToLatin1, byteIndexOf, extractDict } from '../../pdf/pdfPrimitives.js';
 import { ObjectCache } from '../../pdf/objectCache.js';
+import { readPageLabelRanges, pageLabelAt, pageLabelsTree } from '../../pdf/structTree.js';
 import {
   traceReferencedObjects,
   buildFullXrefAndTrailer,
@@ -83,7 +84,7 @@ function decryptObjectSliceToText(sliceBytes, oldObjNum, objCache, streamLength 
 }
 
 /**
- * Parse one input PDF enough to enumerate its pages and the set of objects reachable from them, excluding page-tree internal nodes.
+ * Parse one input PDF to collect its pages, reachable objects, and page-label ranges.
  * @param {ArrayBuffer | Uint8Array} input
  */
 function parseMergeSource(input) {
@@ -100,19 +101,25 @@ function parseMergeSource(input) {
   const copySet = traceReferencedObjects(pageTexts, objCache, pageTreeObjNums);
   for (const page of pages) copySet.add(page.objNum);
 
+  const rootNum = findRootObjNum(pdfBytes);
+  const catText = rootNum != null ? objCache.getObjectText(rootNum) : null;
+  const catStart = catText ? catText.indexOf('<<') : -1;
+  const labelRanges = catText && catStart !== -1 ? readPageLabelRanges(objCache, extractDict(catText, catStart).slice(2, -2)) : null;
+
   return {
-    pdfBytes, xrefEntries, objCache, pages, copySet,
+    pdfBytes, xrefEntries, objCache, pages, copySet, labelRanges,
   };
 }
 
 /**
  * Merge multiple PDFs into a single PDF whose pages are the concatenation of all input pages in input order.
  * Page content is never re-rendered.
+ * If any input has page labels, each input's labels are remapped to its output pages and unlabeled inputs are numbered from 1.
  * @param {Array<ArrayBuffer | Uint8Array>} pdfInputs - PDFs in merge order
  * @param {{ outline?: Array<import('../../objects/outlineObjects.js').OutlineNode>, objectMaps?: Array<Map<number, number>> }} [options]
  *   `outline`: a bookmark tree written as the output's `/Outlines`.
  *   Its destinations are indices into the merged page sequence (0-based over all input pages in order).
- *   `objectMaps`: an array the merge fills with one map per input, from the input's object numbers to the output's.
+ *   `objectMaps`: an array the merge fills with one map per input, from input object numbers to output object numbers.
  */
 export async function mergePdfs(pdfInputs, options = {}) {
   if (!Array.isArray(pdfInputs) || pdfInputs.length === 0) {
@@ -303,6 +310,14 @@ export async function mergePdfs(pdfInputs, options = {}) {
       const ocpValue = extractDictKeyValue(catText, '/OCProperties');
       if (ocpValue) extraCatalogKeys += `/OCProperties ${rewriteIndirectRefs(ocpValue, firstMap)}`;
     }
+  }
+  if (sources.some((src) => src.labelRanges)) {
+    /** @type {import('../../pdf/structTree.js').PageLabel[]} */
+    const labels = [];
+    for (const src of sources) {
+      src.pages.forEach((_, j) => labels.push(src.labelRanges ? pageLabelAt(src.labelRanges, j) : { style: 'D', prefix: '', number: j + 1 }));
+    }
+    extraCatalogKeys += `/PageLabels ${pageLabelsTree(labels)}`;
   }
   if (options.outline && options.outline.length) {
     const built = buildOutlineObjects(options.outline, pageObjNumByIndex, nextObjNum);

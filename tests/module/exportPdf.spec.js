@@ -5,6 +5,8 @@ import scribe from '../../scribe.js';
 import { selectOcrPages } from '../../js/pdf/ocrPageSelection.js';
 import { subsetPdf } from '../../js/export/pdf/subsetPdf.js';
 import { mergePdfs } from '../../js/export/pdf/mergePdfs.js';
+import { readPageLabels } from '../../js/pdf/structTree.js';
+import { extractDict, parseDictEntries } from '../../js/pdf/pdfPrimitives.js';
 import { resolveRegionImage } from '../../js/export/export.js';
 import { writePdf } from '../../js/export/pdf/writePdf.js';
 import { imageUtils } from '../../js/objects/imageObjects.js';
@@ -820,6 +822,7 @@ describe('Check export for .pdf files.', () => {
     expect((subsetText.match(/\/wiki\/Iris_sibirica/g) || []).length, 'a page-subset export carried a link address of an omitted page').toBe(0);
     expect(getMetadata(new Uint8Array(reorderedPdf)).structTree, 'a full-length reorder export lost the structure tree').toBe(true);
     expect(subsetMeta.viewerPreferences, 'catalog /ViewerPreferences lost on a rebuild export').toBe(true);
+    expect(readPageLabels(new Uint8Array(exportedPdf)), 'a subset of an unlabeled document gains no label tree').toBe(null);
 
     // A subset export writes twice: the rebuild mints an identifier, then the overlay updates its changing element.
     const subsetId = trailerIdPair(exportedPdf);
@@ -903,6 +906,7 @@ describe('Check export for .pdf files.', () => {
     // Output should be roughly 2× the original.
     expect(mergedBytes.byteLength).toBeGreaterThan(originalBytes.byteLength * 1.5);
     expect(mergedBytes.byteLength).toBeLessThan(originalBytes.byteLength * 2.5);
+    expect(readPageLabels(mergedBytes), 'a merge of unlabeled inputs writes no label tree').toBe(null);
 
     await doc.clear();
     scribe.ScribeDoc.defaults.usePDFText.native.main = true;
@@ -1414,6 +1418,102 @@ describe('Check export for .pdf files.', () => {
   });
 
   afterAll(async () => {
+    await scribe.terminate();
+  });
+});
+
+describe('Check page labels follow their pages through rebuilt PDF exports.', () => {
+  // In Iris (plant) - Wikipedia_AdobePDF123.pdf, the catalog /PageLabels entry is 248 0 R (<</Nums[0 249 0 R]>>).
+  // Object 249 is the single range dictionary <</S/D>>, which labels the three pages 1, 2, and 3.
+  /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
+  let labeledDoc;
+  /** @type {Record<string, Uint8Array>} */
+  const out = {};
+  /** @type {number} */
+  let pagesAfterUndo;
+  /** @type {number} */
+  let subsetPages;
+
+  /**
+   * Read the raw catalog value for `key` from a PDF and return it with the object cache.
+   * @param {Uint8Array} bytes
+   * @param {string} key
+   */
+  const catalogValue = async (bytes, key) => {
+    const { findXrefOffset, parseXref, findRootObjNum } = await import('../../js/pdf/parsePdfUtils.js');
+    const { ObjectCache } = await import('../../js/pdf/objectCache.js');
+    const objCache = new ObjectCache(bytes, parseXref(bytes, findXrefOffset(bytes)));
+    const catText = objCache.getObjectText(/** @type {number} */ (findRootObjNum(bytes))) || '';
+    const value = parseDictEntries(extractDict(catText, catText.indexOf('<<')).slice(2, -2)).find((e) => e.name === key)?.valueText.trim() ?? null;
+    return { value, objCache };
+  };
+
+  beforeAll(async () => {
+    scribe.ScribeDoc.defaults.usePDFText.native.main = true;
+    scribe.ScribeDoc.defaults.keepPDFTextAlways = true;
+    scribe.ScribeDoc.defaults.displayMode = 'invis';
+    scribe.ScribeDoc.defaults.addOverlay = true;
+    labeledDoc = await scribe.openDocument([`${ASSETS_PATH}/Iris (plant) - Wikipedia_AdobePDF123.pdf`]);
+    out.subset = new Uint8Array(/** @type {ArrayBuffer} */ (await labeledDoc.exportData('pdf', { pageArr: [1, 2] })));
+    out.reordered = new Uint8Array(/** @type {ArrayBuffer} */ (await labeledDoc.exportData('pdf', { pageArr: [2, 1, 0] })));
+    out.repeated = new Uint8Array(/** @type {ArrayBuffer} */ (await labeledDoc.exportData('pdf', { pageArr: [1, 1] })));
+    out.untouched = new Uint8Array(/** @type {ArrayBuffer} */ (await labeledDoc.exportData('pdf')));
+    out.sanitized = new Uint8Array(await labeledDoc.stripMetadata());
+    out.merged = new Uint8Array(await mergePdfs([out.subset, out.untouched]));
+    labeledDoc.deletePages([0]);
+    out.sanitizedAfterDelete = new Uint8Array(await labeledDoc.stripMetadata());
+    out.sanitizedNoLabels = new Uint8Array(await labeledDoc.stripMetadata({ stripPageLabels: true }));
+    labeledDoc.undo();
+    pagesAfterUndo = labeledDoc.pageCount;
+    const plainDoc = await scribe.openDocument([`${ASSETS_PATH}/Iris (plant) - Wikipedia_123.pdf`]);
+    const pasted = plainDoc.copyPages([2]);
+    await plainDoc.close();
+    labeledDoc.insertPages(pasted, 2);
+    out.mixed = new Uint8Array(/** @type {ArrayBuffer} */ (await labeledDoc.exportData('pdf')));
+    const reopened = await scribe.openDocument({ pdfFiles: [out.subset.buffer] });
+    subsetPages = reopened.pageCount;
+    await reopened.close();
+  });
+
+  test('A page-subset export keeps each kept page\'s own label in one rebuilt range and leaves the source label objects behind', async () => {
+    expect(readPageLabels(out.subset), 'a page-subset export keeps each kept page\'s own label').toEqual(['2', '3']);
+    expect(subsetPages, 'the subset re-imports with its two pages').toBe(2);
+    const { value, objCache } = await catalogValue(out.subset, 'PageLabels');
+    expect(value?.startsWith('<<'), 'a rebuilt label tree is written inline in the catalog').toBe(true);
+    expect((value?.match(/<</g) || []).length - 1, 'the consecutive labels 2 and 3 coalesce into one range').toBe(1);
+    expect([objCache.getObjectText(248), objCache.getObjectText(249)], 'the source\'s label tree objects orphan when the tree is rebuilt').toEqual([null, null]);
+  });
+
+  test('A reorder export moves each label with its page, and a repeated page index labels both copies alike', () => {
+    expect(readPageLabels(out.reordered), 'a reorder export moves each label with its page').toEqual(['3', '2', '1']);
+    expect(readPageLabels(out.repeated), 'a page exported twice carries its label both times').toEqual(['2', '2']);
+  });
+
+  test('An untouched export and an untouched sanitized copy carry the source label tree as it is', async () => {
+    expect(readPageLabels(out.untouched), 'an untouched export keeps every label').toEqual(['1', '2', '3']);
+    const plain = await catalogValue(out.untouched, 'PageLabels');
+    expect(plain.value, 'an untouched export keeps the catalog\'s reference to the source tree').toBe('248 0 R');
+    expect([plain.objCache.getObjectText(248), plain.objCache.getObjectText(249)], 'an untouched export keeps the source tree objects as written').toEqual(['<</Nums[0 249 0 R]>>', '<</S/D>>']);
+    expect(readPageLabels(out.sanitized), 'a sanitized copy of the whole document keeps every label').toEqual(['1', '2', '3']);
+    expect((await catalogValue(out.sanitized, 'PageLabels')).value, 'an identity rebuild carries the source tree by reference rather than rewriting it').toBe('248 0 R');
+  });
+
+  test('A sanitized export after a page deletion relabels the kept pages, and stripPageLabels removes the catalog key', () => {
+    expect(readPageLabels(out.sanitizedAfterDelete), 'a sanitized export after a page deletion relabels the kept pages').toEqual(['2', '3']);
+    expect(readPageLabels(out.sanitizedNoLabels), 'stripPageLabels leaves no readable label tree').toBe(null);
+    expect(getMetadata(out.sanitizedNoLabels).pageLabels, 'stripPageLabels removes the catalog key itself').toBe(false);
+    expect(pagesAfterUndo, 'undoing the deletion restores the third page before the paste').toBe(3);
+  });
+
+  test('A merge keeps each input\'s own labels, and a page pasted from an unlabeled PDF reads 1 between its labeled neighbors', () => {
+    expect(readPageLabels(out.merged), 'a merge keeps each input\'s own labels').toEqual(['2', '3', '1', '2', '3']);
+    expect(readPageLabels(out.mixed), 'a page pasted from an unlabeled PDF is numbered from 1 while its neighbors keep their labels').toEqual(['1', '2', '1', '3']);
+  });
+
+  afterAll(async () => {
+    scribe.ScribeDoc.defaults.usePDFText.native.main = false;
+    scribe.ScribeDoc.defaults.keepPDFTextAlways = false;
+    await labeledDoc.close();
     await scribe.terminate();
   });
 });

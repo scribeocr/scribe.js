@@ -257,7 +257,6 @@ export async function rewriteContentsStripAndConvert({
   };
 }
 
-/** The keys a resource dictionary may hold (ISO 32000-2 Table 34). */
 const RESOURCE_CATEGORIES = new Set(['ExtGState', 'ColorSpace', 'Pattern', 'Shading', 'XObject', 'Font', 'ProcSet', 'Properties']);
 
 /**

@@ -234,7 +234,6 @@ function executePathOperators(tokens, collect) {
 
   /**
    * Record the placed footprint of an image by transforming the unit square through the live CTM.
-   * An image always paints the unit square (PDF 32000-2 section 8.9.4), so its pixel dimensions do not affect the footprint.
    * @param {number} [objNum]
    */
   function recordImagePlacement(objNum) {

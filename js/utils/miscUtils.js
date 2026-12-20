@@ -726,3 +726,24 @@ export async function collectBytes(chunks) {
   for await (const part of chunks) parts.push(part);
   return concatBytes(parts);
 }
+
+/**
+ * Convert a number to a Roman numeral.
+ * @param {number} num
+ * @returns {string}
+ */
+export const toRoman = (num) => {
+  const romanNumerals = [
+    ['M', 1000], ['CM', 900], ['D', 500], ['CD', 400],
+    ['C', 100], ['XC', 90], ['L', 50], ['XL', 40],
+    ['X', 10], ['IX', 9], ['V', 5], ['IV', 4], ['I', 1],
+  ];
+  let result = '';
+  for (const [letter, value] of romanNumerals) {
+    while (num >= /** @type {number} */ (value)) {
+      result += letter;
+      num -= /** @type {number} */ (value);
+    }
+  }
+  return result;
+};

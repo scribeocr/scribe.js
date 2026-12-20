@@ -555,12 +555,10 @@ export function extractStream(pdfBytes, objOffset, objCache = null, objNum = -1)
   let { data } = raw;
   const { dictText } = raw;
 
-  // Parse filter chain: /Filter /Name or /Filter [/Name1 /Name2 ...] or /Filter N 0 R (indirect)
   // Use dictText (before stream keyword) to avoid matching inline image dicts inside stream content.
   let filterArrayMatch = /\/Filter\s*\[([\s\S]*?)\]/.exec(dictText);
   let filterSingleMatch = /\/Filter\s*\/([^\s/<>[\]]+)/.exec(dictText);
   if (!filterArrayMatch && !filterSingleMatch && objCache) {
-    // Handle indirect filter reference: /Filter N M R
     const filterIndirectMatch = /\/Filter\s+(\d+)\s+\d+\s+R/.exec(dictText);
     if (filterIndirectMatch) {
       const filterObjText = objCache.getObjectText(Number(filterIndirectMatch[1]));
@@ -617,7 +615,6 @@ export function extractStream(pdfBytes, objOffset, objCache = null, objNum = -1)
         decodeParmsList.push('');
         di += 4;
       } else if (ch >= '0' && ch <= '9' && objCache) {
-        // Indirect reference: N 0 R
         const refMatch = /^(\d+)\s+\d+\s+R/.exec(dpContent.substring(di));
         if (refMatch) {
           const dpObjText = objCache.getObjectText(Number(refMatch[1]));
@@ -631,7 +628,6 @@ export function extractStream(pdfBytes, objOffset, objCache = null, objNum = -1)
       }
     }
   } else {
-    // Single dict form: /DecodeParms <<...>> or indirect ref /DecodeParms N 0 R
     const dpStart = dictText.indexOf('/DecodeParms');
     if (dpStart !== -1) {
       const afterDP = dictText.substring(dpStart + 12).trim();
@@ -647,7 +643,6 @@ export function extractStream(pdfBytes, objOffset, objCache = null, objNum = -1)
         }
         if (end > 0) decodeParmsList.push(afterDP.substring(0, end));
       } else if (objCache) {
-        // Indirect reference: /DecodeParms N 0 R
         const dpRefMatch = /^(\d+)\s+\d+\s+R/.exec(afterDP);
         if (dpRefMatch) {
           const dpObjText = objCache.getObjectText(Number(dpRefMatch[1]));
@@ -873,7 +868,6 @@ export function parseFormBBox(objText, objCache = null) {
 export function findFormXObjects(containerObjText, objCache, imagesOut) {
   const forms = new Map();
 
-  // Resolve Resources (may be inline or an indirect reference)
   let resourcesText = containerObjText;
   const resRefMatch = /\/Resources\s+(\d+)\s+\d+\s+R/.exec(containerObjText);
   if (resRefMatch) {
@@ -1451,7 +1445,6 @@ export function isOCObjHidden(ocObjNum, offOCGs, objCache) {
  * @returns {boolean}
  */
 function ocmdTextHidden(ocText, offOCGs, objCache) {
-  // /OCGs may be an inline array, a ref to an array, or a ref to a single OCG dict.
   const arrayContent = resolveArrayValue(ocText, 'OCGs', objCache);
   if (arrayContent == null) {
     const singleRef = /\/OCGs\s+(\d+)\s+\d+\s+R/.exec(ocText);

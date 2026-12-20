@@ -255,7 +255,6 @@ export function buildResourceInventory(pdfBytes) {
     const reach = walkResources(page.objText, 0);
     for (const n of reach.images) { const p = images.get(n).pages; if (p[p.length - 1] !== i) p.push(i); }
     for (const key of reach.fonts) { const p = fonts.get(key).pages; if (p[p.length - 1] !== i) p.push(i); }
-    // /Contents is one stream, or an array of them (written inline or as its own object).
     const contentsArr = resolveArrayValue(page.objText, 'Contents', objCache);
     const contentsOne = contentsArr == null ? /\/Contents\s+(\d+)\s+\d+\s+R/.exec(page.objText) : null;
     const refs = contentsArr != null ? [...contentsArr.matchAll(/(\d+)\s+\d+\s+R/g)].map((m) => Number(m[1])) : contentsOne ? [Number(contentsOne[1])] : [];

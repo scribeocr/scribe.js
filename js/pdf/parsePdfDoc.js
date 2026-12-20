@@ -2757,7 +2757,6 @@ function executeTextOperators(tokens, fonts, scale, pageHeightPts, initialCtm, e
   /** @type {Array<any>} */
   const operandStack = [];
 
-  // The PDF spec defines /Artifact marked content as non-content furniture (running heads, page numbers, line numbers), letting tagged docs identify furniture authoritatively instead of by geometry.
   // inheritedTextState.artifact carries the flag into Form XObjects.
   /** @type {Array<{tag: string, mcid: (number|null), art: boolean}>} */
   const mcStack = [];

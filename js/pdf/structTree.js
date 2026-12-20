@@ -1,8 +1,12 @@
-import { findRootObjNum, findInfoObjNum } from './parsePdfUtils.js';
+import {
+  findRootObjNum, findInfoObjNum, findXrefOffset, parseXref, getPageObjects,
+} from './parsePdfUtils.js';
 import {
   extractDict, findTopLevelKeyIndex, parseDictEntries, dictValueEnd, decodePdfName, resolveIntValue, resolveStringValue, resolveDictValue,
-  readLiteralToken, parsePdfLiteralString, parsePdfHexString,
+  readLiteralToken, parsePdfLiteralString, parsePdfHexString, decodePdfString, toUtf16BeHex,
 } from './pdfPrimitives.js';
+import { ObjectCache } from './objectCache.js';
+import { toRoman } from '../utils/miscUtils.js';
 
 const BLOCK = new Set([
   'P', 'H', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'Title', 'Caption', 'BlockQuote',
@@ -70,7 +74,6 @@ function extractBalanced(s, start, open, close) {
   return s.slice(start);
 }
 
-/** PDF white-space characters (ISO 32000-2 Table 1). */
 const WHITE_SPACE = new Set(['\u0000', '\t', '\n', '\f', '\r', ' ']);
 /** PDF white-space and delimiter characters that end a name token. */
 const NAME_END = new Set(['\u0000', '\t', '\n', '\f', '\r', ' ', '/', '[', ']', '<', '>', '(', ')', '{', '}', '%']);
@@ -592,6 +595,131 @@ function readTree(objCache, rootTok, leafKey) {
   };
   walk(rootTok, 0);
   return { pairs, nodeObjNums };
+}
+
+/**
+ * One `/PageLabels` numbering range covering pages from `index` up to the next range.
+ * `style` is the `/S` numbering style (`D`, `R`, `r`, `A`, or `a`), or null for labels with no numeric portion.
+ * @typedef {{index: number, style: ?string, prefix: string, start: number}} PageLabelRange
+ */
+
+/**
+ * One page's label before formatting.
+ * @typedef {{style: ?string, prefix: string, number: number}} PageLabel
+ */
+
+/**
+ * Read a catalog's `/PageLabels` tree into its ranges, sorted by first page index.
+ * Returns null when the catalog has no tree or the tree yields no range.
+ * @param {ObjectCache} objCache
+ * @param {string} catalogBody - The catalog dict's text without its outer `<<` and `>>`.
+ * @returns {?PageLabelRange[]}
+ */
+export function readPageLabelRanges(objCache, catalogBody) {
+  const entry = dictEntries(catalogBody).find((e) => e.name === 'PageLabels');
+  if (!entry || (entry.tok.type !== 'ref' && entry.tok.type !== 'dict')) return null;
+  /** @param {PdfToken} tok */
+  const resolve = (tok) => (tok.type === 'ref' ? parseTokens((objCache.getObjectText(tok.num ?? -1) || '').trim())[0] : tok);
+  /** @type {Map<number, PageLabelRange>} */
+  const byIndex = new Map();
+  for (const { keyTok, valueTok } of readTree(objCache, entry.tok, 'Nums').pairs) {
+    if (keyTok.type !== 'num' || keyTok.val === undefined || keyTok.val < 0) continue;
+    const dictTok = resolve(valueTok);
+    if (!dictTok || dictTok.type !== 'dict') continue;
+    /** @type {PageLabelRange} */
+    const range = {
+      index: keyTok.val, style: null, prefix: '', start: 1,
+    };
+    for (const e of dictEntries(dictTok.text.slice(2, -2))) {
+      const tok = resolve(e.tok);
+      if (!tok) continue;
+      if (e.name === 'S' && tok.type === 'name') range.style = tok.text.slice(1);
+      else if (e.name === 'P' && tok.type === 'str') range.prefix = decodePdfString(tok.text);
+      else if (e.name === 'St' && tok.type === 'num' && tok.val !== undefined && tok.val >= 1) range.start = tok.val;
+    }
+    byIndex.set(range.index, range);
+  }
+  const ranges = [...byIndex.values()].sort((a, b) => a.index - b.index);
+  return ranges.length > 0 ? ranges : null;
+}
+
+/**
+ * Resolve the page label for a 0-based page index from sorted label ranges.
+ * Falls back to 1-based decimal numbering when `pageIndex` precedes the first range.
+ * @param {PageLabelRange[]} ranges - Sorted by `index`.
+ * @param {number} pageIndex
+ * @returns {PageLabel}
+ */
+export function pageLabelAt(ranges, pageIndex) {
+  let lo = 0;
+  let hi = ranges.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (ranges[mid].index <= pageIndex) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (found === -1) return { style: 'D', prefix: '', number: pageIndex + 1 };
+  const range = ranges[found];
+  return { style: range.style, prefix: range.prefix, number: range.start + (pageIndex - range.index) };
+}
+
+/**
+ * Serialize per-page labels as a minimal inline `/PageLabels` number tree dictionary.
+ * @param {PageLabel[]} labels - One per output page, in page order.
+ * @returns {string}
+ */
+export function pageLabelsTree(labels) {
+  /** @type {string[]} */
+  const entries = [];
+  /** @type {?PageLabel} */
+  let open = null;
+  for (let k = 0; k < labels.length; k++) {
+    const label = labels[k];
+    if (open && open.style === label.style && open.prefix === label.prefix && (label.style === null || label.number === labels[k - 1].number + 1)) continue;
+    open = label;
+    const parts = [];
+    if (label.style !== null) parts.push(`/S /${label.style}`);
+    if (label.prefix) parts.push(`/P <${toUtf16BeHex(label.prefix)}>`);
+    if (label.style !== null && label.number !== 1) parts.push(`/St ${label.number}`);
+    entries.push(`${k} <<${parts.join(' ')}>>`);
+  }
+  return `<</Nums [${entries.join(' ')}]>>`;
+}
+
+/**
+ * Read and format the page label for each page of a PDF in page order.
+ * Returns null when the catalog has no usable `/PageLabels` tree.
+ * @param {Uint8Array|ArrayBuffer} pdfBytes
+ * @returns {?string[]}
+ */
+export function readPageLabels(pdfBytes) {
+  const bytes = pdfBytes instanceof Uint8Array ? pdfBytes : new Uint8Array(pdfBytes);
+  const objCache = new ObjectCache(bytes, parseXref(bytes, findXrefOffset(bytes)));
+  const rootNum = findRootObjNum(bytes);
+  const catText = rootNum != null ? objCache.getObjectText(rootNum) : null;
+  const catStart = catText ? catText.indexOf('<<') : -1;
+  if (!catText || catStart === -1) return null;
+  const ranges = readPageLabelRanges(objCache, extractDict(catText, catStart).slice(2, -2));
+  if (!ranges) return null;
+  const labels = [];
+  const pageCount = getPageObjects(objCache).length;
+  for (let i = 0; i < pageCount; i++) {
+    const { style, prefix, number } = pageLabelAt(ranges, i);
+    let numeric = '';
+    if (style === 'D') numeric = String(number);
+    else if (style === 'R' || style === 'r') numeric = style === 'R' ? toRoman(number) : toRoman(number).toLowerCase();
+    else if (style === 'A' || style === 'a') {
+      const letter = String.fromCharCode(65 + ((number - 1) % 26)).repeat(Math.floor((number - 1) / 26) + 1);
+      numeric = style === 'A' ? letter : letter.toLowerCase();
+    }
+    labels.push(prefix + numeric);
+  }
+  return labels;
 }
 
 /**

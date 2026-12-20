@@ -2452,7 +2452,6 @@ function parseExtGStates(pageObjText, objCache) {
   }
   if (!gsDictText) return states;
 
-  // Each GState entry given as an indirect reference: /GS1 N 0 R
   const gsEntryRegex = /\/([^\s/<>[\]]+)\s+(\d+)\s+\d+\s+R/g;
   for (const match of gsDictText.matchAll(gsEntryRegex)) {
     const gsName = match[1];
@@ -2690,7 +2689,6 @@ function parsePageColorSpaces(pageObjText, objCache) {
   }
   if (!csDictText) return colorSpaces;
 
-  // Each color space entry given as an indirect reference: /Cs6 N 0 R
   const csEntryRegex = /\/([^\s/<>[\]]+)\s+(\d+)\s+\d+\s+R/g;
   for (const match of csDictText.matchAll(csEntryRegex)) {
     const csName = match[1];
@@ -3836,8 +3834,6 @@ function parseShadings(pageObjText, objCache) {
     const bboxStr = resolveArrayValue(shObjText, 'BBox', objCache);
     const bbox = bboxStr ? bboxStr.split(/\s+/).map(Number) : null;
 
-    // Extract the shading's /ColorSpace defining text once so the tests below treat its three encodings uniformly.
-    // Those are a scalar name (`/DeviceGray`), an inline array (`[/Separation /Black /DeviceCMYK N 0 R]`), or an indirect reference (`N 0 R`).
     let csText = null;
     const csArrStart = /\/ColorSpace\s*\[/.exec(shObjText);
     if (csArrStart) {
@@ -4037,8 +4033,6 @@ function parsePatterns(pageObjText, objCache) {
     }
     if (!shadingDict) continue;
 
-    // Extract the /ColorSpace defining text once so the family tests below treat all forms alike.
-    // It may be a scalar name (`/DeviceRGB`), an inline array (`[/ICCBased N 0 R]`, `[/Separation ...]`), or an indirect reference (`N 0 R`).
     let patCsText = null;
     const patCsArrStart = /\/ColorSpace\s*\[/.exec(shadingDict);
     if (patCsArrStart) {

@@ -41,7 +41,6 @@ import {
 
 /**
  * Parse a loaded PDF's embedded files, the catalog's `/Names /EmbeddedFiles` name tree.
- * For a portfolio, also the `/Collection` dictionary that presents them (ISO 32000-2 12.3.5, 7.11.4).
  * No stream is decoded here.
  *
  * @param {import('./objectCache.js').ObjectCache} objCache

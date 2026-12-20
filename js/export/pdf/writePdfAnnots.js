@@ -229,8 +229,7 @@ export function buildFreeTextAnnotObjects(annotations, startObjNum, outputDims, 
       str += '<</Type /Annot /Subtype /FreeText';
       str += ` /Rect [${annot.bbox.left} ${pdfRectBottom} ${annot.bbox.right} ${pdfRectTop}]`;
       str += ` /Contents <${toUtf16BeHex(annot.contents)}>`;
-      // /DA is required for FreeText (ISO 32000-2 12.5.6.6).
-      // With no /AP, viewers synthesize the appearance from it.
+      // With no /AP, viewers synthesize the appearance from /DA.
       // /Helv resolves without an /AcroForm /DR in all major viewers.
       str += ` /DA (/Helv ${annot.fontSize} Tf ${r} ${g} ${b} rg)`;
       str += ' /Q 0 /BS <</W 0>> /F 4';

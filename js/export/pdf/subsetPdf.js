@@ -5,7 +5,9 @@ import {
 import {
   extractDict, parseDictEntries, bytesToLatin1, decodePdfName, mergeResources, findTopLevelKeyIndex, resolveArrayValue,
 } from '../../pdf/pdfPrimitives.js';
-import { reconcileStructTree } from '../../pdf/structTree.js';
+import {
+  reconcileStructTree, readPageLabelRanges, pageLabelAt, pageLabelsTree,
+} from '../../pdf/structTree.js';
 import { scanResourceOps } from './resourceOpScan.js';
 import { ObjectCache } from '../../pdf/objectCache.js';
 import { createEmbeddedFontType0 } from './writePdfFonts.js';
@@ -363,15 +365,25 @@ export async function rebuildPdfSubset({
   const catText0 = rootNum0 != null ? objCache.getObjectText(rootNum0) : null;
   const catStart0 = catText0 ? catText0.indexOf('<<') : -1;
   const catBody0 = catStart0 !== -1 ? extractDict(catText0, catStart0).slice(2, -2) : '';
+  const identityPages = pageIndices.length === pages.length && pageIndices.every((v, i) => v === i);
   if (catBody0) {
     catalogKeep = catalogKeepEntries(catBody0, scrub?.opts || {});
     if (!scrub) {
       const xmpEntry = parseDictEntries(catBody0).find((e) => e.name === 'Metadata');
       if (xmpEntry) catalogKeep.push({ name: 'Metadata', valueText: xmpEntry.valueText, tracing: xmpEntry.valueText });
     }
+    const labelsEntry = identityPages ? undefined : catalogKeep.find((k) => k.name === 'PageLabels');
+    if (labelsEntry) {
+      const ranges = readPageLabelRanges(objCache, catBody0);
+      if (ranges) {
+        labelsEntry.valueText = pageLabelsTree(pageIndices.filter((i) => i >= 0 && i < pages.length).map((i) => pageLabelAt(ranges, i)));
+        labelsEntry.tracing = '';
+      } else {
+        catalogKeep = catalogKeep.filter((k) => k !== labelsEntry);
+      }
+    }
     // On a full identity subset with no supplied outline, the source /Outlines' /Dest refs still resolve (kept pages keep their object numbers), so carry it forward verbatim.
     // A subset or reorder rebuilds bookmarks from the remapped `outline` instead (buildOutlineObjects below).
-    const identityPages = pageIndices.length === pages.length && pageIndices.every((v, i) => v === i);
     if (identityPages && !outline) {
       const outlinesEntry = parseDictEntries(catBody0).find((e) => e.name === 'Outlines');
       const outlineRef = outlinesEntry && outlinesEntry.valueText.trim();
