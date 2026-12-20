@@ -7,6 +7,7 @@ import { writeHtmlFragment } from '../../js/export/writeHtml.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
 import { NO_PARAGRAPH_FAULTS, paragraphFaults, strayFields } from './_ocrFields.js';
 import { detectHeadingBookmarks } from '../../js/objects/outlineObjects.js';
+import { hasBrokenFontRun, selectOcrPages } from '../../js/pdf/ocrPageSelection.js';
 import { docPages } from './_pages.js';
 
 const isNode = typeof process !== 'undefined' && process.versions && process.versions.node;
@@ -500,7 +501,7 @@ describe('Check font size is correctly parsed in PDF imports.', () => {
   });
 });
 
-describe('Check Type0 sibling-font ToUnicode fallback (coca-cola-business-and-sustainability-report-2022.pdf).', () => {
+describe('Check Type0 fonts that name no glyph extract as U+FFFD and route to OCR (coca-cola-business-and-sustainability-report-2022.pdf).', () => {
   beforeAll(async () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/coca-cola-business-and-sustainability-report-2022.pdf`]);
   });
@@ -509,20 +510,30 @@ describe('Check Type0 sibling-font ToUnicode fallback (coca-cola-business-and-su
     expect(docPages(doc).length).toBe(15);
   });
 
-  test('Page 1 heading contains "THE COCA" and "BUSINESS & SUSTAINABILITY REPORT" with no control characters', async () => {
-    const lineTexts = doc.getPage(0).lines.map((l) => l.words.map((w) => w.text).join(' '));
-    const headingLine = lineTexts.find((line) => line.includes('BUSINESS & SUSTAINABILITY REPORT'));
-    expect(headingLine).toBeDefined();
-    const heading = /** @type {string} */ (headingLine);
-    expect(heading).toContain('THE COCA');
+  test('Page 1 extracts the glyphs of the fonts that name nothing as U+FFFD, and no glyph of the report as a control character', async () => {
+    const words = doc.getPage(0).lines.flatMap((l) => l.words.map((w) => w.text));
+    expect(words.join('').split('�').length - 1, 'every glyph of the four fonts without a cmap or ToUnicode is U+FFFD').toBe(1842);
+    expect(words.filter((w) => w.includes('�')).length, 'the words set in those fonts').toBe(332);
+    const everyWord = docPages(doc).flatMap((page) => page.lines.flatMap((l) => l.words.map((w) => w.text))).join('');
     // eslint-disable-next-line no-control-regex
-    expect(/[\x00-\x1F]/.test(heading)).toBe(false);
+    expect(everyWord.replace(/[^\x00-\x1F]/g, '').length, 'no glyph index falls through as a control character').toBe(0);
   });
 
-  test('Page 1 contains "Net Operating Revenues, Operating Income and Unit Case Volume by Operating Segment"', async () => {
+  test('Page 1 keeps the text set in the fonts with a ToUnicode', async () => {
     const lineTexts = doc.getPage(0).lines.map((l) => l.words.map((w) => w.text).join(' '));
-    const segmentLine = lineTexts.find((line) => line.includes('Net Operating Revenues, Operating Income and Unit Case Volume by Operating Segment'));
-    expect(segmentLine).toBeDefined();
+    expect(lineTexts.find((line) => line.includes('SUSTAINABILITY REPORT')), 'the heading: "THE COCA-COLA COMPANY" in the font that names nothing, the rest in a ToUnicode font')
+      .toBe(`${'�'.repeat(3)} ${'�'.repeat(9)} ${'�'.repeat(7)} 2022 BUSINESS & SUSTAINABILITY REPORT`);
+    expect(lineTexts.find((line) => line.includes('PORTFOLIO')), 'a line set wholly in a ToUnicode font').toBe('FINANCIAL AND PORTFOLIO DATA');
+  });
+
+  test('Page 1 carries a broken run and is selected for OCR under autoDeep, not under autoShallow', async () => {
+    const stats = /** @type {import('../../js/pdf/ocrPageSelection.js').PageStats[]} */ (doc.inputData.pageStats);
+    const { pdfType } = doc.inputData;
+    expect(pdfType, 'the report stays text-native').toBe('text');
+    expect([stats[0].longestBrokenRun, stats[0].visibleReadableChars], 'page 1: the longest run of glyphs that name nothing, and the readable characters of the ToUnicode fonts').toEqual([229, 532]);
+    expect(hasBrokenFontRun(stats[0]), 'a run of three or more flags the page').toBe(true);
+    expect(selectOcrPages(stats, pdfType, 'autoDeep')[0], 'autoDeep selects the page').toBe(true);
+    expect(selectOcrPages(stats, pdfType, 'autoShallow')[0], 'autoShallow leaves a page with readable body text alone').toBe(false);
   });
 
   afterAll(async () => {

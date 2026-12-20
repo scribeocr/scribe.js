@@ -16,7 +16,7 @@ import { isFullPageImage, FULL_PAGE_IMAGE_MIN } from './ocrPageSelection.js';
 import { layoutFieldValue } from './formFieldLayout.js';
 import { ObjectCache } from './objectCache.js';
 
-import { parsePageFonts, glyphInkBox } from './fonts/parsePdfFonts.js';
+import { parsePageFonts, glyphInkBox, glyphOutlineEmpty } from './fonts/parsePdfFonts.js';
 import { parsePagePaths } from './parsePdfPaths.js';
 import { detectTableRegions } from './detectPdfTables.js';
 import {
@@ -946,6 +946,8 @@ function scorePageChars(chars, bodyTop, bodyBottom) {
   let runMathFont;
   for (let chI = 0; chI < chars.length; chI++) {
     const ch = chars[chI];
+    const codePoint = ch.text.codePointAt(0);
+    const unmapped = codePoint === 0xFFFD;
     if (tally) {
       const font = ch._font;
       if (font !== runFont) {
@@ -953,16 +955,15 @@ function scorePageChars(chars, bodyTop, bodyBottom) {
         runBroken = brokenToUnicodeFont(font);
         runMathFont = undefined;
       }
-      if (runBroken) {
+      if (runBroken || unmapped) {
         brokenRun++;
         if (brokenRun > longestBrokenRun) longestBrokenRun = brokenRun;
       } else {
         brokenRun = 0;
       }
     }
-    const codePoint = ch.text.codePointAt(0);
     if (codePoint === undefined) continue;
-    const readable = tally && !runBroken && !ch.invisible;
+    const readable = tally && !runBroken && !unmapped && !ch.invisible;
     if (readable) {
       // Without a font object, isMathFontChar tests the glyph's own baseName.
       if (runMathFont === undefined || !runFont || typeof runFont !== 'object') runMathFont = isMathFontChar(ch);
@@ -970,7 +971,11 @@ function scorePageChars(chars, bodyTop, bodyBottom) {
       // The pattern matches nothing below U+2102.
       if ((codePoint >= 0x2102 || ch.text.length !== 1) && MATH_CHAR_RE.test(ch.text)) mathCharGlyphs++;
     }
-    if ((codePoint >= 33 && codePoint <= 127) || (codePoint >= 161 && !(codePoint >= 0xE000 && codePoint <= 0xF8FF))) {
+    if (unmapped) {
+      // Count U+FFFD in pua so callers treat unmapped glyphs like private-use glyphs and keep them out of the printable tally.
+      pua++;
+      if (!ch.invisible) visibleAll++;
+    } else if ((codePoint >= 33 && codePoint <= 127) || (codePoint >= 161 && !(codePoint >= 0xE000 && codePoint <= 0xF8FF))) {
       printable++;
       if (!ch.invisible) {
         printableVis++;
@@ -983,7 +988,7 @@ function scorePageChars(chars, bodyTop, bodyBottom) {
     } else if (codePoint >= 0xE000 && codePoint <= 0xF8FF) {
       pua++;
       if (!ch.invisible) visibleAll++;
-    } else if (codePoint < 32 || codePoint === 65533) {
+    } else if (codePoint < 32) {
       control++;
       if (!ch.invisible) { controlVis++; visibleAll++; }
     }
@@ -1037,6 +1042,7 @@ export function determinePdfType(pageStats, pageCount) {
 
 const brokenFontCache = new WeakMap();
 const brokenToUnicodeFont = (f) => {
+  if (f?.unmapped) return true;
   if (!f || !f.toUnicode || f.toUnicode.size === 0) return false;
   const cached = brokenFontCache.get(f);
   if (cached !== undefined) return cached;
@@ -3306,7 +3312,11 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
     if (!unicode) {
       // CFF charset says this CID has no glyph — skip emission and advance.
       if (isCID && font.validCIDs && !font.validCIDs.has(charCode)) continue;
-      unicode = String.fromCharCode(charCode);
+      if (font.cmaplessNoToUnicode) {
+        unicode = glyphOutlineEmpty(font, charCode) === true && (font.widths.get(charCode) ?? font.defaultWidth) > 0 ? ' ' : '�';
+      } else {
+        unicode = String.fromCharCode(charCode);
+      }
       fallbackUsed = true;
     }
     // Collapse any all-whitespace mapping to a single U+0020.

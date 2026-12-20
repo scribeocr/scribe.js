@@ -10,7 +10,9 @@ import { ObjectCache } from '../objectCache.js';
 import {
   win1252Chars, macRomanChars, aglLookup, unicodeToAGL, wingdingsToUnicode, symbolToUnicode, dingbatsGlyphMap, dingbatsEncoding,
 } from './standardEncodings.js';
-import { applyStandardFontWidths, getDingbatsGlyphWidth, getStandardLigatureWidth } from './standardFontMetrics.js';
+import {
+  applyStandardFontWidths, getDingbatsGlyphWidth, getStandardLigatureWidth, normalizeBase14Name,
+} from './standardFontMetrics.js';
 import { cffCharsetNamesToUnicode } from './convertFontToOTF.js';
 import { parseCFFSummary } from '../../font-parser/src/cff.js';
 import { getCIDToUnicodeMap } from './cidToUnicode.js';
@@ -30,8 +32,6 @@ export const familiesCompatible = (a, b) => {
   if (!a || !b) return false;
   return a === b || a.startsWith(b) || b.startsWith(a);
 };
-
-const identityShiftChecked = new WeakSet();
 
 const LAZY_BFRANGE_MIN = 4096;
 
@@ -534,52 +534,63 @@ function buildEmptyGlyphSetFromTrueType(fontFile) {
 const glyphInkReaders = new WeakMap();
 
 /**
- * Read a glyph's outline bounding box from the embedded TrueType `glyf` table.
- * Coordinates are in em units, with `x` from the pen origin and `y` upward from the baseline.
+ * Return a cached reader for a font's embedded TrueType `glyf` table.
  * @param {Object} fontInfo
- * @param {number} charCode
- * @returns {?{left: number, right: number, yMin: number, yMax: number}} `null` when no non-empty TrueType outline is available.
+ * @returns {?{ data: DataView, glyfOffset: number, locaOffset: number, longLoca: boolean, numGlyphs: number, unitsPerEm: number,
+ *   codeToGid: ?Object<number, number>, symbolCmap: boolean }} `null` when the font has no readable embedded TrueType tables.
  */
-export function glyphInkBox(fontInfo, charCode) {
+function glyphOutlineReader(fontInfo) {
   let reader = glyphInkReaders.get(fontInfo);
-  if (reader === undefined) {
-    reader = null;
-    const program = fontInfo.type0?.fontFile || fontInfo.type1?.fontFile;
-    const sfntTrueType = program && program.length > 4
-      && ((program[0] === 0 && program[1] === 1 && program[2] === 0 && program[3] === 0)
-        || (program[0] === 0x74 && program[1] === 0x72 && program[2] === 0x75 && program[3] === 0x65));
-    if (sfntTrueType) {
-      try {
-        const data = new DataView(program.buffer, program.byteOffset, program.byteLength);
-        const dir = opentype.readSfntTableDirectory(data);
-        const unitsPerEm = dir.head ? data.getUint16(dir.head.offset + 18) : 0;
-        if (dir.glyf && dir.loca && dir.maxp && unitsPerEm > 0) {
-          let codeToGid = null;
-          let symbolCmap = false;
-          if (!fontInfo.type0 && dir.cmap) {
-            const cmap = opentype.parseCmapTable(data, dir.cmap.offset);
-            codeToGid = cmap?.glyphIndexMap || null;
-            symbolCmap = cmap?.platformID === 3 && cmap?.encodingID === 0;
-          }
+  if (reader !== undefined) return reader;
+  reader = null;
+  const program = fontInfo.type0?.fontFile || fontInfo.type1?.fontFile;
+  const sfntTrueType = program && program.length > 4
+    && ((program[0] === 0 && program[1] === 1 && program[2] === 0 && program[3] === 0)
+      || (program[0] === 0x74 && program[1] === 0x72 && program[2] === 0x75 && program[3] === 0x65));
+  if (sfntTrueType) {
+    try {
+      const data = new DataView(program.buffer, program.byteOffset, program.byteLength);
+      const dir = opentype.readSfntTableDirectory(data);
+      const unitsPerEm = dir.head ? data.getUint16(dir.head.offset + 18) : 0;
+      if (dir.glyf && dir.loca && dir.maxp && unitsPerEm > 0) {
+        const longLoca = data.getUint16(dir.head.offset + 50) !== 0;
+        const locaEntries = Math.floor(Math.min(dir.loca.length, data.byteLength - dir.loca.offset) / (longLoca ? 4 : 2));
+        const numGlyphs = Math.min(data.getUint16(dir.maxp.offset + 4), locaEntries - 1);
+        let codeToGid = null;
+        let symbolCmap = false;
+        if (!fontInfo.type0 && dir.cmap) {
+          const cmap = opentype.parseCmapTable(data, dir.cmap.offset);
+          codeToGid = cmap?.glyphIndexMap || null;
+          symbolCmap = cmap?.platformID === 3 && cmap?.encodingID === 0;
+        }
+        if (numGlyphs > 0) {
           reader = {
             data,
             glyfOffset: dir.glyf.offset,
             locaOffset: dir.loca.offset,
-            longLoca: data.getUint16(dir.head.offset + 50) !== 0,
-            numGlyphs: data.getUint16(dir.maxp.offset + 4),
+            longLoca,
+            numGlyphs,
             unitsPerEm,
             codeToGid,
             symbolCmap,
           };
         }
-      } catch {
-        reader = null;
       }
+    } catch {
+      reader = null;
     }
-    glyphInkReaders.set(fontInfo, reader);
   }
-  if (!reader) return null;
+  glyphInkReaders.set(fontInfo, reader);
+  return reader;
+}
 
+/**
+ * Resolve a character code to its glyph index in `reader`, or return -1 if unmapped or out of range.
+ * @param {NonNullable<ReturnType<typeof glyphOutlineReader>>} reader
+ * @param {Object} fontInfo
+ * @param {number} charCode
+ */
+function glyphOutlineIndex(reader, fontInfo, charCode) {
   let gid = -1;
   if (fontInfo.type0) {
     const cid = fontInfo.charCodeToCID?.get(charCode) ?? charCode;
@@ -593,8 +604,21 @@ export function glyphInkBox(fontInfo, charCode) {
     const symbolGid = reader.symbolCmap ? reader.codeToGid[0xF000 | charCode] : undefined;
     gid = symbolGid ?? reader.codeToGid[charCode] ?? -1;
   }
-  if (!(gid >= 0) || gid >= reader.numGlyphs) return null;
+  return gid >= 0 && gid < reader.numGlyphs ? gid : -1;
+}
 
+/**
+ * Read a glyph's outline bounding box from the embedded TrueType `glyf` table.
+ * Coordinates are in em units, with `x` from the pen origin and `y` upward from the baseline.
+ * @param {Object} fontInfo
+ * @param {number} charCode
+ * @returns {?{left: number, right: number, yMin: number, yMax: number}} `null` when no non-empty TrueType outline is available.
+ */
+export function glyphInkBox(fontInfo, charCode) {
+  const reader = glyphOutlineReader(fontInfo);
+  if (!reader) return null;
+  const gid = glyphOutlineIndex(reader, fontInfo, charCode);
+  if (gid < 0) return null;
   const { data } = reader;
   const start = reader.longLoca
     ? data.getUint32(reader.locaOffset + gid * 4)
@@ -611,6 +635,29 @@ export function glyphInkBox(fontInfo, charCode) {
     right: data.getInt16(entry + 6) / upem,
     yMax: data.getInt16(entry + 8) / upem,
   };
+}
+
+/**
+ * Return whether `charCode` maps to a glyph with no outline in the font's embedded TrueType table.
+ * @param {Object} fontInfo
+ * @param {number} charCode
+ * @returns {?boolean} `null` when the embedded TrueType tables cannot be read or `charCode` maps to no glyph.
+ */
+export function glyphOutlineEmpty(fontInfo, charCode) {
+  const reader = glyphOutlineReader(fontInfo);
+  if (!reader) return null;
+  const gid = glyphOutlineIndex(reader, fontInfo, charCode);
+  if (gid < 0) return null;
+  const { data } = reader;
+  const start = reader.longLoca
+    ? data.getUint32(reader.locaOffset + gid * 4)
+    : data.getUint16(reader.locaOffset + gid * 2) * 2;
+  const end = reader.longLoca
+    ? data.getUint32(reader.locaOffset + (gid + 1) * 4)
+    : data.getUint16(reader.locaOffset + (gid + 1) * 2) * 2;
+  if (end === start) return true;
+  if (end - start < 10 || reader.glyfOffset + end > data.byteLength) return null;
+  return data.getInt16(reader.glyfOffset + start) === 0;
 }
 
 /**
@@ -1897,6 +1944,10 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     /** @type {{ fontFile: Uint8Array|null, cidToGidMap: Uint8Array|string|null, unicodeCMap?: boolean }|null} */
     let type0Info = null;
     let type0ProgramIsTrueType = false;
+    /** Whether this font is an Identity-encoded TrueType font with neither a `ToUnicode` CMap nor an embedded `cmap` table. */
+    let cmaplessNoToUnicode = false;
+    /** Whether a `cmaplessNoToUnicode` font has no glyphs mapped by its own tables. */
+    let unmapped = false;
     const descInlineMatch = /\/DescendantFonts\s*\[\s*(\d+)\s+\d+\s+R/.exec(fontObj);
     const descIndirectMatch = !descInlineMatch && /\/DescendantFonts\s+(\d+)\s+\d+\s+R/.exec(fontObj);
     let cidFontObjNum = descInlineMatch ? Number(descInlineMatch[1]) : null;
@@ -2094,7 +2145,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       });
     }
 
-    if (cidFontText && /\/Encoding\s*\/Identity-H/.test(fontObjEnc)) {
+    if (cidFontText && /\/Encoding\s*\/Identity-[HV]\b/.test(fontObjEnc)) {
       let cidSysText = cidFontText;
       const cidSysRef = /\/CIDSystemInfo\s+(\d+)\s+\d+\s+R/.exec(cidFontText);
       if (cidSysRef) {
@@ -2112,52 +2163,123 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
 
       if (registry === 'Adobe' && ordering === 'Identity') {
         const isCIDType2 = type0ProgramIsTrueType || (cidFontText && /\/Subtype\s*\/CIDFontType2/.test(cidFontText));
-        let gidMap = null;
-        if (isCIDType2) {
-          if (type0Info && type0Info.fontFile) {
-            gidMap = buildGidToUnicodeFromTrueType(type0Info.fontFile);
-          }
-          if (!gidMap) {
-            const strippedBase = baseName.replace(/^[A-Z]{6}\+/, '');
-            for (let sibIndex = 0; sibIndex < fontEntryPairs.length; sibIndex++) {
-              const sibTag = fontEntryPairs[sibIndex][0];
-              const sibObj = fontEntryPairs[sibIndex][1];
-              if (sibTag === fontTag) continue;
-              let sibBaseMatch = /\/BaseFont\s*\/([^\s/<>[\]]+)/.exec(sibObj);
-              if (!sibBaseMatch) {
-                const sibRef = /\/BaseFont\s+(\d+)\s+\d+\s+R\b/.exec(sibObj);
-                const sibBody = sibRef ? (objCache.getObjectText(Number(sibRef[1])) || '').trim() : '';
-                sibBaseMatch = /^\/([^\s/<>[\]]+)/.exec(sibBody);
-              }
-              if (!sibBaseMatch) continue;
-              const sibBase = sibBaseMatch[1].replace(/^[A-Z]{6}\+/, '');
-              if (sibBase !== strippedBase) continue;
-              const sibFdRef = /\/FontDescriptor\s+(\d+)\s+\d+\s+R/.exec(sibObj);
-              if (!sibFdRef) continue;
-              const sibFdText = objCache.getObjectText(Number(sibFdRef[1]));
-              if (!sibFdText) continue;
-              const sibFontFile = resolveCidTrueTypeProgram(sibFdText, objCache);
-              if (!sibFontFile) continue;
-              gidMap = buildGidToUnicodeFromTrueType(sibFontFile);
-              if (gidMap) break;
-            }
-          }
-        }
         /** @param {number} cid */
         const isOverridable = (cid) => {
           const existing = toUnicode.get(cid);
           if (existing === undefined) return true;
           if (existing.length !== 1) return false;
           const cp = existing.codePointAt(0);
-          return cp < 0x20 && cp !== 0x09 && cp !== 0x0A && cp !== 0x0D;
+          // Leave U+0000 intact because ToUnicode uses it to mark non-text glyphs, which the extractor honors.
+          return cp > 0 && cp < 0x20 && cp !== 0x09 && cp !== 0x0A && cp !== 0x0D;
         };
-        // A set's forEach passes each member as its second argument too, so one callback walks the CID set or the width map's keys.
-        if (gidMap && gidMap.size > 0) {
-          (validCIDs || widths).forEach((_, cid) => {
-            if (!isOverridable(cid)) return;
-            const unicode = gidMap.get(cid);
-            if (unicode && unicode > 0) toUnicode.set(cid, String.fromCodePoint(unicode));
-          });
+        if (type0ProgramIsTrueType) {
+          const program = type0Info.fontFile;
+          const programData = new DataView(program.buffer, program.byteOffset, program.byteLength);
+          const dir = opentype.readSfntTableDirectory(programData);
+          const cidToGid = type0Info.cidToGidMap instanceof Uint8Array ? type0Info.cidToGidMap : null;
+          const numGlyphs = dir.maxp ? programData.getUint16(dir.maxp.offset + 4) : 0;
+          /** @param {number} cid */
+          const gidOf = (cid) => (cidToGid ? (cid * 2 + 1 < cidToGid.length ? (cidToGid[cid * 2] << 8) | cidToGid[cid * 2 + 1] : 0) : cid);
+          /**
+           * Map overridable CIDs with glyph indices below `gidEnd` into `toUnicode` using `nameOf`.
+           * Scans all CIDs instead of `widths` because glyphs with the `/DW` default width can be omitted from `/W`.
+           * @param {number} gidEnd
+           * @param {(gid: number) => (string|undefined)} nameOf
+           */
+          const mapGlyphs = (gidEnd, nameOf) => {
+            const cidEnd = cidToGid ? cidToGid.length >> 1 : gidEnd;
+            for (let cid = 0; cid < cidEnd; cid++) {
+              const gid = gidOf(cid);
+              if (gid <= 0 || gid >= gidEnd || !isOverridable(cid)) continue;
+              const str = nameOf(gid);
+              if (str) toUnicode.set(cid, str);
+            }
+          };
+          const hasToUnicodeRef = !!(touRefMatch || touNameMatch);
+          const ownCmap = dir.cmap ? buildGidToUnicodeFromTrueType(program) : null;
+          if (ownCmap && ownCmap.size > 0) {
+            /** @param {number} gid */
+            const cmapChar = (gid) => {
+              const u = ownCmap.get(gid);
+              return u && u > 0 ? String.fromCodePoint(u) : undefined;
+            };
+            if (hasToUnicodeRef) {
+              widths.forEach((_, cid) => {
+                if (!isOverridable(cid)) return;
+                const str = cmapChar(gidOf(cid));
+                if (str) toUnicode.set(cid, str);
+              });
+            } else {
+              mapGlyphs(numGlyphs, cmapChar);
+            }
+          }
+          cmaplessNoToUnicode = !dir.cmap && !hasToUnicodeRef;
+          let readFallbackTables = cmaplessNoToUnicode;
+          if (!readFallbackTables && !dir.cmap) {
+            for (const cid of widths.keys()) {
+              if (isOverridable(cid)) { readFallbackTables = true; break; }
+            }
+          }
+          if (readFallbackTables) {
+            try {
+              // Format 1.0 post tables only assert the standard Macintosh glyph order, so leave them to the width check below.
+              if (dir.post && programData.getUint32(dir.post.offset) === 0x00020000) {
+                const post = opentype.parsePostTable(programData, dir.post.offset);
+                mapGlyphs(post.numberOfGlyphs, (gid) => {
+                  const index = post.glyphNameIndex[gid];
+                  const name = index < standardNames.length ? standardNames[index] : post.names[index - standardNames.length];
+                  return name && name[0] !== '.' ? aglLookup(name) || undefined : undefined;
+                });
+              }
+              // Stop at GID 97 because Macintosh standard glyph order is wrong for most glyphs past that index.
+              if (dir.hhea && dir.hmtx && dir.head) {
+                const upem = programData.getUint16(dir.head.offset + 18) || 1000;
+                const hMetrics = programData.getUint16(dir.hhea.offset + 34);
+                /** @param {string} face */
+                const verifies = (face) => {
+                  const faceWidths = new Map();
+                  applyStandardFontWidths(face, faceWidths);
+                  let slots = 0;
+                  let agree = 0;
+                  for (let gid = 3; gid <= 97 && gid < numGlyphs; gid++) {
+                    const width = faceWidths.get(gid + 29);
+                    if (width === undefined) continue;
+                    slots++;
+                    const advance = programData.getUint16(dir.hmtx.offset + Math.min(gid, hMetrics - 1) * 4);
+                    if (Math.abs(Math.round((advance * 1000) / upem) - width) <= 2) agree++;
+                  }
+                  return slots >= 60 && agree / slots >= 0.95;
+                };
+                const named = normalizeBase14Name(baseName);
+                // Omit Courier from the fallback list because any monospaced font matches its uniform widths regardless of glyph order.
+                const verified = named && named !== 'Symbol' && named !== 'ZapfDingbats'
+                  ? verifies(named)
+                  : ['Helvetica', 'Helvetica-Bold', 'Helvetica-Oblique', 'Helvetica-BoldOblique', 'Times-Roman', 'Times-Bold', 'Times-Italic', 'Times-BoldItalic'].some(verifies);
+                if (verified) mapGlyphs(98, (gid) => (gid >= 3 ? aglLookup(standardNames[gid]) || undefined : undefined));
+              }
+            } catch { /* ignore truncated font tables */ }
+          }
+          if (cmaplessNoToUnicode) {
+            // Do not populate toUnicode with spaces here because a subset font can have thousands of empty glyphs.
+            // The text extractor handles drawn unmapped codes instead, emitting a space for an empty glyph or U+FFFD otherwise.
+            unmapped = toUnicode.size === 0;
+          } else {
+            /** @type {number[]} */
+            const candidates = [];
+            widths.forEach((w, cid) => {
+              if (!(w > 0) || !isOverridable(cid)) return;
+              if (toUnicode.get(cid) === undefined && !readFallbackTables) return;
+              candidates.push(cid);
+            });
+            if (candidates.length > 0) {
+              const emptyGlyphs = buildEmptyGlyphSetFromTrueType(program);
+              if (emptyGlyphs) {
+                for (let ci = 0; ci < candidates.length; ci++) {
+                  if (emptyGlyphs.has(gidOf(candidates[ci]))) toUnicode.set(candidates[ci], ' ');
+                }
+              }
+            }
+          }
         } else if (validCIDs) {
           validCIDs.forEach((cid) => {
             if (!isOverridable(cid)) return;
@@ -2172,27 +2294,6 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
             const u = aglLookup(glyphName);
             if (u) toUnicode.set(cid, u);
           });
-        }
-
-        if (isCIDType2 && type0Info?.fontFile) {
-          /** @type {number[]} */
-          const candidates = [];
-          toUnicode.forEach((existing, cid) => {
-            if (existing.length !== 1) return;
-            const cp = existing.codePointAt(0);
-            if (cp >= 0x20 || cp === 0x09 || cp === 0x0A || cp === 0x0D) return;
-            const w = widths.get(cid);
-            if (!w || w <= 0) return;
-            candidates.push(cid);
-          });
-          if (candidates.length > 0) {
-            const emptyGlyphs = buildEmptyGlyphSetFromTrueType(type0Info.fontFile);
-            if (emptyGlyphs) {
-              for (let ci = 0; ci < candidates.length; ci++) {
-                if (emptyGlyphs.has(candidates[ci])) toUnicode.set(candidates[ci], ' ');
-              }
-            }
-          }
         }
       } else if (registry === 'Adobe') {
         const cidMap = getCIDToUnicodeMap(ordering);
@@ -2672,6 +2773,27 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       } catch { /* an unreadable program declares nothing */ }
     }
 
+    // Some producers write identity-mapped ToUnicode entries where glyph-name lookup failed, even when the rest of the CMap follows a consistent non-zero shift.
+    if (toUnicode.size >= 10 && !type1Info && !type3Info) {
+      const shifts = countToUnicodeShifts(toUnicode, toUnicode.size);
+      if (shifts !== null && shifts.singleCount >= 10) {
+        let globalDominantOffset = 0;
+        let globalDominantCount = 0;
+        for (const [o, c] of shifts.shiftCounts) {
+          if (c > globalDominantCount) {
+            globalDominantCount = c;
+            globalDominantOffset = o;
+          }
+        }
+        if (globalDominantOffset !== 0 && globalDominantCount / shifts.singleCount >= 0.8) {
+          for (const cc of shifts.unshiftedCodes) {
+            const corrected = cc + globalDominantOffset;
+            if (corrected >= 0x20 && corrected <= 0x10FFFF) toUnicode.set(cc, String.fromCodePoint(corrected));
+          }
+        }
+      }
+    }
+
     const fontInfo = {
       baseName,
       toUnicode,
@@ -2705,6 +2827,8 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       charCodeToCID,
       codespaceRanges,
       hasOwnToUnicode: toUnicode.size > 0,
+      cmaplessNoToUnicode,
+      unmapped,
       serifFlag,
       symbolicFlag,
       italicAngleDeg,
@@ -2718,132 +2842,6 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     };
     fonts.set(fontTag, fontInfo);
     if (fontObjNum !== null) objCache.fontCache.set(fontObjNum, fontInfo);
-  }
-
-  const type0StyleKey = (baseName = '') => {
-    const clean = baseName.replace(/^[A-Z]{6}\+/, '');
-    const parts = clean.split('-').filter(Boolean);
-    if (parts.length >= 2) return `${parts[0]}-${parts[1]}`.toLowerCase();
-    return clean.toLowerCase();
-  };
-  const codespaceMatches = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
-  const widthCompatibility = (target, donor) => {
-    let overlap = 0;
-    let equal = 0;
-    for (const [cid, width] of target.widths) {
-      const donorWidth = donor.widths.get(cid);
-      if (donorWidth === undefined) continue;
-      overlap++;
-      if (Math.abs(donorWidth - width) < 0.01) equal++;
-    }
-    return { overlap, ratio: overlap > 0 ? equal / overlap : 0 };
-  };
-
-  // Some producers write identity-mapped ToUnicode entries where glyph-name lookup failed, even when the rest of the CMap follows a consistent non-zero shift.
-  for (const [, font] of fonts) {
-    // `fonts` includes `ObjectCache.fontCache` hits, and rescanning a shared 65,536-entry CMap on every page or XObject would dominate parsing.
-    if (identityShiftChecked.has(font)) continue;
-    identityShiftChecked.add(font);
-    const size = font.toUnicode.size;
-    if (size < 10) continue;
-    if (font.type1 || font.type3) continue;
-    const shifts = countToUnicodeShifts(font.toUnicode, size);
-    if (shifts === null || shifts.singleCount < 10) continue;
-    let globalDominantOffset = 0;
-    let globalDominantCount = 0;
-    for (const [o, c] of shifts.shiftCounts) {
-      if (c > globalDominantCount) {
-        globalDominantCount = c;
-        globalDominantOffset = o;
-      }
-    }
-    if (globalDominantOffset === 0) continue;
-    if (globalDominantCount / shifts.singleCount < 0.8) continue;
-    /** @type {Array<[number, string]>} */
-    const fixes = [];
-    for (const cc of shifts.unshiftedCodes) {
-      const corrected = cc + globalDominantOffset;
-      if (corrected < 0x20 || corrected > 0x10FFFF) continue;
-      fixes.push([cc, String.fromCodePoint(corrected)]);
-    }
-    for (const [cc, str] of fixes) font.toUnicode.set(cc, str);
-  }
-
-  // Some producers emit a ToUnicode CMap for only some subset or style variants of a family, so a font without one inherits from a sibling.
-  for (const [, font] of fonts) {
-    if (font.toUnicode.size > 0 || font.type1 || font.type3) continue;
-    const normFamily = normalizeFamilyForMatch(font.familyName);
-    /** @type {Array<any>} */
-    const familyDonors = [];
-    for (const [, sibling] of fonts) {
-      if (sibling === font || sibling.toUnicode.size === 0) continue;
-      const sibNorm = normalizeFamilyForMatch(sibling.familyName);
-      if (!familiesCompatible(normFamily, sibNorm)) continue;
-      familyDonors.push(sibling);
-    }
-    if (familyDonors.length === 0) continue;
-
-    if (!font.type0) {
-      for (const sibling of familyDonors) {
-        for (const [cid, uni] of sibling.toUnicode) {
-          if (!font.toUnicode.has(cid)) font.toUnicode.set(cid, uni);
-        }
-      }
-      continue;
-    }
-
-    // Type0 subsets of one family can assign different CIDs, so require matching codespaces and compatible widths.
-    let bestDonor = null;
-    let bestRatio = 0;
-    let bestOverlap = 0;
-    for (const sibling of familyDonors) {
-      if (!sibling.type0) continue;
-      if (!codespaceMatches(font.codespaceRanges, sibling.codespaceRanges)) continue;
-      const { overlap, ratio } = widthCompatibility(font, sibling);
-      if (overlap < 64 || ratio < 0.98) continue;
-      if (ratio > bestRatio || (ratio === bestRatio && overlap > bestOverlap)) {
-        bestDonor = sibling;
-        bestRatio = ratio;
-        bestOverlap = overlap;
-      }
-    }
-    if (!bestDonor) {
-      const targetStyleKey = type0StyleKey(font.baseName);
-      const fallbackCandidates = familyDonors.filter((sibling) => {
-        if (!sibling.type0) return false;
-        if (!codespaceMatches(font.codespaceRanges, sibling.codespaceRanges)) return false;
-        if (type0StyleKey(sibling.baseName) !== targetStyleKey) return false;
-        if (font.widths.size === 0 || sibling.widths.size === 0) return false;
-        let overlap = 0;
-        for (const cid of font.widths.keys()) {
-          if (sibling.widths.has(cid)) overlap++;
-        }
-        const targetCoverage = overlap / font.widths.size;
-        const donorCoverage = overlap / sibling.widths.size;
-        return targetCoverage >= 0.95 && donorCoverage >= 0.95;
-      });
-      if (fallbackCandidates.length === 0) continue;
-      const ref = fallbackCandidates[0];
-      let consistent = true;
-      for (let i = 1; i < fallbackCandidates.length && consistent; i++) {
-        const sibling = fallbackCandidates[i];
-        let overlap = 0;
-        let conflicts = 0;
-        for (const [cid, uni] of ref.toUnicode) {
-          const siblingUni = sibling.toUnicode.get(cid);
-          if (siblingUni === undefined) continue;
-          overlap++;
-          if (siblingUni !== uni) conflicts++;
-        }
-        if (overlap >= 64 && conflicts / overlap > 0.02) consistent = false;
-      }
-      if (!consistent) continue;
-      bestDonor = fallbackCandidates[0];
-    }
-
-    for (const [cid, uni] of bestDonor.toUnicode) {
-      if (!font.toUnicode.has(cid)) font.toUnicode.set(cid, uni);
-    }
   }
 
   return fonts;
