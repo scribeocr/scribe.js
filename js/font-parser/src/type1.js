@@ -414,11 +414,11 @@ export function parseType1Font(pfaBytes) {
     const fontNameMatch = pfaText.match(/\/FontName\s+\/(\S+)/);
     const fontName = fontNameMatch ? fontNameMatch[1] : 'Type1Font';
 
-    // Extract FontMatrix (6-element array, e.g. [0.001 0 0 0.001 0 0])
-    const fmMatch = pfaText.match(/\/FontMatrix\s*\[([^\]]+)\]/);
-    const fontMatrix = fmMatch
-      ? fmMatch[1].trim().split(/\s+/).map(Number)
-      : null;
+    // PostScript Type 1 allows /FontMatrix as an executable array ({...}) as well as a literal array ([...]).
+    // Requiring six finite numbers rejects executable arrays containing PostScript operators so NaN entries do not reach callers.
+    const fmMatch = pfaText.match(/\/FontMatrix\s*(?:\[([^\]}]*)\]|\{([^\]}]*)\})/);
+    const fmNums = fmMatch ? (fmMatch[1] ?? fmMatch[2]).trim().split(/\s+/).map(Number) : null;
+    const fontMatrix = fmNums && fmNums.length === 6 && fmNums.every(Number.isFinite) ? fmNums : null;
 
     return {
       glyphs, encoding, fontName, fontMatrix,
