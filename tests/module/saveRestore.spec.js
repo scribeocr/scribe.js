@@ -575,16 +575,21 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     const overlay = { displayMode: /** @type {'invis'} */ ('invis'), addOverlay: true };
 
     const withOutside = await writeSavedDoc(filing);
+    const [tablesKey, articleKey] = withOutside.origins.map((origin) => origin.key);
+    // Each origin key is a hash of the stored subset PDF bytes, so it changes whenever the subset writer's output changes.
+    // Map keys to labels instead of hard-coding key literals.
+    const fileNames = new Map([[tablesKey, 'tables file'], [articleKey, 'article file']]);
+    const filesOf = (/** @type {Awaited<ReturnType<typeof writeSavedDoc>>} */ saved) => saved.origins.map((origin) => fileNames.get(origin.key) ?? 'new file');
     await keep(withOutside);
     const first = await openSaved(withOutside);
     await first.textReady;
     const unchanged = await writeSavedDoc(first);
-    outside.unchangedSave = [unchanged.textChanged, unchanged.origins.map((origin) => origin.key)];
+    outside.unchangedSave = [unchanged.textChanged, filesOf(unchanged)];
     outside.atOpen = { sizes: sizes(first), firstWords: firstWords(first) };
 
     const second = await openSaved(withOutside);
     await second.textReady;
-    gone.add('233f277cbd4564cc');
+    gone.add(tablesKey);
     outside.whileMissing = {
       tablesPage: await second.renderPageImage(1, { dpi: 36 }).then((drawn) => `drawn, ok ${drawn.ok}`, (err) => err.message),
       ownPage: (await second.renderPageImage(0, { dpi: 36 })).ok,
@@ -592,7 +597,7 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     };
     second.deletePages([1]);
     const savedWhileMissing = await writeSavedDoc(second);
-    outside.whileMissing.keys = savedWhileMissing.origins.map((origin) => origin.key);
+    outside.whileMissing.files = filesOf(savedWhileMissing);
     gone.clear();
     outside.returned = await drawing(second, 1) === asDrawn.tables2;
     const afterMissing = await openSaved(savedWhileMissing, false);
@@ -601,13 +606,14 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
 
     const afterDelete = await writeSavedDoc(second);
     await keep(afterDelete);
-    outside.afterDelete = afterDelete.origins.map((origin) => origin.key);
+    outside.afterDelete = filesOf(afterDelete);
+    fileNames.set(afterDelete.origins[0].key, 'tables file after the delete');
     second.insertPages(first.copyPages([4]), second.pageMetrics.length);
     const withLent = await writeSavedDoc(second);
-    const lentBytes = new Uint8Array(await /** @type {{bytes: () => Promise<ArrayBuffer>}} */ (withLent.origins.find((origin) => origin.key === '9b01388d38fd7142')).bytes());
-    const articleBytes = new Uint8Array(await /** @type {Blob} */ (originFiles.get('9b01388d38fd7142')).arrayBuffer());
+    const lentBytes = new Uint8Array(await /** @type {{bytes: () => Promise<ArrayBuffer>}} */ (withLent.origins.find((origin) => origin.key === articleKey)).bytes());
+    const articleBytes = new Uint8Array(await /** @type {Blob} */ (originFiles.get(articleKey)).arrayBuffer());
     outside.lent = {
-      keys: withLent.origins.map((origin) => origin.key),
+      files: filesOf(withLent),
       sameBytes: lentBytes.length === articleBytes.length && lentBytes.every((byte, i) => byte === articleBytes[i]),
     };
 
@@ -634,7 +640,7 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     const ownAgain = await writeSavedDoc(first);
     await first.close();
     const ownPagesOnly = await openSaved(ownAgain, false);
-    outside.ownAgain = { keys: ownAgain.origins.map((origin) => origin.key), sizes: sizes(ownPagesOnly) };
+    outside.ownAgain = { files: filesOf(ownAgain), sizes: sizes(ownPagesOnly) };
     await ownPagesOnly.close();
     const versionOf = async (/** @type {Awaited<ReturnType<typeof writeSavedDoc>>} */ saved) => new DataView(await new Blob(saved.parts).slice(4, 8).arrayBuffer()).getUint32(0, true);
     outside.versions = [await versionOf(withOutside), await versionOf(ownAgain)];
@@ -724,7 +730,7 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     });
     expect(outside.drawnAtOpen, 'the article page of the reopened document is not drawn as the article\'s page').toBe(true);
     expect(outside.unchangedSave, 'a save of the reopened document, with nothing edited, reported changed text or named other origin files')
-      .toEqual([false, ['233f277cbd4564cc', '9b01388d38fd7142']]);
+      .toEqual([false, ['tables file', 'article file']]);
   });
 
   test('A document reopened from its saved files exports the pages of other files at their own sizes', () => {
@@ -737,7 +743,7 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
       tablesPage: 'The saved copy of the file this page came from is missing.',
       ownPage: true,
       exported: 'The saved copy of a file this document takes pages from is missing, so it was not exported.',
-      keys: ['233f277cbd4564cc', '9b01388d38fd7142'],
+      files: ['tables file', 'article file'],
     });
     expect(outside.returned, 'a page of a file that was missing is not drawn as its own page once the file is back').toBe(true);
     expect(outside.reopenedAfterMissing, 'a save made while an origin file was missing did not keep that file\'s remaining pages at their places in it').toEqual({
@@ -748,11 +754,11 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
 
   test('A save keeps only the pages of another file that the document still has, and takes the pages lent by a document that never drew them', () => {
     expect(outside.afterDelete, 'a save after one of three pages of another file was deleted still stores all three, or lost the other origin')
-      .toEqual(['0fe26bd2f3ee730e', '9b01388d38fd7142']);
+      .toEqual(['new file', 'article file']);
     expect(outside.lent, 'a page copied from a reopened document that had not read its origin was saved without the origin\'s bytes, or as a second copy of an origin already held')
-      .toEqual({ keys: ['0fe26bd2f3ee730e', '9b01388d38fd7142'], sameBytes: true });
+      .toEqual({ files: ['tables file after the delete', 'article file'], sameBytes: true });
     expect(outside.ownAgain, 'a document saved after every page of another file was deleted still names an origin, or did not reopen as its own pages').toEqual({
-      keys: [],
+      files: [],
       sizes: ['2550x3300', '2550x3300', '2550x3300', '2550x3300', '2550x3300'],
     });
     expect(outside.versions, 'a saved file with pages of other files is not marked as the form that names them, or one without is no longer the form that earlier builds read')
