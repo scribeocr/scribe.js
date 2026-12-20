@@ -1,6 +1,8 @@
 // The page raster is rendered from the original PDF bytes, so it keeps showing a field's printed appearance after the value is edited.
 // An edited field's value exists only in the overlay, drawn on an opaque cover over that stale appearance.
 import { layoutFieldValue } from '../../js/pdf/formFieldLayout.js';
+// eslint-disable-next-line import/no-cycle
+import { invalidateFillTargets } from './viewerFillSign.js';
 
 const PX_PER_PT = 300 / 72;
 
@@ -53,6 +55,7 @@ function commitValue(viewer, row, newValue) {
   dirtyNames(viewer.doc).add(row.name);
   for (let n = 0; n < viewer.doc.annotations.pages.length; n++) {
     if (!(viewer.doc.annotations.pages[n] || []).some((a) => a.type === 'field' && a.name === row.name)) continue;
+    invalidateFillTargets(viewer, n);
     viewer.renderWords(n);
     viewer.renderFormFields(n);
     if (viewer.textSel) {

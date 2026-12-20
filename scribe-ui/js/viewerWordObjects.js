@@ -5,6 +5,8 @@ import { resolveReplacementChar } from '../../js/pdf/glyphResolve.js';
 import { ScribeViewer } from '../viewer.js';
 // eslint-disable-next-line import/no-cycle
 import { readingsListSync } from './viewerReadings.js';
+// eslint-disable-next-line import/no-cycle
+import { invalidateFillTargets } from './viewerFillSign.js';
 
 /**
  * Resolve the viewer associated with a UiText/UiOcrWord.
@@ -841,6 +843,7 @@ export class UiText {
       const n = wordI.word.line.page.n;
       viewer.textSel.invalidatePage(n);
       viewer.scheduleMarkRepaint(n);
+    invalidateFillTargets(viewer, wordI.word.line.page.n);
       if (!viewer.textSel.isEmpty()) viewer.textSel.renderPage(n);
     }
 

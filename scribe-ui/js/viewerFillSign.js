@@ -224,14 +224,25 @@ function fdTargets(viewer, n) {
     const fresh = { doc: viewer.doc, byPage: new Map() };
     cache = fresh;
     fdTargetsByViewer.set(viewer, fresh);
-    // Pages hovered before the document's text lands cache no targets, so the cache is dropped once the text is ready.
-    viewer.doc?.textReady?.then?.(() => { if (fdTargetsByViewer.get(viewer) === fresh) fdTargetsByViewer.delete(viewer); });
+    // Drop the cache when deferred text extraction finishes, since hovering a page before then caches an empty target list.
+    // Only attach the callback while `_textReadySettle` is set, because an already-settled `textReady` runs it as a microtask and drops the cache after every pointer move.
+    if (viewer.doc?._textReadySettle) viewer.doc.textReady.then(() => { if (fdTargetsByViewer.get(viewer) === fresh) fdTargetsByViewer.delete(viewer); });
   }
   if (!cache.byPage.has(n)) cache.byPage.set(n, viewer.doc?.detectFillTargets?.(n) || []);
   return cache.byPage.get(n);
 }
 
 const FD_OCCUPYING = new Set(['ink', 'scribeFillSignImage', 'stamp', 'freetext', 'field']);
+/**
+ * Drop cached fill targets for page `n`, or for all pages when `n` is omitted.
+ * @param {import('../viewer.js').ScribeViewer} viewer
+ * @param {?number} [n]
+ */
+export function invalidateFillTargets(viewer, n = null) {
+  if (n == null) fdTargetsByViewer.delete(viewer);
+  else fdTargetsByViewer.get(viewer)?.byPage.delete(n);
+}
+
 
 /**
  * Whether a detected target is covered by a placed fill item or a live form field, whose own interactions must win there.
@@ -323,6 +334,7 @@ function refreshItems(viewer, n, wordsChanged = false) {
   viewer.renderFormFields(n);
   if (wordsChanged) {
     // Skip `renderWords` for unrendered pages so they are not eagerly built and pinned.
+    invalidateFillTargets(viewer, n);
     if (viewer.textGroupsRenderIndices.includes(n)) viewer.renderWords(n);
     else {
       viewer._wordObjs[n] = [];

@@ -1,5 +1,6 @@
 import { nativeTextForPage, wordDrawBox } from '../../../js/textEdits.js';
 import { ensureType3GlyphCodes } from '../../../js/type3GlyphMappings.js';
+import { invalidateFillTargets } from '../viewerFillSign.js';
 
 const lineIcon = (inner) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="pointer-events:none;display:block;width:100%;height:100%;" aria-hidden="true">${inner}</svg>`;
 const CHEVRON_SVG = lineIcon('<path d="M9 6l6 6-6 6"/>');
@@ -1428,6 +1429,7 @@ export function buildInspectWorkspace(host, container, nav = null) {
     for (const n of pages) {
       if (viewer.textGroupsRenderIndices.includes(n)) viewer.renderWords(n);
       viewer.textSel?.invalidatePage(n);
+      invalidateFillTargets(viewer, n);
     }
     maskNow();
     drill?.refreshCaps();

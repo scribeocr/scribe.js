@@ -1,7 +1,10 @@
 import scribe from '../../scribe.js';
 // eslint-disable-next-line import/no-cycle
 import { ScribeViewer } from '../viewer.js';
+// eslint-disable-next-line import/no-cycle
 import { UiText, UiOcrWord } from './viewerWordObjects.js';
+// eslint-disable-next-line import/no-cycle
+import { invalidateFillTargets } from './viewerFillSign.js';
 
 /** @param {import('../viewer.js').ScribeViewer} viewer */
 export function deleteSelectedWord(viewer) {
@@ -25,10 +28,11 @@ export function deleteSelectedWord(viewer) {
     }
   });
 
+  const pages = Object.keys(selectedIds).map(Number);
+  for (const n of pages) invalidateFillTargets(_viewer, n);
   // Clear any selection on an edited page instead of redrawing it, since deleting words shifts character offsets onto different text.
   const textSel = _viewer.textSel;
   if (textSel) {
-    const pages = Object.keys(selectedIds).map(Number);
     for (const n of pages) {
       textSel.invalidatePage(n);
       _viewer.scheduleMarkRepaint(n);

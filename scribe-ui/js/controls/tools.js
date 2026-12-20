@@ -19,7 +19,9 @@ import { createLineEditor } from '../editTextLineEditor.js';
 import {
   createStyleCluster, FACE_FAMILIES, faceIdOf, faceNameOf, docFontDisplayName, docFontIdOf, docFontObjNumOf, loadPageFonts, pageHasSiblingWithout,
 } from '../editTextStyle.js';
-import { createFillSignPalette, closeFillTextEditor, deselectFillItem } from '../viewerFillSign.js';
+import {
+  createFillSignPalette, closeFillTextEditor, deselectFillItem, invalidateFillTargets,
+} from '../viewerFillSign.js';
 import { nativeTextForPage, wordDrawBox } from '../../../js/textEdits.js';
 import { GlobalFonts } from '../../../js/containers/fontContainer.js';
 import { resolveReplacementChar } from '../../../js/pdf/glyphResolve.js';
@@ -3222,6 +3224,7 @@ export function refreshEditedPages(scribe, pages) {
       continue;
     }
     swaps.push(scribe.refreshPageRaster(n));
+    invalidateFillTargets(scribe, n);
     scribe.renderWords(n);
     scribe.renderHighlights?.(n);
     // Redaction tints and the export preview depend on the page's text edits.

@@ -30,7 +30,9 @@ import {
   renderPageRedactions, updateRedactTab, hideRedactTabSoon, syncRedactPreviews,
 } from './js/viewerRedactions.js';
 import { renderPageFormFields } from './js/viewerFormFields.js';
-import { renderPageFillItems, selectedFillItem, deselectFillItem } from './js/viewerFillSign.js';
+import {
+  renderPageFillItems, selectedFillItem, deselectFillItem, invalidateFillTargets,
+} from './js/viewerFillSign.js';
 import { ensureLayerStyleSheet } from './js/viewerLayerStyles.js';
 import { populateBubbleMark, computePageHighlightHomes, computePageBubbleZoom } from './js/viewerCommentMarks.js';
 import {
@@ -835,8 +837,9 @@ export class ScribeViewer {
     // `destroyText` evicts only the pages `textGroupsRenderIndices` lists, emptied above, so word objects left here would never be dropped.
     this._wordObjs.length = 0;
     this._wordObjMaps.length = 0;
-    // Runs on every document swap, page reorder, rotation, and teardown, so drop the selection's now-stale cached geometry and range.
+    // Runs on document swap, page reorder, rotation, and teardown, so drop cached selection geometry, selection range, and page-indexed fill targets.
     this.textSel?.invalidateAll();
+    invalidateFillTargets(this);
   }
 
   /**
@@ -1612,6 +1615,7 @@ export class ScribeViewer {
       this.renderHighlights(n);
       this.renderNotes(n);
       this.renderFillItems(n);
+      invalidateFillTargets(this, n);
       this.renderRedactions(n);
       this.renderModeMarks(n);
       this.renderFormFields(n);
@@ -2926,6 +2930,8 @@ export class ScribeViewer {
 
     if (!deferText) {
       this.destroyText();
+    // Clear all cached pages here, not just `windowArr`, because a refresh can follow text changes on off-screen pages.
+    if (refresh) invalidateFillTargets(this);
       this.destroyOverlay();
     }
 
@@ -3925,6 +3931,7 @@ export class ScribeViewer {
       if (!map || this.textGroupsRenderIndices.includes(n)) return;
       this._wordObjs[n] = [];
       this._wordObjMaps[n] = null;
+    if (!outsideViewOnly) invalidateFillTargets(this);
     });
     this.doc?.pageStore.pin(this, this.textGroupsRenderIndices);
   }
