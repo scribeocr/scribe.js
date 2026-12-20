@@ -15,12 +15,9 @@ const GAP_HYSTERESIS = 12;
 const AUTOSCROLL_EDGE = 36;
 const AUTOSCROLL_SPEED = 14;
 export const FOLDER_FLY_MS = 240;
-const OVER_TARGET_SCALE = 0.45;
-const OVER_GROUP_SCALE = 1.25;
 const CHIP_FADE_MS = 140;
-export const FOLDER_OVER_TARGET_SCALE = 0.7;
-const OVER_TARGET_MS = 140;
 const OWN_LINGER_MS = 1200;
+/** Lift animation duration in ms for card-fan drag ghosts. */
 const LIFT_MS = 140;
 const LIFT_SCALE = 1.03;
 const CHIP_EDGE = 8;
@@ -67,6 +64,7 @@ const FLIGHT_SPEED = 5;
  * @property {number} pageW - The chip's page size at rest.
  * @property {number} pageH
  * @property {boolean} foreign - Whether the pointer is over a target outside the document library.
+ * @property {number} gridGap - Maximum gap in px between two folder cards for the ghost to stay shrunk between them.
  */
 
 /**
@@ -420,48 +418,34 @@ export function createDragReorder({
    */
   const buildFoldGhost = (d) => {
     const ghost = document.createElement('div');
-    ghost.className = 'scribe-library-ghost scribe-pdf-viewer';
+    ghost.className = `scribe-library-ghost fold scribe-pdf-viewer${d.isRow ? ' mini' : ''}`;
     const theme = viewer.pdfViewerElem.getAttribute('data-theme');
     if (theme) ghost.setAttribute('data-theme', theme);
     ghost.style.fontFamily = getComputedStyle(viewer.pdfViewerElem).fontFamily;
-    const mini = d.isRow;
-    const w = mini ? 40 : 150;
-    const h = mini ? 32 : 68;
-    ghost.style.width = `${w}px`;
-    ghost.style.height = `${h + 30}px`;
-    const home = (d.cardElem.querySelector('.scribe-library-fold') ?? d.cardElem).getBoundingClientRect();
-    d.grabDX = d.startX - home.left;
-    d.grabDY = d.startY - home.top;
-    // A press usually lands on the title below the fold, so a grab-point origin would pull the fold down toward it on every shrink.
-    ghost.style.transformOrigin = `${w / 2}px ${h / 2}px`;
-    // The lift animates a wrapper, because an animation on the ghost itself would override its shrink transition while it plays and end with a jump.
-    const lift = document.createElement('div');
-    lift.className = 'scribe-ghost-lift';
-    lift.style.cssText = `position:absolute;left:0;top:0;width:100%;height:100%;transform-origin:${w / 2}px ${h / 2}px`;
+    const home = (d.cardElem.querySelector('.scribe-library-fold') ?? d.cardElem.querySelector('.fi') ?? d.cardElem).getBoundingClientRect();
+    if (!d.isRow) ghost.style.width = `${home.width}px`;
     const behind = d.carried.filter((p) => p.endsWith('/') && p !== d.relPath).slice(0, 2).reverse();
     behind.forEach((p, i) => {
-      const depth = behind.length - i;
       const plate = document.createElement('span');
-      plate.className = 'fold-ghost';
-      plate.style.cssText = `transform:translate(${depth * 6}px,${depth * 6}px);z-index:${3 - depth};opacity:.9`;
-      plate.appendChild(foldFor(p.slice(0, -1), mini));
-      lift.appendChild(plate);
+      plate.className = `fold-ghost back${behind.length - i}`;
+      plate.appendChild(foldFor(p.slice(0, -1), d.isRow));
+      ghost.appendChild(plate);
     });
     const front = document.createElement('span');
     front.className = 'fold-ghost';
-    front.style.zIndex = '4';
-    front.appendChild(foldFor(d.relPath.slice(0, -1), mini));
-    lift.appendChild(front);
+    front.appendChild(foldFor(d.relPath.slice(0, -1), d.isRow));
+    ghost.appendChild(front);
     const label = document.createElement('span');
     label.className = 'fold-label';
-    label.style.top = `${h + 8}px`;
     const name = titleOf(d.relPath.slice(0, -1));
     label.textContent = d.carried.length > 1 ? `${name} + ${d.carried.length - 1}` : name;
-    lift.appendChild(label);
-    ghost.appendChild(lift);
+    ghost.appendChild(label);
     if (d.carried.length > 1) ghost.appendChild(countBadge(d.carried.length));
     /** @type {HTMLElement} */ (d.stage).appendChild(ghost);
-    if (!reducedMotion()) lift.animate([{ transform: 'scale(1)' }, { transform: `scale(${LIFT_SCALE})` }], { duration: LIFT_MS, easing: 'ease', fill: 'forwards' });
+    // Center on home because on compact rows home is the smaller icon while the ghost is a mini fold.
+    const size = getComputedStyle(ghost);
+    d.grabDX = d.startX - (home.left + home.width / 2 - parseFloat(size.width) / 2);
+    d.grabDY = d.startY - (home.top + home.height / 2 - parseFloat(size.height) / 2);
     return ghost;
   };
 
@@ -477,6 +461,9 @@ export function createDragReorder({
     if (d.carried.length < 2) selectOnly(d.relPath);
     d.isRow = d.cardElem.classList.contains('scribe-library-row');
     d.isDir = d.relPath.endsWith('/');
+    const foldersGrid = body.querySelector('[data-band="folders-grid"]');
+    const gridStyle = foldersGrid ? getComputedStyle(foldersGrid) : null;
+    d.gridGap = gridStyle ? Math.max(parseFloat(gridStyle.columnGap) || 0, parseFloat(gridStyle.rowGap) || 0) + 2 : 0;
     const docs = d.carried.filter((p) => !p.endsWith('/'));
     d.fan = d.isDir ? [] : fanOrder(d.relPath, docs).map(({ item }) => ({ relPath: item, img: /** @type {?HTMLImageElement} */ (elemOf(item)?.querySelector('img.thumb') ?? null) }));
     const rect = d.cardElem.getBoundingClientRect();
@@ -495,9 +482,10 @@ export function createDragReorder({
       const tr = thumb && thumb.getBoundingClientRect().width > 0 ? thumb.getBoundingClientRect() : rect;
       const cards = fanOrder(d.relPath, docs).map(({ item, dir }) => ({ img: /** @type {HTMLImageElement} */ (elemOf(item)?.querySelector('img.thumb') ?? document.createElement('img')), dir }));
       d.ghost = buildGhost(cards, tr, d.carried.length, d.stage);
+      d.ghost.classList.add('scribe-library-ghost', 'fan');
       d.grabDX = d.startX - tr.left;
       d.grabDY = d.startY - tr.top;
-      // The fan goes in a wrapper of its own because d.ghost.style.transform scales the ghost over drop targets.
+      // The fan goes in a wrapper of its own because the stylesheet scales the ghost itself over drop targets.
       if (!reducedMotion()) {
         const lift = document.createElement('div');
         lift.className = 'scribe-ghost-lift';
@@ -509,8 +497,6 @@ export function createDragReorder({
       }
     }
     if (!d.isDir) d.ghost.style.transformOrigin = `${d.grabDX}px ${d.grabDY}px`;
-    // The chip's position is driven per frame while it gathers, which a transition on its transform would smear.
-    d.ghost.style.transition = reducedMotion() || d.chip ? 'none' : `transform ${OVER_TARGET_MS}ms ease`;
     for (const p of d.carried) elemOf(p, d)?.classList.add('dragging');
     surface.classList.add('card-drag');
     // The thumbnail rail's hover ring would read as a drop target, so the root flag pauses it for the drag.
@@ -525,6 +511,8 @@ export function createDragReorder({
     positionGhost(d);
     if (d.chip) gatherIn(d);
     updateDropTarget(d);
+    // Add lifted after updateDropTarget so its elementFromPoint call flushes the ghost's initial style and the lift transition runs.
+    if (d.isDir) d.ghost.classList.add('lifted');
   };
 
   const positionGhost = (d) => {
@@ -542,9 +530,10 @@ export function createDragReorder({
     const foreign = !!foreignDrop && !d.isDir && foreignDrop('move', d.lastX, d.lastY, d.carried);
     if (foreign !== d.foreign) {
       d.foreign = foreign;
-      if (d.ghost && !d.chip) d.ghost.style.transform = foreign ? `scale(${OVER_GROUP_SCALE})` : '';
+      if (d.ghost && !d.chip) d.ghost.classList.toggle('foreign', foreign);
     }
     if (foreign) {
+      d.ghost?.classList.remove('small');
       if (d.dropElem) {
         d.dropElem.classList.remove('drop');
         if (d.dropElem.classList.contains('folder')) unpreviewFolder(d.dropElem, d.dropElem.dataset.dirTarget ?? '');
@@ -604,23 +593,23 @@ export function createDragReorder({
     if (d.ghost && !d.chip) {
       let small = !!d.dropElem || !!d.ownElem;
       if (!small) {
-        // Keep the drag ghost shrunk in the gaps between folder cards so dragging across folders does not expand and re-shrink it at every gap.
-        let left = false; let right = false; let above = false; let below = false;
+        // Keep the drag ghost shrunk in the gaps between adjacent folder cards so dragging across folders does not expand and re-shrink it at every gap.
+        // Require the nearest flanking cards to be within one grid gap so a dragged folder's own vacated slot does not count as a gap and shrink the ghost.
+        let left = -Infinity; let right = Infinity; let above = -Infinity; let below = Infinity;
         for (const card of body.querySelectorAll('[data-band="folders-grid"] > .scribe-library-card.folder[data-dir-target]:not(.dragging)')) {
           const r = card.getBoundingClientRect();
           if (d.lastY >= r.top && d.lastY <= r.bottom) {
-            if (r.right <= d.lastX) left = true;
-            else if (r.left >= d.lastX) right = true;
+            if (r.right <= d.lastX) left = Math.max(left, r.right);
+            else if (r.left >= d.lastX) right = Math.min(right, r.left);
           }
           if (d.lastX >= r.left && d.lastX <= r.right) {
-            if (r.bottom <= d.lastY) above = true;
-            else if (r.top >= d.lastY) below = true;
+            if (r.bottom <= d.lastY) above = Math.max(above, r.bottom);
+            else if (r.top >= d.lastY) below = Math.min(below, r.top);
           }
         }
-        small = (left && right) || (above && below);
+        small = right - left <= d.gridGap || below - above <= d.gridGap;
       }
-      const transform = small ? `scale(${d.isDir ? FOLDER_OVER_TARGET_SCALE : OVER_TARGET_SCALE})` : '';
-      if (d.ghost.style.transform !== transform) d.ghost.style.transform = transform;
+      d.ghost.classList.toggle('small', small);
     }
   };
 
@@ -738,13 +727,13 @@ export function createDragReorder({
   };
 
   /**
-   * Glide the list's ghost to `to` and remove it on arrival.
+   * Glide the ghost until its center sits on `to`'s center, then remove it.
    * @param {CardDrag} d
    * @param {{left: number, top: number, width: number, height: number}} to
-   * @param {boolean} fade - Vanish into the target.
+   * @param {boolean} fade - Fade and shrink the ghost into the target.
    * @param {number} ms
    */
-  const glideRowGhost = (d, to, fade, ms) => {
+  const glideGhost = (d, to, fade, ms) => {
     const g = d.ghost;
     if (!g) return Promise.resolve();
     if (reducedMotion()) {
@@ -752,16 +741,12 @@ export function createDragReorder({
       return Promise.resolve();
     }
     const r = g.getBoundingClientRect();
-    g.style.transition = 'none';
-    g.style.transformOrigin = '0 0';
-    g.style.left = `${r.left}px`;
-    g.style.top = `${r.top}px`;
-    g.style.transform = `scale(${r.width / g.offsetWidth})`;
-    g.getBoundingClientRect();
-    const scale = fade ? Math.min(1, Math.max(0.1, to.height / g.offsetHeight)) : 1;
-    g.style.transition = `transform ${ms}ms ease, opacity ${ms}ms ease`;
-    g.style.transform = `translate(${to.left - r.left}px, ${to.top - r.top}px) scale(${scale})`;
-    if (fade) g.style.opacity = '0';
+    g.style.setProperty('--fly-x', `${to.left + to.width / 2 - (r.left + r.width / 2)}px`);
+    g.style.setProperty('--fly-y', `${to.top + to.height / 2 - (r.top + r.height / 2)}px`);
+    if (!fade) g.style.setProperty('--fly-scale', String(to.width / parseFloat(getComputedStyle(g).width)));
+    g.style.setProperty('--ms', `${ms}ms`);
+    g.classList.add('flying');
+    if (fade) g.classList.add('fade');
     return new Promise((resolve) => {
       setTimeout(() => {
         g.remove();
@@ -788,7 +773,7 @@ export function createDragReorder({
       if (foldRect) {
         return {
           to: {
-            left: foldRect.left + foldRect.width / 2 - 20, top: foldRect.top + 8, width: 40, height: 52,
+            left: foldRect.left + (foldRect.width * 55) / 150, top: foldRect.top + (foldRect.height * 8) / 68, width: (foldRect.width * 40) / 150, height: (foldRect.height * 52) / 68,
           },
           fade: true,
         };
@@ -919,18 +904,26 @@ export function createDragReorder({
       return;
     }
     if (d.isRow || d.isDir || d.chip) {
-      let home = elem ? (d.isDir ? (elem.querySelector('.scribe-library-fold') ?? elem) : elem).getBoundingClientRect() : slotOf(d.relPath, d.host);
-      if (home && !elem && d.isRow) {
-        const hr = d.ghost.getBoundingClientRect();
-        const cr = d.chip ? /** @type {HTMLElement} */ (d.ghost.querySelector('img.pg') ?? d.ghost.querySelector('.n')).getBoundingClientRect() : null;
+      const g = d.ghost;
+      const fold = elem?.querySelector('.scribe-library-fold') ?? null;
+      let home = fold ? fold.getBoundingClientRect() : elem ? (elem.querySelector('.fi') ?? elem).getBoundingClientRect() : slotOf(d.relPath, d.host);
+      if (home && !fold) {
+        // In list view, slotOf returns the full row width, so anchor unmounted items to the left edge instead of centering.
+        const cr = d.chip ? /** @type {HTMLElement} */ (g.querySelector('img.pg') ?? g.querySelector('.n')).getBoundingClientRect() : null;
+        const size = getComputedStyle(g);
+        const gw = parseFloat(size.width);
+        const gh = parseFloat(size.height);
         home = {
-          left: home.left - (cr ? cr.left - hr.left : 0), top: home.top + home.height / 2 - (cr ? hr.height / 2 : 16), width: hr.width, height: hr.height,
+          left: elem ? home.left + home.width / 2 - gw / 2 : home.left - (cr ? cr.left - g.getBoundingClientRect().left : 0),
+          top: home.top + home.height / 2 - gh / 2,
+          width: gw,
+          height: gh,
         };
       }
-      if (home && !reducedMotion()) {
-        const flight = aim(d.ghost.getBoundingClientRect(), home, REORDER_SLIDE_MS);
-        await glideRowGhost(d, flight.to, false, flight.ms);
-      } else d.ghost.remove();
+      if (home) {
+        const flight = aim(g.getBoundingClientRect(), home, REORDER_SLIDE_MS);
+        await glideGhost(d, flight.to, false, flight.ms);
+      } else g.remove();
       release();
       return;
     }
@@ -985,7 +978,7 @@ export function createDragReorder({
         flight = flickInto(d, target);
       } else if (d.isRow || d.isDir) {
         const spot = spotOf(d.relPath);
-        flight = glideRowGhost(d, spot.to, true, FOLDER_FLY_MS);
+        flight = glideGhost(d, spot.to, true, FOLDER_FLY_MS);
       } else {
         const pages = ghostPages(d);
         d.ghost?.remove();
@@ -1214,6 +1207,7 @@ export function createDragReorder({
       pageW: 0,
       pageH: 0,
       foreign: false,
+      gridGap: 0,
     };
     if (isTouch) {
       drag.holdTimer = window.setTimeout(() => {

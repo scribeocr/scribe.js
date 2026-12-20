@@ -450,10 +450,29 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-row.dragging { opacity: .3; }
 /* A drag's stage holds its ghost and return flight; a clip-path set at release keeps the flight under the bars. */
 .scribe-library-stage { position: fixed; inset: 0; z-index: 9999; pointer-events: none; }
-.scribe-library-ghost { position: fixed; z-index: 9999; pointer-events: none; font-size: 14px; color: var(--scribe-ink); }
-.scribe-library-ghost .fold-ghost { position: absolute; left: 0; top: 0; display: block; }
-.scribe-library-ghost .fold-ghost > .scribe-library-fold { filter: drop-shadow(0 10px 18px rgba(0, 0, 0, .38)); }
-.scribe-library-ghost .fold-label { position: absolute; left: 50%; transform: translateX(-50%); width: max-content; max-width: 190px; padding: 2px 8px; border-radius: 5px; background: var(--scribe-surface); color: var(--scribe-ink); font-size: 12.5px; font-weight: 600; line-height: 18px; box-shadow: 0 1px 2px rgba(20, 30, 60, .14), 0 3px 10px rgba(20, 30, 60, .18); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; z-index: 5; }
+/* Script sets --fly-x, --fly-y, --fly-scale and --ms at release; the flight eases from whatever transform the ghost holds, so a release mid-lift or mid-shrink carries on from there. */
+.scribe-library-ghost { position: fixed; z-index: 9999; pointer-events: none; font-size: 14px; color: var(--scribe-ink); --ms: 140ms; --fly-x: 0px; --fly-y: 0px; transition: transform var(--ms) ease, opacity var(--ms) ease; }
+/* The chip's gather drives its transform per frame, which a transition would smear; its flight home from an unmounted row eases again. */
+.scribe-library-ghost.chip { transition: none; }
+.scribe-library-ghost.flying { transition: transform var(--ms) ease, opacity var(--ms) ease; }
+.scribe-library-ghost.chip.flying { transform: translate(var(--fly-x), var(--fly-y)); }
+/* The fold ghost's box is the fold's own, so one transform about its center carries the lift, the shrink over a target and the flight. */
+.scribe-library-ghost.fold { aspect-ratio: 150 / 68; transform-origin: 50% 50%; --lift: 1; --ghost-scale: 1; transform: translate(var(--fly-x), var(--fly-y)) scale(calc(var(--ghost-scale) * var(--lift))); }
+.scribe-library-ghost.fold.lifted { --lift: 1.03; }
+.scribe-library-ghost.fold.mini { width: 40px; aspect-ratio: 40 / 32; }
+.scribe-library-ghost.fold.small { --ghost-scale: .7; }
+.scribe-library-ghost.fold.flying { --lift: 1; --ghost-scale: var(--fly-scale, 1); }
+.scribe-library-ghost.fold.flying.fade { --ghost-scale: .55; opacity: 0; }
+.scribe-library-ghost.fan { transform: scale(var(--ghost-scale, 1)); }
+.scribe-library-ghost.fan.small { --ghost-scale: .45; }
+.scribe-library-ghost.fan.foreign { --ghost-scale: 1.25; }
+.scribe-library-ghost .fold-ghost { position: absolute; inset: 0; display: block; z-index: 3; }
+/* Carried folders stack behind the pressed one, stepped by shares of the fold so the step scales with it. */
+.scribe-library-ghost .fold-ghost.back1 { transform: translate(4%, 9%); z-index: 2; opacity: .9; }
+.scribe-library-ghost .fold-ghost.back2 { transform: translate(8%, 18%); z-index: 1; opacity: .9; }
+/* Four classes, to outrank the resting fold's fixed and mini sizes below. */
+.scribe-library-ghost.fold .fold-ghost > .scribe-library-fold { width: 100%; height: 100%; filter: drop-shadow(0 10px 18px rgba(0, 0, 0, .38)); }
+.scribe-library-ghost .fold-label { position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%); width: max-content; max-width: 190px; padding: 2px 8px; border-radius: 5px; background: var(--scribe-surface); color: var(--scribe-ink); font-size: 12.5px; font-weight: 600; line-height: 18px; box-shadow: 0 1px 2px rgba(20, 30, 60, .14), 0 3px 10px rgba(20, 30, 60, .18); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; z-index: 5; }
 .scribe-library-ghost.chip { display: inline-flex; align-items: center; gap: 10px; min-height: 40px; max-width: 260px; padding: 2px 12px 2px 3px; box-sizing: border-box; background: var(--scribe-surface); border: 1px solid var(--scribe-line-strong); border-radius: 7px; box-shadow: 0 6px 18px rgba(20, 30, 60, .22); white-space: nowrap; }
 .scribe-library-ghost.chip[data-theme="dark"] { box-shadow: 0 6px 18px rgba(0, 0, 0, .55); }
 .scribe-library-ghost.chip img.pg { width: 26px; height: 34px; box-sizing: border-box; object-fit: cover; object-position: top; border: 1px solid var(--scribe-line); border-radius: 2px; background: #fff; flex: none; }
@@ -463,7 +482,7 @@ const addLibraryStyles = () => {
 .scribe-library-ghost.chip .dest { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 120ms ease; font-size: 12px; font-weight: 500; line-height: 16px; color: var(--scribe-accent); }
 .scribe-library-ghost.chip .dest > span { min-height: 0; overflow: hidden; text-overflow: ellipsis; }
 .scribe-library-ghost.chip.has-dest .dest { grid-template-rows: 1fr; }
-@media (prefers-reduced-motion: reduce) { .scribe-library-ghost.chip .dest { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .scribe-library-ghost, .scribe-library-ghost.flying, .scribe-library-ghost.chip .dest { transition: none; } .scribe-library-ghost.fold.lifted { --lift: 1; } }
 .scribe-pdf-viewer .scribe-library-insert-line { position: absolute; width: 3px; border-radius: 2px; background: var(--scribe-accent); z-index: 5; pointer-events: none; }
 .scribe-pdf-viewer .scribe-library-marquee { position: absolute; z-index: 5; pointer-events: none; box-sizing: border-box; background: color-mix(in srgb, var(--scribe-accent) 20%, transparent); border: 1px solid var(--scribe-accent); }
 /* The :where() guard costs no specificity, so suppressing hover mid-drag cannot outrank the selected and drop rules below. */
