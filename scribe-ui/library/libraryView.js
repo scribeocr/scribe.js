@@ -3543,7 +3543,7 @@ export function createLibraryInstance(viewer, opts) {
       let at = -1;
       for (const own of [true, false]) {
         for (const band of bands) {
-          if (found || (own && band.host.dataset.band !== 'main-grid' && band.host.dataset.band !== 'rows')) continue;
+          if (found || (own && band.host.dataset.band !== 'main-grid' && band.host.dataset.band !== 'group-grid' && band.host.dataset.band !== 'rows')) continue;
           at = band.items.findIndex((item) => selectedPaths.has(band.pathOf(item)));
           if (at >= 0) found = band;
         }
@@ -4799,7 +4799,7 @@ export function createLibraryInstance(viewer, opts) {
    * @param {string} relPath
    * @param {HTMLElement} card
    * @param {(group: number) => void} [openHit] - Given for a search result, it opens the result's page as a tab that stays, in that editor group.
-   *   The menu then offers only Open, Copy name and the file manager item.
+   *   The menu then offers only Open, Copy name, Show in Folder and the file manager item.
    */
   const openCardMenu = (clientX, clientY, relPath, card, openHit) => {
     if (!store || !manifest) return;
@@ -4884,6 +4884,7 @@ export function createLibraryInstance(viewer, opts) {
       if (split) addItem(`Open on the ${sideName(sideGroup())}`, false, () => openHit(sideGroup()));
       addItem('Copy name', false, () => navigator.clipboard?.writeText(titleOf(relPath)).catch(() => { }));
       addFileManagerItem(relPath);
+      if (isLibrary) addItem('Show in Folder', false, () => showInLibrary([relPath]));
     } else if (relPath.endsWith('/')) {
       addItem('Open', false, () => openDir(relPath.slice(0, -1)));
       if (!readOnly) addItem('Rename', false, () => startFolderRename(relPath.slice(0, -1), card));
@@ -8141,6 +8142,13 @@ export function createLibraryInstance(viewer, opts) {
     for (const p of listed) if (dirOf(p) === dir) selectedPaths.add(p);
     selAnchor = first;
     render({ revealSelection: true });
+    const groupBy = groupField ? store.details?.fields.find((f) => f.key === groupField) : null;
+    if (groupBy) {
+      for (const p of selectedPaths) {
+        const values = fieldValuesOf(p, groupBy);
+        for (const v of values.length ? values : [NO_VALUE]) foldedGroups.delete(v);
+      }
+    }
   };
   /** Whether a walk of the store is under way. */
   let walkRunning = false;
@@ -10879,24 +10887,11 @@ export function createLibraryInstance(viewer, opts) {
   const showTab = (tab) => {
     if (!store || !manifest) return;
     const relPath = tabRelPath(tab);
-    const entry = relPath ? manifest.docs[relPath] : null;
-    if (!relPath || !entry) {
+    if (!relPath || !manifest.docs[relPath]) {
       viewer._showToast(`Couldn't find “${tab?.name ?? 'the document'}” in ${store.root.name}.`);
       return;
     }
-    if (!visible) activate({ render: false });
-    else if (form === 'column' && !columnOpen) {
-      columnOpen = true;
-      applyForm();
-    }
-    storageOpen = false;
-    const dir = relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '';
-    if (dir !== currentDir) openDir(dir);
-    else clearSearch({ render: false });
-    selectedPaths.clear();
-    selectedPaths.add(relPath);
-    selAnchor = relPath;
-    render({ revealSelection: true });
+    showInLibrary([relPath]);
   };
 
   /**
