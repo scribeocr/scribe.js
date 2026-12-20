@@ -242,100 +242,192 @@ export class PageTextIndex {
     // The vertical pass then runs against those narrowed side spans, so an isolated line is bounded by the columns its span reaches over, not a page-wide slab.
     // Text can run past the page box, so the partition covers the union of the page and its content.
     // A band edge clamped to the page would leave the overflow strip owned by no line.
+    const n = indices.length;
+    const tops = new Float64Array(n);
+    const bottoms = new Float64Array(n);
+    const lefts = new Float64Array(n);
+    const rights = new Float64Array(n);
     let extLeft = 0;
     let extTop = 0;
     let extRight = localW;
     let extBottom = localH;
-    for (const i of indices) {
-      const b = this.lines[i].lbox;
+    for (let k = 0; k < n; k++) {
+      const b = this.lines[indices[k]].lbox;
+      tops[k] = b.top;
+      bottoms[k] = b.bottom;
+      lefts[k] = b.left;
+      rights[k] = b.right;
       extLeft = Math.min(extLeft, b.left);
       extTop = Math.min(extTop, b.top);
       extRight = Math.max(extRight, b.right);
       extBottom = Math.max(extBottom, b.bottom);
     }
 
-    /** @type {Map<number, {left: number, right: number}>} */
-    const colExtents = new Map();
-    for (const i of indices) {
-      const lb = this.lines[i].lbox;
-      // A short line x-overlaps its paragraph's full-width lines, so unioning the x-overlapping lines recovers the column width.
-      // The vertical window stops a distant two-column title from welding both columns into one extent.
-      const dilate = (lb.bottom - lb.top) * 3;
-
-      /** @type {Array<{left: number, right: number, top: number, bottom: number}>} Boxes of every line in the window, sorted by left. */
-      const win = [];
-      for (const j of indices) {
-        const mb = this.lines[j].lbox;
-        if (mb.top >= lb.bottom + dilate || mb.bottom <= lb.top - dilate) continue;
-        win.push(mb);
-      }
-      win.sort((a, b) => a.left - b.left);
-
-      /**
-       * Whether box `jb` overlaps two x-disjoint window lines, e.g. a footer or heading spanning a multi-column region.
-       * Such a line belongs to no column, so unioning it would weld both columns into one extent and shadow the later column.
-       * @param {{left: number, right: number}} jb
-       * @returns {boolean}
-       */
-      const bridges = (jb) => {
-        let minRight = Infinity;
-        for (const mb of win) {
-          if (mb === jb || mb.left >= jb.right || mb.right <= jb.left) continue;
-          if (mb.left >= minRight) return true;
-          minRight = Math.min(minRight, mb.right);
-        }
-        return false;
-      };
-
-      const ext = { left: lb.left, right: lb.right };
-      for (const mb of win) {
-        if (mb.left < lb.right && mb.right > lb.left && !bridges(mb)) {
-          ext.left = Math.min(ext.left, mb.left);
-          ext.right = Math.max(ext.right, mb.right);
-        }
-      }
-      colExtents.set(i, ext);
+    const heights = Float64Array.from(tops, (top, k) => bottoms[k] - top).sort();
+    const binHeight = Math.max(heights[n >> 1], (extBottom - extTop) / 4096, 1e-6);
+    const binCount = Math.max(1, Math.min(4096, Math.ceil((extBottom - extTop) / binHeight) + 1));
+    /**
+     * @param {number} y
+     * @returns {number}
+     */
+    const binOf = (y) => Math.min(binCount - 1, Math.max(0, Math.floor((y - extTop) / binHeight)));
+    const binStart = new Int32Array(binCount + 1);
+    for (let k = 0; k < n; k++) {
+      const lastBin = binOf(bottoms[k]);
+      for (let b = binOf(tops[k]); b <= lastBin; b++) binStart[b + 1]++;
+    }
+    for (let b = 0; b < binCount; b++) binStart[b + 1] += binStart[b];
+    const binFill = binStart.slice(0, binCount);
+    const binLines = new Int32Array(binStart[binCount]);
+    for (let k = 0; k < n; k++) {
+      const lastBin = binOf(bottoms[k]);
+      for (let b = binOf(tops[k]); b <= lastBin; b++) binLines[binFill[b]++] = k;
     }
 
-    for (const i of indices) {
-      const lb = this.lines[i].lbox;
-      const col = /** @type {{left: number, right: number}} */ (colExtents.get(i));
-      const dilate = (lb.bottom - lb.top) * 3;
-      const band = {
-        left: extLeft, right: extRight, top: extTop, bottom: extBottom,
-      };
-      for (const j of indices) {
-        if (j === i) continue;
-        const mb = this.lines[j].lbox;
-        const mc = /** @type {{left: number, right: number}} */ (colExtents.get(j));
-        if (mb.top < lb.bottom + dilate && mb.bottom > lb.top - dilate) {
-          if (mc.left >= col.right) band.right = Math.min(band.right, (col.right + mc.left) / 2);
-          if (mc.right <= col.left) band.left = Math.max(band.left, (mc.right + col.left) / 2);
+    // Exclude any window line that overlaps two x-disjoint lines, such as a spanning heading or footer, so it does not merge adjacent columns into one extent.
+    const nearby = new Int32Array(n);
+    const collectedFor = new Int32Array(n).fill(-1);
+    const colLeft = new Float64Array(n);
+    const colRight = new Float64Array(n);
+    for (let k = 0; k < n; k++) {
+      const dilate = (bottoms[k] - tops[k]) * 3;
+      const windowTop = tops[k] - dilate;
+      const windowBottom = bottoms[k] + dilate;
+      let count = 0;
+      let zeroWidth = false;
+      const lastBin = binOf(windowBottom);
+      for (let b = binOf(windowTop); b <= lastBin; b++) {
+        for (let t = binStart[b]; t < binStart[b + 1]; t++) {
+          const q = binLines[t];
+          if (collectedFor[q] === k || tops[q] >= windowBottom || bottoms[q] <= windowTop) continue;
+          collectedFor[q] = k;
+          nearby[count++] = q;
+          if (lefts[q] === rights[q]) zeroWidth = true;
         }
       }
-      this.lines[i].band = band;
+      let left = lefts[k];
+      let right = rights[k];
+      if (zeroWidth) {
+        // A zero-width box at x and another box starting at x count as an x-disjoint pair only when the zero-width box comes first in reading order.
+        // The unordered minRight <= maxLeft check below ignores that order and also pairs a lone zero-width box with itself, so fall back to the ordered scan.
+        const ordered = Array.from(nearby.subarray(0, count)).sort((a, b) => lefts[a] - lefts[b] || a - b);
+        for (const q of ordered) {
+          if (lefts[q] >= rights[k] || rights[q] <= lefts[k] || (lefts[q] >= left && rights[q] <= right)) continue;
+          let minRight = Infinity;
+          let bridges = false;
+          for (const a of ordered) {
+            if (a === q || lefts[a] >= rights[q] || rights[a] <= lefts[q]) continue;
+            if (lefts[a] >= minRight) {
+              bridges = true;
+              break;
+            }
+            minRight = Math.min(minRight, rights[a]);
+          }
+          if (!bridges) {
+            left = Math.min(left, lefts[q]);
+            right = Math.max(right, rights[q]);
+          }
+        }
+      } else {
+        for (let t = 0; t < count; t++) {
+          const q = nearby[t];
+          if (lefts[q] >= rights[k] || rights[q] <= lefts[k] || (lefts[q] >= left && rights[q] <= right)) continue;
+          let minRight = Infinity;
+          let maxLeft = -Infinity;
+          let bridges = false;
+          for (let s = 0; s < count && !bridges; s++) {
+            const a = nearby[s];
+            if (a === q || lefts[a] >= rights[q] || rights[a] <= lefts[q]) continue;
+            minRight = Math.min(minRight, rights[a]);
+            maxLeft = Math.max(maxLeft, lefts[a]);
+            bridges = minRight <= maxLeft;
+          }
+          if (!bridges) {
+            left = Math.min(left, lefts[q]);
+            right = Math.max(right, rights[q]);
+          }
+        }
+      }
+      colLeft[k] = left;
+      colRight[k] = right;
+    }
+
+    for (let k = 0; k < n; k++) {
+      const dilate = (bottoms[k] - tops[k]) * 3;
+      const windowTop = tops[k] - dilate;
+      const windowBottom = bottoms[k] + dilate;
+      const { band } = this.lines[indices[k]];
+      band.left = extLeft;
+      band.right = extRight;
+      band.top = extTop;
+      band.bottom = extBottom;
+      const lastBin = binOf(windowBottom);
+      for (let b = binOf(windowTop); b <= lastBin; b++) {
+        for (let t = binStart[b]; t < binStart[b + 1]; t++) {
+          const q = binLines[t];
+          if (q === k || tops[q] >= windowBottom || bottoms[q] <= windowTop) continue;
+          if (colLeft[q] >= colRight[k]) band.right = Math.min(band.right, (colRight[k] + colLeft[q]) / 2);
+          if (colRight[q] <= colLeft[k]) band.left = Math.max(band.left, (colRight[q] + colLeft[k]) / 2);
+        }
+      }
     }
 
     /** The line directly above / below each line, i.e. the one whose midpoint set that band edge. */
     const above = new Map();
     const below = new Map();
-    for (const i of indices) {
-      const entry = this.lines[i];
-      const lb = entry.lbox;
-      const { band } = entry;
-      for (const j of indices) {
-        if (j === i) continue;
-        const mb = this.lines[j].lbox;
-        if (mb.left < band.right && mb.right > band.left) {
-          if (mb.top >= lb.bottom && (lb.bottom + mb.top) / 2 < band.bottom) {
-            band.bottom = (lb.bottom + mb.top) / 2;
-            below.set(i, j);
-          }
-          if (mb.bottom <= lb.top && (mb.bottom + lb.top) / 2 > band.top) {
-            band.top = (mb.bottom + lb.top) / 2;
-            above.set(i, j);
-          }
+    // Distinct line edges can round to the same floating-point midpoint, so each scan continues past the first match to keep the earliest tied line in reading order.
+    const byTop = Array.from({ length: n }, (_, k) => k).sort((a, b) => tops[a] - tops[b] || a - b);
+    const byBottom = Array.from({ length: n }, (_, k) => k).sort((a, b) => bottoms[b] - bottoms[a] || a - b);
+    for (let k = 0; k < n; k++) {
+      const i = indices[k];
+      const { band } = this.lines[i];
+      let lo = 0;
+      let hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (tops[byTop[mid]] < bottoms[k]) lo = mid + 1; else hi = mid;
+      }
+      let best = -1;
+      let bestMid = band.bottom;
+      for (let p = lo; p < n; p++) {
+        const q = byTop[p];
+        if (q === k || lefts[q] >= band.right || rights[q] <= band.left) continue;
+        const mid = (bottoms[k] + tops[q]) / 2;
+        if (best < 0) {
+          if (!(mid < band.bottom)) break;
+        } else if (mid !== bestMid) {
+          break;
         }
+        if (best < 0 || q < best) best = q;
+        bestMid = mid;
+      }
+      if (best >= 0) {
+        band.bottom = bestMid;
+        below.set(i, indices[best]);
+      }
+      lo = 0;
+      hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (bottoms[byBottom[mid]] > tops[k]) lo = mid + 1; else hi = mid;
+      }
+      best = -1;
+      bestMid = band.top;
+      for (let p = lo; p < n; p++) {
+        const q = byBottom[p];
+        if (q === k || lefts[q] >= band.right || rights[q] <= band.left) continue;
+        const mid = (bottoms[q] + tops[k]) / 2;
+        if (best < 0) {
+          if (!(mid > band.top)) break;
+        } else if (mid !== bestMid) {
+          break;
+        }
+        if (best < 0 || q < best) best = q;
+        bestMid = mid;
+      }
+      if (best >= 0) {
+        band.top = bestMid;
+        above.set(i, indices[best]);
       }
     }
 
