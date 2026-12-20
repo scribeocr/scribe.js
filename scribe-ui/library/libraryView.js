@@ -114,6 +114,10 @@ const COLUMN_MIN_W = 200;
 const COLUMN_MAX_W = 680;
 /** The folder column may take at most this share of the viewer's width. */
 const COLUMN_MAX_SHARE = 0.55;
+/** How long a content query may run before the sub-search bar shows its progress hairline. */
+const SEARCH_SLOW_MS = 60;
+/** Typing pause before showing partial results for an unfinished short word in place of the held results. */
+const SEARCH_PAUSE_MS = 400;
 const VIEW_STORAGE_KEY = 'scribe-library-view';
 const OTHERS_STORAGE_KEY = 'scribe-library-others';
 const COLS_STORAGE_KEY = 'scribe-library-cols';
@@ -312,14 +316,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-field > svg { width: 16px; height: 16px; color: var(--scribe-ink-3); flex-shrink: 0; }
 .scribe-pdf-viewer .scribe-library-search { border: none; background: none; outline: none; color: var(--scribe-ink); font: inherit; font-size: 13px; width: 170px; padding: 0; text-align: left; text-overflow: ellipsis; caret-color: var(--scribe-accent); }
 .scribe-pdf-viewer .scribe-library-search::placeholder { color: var(--scribe-ink-3); }
-.scribe-pdf-viewer .scribe-library-search-inside { display: flex; align-items: center; gap: 8px; flex: none; width: 100%; box-sizing: border-box; height: 34px; padding: 0 18px; border: none; border-bottom: 1px solid var(--scribe-line); background: var(--scribe-surface); color: var(--scribe-ink); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
-.scribe-pdf-viewer .scribe-library-search-inside[hidden] { display: none; }
-.scribe-pdf-viewer .scribe-library-search-inside svg { width: 16px; height: 16px; flex: none; color: var(--scribe-ink-2); }
-.scribe-pdf-viewer .scribe-library-search-inside span { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.scribe-pdf-viewer .scribe-library-surface:not(.column) .scribe-library-search-inside span { flex: 0 1 auto; }
-.scribe-pdf-viewer .scribe-library-search-inside kbd { font-family: inherit; border: 1px solid var(--scribe-line-strong); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; font-size: 10.5px; color: var(--scribe-ink-2); background: var(--scribe-surface); }
-.scribe-pdf-viewer .scribe-library-search-inside:hover { background: color-mix(in srgb, var(--scribe-ink) 6%, var(--scribe-surface)); }
-.scribe-pdf-viewer .scribe-library-search-inside:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
 .scribe-pdf-viewer .scribe-library-clear { display: none; width: 17px; height: 17px; padding: 2px; border: none; background: none; color: var(--scribe-ink-3); cursor: pointer; border-radius: 4px; }
 .scribe-pdf-viewer .scribe-library-field.has-text .scribe-library-clear { display: block; }
 .scribe-pdf-viewer .scribe-library-clear:hover { color: var(--scribe-ink); background: var(--scribe-hover); }
@@ -422,17 +418,10 @@ const addLibraryStyles = () => {
   .scribe-pdf-viewer .scribe-library-colbar:not(.still).searching > :not(.scribe-library-field) { transition: opacity 120ms var(--col-fade), visibility 0s 120ms; }
   .scribe-pdf-viewer .scribe-library-colbar:not(.still).searching > .scribe-library-colsearch-btn { transition: opacity 160ms var(--col-fade), visibility 0s 160ms; }
 }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-search-inside { height: 22px; padding: 0 18px 0 39px; gap: 6px; border-bottom: none; background: none; color: var(--scribe-ink-2); font-size: 12px; }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-search-inside:hover { background: none; color: var(--scribe-ink); }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-search-inside > svg { display: none !important; }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-search-inside span { flex: 0 1 auto; }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-search-inside kbd { font-size: 9.5px; line-height: 11px; padding: 0 3px; }
 .scribe-pdf-viewer .scribe-library-colsash { position: absolute; top: 0; bottom: 0; right: 0; width: 3px; cursor: col-resize; z-index: 4; touch-action: none; }
 .scribe-pdf-viewer .scribe-library-colsash::before { content: ''; position: absolute; right: 0; top: 0; bottom: 0; width: 3px; background: var(--scribe-accent); opacity: 0; transition: opacity 0.08s; }
 .scribe-pdf-viewer .scribe-library-colsash:hover::before { opacity: 1; transition-delay: 0.25s; }
 .scribe-pdf-viewer .scribe-library-colsash.drag::before { opacity: 1; transition-delay: 0s; }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-rsummary { padding: 8px 10px 6px; }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-rsummary.count { padding: 9px 12px 3px 16px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-rdoc .m { display: block; margin-top: 1px; padding-bottom: 2px; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-body { padding: 0; }
 .scribe-pdf-viewer .scribe-library-surface.column .scribe-library-body.list-mode { background: var(--scribe-surface); }
@@ -655,11 +644,6 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-rlist { width: 100%; height: 100%; box-sizing: border-box; overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; background: var(--scribe-surface); outline: none; }
 .scribe-pdf-viewer .scribe-library-rlist::-webkit-scrollbar { width: 6px; }
 .scribe-pdf-viewer .scribe-library-rwrap { outline: none; }
-.scribe-pdf-viewer .scribe-library-rsummary { padding: 12px 16px 8px; -webkit-user-select: text; user-select: text; }
-.scribe-pdf-viewer .scribe-library-rsummary .n { font-weight: 600; cursor: text; }
-.scribe-pdf-viewer .scribe-library-rsummary.count { padding: 12px 16px 4px; font-size: 12px; color: var(--scribe-ink-2); }
-.scribe-pdf-viewer .scribe-library-rsummary.count .n { font-weight: 400; }
-.scribe-pdf-viewer .scribe-library-rsummary.count b { font-weight: 600; color: var(--scribe-ink); }
 .scribe-pdf-viewer .scribe-library-rdoc { padding: 9px 12px 3px 16px; font-size: 13px; font-weight: 600; -webkit-user-select: text; user-select: text; }
 .scribe-pdf-viewer .scribe-library-rdoc .m { font-weight: 400; color: var(--scribe-ink-3); font-size: 12px; overflow-wrap: anywhere; cursor: text; }
 .scribe-pdf-viewer .scribe-library-rdoc .t { overflow-wrap: anywhere; cursor: text; }
@@ -744,8 +728,8 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-details-list .row.on svg { visibility: visible; }
 .scribe-pdf-viewer .scribe-library-details-list .none { padding: 4px 10px; color: var(--scribe-ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Field filters and groups */
-.scribe-pdf-viewer .scribe-library-filter-line, .scribe-pdf-viewer .scribe-library-scope-line { flex: none; display: flex; align-items: center; gap: 2px; box-sizing: border-box; height: 22px; padding: 0 4px 0 6px; font-size: 12px; color: var(--scribe-ink-2); }
-.scribe-pdf-viewer .scribe-library-filter-line[hidden], .scribe-pdf-viewer .scribe-library-scope-line[hidden] { display: none; }
+.scribe-pdf-viewer .scribe-library-filter-line { flex: none; display: flex; align-items: center; gap: 2px; box-sizing: border-box; height: 22px; padding: 0 4px 0 6px; font-size: 12px; color: var(--scribe-ink-2); }
+.scribe-pdf-viewer .scribe-library-filter-line[hidden] { display: none; }
 .scribe-pdf-viewer .scribe-library-filter-main { display: inline-flex; align-items: center; gap: 5px; min-width: 0; height: 20px; padding: 0 5px 0 4px; border: none; border-radius: 5px; background: none; font: inherit; color: var(--scribe-ink); cursor: pointer; }
 .scribe-pdf-viewer .scribe-library-filter-main:hover, .scribe-pdf-viewer .scribe-library-filter-main[aria-expanded="true"] { background: var(--scribe-hover); }
 .scribe-pdf-viewer .scribe-library-filter-main svg { flex: none; }
@@ -755,12 +739,57 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-filter-clear { flex: none; width: 20px; height: 20px; padding: 4px; border: none; border-radius: 5px; background: none; color: var(--scribe-ink-2); cursor: pointer; }
 .scribe-pdf-viewer .scribe-library-filter-clear svg { display: block; width: 12px; height: 12px; }
 .scribe-pdf-viewer .scribe-library-filter-clear:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
-.scribe-pdf-viewer .scribe-library-scope-line { gap: 3px; padding: 0 8px 0 12px; }
-.scribe-pdf-viewer .scribe-library-scope-line .k { margin-right: 2px; }
-.scribe-pdf-viewer .scribe-library-scope-opt { min-width: 0; height: 20px; padding: 0 7px; border: none; border-radius: 5px; background: none; font: inherit; color: inherit; white-space: nowrap; cursor: pointer; }
-.scribe-pdf-viewer .scribe-library-scope-opt:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
-.scribe-pdf-viewer .scribe-library-scope-opt[aria-pressed="true"] { background: var(--scribe-active); color: var(--scribe-accent); font-weight: 600; }
-.scribe-pdf-viewer .scribe-library-filter-main:focus-visible, .scribe-pdf-viewer .scribe-library-filter-clear:focus-visible, .scribe-pdf-viewer .scribe-library-scope-opt:focus-visible, .scribe-pdf-viewer .scribe-library-lgroup.group:focus-visible, .scribe-pdf-viewer .scribe-library-section-label.group:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
+/* The sub-search bar under the field: the All, Names and Contents tabs, and the reach control inside a subfolder. */
+.scribe-pdf-viewer .scribe-library-subbar { flex: none; position: relative; display: flex; align-items: center; justify-content: space-between; gap: 4px; height: 26px; padding: 0 5px 0 6px; box-sizing: border-box; overflow: hidden; background: var(--scribe-sunken); border-bottom: 1px solid var(--scribe-line); font-size: 11.5px; color: var(--scribe-ink-2); }
+.scribe-pdf-viewer .scribe-library-subbar[hidden] { display: none; }
+.scribe-pdf-viewer .scribe-library-subbar.tight { padding: 0 4px; gap: 2px; font-size: 11px; }
+.scribe-pdf-viewer .scribe-library-surface:not(.column) .scribe-library-subbar { justify-content: flex-start; gap: 10px; padding: 0 14px 0 16px; font-size: 12px; }
+.scribe-pdf-viewer .scribe-library-subbar .tabs { flex: none; display: inline-flex; align-items: center; gap: 1.5px; }
+.scribe-pdf-viewer .scribe-library-subbar.tight .tabs { gap: 1px; }
+.scribe-pdf-viewer .scribe-library-subbar .tab, .scribe-pdf-viewer .scribe-library-reach { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 20px; padding: 0 5px; border: none; border-radius: 5px; background: none; color: var(--scribe-ink-2); font: inherit; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.scribe-pdf-viewer .scribe-library-subbar.tight .tab { padding: 0 3.5px; gap: 2.5px; }
+.scribe-pdf-viewer .scribe-library-subbar .tab:hover, .scribe-pdf-viewer .scribe-library-reach:hover { background: var(--scribe-hover); color: var(--scribe-ink); }
+.scribe-pdf-viewer .scribe-library-subbar .tab[aria-pressed="true"], .scribe-pdf-viewer .scribe-library-reach[aria-pressed="true"] { background: var(--scribe-active); color: var(--scribe-accent); font-weight: 600; }
+.scribe-pdf-viewer .scribe-library-subbar .tab.zero { color: var(--scribe-ink-3); }
+/* Each label, count, icon and reach word sits over hidden twins at the widest it can get, so an active tab, a new count or a flipped reach moves nothing beside it. */
+.scribe-pdf-viewer .scribe-library-subbar .lbl, .scribe-pdf-viewer .scribe-library-subbar .cnt, .scribe-pdf-viewer .scribe-library-reach .ic, .scribe-pdf-viewer .scribe-library-reach .word { display: inline-grid; align-items: center; justify-items: start; }
+.scribe-pdf-viewer .scribe-library-subbar .lbl, .scribe-pdf-viewer .scribe-library-reach .ic { justify-items: center; }
+.scribe-pdf-viewer .scribe-library-subbar .lbl > span, .scribe-pdf-viewer .scribe-library-subbar .lbl::after, .scribe-pdf-viewer .scribe-library-subbar .cnt > *, .scribe-pdf-viewer .scribe-library-reach .ic > *, .scribe-pdf-viewer .scribe-library-reach .word > * { grid-area: 1 / 1; }
+.scribe-pdf-viewer .scribe-library-subbar .lbl::after { content: attr(data-txt); font-weight: 600; height: 0; overflow: hidden; visibility: hidden; }
+.scribe-pdf-viewer .scribe-library-subbar .cnt { color: var(--scribe-ink-3); font-weight: 400; font-variant-numeric: tabular-nums; }
+.scribe-pdf-viewer .scribe-library-subbar .tab[aria-pressed="true"] .cnt { color: var(--scribe-accent); }
+.scribe-pdf-viewer .scribe-library-subbar .cnt .pad, .scribe-pdf-viewer .scribe-library-reach .word .alt { height: 0; overflow: hidden; visibility: hidden; }
+.scribe-pdf-viewer .scribe-library-reach .word .alt { font-weight: 600; }
+.scribe-pdf-viewer .scribe-library-reach .ic .alt { visibility: hidden; }
+.scribe-pdf-viewer .scribe-library-subbar.no-counts .cnt { display: none; }
+.scribe-pdf-viewer .scribe-library-subbar kbd { font: inherit; font-size: 10px; line-height: 13px; padding: 0 3px; border-radius: 3px; border: 1px solid var(--scribe-line-strong); color: var(--scribe-ink-3); }
+.scribe-pdf-viewer .scribe-library-reach-wrap { flex: none; display: inline-flex; align-items: center; }
+.scribe-pdf-viewer .scribe-library-reach-wrap .keyline { flex: none; width: 1px; height: 14px; margin: 0 2px; background: var(--scribe-line-strong); }
+.scribe-pdf-viewer .scribe-library-reach { gap: 3.5px; }
+.scribe-pdf-viewer .scribe-library-reach .ic { width: 13px; height: 13px; }
+.scribe-pdf-viewer .scribe-library-reach .ic svg { width: 13px; height: 13px; }
+.scribe-pdf-viewer .scribe-library-reach-wrap.icon-only .word { display: none; }
+.scribe-pdf-viewer .scribe-library-filter-line .scribe-library-reach-wrap { margin-left: 2px; }
+.scribe-pdf-viewer .scribe-library-subbar .hair { position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; overflow: hidden; display: none; pointer-events: none; }
+.scribe-pdf-viewer .scribe-library-subbar.busy .hair { display: block; }
+.scribe-pdf-viewer .scribe-library-subbar .hair::after { content: ""; position: absolute; top: 0; left: -30%; width: 30%; height: 100%; background: var(--scribe-accent); animation: scribe-library-hair 900ms linear infinite; }
+@keyframes scribe-library-hair { to { left: 100%; } }
+@media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-subbar .hair::after { animation: none; left: 0; width: 100%; } }
+/* The search list's file and folder rows, 34 px beside the page rows. */
+.scribe-pdf-viewer .scribe-library-rwrap .scribe-library-row { grid-template-columns: minmax(180px, 1fr) 170px; min-width: 0; padding: 0 12px 0 16px; }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-rwrap .scribe-library-row { grid-template-columns: 1fr; }
+.scribe-pdf-viewer .scribe-library-rwrap .scribe-library-row > :first-child { padding: 0; }
+.scribe-pdf-viewer .scribe-library-rwrap .scribe-library-row .where { font-size: 12px; color: var(--scribe-ink-3); }
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-rwrap .scribe-library-row .where { display: none; }
+.scribe-pdf-viewer .scribe-library-rwrap .scribe-library-row.on { background: var(--scribe-active); box-shadow: inset 2px 0 0 var(--scribe-accent); }
+.scribe-pdf-viewer .scribe-library-rwrap:focus-visible .scribe-library-row.on { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
+.scribe-pdf-viewer .scribe-library-rwrap .scribe-library-row.other { cursor: default; }
+.scribe-pdf-viewer .scribe-library-rwrap .scribe-library-row.other .nm .t { font-weight: 400; color: var(--scribe-ink-3); }
+.scribe-pdf-viewer .scribe-library-rwrap .scribe-library-row .nm .t b, .scribe-pdf-viewer .scribe-library-rdoc .t b { font-weight: 700; color: var(--scribe-accent); }
+.scribe-pdf-viewer .scribe-library-rdoc .path { display: block; font-weight: 400; font-size: 12px; color: var(--scribe-ink-3); margin-top: 1px; cursor: text; }
+.scribe-pdf-viewer .scribe-library-rwrap > .scribe-library-empty.miss { padding: 48px 16px 0; }
+.scribe-pdf-viewer .scribe-library-rwrap > .scribe-library-empty.miss > .t { opacity: 1; color: var(--scribe-ink-2); font-size: 13px; line-height: 20px; }
+.scribe-pdf-viewer .scribe-library-filter-main:focus-visible, .scribe-pdf-viewer .scribe-library-filter-clear:focus-visible, .scribe-pdf-viewer .scribe-library-subbar .tab:focus-visible, .scribe-pdf-viewer .scribe-library-reach:focus-visible, .scribe-pdf-viewer .scribe-library-lgroup.group:focus-visible, .scribe-pdf-viewer .scribe-library-section-label.group:focus-visible { outline: 2px solid var(--scribe-accent); outline-offset: -2px; }
 .scribe-pdf-viewer .scribe-library-filter-menu { min-width: 236px; max-width: 280px; max-height: 372px; overflow-y: auto; }
 .scribe-pdf-viewer .scribe-library-group-section { display: contents; }
 .scribe-pdf-viewer .scribe-library-menu-item.plain { padding-left: 12px; }
@@ -1343,16 +1372,58 @@ export function createLibraryInstance(viewer, opts) {
     return Object.keys(docs).find((p) => docs[p].hash === hash) ?? relPath;
   };
   const engine = createSearchClient(opts.engineSettings || {});
-  /** @type {?import('./search/searchClient.js').SearchResponse} */
-  let engineResponse = null;
+  /** @type {'all' | 'names' | 'contents'} The sub-search bar's tab. */
+  let searchTab = 'all';
   /**
-   * The ranked pass's answer for the current query.
-   * It is undefined while the pass runs and null once no answer will come.
-   * @type {?import('./search/searchClient.js').SearchResponse|undefined}
+   * Whether a search with no field filter reaches every folder.
+   * When a field filter is active, `filterAllFolders` takes precedence.
    */
-  let engineTiers = null;
-  /** @type {?string} */
-  let engineError = null;
+  let searchAllFolders = true;
+  /**
+   * State for live content search.
+   * `held` keeps the last complete results on screen while an unfinished short word only has partial results.
+   * `forced` holds a one- or two-letter query submitted with Enter instead of waiting.
+   * `tiers` is undefined while the ranked pass is still running and null when no ranked results will arrive.
+   */
+  const contentSearch = {
+    /** @type {?{text: string, reachKey: string}} */
+    sent: null,
+    /** @type {?string} */
+    wanted: null,
+    query: '',
+    reachKey: '',
+    /** @type {?import('./search/searchClient.js').SearchResponse} */
+    response: null,
+    /** @type {?import('./search/searchClient.js').SearchResponse|undefined} */
+    tiers: null,
+    /** @type {?string} */
+    error: null,
+    /** @type {?{query: string, response: import('./search/searchClient.js').SearchResponse, tiers: ?import('./search/searchClient.js').SearchResponse|undefined}} */
+    held: null,
+    /** @type {?string} */
+    forced: null,
+    paused: false,
+    /** Whether the current query has run long enough to show the progress hairline. */
+    slow: false,
+    slowTimer: 0,
+    pauseTimer: 0,
+    /** @type {?Set<string>} Documents the displayed results are restricted to, or null when unrestricted. */
+    allowed: null,
+    /** Bumped when the answer on screen changes, so the list knows to rebuild. */
+    version: 0,
+    /**
+     * Maximum character width of the Contents count shown for each query across both folder scopes.
+     * Keeps the count slot wide enough for either scope.
+     * @type {Map<string, number>}
+     */
+    countChars: new Map(),
+  };
+  /**
+   * Current results shown by the search list.
+   * Replaced whenever any field changes.
+   * @type {?import('./libraryResultsView.js').SearchAnswer}
+   */
+  let searchAnswer = null;
   /** @type {?LibraryIngest} */
   let ingest = null;
   let visible = false;
@@ -1417,6 +1488,8 @@ export function createLibraryInstance(viewer, opts) {
   let filterText = '';
   /** Directory shown while browsing, relative to the document library root; '' is the root itself. */
   let currentDir = '';
+  /** Whether a live search is active. */
+  const searching = () => !!filterText.trim() && !!store && !!manifest && !storageOpen;
   /**
    * @param {string} relPath
    */
@@ -1425,7 +1498,7 @@ export function createLibraryInstance(viewer, opts) {
     if (filter && !relPath.toLowerCase().includes(filter)) return false;
     if (fieldFiltersOn()) return inReach(relPath) && passesFilters(relPath);
     if (groupField) return inReach(relPath);
-    if (filter) return true;
+    if (filter) return inReach(relPath);
     return relPath.slice(0, Math.max(0, relPath.lastIndexOf('/'))) === currentDir;
   };
   /** @type {Map<string, Set<string>>} The values a field filter keeps, by field key. */
@@ -1481,11 +1554,13 @@ export function createLibraryInstance(viewer, opts) {
     }
     return true;
   };
+  /** Whether the search or a field filter reaches every folder, rather than the open subfolder and the folders inside it. */
+  const reachAll = () => (fieldFiltersOn() ? filterAllFolders : searching() && searchAllFolders);
   /**
-   * Whether a field filter or a grouping reaches a document.
+   * Whether the search, a field filter or a grouping reaches a document.
    * @param {string} relPath
    */
-  const inReach = (relPath) => (fieldFiltersOn() && filterAllFolders) || !currentDir || relPath.startsWith(`${currentDir}/`);
+  const inReach = (relPath) => reachAll() || !currentDir || relPath.startsWith(`${currentDir}/`);
   /** @param {import('../../js/docDetails.js').DetailField} field @param {string} value */
   const valueLabel = (field, value) => (value === NO_VALUE ? `No ${field.label === field.label.toUpperCase() ? field.label : field.label.toLowerCase()}` : value);
   /** Human-readable summary of the active field filters. */
@@ -1528,13 +1603,10 @@ export function createLibraryInstance(viewer, opts) {
   };
   /** The documents in reach that the field filters let through. */
   const allowedPaths = () => new Set(Object.keys(manifest?.docs ?? {}).filter((p) => inReach(p) && passesFilters(p)));
+  /** Document paths allowed by active field filters or subfolder search scope, or null when unrestricted. */
+  const narrowedPaths = () => (fieldFiltersOn() || (searching() && !!currentDir && !reachAll()) ? allowedPaths() : null);
   /** Serialized filter and grouping state. */
   const filterKey = () => JSON.stringify([[...fieldFilters].map(([k, v]) => [k, [...v]]), filterAllFolders, groupField, [...foldedGroups]]);
-  /** @type {?Array<{hash: string, pages: number[]}>} Full-text results, or null for the browse grid. */
-  let fullTextResults = null;
-  let fullTextQuery = '';
-  /** @type {?Set<string>} The documents the standing answer was kept to, or null for every document. */
-  let fullTextAllowed = null;
   const sessions = new DocSessions();
   /** @type {?number} */
   let manifestTimer = null;
@@ -1844,23 +1916,49 @@ export function createLibraryInstance(viewer, opts) {
   filterLineClear.title = 'Clear filters';
   filterLineClear.setAttribute('aria-label', 'Clear filters');
   filterLine.append(filterLineMain, filterLineCount, filterLineClear);
-  const scopeLine = document.createElement('div');
-  scopeLine.className = 'scribe-library-scope-line';
-  scopeLine.setAttribute('role', 'group');
-  scopeLine.setAttribute('aria-label', 'Where the filter looks');
-  scopeLine.hidden = true;
-  const scopeKey = document.createElement('span');
-  scopeKey.className = 'k';
-  scopeKey.textContent = 'In';
-  const scopeHereBtn = document.createElement('button');
-  scopeHereBtn.type = 'button';
-  scopeHereBtn.className = 'scribe-library-scope-opt';
-  scopeHereBtn.textContent = 'This folder';
-  const scopeAllBtn = document.createElement('button');
-  scopeAllBtn.type = 'button';
-  scopeAllBtn.className = 'scribe-library-scope-opt';
-  scopeAllBtn.textContent = 'All folders';
-  scopeLine.append(scopeKey, scopeHereBtn, scopeAllBtn);
+  const reachWrap = document.createElement('span');
+  reachWrap.className = 'scribe-library-reach-wrap';
+  const reachKeyline = document.createElement('i');
+  reachKeyline.className = 'keyline';
+  const reachBtn = document.createElement('button');
+  reachBtn.type = 'button';
+  reachBtn.className = 'scribe-library-reach';
+  reachBtn.innerHTML = `<span class="ic"><span class="cur">${slotIcon('books16')}</span><span class="alt" aria-hidden="true">${slotIcon('folderOpen16')}</span></span>`
+    + '<span class="word"><span class="cur">All</span><span class="alt" aria-hidden="true">Here</span></span>';
+  reachWrap.append(reachKeyline, reachBtn);
+  const reachIcon = /** @type {HTMLElement} */ (reachBtn.querySelector('.ic .cur'));
+  const reachIconAlt = /** @type {HTMLElement} */ (reachBtn.querySelector('.ic .alt'));
+  const reachWord = /** @type {HTMLElement} */ (reachBtn.querySelector('.word .cur'));
+  const reachWordAlt = /** @type {HTMLElement} */ (reachBtn.querySelector('.word .alt'));
+  const subBar = document.createElement('div');
+  subBar.className = 'scribe-library-subbar';
+  subBar.setAttribute('role', 'group');
+  subBar.setAttribute('aria-label', 'What the search lists');
+  subBar.hidden = true;
+  const subTabs = document.createElement('div');
+  subTabs.className = 'tabs';
+  /**
+   * @param {'all' | 'names' | 'contents'} tab
+   * @param {string} label
+   */
+  const tabButton = (tab, label) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'tab';
+    button.dataset.tab = tab;
+    const count = tab === 'all' ? '' : '<span class="cnt"><span class="n"></span><span class="pad" aria-hidden="true"></span><span class="pad" aria-hidden="true"><kbd>↵</kbd></span></span>';
+    button.innerHTML = `<span class="lbl" data-txt="${label}"><span>${label}</span></span>${count}`;
+    subTabs.appendChild(button);
+    return button;
+  };
+  const tabButtons = { all: tabButton('all', 'All'), names: tabButton('names', 'Names'), contents: tabButton('contents', 'Contents') };
+  const namesCount = /** @type {HTMLElement} */ (tabButtons.names.querySelector('.n'));
+  const namesPad = /** @type {HTMLElement} */ (tabButtons.names.querySelector('.pad'));
+  const contentsCount = /** @type {HTMLElement} */ (tabButtons.contents.querySelector('.n'));
+  const contentsPad = /** @type {HTMLElement} */ (tabButtons.contents.querySelector('.pad'));
+  const subHair = document.createElement('i');
+  subHair.className = 'hair';
+  subBar.append(subTabs, subHair);
 
   const fileInput = document.createElement('input');
   fileInput.type = 'file';
@@ -1918,11 +2016,6 @@ export function createLibraryInstance(viewer, opts) {
     ringTurn.onfinish = () => { ringTurn = null; ringCoasting = false; };
   };
 
-  const searchInsideBtn = document.createElement('button');
-  searchInsideBtn.type = 'button';
-  searchInsideBtn.className = 'scribe-library-search-inside';
-  searchInsideBtn.innerHTML = `${FIELD_SEARCH_SVG}<span>Search document contents</span><kbd>↵</kbd>`;
-  searchInsideBtn.hidden = true;
   const body = document.createElement('div');
   body.className = 'scribe-library-body';
   /** Status banner prompting the user to recognize documents left unrecognized by automatic recognition. */
@@ -1999,7 +2092,7 @@ export function createLibraryInstance(viewer, opts) {
     fmtBytes,
     showToast: (message) => viewer._showToast(message),
   });
-  surface.append(fileInput, newPdfInput, searchInsideBtn, body, detailsSection.elem, pathBar);
+  surface.append(fileInput, newPdfInput, subBar, body, detailsSection.elem, pathBar);
   viewer.pdfViewerElem.appendChild(surface);
   const finderBar = barControls && viewer.toolbarElem ? createFinderBar({
     bar: viewer.toolbarElem,
@@ -2185,9 +2278,8 @@ export function createLibraryInstance(viewer, opts) {
     saveColumnW();
     layoutColumn();
   });
-  surface.insertBefore(colHead, searchInsideBtn);
-  surface.insertBefore(filterLine, searchInsideBtn);
-  surface.insertBefore(scopeLine, searchInsideBtn);
+  surface.insertBefore(colHead, subBar);
+  surface.insertBefore(filterLine, subBar);
   surface.appendChild(colSash);
 
   /** @type {?HTMLSpanElement} */
@@ -2336,7 +2428,7 @@ export function createLibraryInstance(viewer, opts) {
   const closeColSearch = ({ focus = true } = {}) => {
     if (!colSearchOpen) return;
     setColSearch(false);
-    leaveResults();
+    clearSearch();
     if (focus) colSearchBtn.focus({ preventScroll: true });
   };
   colSearchBtn.addEventListener('click', () => openColSearch());
@@ -2353,6 +2445,10 @@ export function createLibraryInstance(viewer, opts) {
     surface.style.width = column ? `${columnShown()}px` : '';
     surface.style.right = column ? 'auto' : '';
     if (visible && !colHead.hidden) fitColBar();
+    if (visible) {
+      fitSubBar();
+      fitFilterReach();
+    }
   };
   const resizeObserver = new ResizeObserver(positionSurface);
   resizeObserver.observe(viewer.pdfViewerElem);
@@ -2819,10 +2915,7 @@ export function createLibraryInstance(viewer, opts) {
     selectedPaths.clear();
     selAnchor = came || null;
     if (came) selectedPaths.add(came);
-    fullTextResults = null;
-    filterText = '';
-    searchInput.value = '';
-    searchField.classList.remove('has-text');
+    clearSearch({ render: false });
     render();
     body.scrollTop = 0;
     const cameElem = came ? /** @type {?HTMLElement} */ (body.querySelector(`[data-rel-path="${CSS.escape(came)}"]`)) : null;
@@ -2855,24 +2948,12 @@ export function createLibraryInstance(viewer, opts) {
     const line = document.createElement('div');
     line.className = 't';
     empty.appendChild(line);
-    if (!filterText.trim()) {
-      const elsewhere = currentDir && !filterAllFolders ? Object.keys(manifest?.docs ?? {}).filter((p) => !inReach(p) && passesFilters(p)).length : 0;
-      line.textContent = elsewhere ? `No documents in ${currentDir.split('/').pop()} match.` : 'No documents match.';
-      if (elsewhere) {
-        const hint = document.createElement('div');
-        hint.className = 'hint';
-        hint.textContent = `${elsewhere} in other folders ${elsewhere === 1 ? 'does' : 'do'}.`;
-        empty.appendChild(hint);
-      }
-      return empty;
-    }
-    line.textContent = `No names match “${filterText.trim()}”.`;
-    if (store && manifest && !storageOpen) {
+    const elsewhere = currentDir && !filterAllFolders ? Object.keys(manifest?.docs ?? {}).filter((p) => !inReach(p) && passesFilters(p)).length : 0;
+    line.textContent = elsewhere ? `No documents in ${currentDir.split('/').pop()} match.` : 'No documents match.';
+    if (elsewhere) {
       const hint = document.createElement('div');
       hint.className = 'hint';
-      const key = document.createElement('kbd');
-      key.textContent = '↵';
-      hint.append('Press ', key, ' to search document contents.');
+      hint.textContent = `${elsewhere} in other folders ${elsewhere === 1 ? 'does' : 'do'}.`;
       empty.appendChild(hint);
     }
     return empty;
@@ -2891,8 +2972,8 @@ export function createLibraryInstance(viewer, opts) {
       titleName.dataset.tip = parent ? [parent.replace(/[/\\]$/, ''), rootLabel, ...segs].join(separator) : [rootLabel, ...segs].join(' › ');
       if (barSwapped && store) finderBar.fit(leaf);
       else finderBar.reset();
-      backBtn.disabled = !(fullTextResults || dirHistAt > 0);
-      fwdBtn.disabled = !!fullTextResults || dirHistAt >= dirHistory.length - 1;
+      backBtn.disabled = !(searching() || dirHistAt > 0);
+      fwdBtn.disabled = searching() || dirHistAt >= dirHistory.length - 1;
     }
     if (pathBarRoot === rootLabel && pathBarDir === currentDir && pathBar.hidden === !store) return;
     pathBarRoot = rootLabel;
@@ -3128,17 +3209,19 @@ export function createLibraryInstance(viewer, opts) {
   const afterFilterChange = () => {
     selectedPaths.clear();
     selAnchor = null;
-    if (fullTextResults && fullTextQuery) runFullTextSearch(fullTextQuery);
-    else render();
+    if (searching()) rerunContent();
+    render();
   };
-  /** Refresh filtered search results or the document list after details change. */
+  /** Refresh the search or the document list after details change. */
   const detailsChanged = () => {
     if (!store || !manifest) return;
-    const allowed = fieldFiltersOn() ? allowedPaths() : null;
-    const kept = fullTextAllowed;
+    const allowed = narrowedPaths();
+    const kept = contentSearch.allowed;
     const same = allowed === null || kept === null ? allowed === kept : allowed.size === kept.size && [...allowed].every((p) => kept.has(p));
-    if (fullTextResults && fullTextQuery && !same) runFullTextSearch(fullTextQuery);
-    else if (fieldFiltersOn() || groupField) render();
+    if (searching()) {
+      if (!same) rerunContent();
+      render();
+    } else if (fieldFiltersOn() || groupField) render();
   };
   /** @param {string} key @param {string} value */
   const toggleFilter = (key, value) => {
@@ -3335,13 +3418,15 @@ export function createLibraryInstance(viewer, opts) {
     filterBtn.title = on ? `Filter: ${filterSummary()}` : 'Filter';
     filterBtn.setAttribute('aria-label', filterBtn.title);
     filterLine.hidden = !on;
-    scopeLine.hidden = !(on && currentDir);
     if (on) {
       filterLineText.textContent = filterSummary();
       filterLineMain.title = filterBtn.title;
-      scopeHereBtn.setAttribute('aria-pressed', String(!filterAllFolders));
-      scopeAllBtn.setAttribute('aria-pressed', String(filterAllFolders));
     }
+    if (on && currentDir && !searching()) {
+      if (reachWrap.parentElement !== filterLine) filterLine.appendChild(reachWrap);
+      syncReach('Filtering', 'filter');
+      fitFilterReach();
+    } else if (reachWrap.parentElement === filterLine) reachWrap.remove();
     if (!can && filterDropdown.isOpen()) filterDropdown.close();
     if (wasHidden === filterBtn.hidden) return;
     if (form === 'column') fitColBar();
@@ -3349,18 +3434,40 @@ export function createLibraryInstance(viewer, opts) {
     else if (finderBar && barSwapped) finderBar.reset();
   };
   filterLineClear.addEventListener('click', clearFilters);
-  scopeHereBtn.addEventListener('click', () => {
-    if (!filterAllFolders) return;
-    filterAllFolders = false;
-    afterFilterChange();
+  reachBtn.addEventListener('click', () => {
+    if (fieldFiltersOn()) {
+      filterAllFolders = !filterAllFolders;
+      afterFilterChange();
+      return;
+    }
+    searchAllFolders = !searchAllFolders;
+    selectedPaths.clear();
+    selAnchor = null;
+    rerunContent();
+    render();
   });
-  scopeAllBtn.addEventListener('click', () => {
-    if (filterAllFolders) return;
-    filterAllFolders = true;
-    afterFilterChange();
-  });
-  scopeHereBtn.title = 'This folder and the folders inside it';
-  scopeAllBtn.title = 'Every folder';
+  /**
+   * Update the reach control for the current folder scope.
+   * @param {string} verb - Tooltip verb for the current scope, such as "Searching" or "Filtering".
+   * @param {string} act - Tooltip verb for switching scope, such as "search" or "filter".
+   */
+  const syncReach = (verb, act) => {
+    const here = !reachAll();
+    const leaf = currentDir.split('/').pop() || currentDir;
+    reachBtn.setAttribute('aria-pressed', String(here));
+    reachIcon.innerHTML = slotIcon(here ? 'folderOpen16' : 'books16');
+    reachIconAlt.innerHTML = slotIcon(here ? 'books16' : 'folderOpen16');
+    reachWord.textContent = here ? 'Here' : 'All';
+    reachWordAlt.textContent = here ? 'All' : 'Here';
+    reachBtn.title = here ? `${verb} ${leaf} only — click to ${act} all documents` : `${verb} all documents — click to ${act} only ${leaf}`;
+    reachBtn.setAttribute('aria-label', reachBtn.title);
+  };
+  /** Collapse the filter line's reach control to its icon when the filter summary overflows. */
+  const fitFilterReach = () => {
+    if (reachWrap.parentElement !== filterLine || filterLine.hidden) return;
+    reachWrap.classList.remove('icon-only');
+    if (filterLineText.scrollWidth > filterLineText.clientWidth) reachWrap.classList.add('icon-only');
+  };
 
   /**
    * View identity of the last render.
@@ -3400,10 +3507,13 @@ export function createLibraryInstance(viewer, opts) {
   /**
    * Snapshot of the last `render()` call's sorted document list and counts.
    * `at` lazily maps each document path in `docs` to its index.
-   * @type {{docs: Array<[string, import('./libraryStore.js').LibraryDocEntry]>, at: ?Map<string, number>, entries: number, dirs: number, others: number}}
+   * `listedOthers` holds the visible non-PDF files, and `listedDirs` holds folders matching the search query in scope.
+   * During a search, `namesAll` and `namesHere` count name matches across the document library and the open subfolder.
+   * @type {{docs: Array<[string, import('./libraryStore.js').LibraryDocEntry]>, at: ?Map<string, number>, entries: number, dirs: number, others: number,
+   *   listedDirs: string[], listedOthers: string[], namesAll: number, namesHere: number}}
    */
   let lastListed = {
-    docs: [], at: null, entries: 0, dirs: 0, others: 0,
+    docs: [], at: null, entries: 0, dirs: 0, others: 0, listedDirs: [], listedOthers: [], namesAll: 0, namesHere: 0,
   };
   /** @type {Set<string>} Document paths completed since the last redraw. */
   const changedPaths = new Set();
@@ -3472,8 +3582,20 @@ export function createLibraryInstance(viewer, opts) {
     const shown = entries.filter(([relPath]) => browseListed(relPath));
     const titles = new Map(shown.map(([relPath]) => [relPath, titleOf(relPath)]));
     shown.sort(([pa, a], [pb, b]) => compareListed(a, b, /** @type {string} */ (titles.get(pa)), /** @type {string} */ (titles.get(pb))));
+    const shownOthers = !showOthers || !manifest ? [] : (manifest.others ?? []).filter((p) => browseListed(p))
+      .sort((a, b) => nameCollator.compare(a.split('/').pop() || a, b.split('/').pop() || b));
+    const listedDirs = filter ? [...dirSet].filter((dir) => dir.toLowerCase().includes(filter) && inReach(dir)).sort((a, b) => nameCollator.compare(a, b) * (sortMode === 'name' ? sortDir : 1)) : [];
+    let namesAll = 0;
+    let namesHere = 0;
+    if (filter) {
+      for (const p of [...dirSet, ...Object.keys(manifest?.docs ?? {}), ...(showOthers ? manifest?.others ?? [] : [])]) {
+        if (!p.toLowerCase().includes(filter) || (fieldFiltersOn() && !dirSet.has(p) && !passesFilters(p))) continue;
+        namesAll++;
+        if (!currentDir || p.startsWith(`${currentDir}/`)) namesHere++;
+      }
+    }
     lastListed = {
-      docs: shown, at: null, entries: entries.length, dirs: dirSet.size, others: manifest?.others?.length ?? 0,
+      docs: shown, at: null, entries: entries.length, dirs: dirSet.size, others: manifest?.others?.length ?? 0, listedDirs, listedOthers: shownOthers, namesAll, namesHere,
     };
     changedPaths.clear();
     const groupBy = groupField ? store?.details?.fields.find((f) => f.key === groupField) ?? null : null;
@@ -3496,28 +3618,26 @@ export function createLibraryInstance(viewer, opts) {
       if (none.length) listGroups.push({ key: NO_VALUE, label: valueLabel(groupBy, NO_VALUE), docs: none });
     }
     // During a content search, filterText holds the query rather than a filename filter, so shown holds only documents whose filenames contain it.
-    if (!filterLine.hidden) filterLineCount.textContent = String(fullTextResults ? allowedPaths().size : shown.length);
+    if (!filterLine.hidden) filterLineCount.textContent = String(searching() ? allowedPaths().size : shown.length);
     const shownDirs = flat ? [] : [...dirSet].filter((dir) => {
       const cut = dir.lastIndexOf('/');
       return (cut < 0 ? '' : dir.slice(0, cut)) === currentDir;
     }).sort((a, b) => nameCollator.compare(a, b) * (sortMode === 'name' ? sortDir : 1));
-    const shownOthers = !showOthers || !manifest ? [] : (manifest.others ?? []).filter((p) => browseListed(p))
-      .sort((a, b) => nameCollator.compare(a.split('/').pop() || a, b.split('/').pop() || b));
     const recent = viewMode === 'grid' && currentDir === '' && !flat && sortMode !== 'opened'
       ? entries.filter(([, e]) => e.lastOpened > 0).sort(([, a], [, b]) => b.lastOpened - a.lastOpened).slice(0, 5)
       : [];
     justAdded = manifest ? justAdded.filter((a) => manifest.docs[a.relPath]) : [];
     const emptyLib = !!manifest && !entries.length && !dirSet.size && !shownOthers.length;
     let emptyNote = '';
-    if (!shown.length && !shownOthers.length && (filter || fieldFiltersOn())) emptyNote = 'filter';
+    if (!shown.length && !shownOthers.length && fieldFiltersOn()) emptyNote = 'filter';
     else if (currentDir && !filter && !fieldFiltersOn() && ingest?.unreadable.has(currentDir)) emptyNote = 'unread';
     else if (currentDir && !shownDirs.length && !shown.length && !shownOthers.length) emptyNote = 'dir';
-    searchInsideBtn.hidden = !store || !manifest || storageOpen || !!fullTextResults || !filter;
+    syncSubBar();
 
     let renderKey;
     if (!store || !manifest) renderKey = 'wall';
     else if (storageOpen) renderKey = 'storage';
-    else if (fullTextResults) renderKey = 'results';
+    else if (searching()) renderKey = 'results';
     else renderKey = `browse|${currentDir}|${viewMode}|${sortMode}|${sortDir}|${filter}|${filterKey()}`;
     const renderSig = emptyLib ? 'empty-lib'
       : `r${recent.length ? 1 : 0}d${shownDirs.length || vacatedHere() ? 1 : 0}v${vacatedDocHere() ? 1 : 0}m${shown.length ? 1 : 0}o${shownOthers.length ? 1 : 0}e${emptyNote}j${justAdded.map((a) => a.relPath).join('\u0000')}g${listGroups ? listGroups.map((g) => g.key).join('\u0000') : ''}`;
@@ -3529,7 +3649,7 @@ export function createLibraryInstance(viewer, opts) {
       return;
     }
     // Updating in place preserves an open context menu, focus, and scroll position across frequent indexing renders.
-    if (store && manifest && !fullTextResults && !storageOpen && !emptyLib
+    if (store && manifest && !searching() && !storageOpen && !emptyLib
       && renderKey === lastRenderKey && renderSig === lastRenderSig) {
       /**
        * Update the item array of the band mounted on `host`.
@@ -3589,10 +3709,10 @@ export function createLibraryInstance(viewer, opts) {
     results.snapshot();
     body.textContent = '';
     body.classList.remove('results-mode', 'list-mode', 'grid-mode');
-    if (store && manifest && !fullTextResults && !storageOpen && viewMode === 'grid') {
+    if (store && manifest && !searching() && !storageOpen && viewMode === 'grid') {
       body.classList.add('grid-mode');
     }
-    if (!fullTextResults) results.dispose();
+    if (!searching()) results.dispose();
     syncColumnHead();
     if (!store || !manifest) {
       // Only the document library shows a start screen when no folder is connected.
@@ -3689,8 +3809,16 @@ export function createLibraryInstance(viewer, opts) {
       return;
     }
 
-    if (fullTextResults) {
+    if (searching()) {
       body.classList.add('results-mode');
+      // Keep the same searchAnswer reference when inputs are unchanged so results.render() reattaches its cached DOM during indexing redraws.
+      const namesKey = `${listedDirs.join('\n')}\u0001${shown.map(([p]) => p).join('\n')}\u0001${shownOthers.join('\n')}`;
+      const key = [filter, searchTab, reachAll() ? 1 : 0, currentDir, filterKey(), contentSearch.version, namesKey].join('\u0002');
+      if (!searchAnswer || searchAnswer.key !== key) {
+        searchAnswer = {
+          key, query: filterText.trim(), tab: searchTab, listed: { dirs: listedDirs, docs: shown, others: shownOthers }, content: contentShown(),
+        };
+      }
       results.render();
       return;
     }
@@ -3972,7 +4100,7 @@ export function createLibraryInstance(viewer, opts) {
     // On touch, a drag in the empty space scrolls the grid.
     if (e.pointerType === 'touch') return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (viewMode !== 'grid' || fullTextResults || storageOpen || drag.active()) return;
+    if (viewMode !== 'grid' || searching() || storageOpen || drag.active()) return;
     if (e.target instanceof Element && e.target.closest(`${SELECTION_KEEP_SELECTOR}, .scribe-library-recent`)) return;
     const rect = body.getBoundingClientRect();
     // clientWidth excludes the scrollbar, so a press at or beyond it is on the scrollbar.
@@ -6632,7 +6760,7 @@ export function createLibraryInstance(viewer, opts) {
           done = true;
           input.disabled = true;
           renameEditing = false;
-          await commitFolderRename(dirPath, name);
+          if (!(await commitFolderRename(dirPath, name))) input.replaceWith(target);
           return;
         }
         viewer._showToast(`Couldn't rename “${oldName}” — ${problem}.`);
@@ -6644,6 +6772,8 @@ export function createLibraryInstance(viewer, opts) {
       }
       done = true;
       renameEditing = false;
+      // When search results are unchanged, render() reuses the cached row DOM, so restore target here.
+      input.replaceWith(target);
       if (fresh && !save) {
         // The removal is non-recursive, so it refuses if anything landed inside while the editor was open.
         try {
@@ -6672,15 +6802,15 @@ export function createLibraryInstance(viewer, opts) {
   };
 
   /**
-   * Rename the folder on disk, then re-key every path-shaped record that pointed under it.
-   * Entry objects move to their new keys untouched, so hashes, statuses, and custom order survive and nothing re-ingests.
+   * Rename a subfolder in the document library.
    * @param {string} oldDirPath
    * @param {string} newName
+   * @returns {Promise<boolean>} Whether the rename succeeded.
    */
   const commitFolderRename = async (oldDirPath, newName) => {
     if (!store || !manifest || fsOpBusy) {
       render();
-      return;
+      return false;
     }
     fsOpBusy = true;
     // A drag armed by the same pointerdown that blurred the editor must die before the disk move it could race.
@@ -6703,7 +6833,7 @@ export function createLibraryInstance(viewer, opts) {
       fsOpBusy = false;
       render();
       ingest?.start();
-      return;
+      return false;
     }
     const pairs = rekeyDirRecords(oldDirPath, newDirPath, mtimes);
     try {
@@ -6716,6 +6846,7 @@ export function createLibraryInstance(viewer, opts) {
     fsOpBusy = false;
     render();
     ingest?.start();
+    return true;
   };
 
   /**
@@ -7095,13 +7226,7 @@ export function createLibraryInstance(viewer, opts) {
       viewer._showToast(`Couldn't create a folder — editing ${store.root.name} wasn't allowed.`);
       return;
     }
-    // A filter or search hides folder cards, so creating one returns to the browse view first.
-    if (fullTextResults || filterText) {
-      fullTextResults = null;
-      filterText = '';
-      searchInput.value = '';
-      searchField.classList.remove('has-text');
-    }
+    if (filterText) clearSearch({ render: false });
     fsOpBusy = true;
     let relPath = '';
     try {
@@ -7166,7 +7291,7 @@ export function createLibraryInstance(viewer, opts) {
       if (!selection || selection.isCollapsed) e.preventDefault();
       return;
     }
-    if (viewMode !== 'grid' || fullTextResults || filterText.trim()) return;
+    if (viewMode !== 'grid' || searching()) return;
     if (readOnly || !store || !manifest || fsOpBusy || renameEditing) return;
     if (drag.active() || drag.touchDragRecent()) return;
     if (/** @type {Element} */ (e.target).closest('.scribe-library-card, .scribe-library-row, .scribe-thumb-menu, button, input')) return;
@@ -7863,7 +7988,7 @@ export function createLibraryInstance(viewer, opts) {
   const syncRecognition = () => {
     syncBacklog();
     syncJob();
-    results.syncSummary();
+    results.syncEmpty();
     // The menu-state event also redraws the folder-action rows.
     viewer._notifyMenuState();
     shell?.holdAwake?.(!!ingest?.inFlight.some((t) => t.kind === 'recognize' && !t.auto));
@@ -8011,12 +8136,7 @@ export function createLibraryInstance(viewer, opts) {
     storageOpen = false;
     if (colSearchOpen) setColSearch(false, { still: true });
     if (dir !== currentDir) openDir(dir);
-    else {
-      fullTextResults = null;
-      filterText = '';
-      searchInput.value = '';
-      searchField.classList.remove('has-text');
-    }
+    else clearSearch({ render: false });
     selectedPaths.clear();
     for (const p of listed) if (dirOf(p) === dir) selectedPaths.add(p);
     selAnchor = first;
@@ -8190,13 +8310,13 @@ export function createLibraryInstance(viewer, opts) {
       return;
     }
     syncJob();
-    results.syncSummary();
+    results.syncEmpty();
     const frame = () => {
       jobTickRaf = 0;
       if (destroyed || !jobTickAgain) return;
       jobTickAgain = false;
       syncJob();
-      results.syncSummary();
+      results.syncEmpty();
       jobTickRaf = requestAnimationFrame(frame);
     };
     jobTickRaf = requestAnimationFrame(frame);
@@ -8206,7 +8326,7 @@ export function createLibraryInstance(viewer, opts) {
     if (!ingest || ingest.bulkPaused) return;
     ingest.bulkPaused = true;
     syncJob();
-    results.syncSummary();
+    results.syncEmpty();
   };
   /** Resume paused bulk indexing. */
   const resumeIndexing = () => {
@@ -8214,7 +8334,7 @@ export function createLibraryInstance(viewer, opts) {
     ingest.bulkPaused = false;
     ingest.start();
     syncJob();
-    results.syncSummary();
+    results.syncEmpty();
   };
   /** Pause or resume bulk indexing. */
   const toggleIndexingPause = () => {
@@ -9752,12 +9872,33 @@ export function createLibraryInstance(viewer, opts) {
     getStore: () => store,
   });
 
-  const leaveResults = () => {
-    fullTextResults = null;
+  /**
+   * Reset content search state, timers, tab selection, and folder scope.
+   * Leaves the search input text unchanged.
+   */
+  const endSearch = () => {
+    clearTimeout(contentSearch.slowTimer);
+    clearTimeout(contentSearch.pauseTimer);
+    Object.assign(contentSearch, {
+      sent: null, wanted: null, query: '', reachKey: '', response: null, tiers: null, error: null, held: null, forced: null, paused: false, slow: false, allowed: null,
+    });
+    contentSearch.countChars.clear();
+    contentSearch.version++;
+    searchTab = 'all';
+    searchAllFolders = true;
+    searchAnswer = null;
+  };
+  /**
+   * Clear the search field and reset search state to return to the browse view.
+   * @param {{render?: boolean}} [options] - Pass `render: false` when the caller re-renders itself.
+   */
+  const clearSearch = ({ render: doRender = true } = {}) => {
+    endSearch();
+    filterText = '';
     searchInput.value = '';
     searchField.classList.remove('has-text');
-    filterText = '';
-    render();
+    syncClearTitle();
+    if (doRender) render();
   };
   const results = createResultsView({
     host: () => body,
@@ -9765,24 +9906,26 @@ export function createLibraryInstance(viewer, opts) {
     loads,
     getStore: () => store,
     getManifest: () => manifest,
-    getResults: () => /** @type {Array<{hash: string, pages: number[]}>} */(fullTextResults),
-    getAllowed: () => (fieldFiltersOn() ? allowedPaths() : null),
-    getQuery: () => fullTextQuery,
+    getAnswer: () => searchAnswer,
+    getAllowed: () => narrowedPaths(),
+    getCurrentDir: () => currentDir,
+    rootName: () => store?.root.name ?? opts.name,
+    folderGlyph: FOLDER_SVG,
     getEngine: () => engine,
-    getEngineResponse: () => engineResponse,
-    getEngineTiers: () => engineTiers,
-    getEngineError: () => engineError,
+    ring: (row, relPath, entry) => syncDocRing(row, relPath, entry),
+    openDir: (dirPath) => openDir(dirPath),
+    syncBar: () => syncSubBar(),
     indexing: () => !!ingest && (!!ingest.walking || !!ingest.walkAfter || ingest.indexing()),
     pausedUnindexed: () => {
       if (!ingest?.bulkPaused || !manifest) return 0;
-      const allowed = fieldFiltersOn() ? allowedPaths() : null;
+      const allowed = narrowedPaths();
       let n = 0;
       for (const [p, e] of Object.entries(manifest.docs)) if (e.status === 'pending' && (!allowed || allowed.has(p))) n += 1;
       return n;
     },
     resumeIndexing: () => resumeIndexing(),
     unsearchable: () => {
-      const allowed = fieldFiltersOn() ? allowedPaths() : null;
+      const allowed = narrowedPaths();
       const paths = Object.keys(manifest?.docs ?? {}).filter((p) => recognizable(p) && (!allowed || allowed.has(p)));
       return { paths, ...countRecognizePages(paths), running: !!ingest?.inFlight.some((t) => t.kind === 'recognize') };
     },
@@ -9796,6 +9939,78 @@ export function createLibraryInstance(viewer, opts) {
       searchInput.setSelectionRange(searchInput.value.length, searchInput.value.length);
     },
   });
+  /** Show the sub-search bar's tabs, counts and reach for the search, or hide it. */
+  const syncSubBar = () => {
+    if (!searching()) {
+      subBar.hidden = true;
+      subBar.classList.remove('busy');
+      if (reachWrap.parentElement === subBar) reachWrap.remove();
+      return;
+    }
+    subBar.hidden = false;
+    const text = filterText.trim();
+    for (const [tab, button] of Object.entries(tabButtons)) button.setAttribute('aria-pressed', String(tab === searchTab));
+    const names = lastListed.listedDirs.length + lastListed.docs.length + lastListed.listedOthers.length;
+    namesCount.textContent = countFormat.format(names);
+    namesPad.textContent = '8'.repeat(countFormat.format(Math.max(lastListed.namesAll, lastListed.namesHere, 1)).length);
+    tabButtons.names.classList.toggle('zero', !names && searchTab !== 'names');
+    const gated = !wantContent(text);
+    const c = results.counts();
+    const shown = c ? (c.bounded ? `${countFormat.format(c.bound)}+` : countFormat.format(c.total)) : '';
+    if (gated) {
+      const key = document.createElement('kbd');
+      key.textContent = '↵';
+      contentsCount.replaceChildren(key);
+    } else contentsCount.textContent = shown;
+    if (shown) contentSearch.countChars.set(`${text}|${reachAll() ? 1 : 0}`, shown.length);
+    contentsPad.textContent = '8'.repeat(Math.max(contentSearch.countChars.get(`${text}|0`) ?? 0, contentSearch.countChars.get(`${text}|1`) ?? 0, form === 'column' ? 1 : 4));
+    tabButtons.contents.classList.toggle('zero', !gated && !!c && c.settled && !c.total && searchTab !== 'contents');
+    if (currentDir) {
+      if (reachWrap.parentElement !== subBar) subBar.insertBefore(reachWrap, subHair);
+      syncReach('Searching', 'search');
+    } else if (reachWrap.parentElement === subBar) reachWrap.remove();
+    const settledNow = contentSearch.query === text && !contentSearch.sent && (!!contentSearch.error || contentSearch.tiers !== undefined);
+    if (settledNow || gated) contentSearch.slow = false;
+    subBar.classList.toggle('busy', contentSearch.slow);
+    fitSubBar();
+  };
+  /** Fit the search sub-bar onto one row. */
+  const fitSubBar = () => {
+    if (subBar.hidden) return;
+    subBar.classList.remove('tight', 'no-counts');
+    if (reachWrap.parentElement === subBar) reachWrap.classList.remove('icon-only');
+    const need = () => {
+      const style = getComputedStyle(subBar);
+      let w = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+      let n = 0;
+      for (const el of subBar.children) {
+        if (el === subHair) continue;
+        w += el.getBoundingClientRect().width;
+        n++;
+      }
+      return w + Math.max(0, n - 1) * parseFloat(style.columnGap);
+    };
+    if (need() <= subBar.clientWidth) return;
+    subBar.classList.add('tight');
+    if (need() <= subBar.clientWidth) return;
+    if (reachWrap.parentElement === subBar) {
+      reachWrap.classList.add('icon-only');
+      if (need() <= subBar.clientWidth) return;
+    }
+    subBar.classList.add('no-counts');
+  };
+  subTabs.addEventListener('click', (e) => {
+    const button = e.target instanceof Element ? e.target.closest('.tab') : null;
+    if (!(button instanceof HTMLElement)) return;
+    const tab = /** @type {'all' | 'names' | 'contents'} */ (button.dataset.tab);
+    const text = filterText.trim();
+    if (tab === 'contents' && !wantContent(text)) {
+      contentSearch.forced = text;
+      requestContent(text);
+    }
+    searchTab = tab;
+    render();
+  });
 
   const drag = createDragReorder({
     viewer,
@@ -9806,7 +10021,7 @@ export function createLibraryInstance(viewer, opts) {
     saveManifestSoon,
     render,
     openCardMenu,
-    dragAllowed: () => !readOnly && !fullTextResults && !filterText.trim() && !fieldFiltersOn() && !groupField && !fsOpBusy,
+    dragAllowed: () => !readOnly && !filterText.trim() && !fieldFiltersOn() && !groupField && !fsOpBusy,
     reorderAllowed: () => sortMode === 'custom' && viewMode === 'grid',
     previewFolder,
     unpreviewFolder: (elem, dirPath) => (elem.classList.contains('scribe-library-card') ? updateFolderCard : updateFolderRow)(elem, dirPath),
@@ -9959,7 +10174,7 @@ export function createLibraryInstance(viewer, opts) {
     if (renameEditing || drag.deferRender()) return;
     const paths = [...changedPaths];
     changedPaths.clear();
-    if (!visible || fullTextResults || !manifest || !paths.length) return;
+    if (!visible || searching() || !manifest || !paths.length) return;
     // The sheet draws no document, and closing it draws the list afresh.
     if (storageOpen) return;
     let whole = Object.keys(manifest.docs).length !== lastListed.entries
@@ -10159,7 +10374,7 @@ export function createLibraryInstance(viewer, opts) {
           ranSinceEnd = true;
           fillWake();
           syncJobTick();
-          if (manifest && visible && !fullTextResults && !storageOpen) {
+          if (manifest && visible && !searching() && !storageOpen) {
             tallying = true;
             try {
               for (const p of new Set([current, before])) {
@@ -10213,8 +10428,8 @@ export function createLibraryInstance(viewer, opts) {
           if (ran) {
             const rebuild = () => {
               render();
-              results.syncSummary();
-              if (fullTextResults) runFullTextSearch(fullTextQuery);
+              results.syncEmpty();
+              rerunContent();
             };
             if (run.done) {
               const since = performance.now();
@@ -10256,7 +10471,7 @@ export function createLibraryInstance(viewer, opts) {
               queueRun.done++;
               queueRun.donePages.set(relPath, (queueRun.donePages.get(relPath) ?? 0) + (run?.total ?? 0));
               queueRun.lastDone = relPath;
-              if (visible && !fullTextResults && !storageOpen && inReach(relPath) && !(doneEntry?.pagesToRecognize ?? 0)) doneHere.add(relPath);
+              if (visible && !searching() && !storageOpen && inReach(relPath) && !(doneEntry?.pagesToRecognize ?? 0)) doneHere.add(relPath);
             } else if (recognized.outcome === 'failed') {
               if (!queueRun.failed.includes(relPath)) queueRun.failed.push(relPath);
               noticeFailures(queueRun, false);
@@ -10280,7 +10495,7 @@ export function createLibraryInstance(viewer, opts) {
         }
         // One redraw per burst rather than per document, and never while results are shown.
         changedPaths.add(relPath);
-        if (!visible || fullTextResults) return;
+        if (!visible || searching()) return;
         if (ingestRenderTimer === null) {
           ingestRenderTimer = window.setTimeout(() => {
             ingestRenderTimer = null;
@@ -10294,7 +10509,7 @@ export function createLibraryInstance(viewer, opts) {
         const tab = shown ? viewer._tabs.find((t) => t.doc === shown && ownsTab(t)) : null;
         return tab?.libraryHash ?? null;
       },
-      shownDir: () => (visible && !fullTextResults && !storageOpen ? currentDir : null),
+      shownDir: () => (visible && !searching() && !storageOpen ? currentDir : null),
       tabBusy: (hash) => viewer._tabs.some((t) => t.libraryHash === hash && ownsTab(t) && !!viewer._modes?.dirty(t)),
       autoRecognize: autoRecognizeOn,
       liveDoc: async (hash) => {
@@ -10331,7 +10546,7 @@ export function createLibraryInstance(viewer, opts) {
           walkShown = false;
           syncJob();
         }
-        results.syncSummary();
+        results.syncEmpty();
       },
     });
     const prior = resumeRecord;
@@ -10676,14 +10891,8 @@ export function createLibraryInstance(viewer, opts) {
     }
     storageOpen = false;
     const dir = relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '';
-    if (dir !== currentDir) {
-      openDir(dir);
-    } else {
-      fullTextResults = null;
-      filterText = '';
-      searchInput.value = '';
-      searchField.classList.remove('has-text');
-    }
+    if (dir !== currentDir) openDir(dir);
+    else clearSearch({ render: false });
     selectedPaths.clear();
     selectedPaths.add(relPath);
     selAnchor = relPath;
@@ -10757,20 +10966,13 @@ export function createLibraryInstance(viewer, opts) {
     selectedPaths.clear();
     clearUndo();
     selAnchor = null;
-    filterText = '';
-    searchInput.value = '';
-    searchField.classList.remove('has-text');
+    clearSearch({ render: false });
     if (colSearchOpen) setColSearch(false, { still: true });
     filterDropdown.close();
     fieldFilters.clear();
     filterAllFolders = false;
     groupField = null;
     foldedGroups.clear();
-    fullTextResults = null;
-    fullTextAllowed = null;
-    engineResponse = null;
-    engineTiers = null;
-    engineError = null;
     justAdded = [];
     currentDir = '';
     dirHistory = [''];
@@ -10891,7 +11093,7 @@ export function createLibraryInstance(viewer, opts) {
     }
     if (store !== s || ingest !== queue) return false;
     render();
-    if (fullTextResults) runFullTextSearch(fullTextQuery);
+    rerunContent();
     queue.start();
     return true;
   };
@@ -11025,23 +11227,165 @@ export function createLibraryInstance(viewer, opts) {
   // Tab opens and closes change the count, and every strip change pushes menu state.
   viewer.pdfViewerElem.addEventListener('scribe-menu-state-change', syncFolderRows);
 
+  /**
+   * Whether document contents should be searched automatically for `text`.
+   * Single one- or two-character alphanumeric queries wait until explicitly forced.
+   * @param {string} text
+   */
+  const wantContent = (text) => !/^[A-Za-z0-9]{1,2}$/.test(text) || contentSearch.forced === text;
+  /**
+   * Whether `text` ends with a one- or two-character word preceded by whitespace.
+   * @param {string} text
+   */
+  const shortTrailing = (text) => /\s\S{1,2}$/.test(text);
+  /** Return a key encoding the current search reach, location, and field filters. */
+  const reachKeyNow = () => `${reachAll() ? 1 : 0}|${currentDir}|${JSON.stringify([...fieldFilters].map(([k, v]) => [k, [...v]]))}`;
+  /** Bump the content-search version and re-render the document library view. */
+  const contentChanged = () => {
+    contentSearch.version++;
+    render();
+  };
+  /** Display the current partial search response and store it as the held result. */
+  const revealPartial = () => {
+    const cs = contentSearch;
+    if (cs.response && cs.query === filterText.trim()) cs.held = { query: cs.query, response: cs.response, tiers: cs.tiers };
+    contentChanged();
+  };
+  /**
+   * Send `text` to the content search engine.
+   * Stale responses are dropped, and any newer queued query is sent next.
+   * @param {string} text
+   */
+  const sendContent = (text) => {
+    const allowed = narrowedPaths();
+    const hashes = allowed ? /** @type {string[]} */ ([...new Set([...allowed].map((p) => manifest?.docs[p]?.hash).filter((h) => !!h))]) : null;
+    const reachKey = reachKeyNow();
+    const sent = { text, reachKey };
+    contentSearch.sent = sent;
+    contentSearch.wanted = null;
+    clearTimeout(contentSearch.slowTimer);
+    contentSearch.slowTimer = window.setTimeout(() => {
+      if (contentSearch.sent === sent || (contentSearch.query === text && contentSearch.tiers === undefined)) {
+        contentSearch.slow = true;
+        subBar.classList.toggle('busy', searching());
+      }
+    }, SEARCH_SLOW_MS);
+    /** Whether this request still matches the active search query and scope. */
+    const live = () => searching() && filterText.trim() === text && reachKeyNow() === reachKey;
+    /** Send any newer query queued while this request was in flight. */
+    const sendNext = () => {
+      if (contentSearch.wanted !== null && contentSearch.wanted !== text) sendContent(contentSearch.wanted);
+      else contentSearch.wanted = null;
+    };
+    engine.query(text, hashes ? { hashes } : undefined, (tiers, cancelled) => {
+      if (destroyed || !store || contentSearch.query !== text || contentSearch.reachKey !== reachKey) return;
+      if (cancelled) {
+        // An index change can cancel the ranked pass with no newer query queued, so re-run it here.
+        if (!contentSearch.sent && contentSearch.wanted === null) rerunContent();
+        return;
+      }
+      contentSearch.tiers = tiers;
+      if (contentSearch.held && contentSearch.held.query === text) contentSearch.held.tiers = tiers;
+      else if (!(contentSearch.response?.partial && shortTrailing(text))) {
+        contentSearch.held = { query: text, response: /** @type {import('./search/searchClient.js').SearchResponse} */ (contentSearch.response), tiers };
+      }
+      contentChanged();
+    }).then((response) => {
+      if (destroyed || !store || contentSearch.sent !== sent) return;
+      contentSearch.sent = null;
+      if (!live()) {
+        sendNext();
+        return;
+      }
+      Object.assign(contentSearch, {
+        query: text, reachKey, response, tiers: response.tiersPending ? undefined : null, error: null, allowed,
+      });
+      if (!(response.partial && shortTrailing(text)) && (response.docs.length || !response.tiersPending)) contentSearch.held = { query: text, response, tiers: contentSearch.tiers };
+      contentChanged();
+      sendNext();
+    }).catch((err) => {
+      console.error('Library search failed.', err);
+      if (destroyed || !store || contentSearch.sent !== sent) return;
+      contentSearch.sent = null;
+      if (!live()) {
+        sendNext();
+        return;
+      }
+      Object.assign(contentSearch, {
+        query: text, reachKey, response: null, tiers: null, error: err instanceof Error ? err.message : String(err), held: null, allowed,
+      });
+      contentChanged();
+      sendNext();
+    });
+  };
+  /**
+   * Send `text` to the search engine, or store it as the single pending query while one is in flight.
+   * @param {string} text
+   */
+  const requestContent = (text) => {
+    if (contentSearch.sent) contentSearch.wanted = text;
+    else sendContent(text);
+  };
+  /** Re-run content search for the current query text. */
+  const rerunContent = () => {
+    if (!searching()) return;
+    const text = filterText.trim();
+    if (wantContent(text)) requestContent(text);
+  };
+  /**
+   * Return the content search state to display for the current query.
+   * Returns null when the query does not run content search.
+   * @returns {?import('./libraryResultsView.js').SearchContent}
+   */
+  const contentShown = () => {
+    const text = filterText.trim();
+    if (!wantContent(text)) return null;
+    const cs = contentSearch;
+    if (cs.query === text && cs.reachKey === reachKeyNow() && (cs.response || cs.error)) {
+      const partialShort = !!cs.response?.partial && shortTrailing(text) && !cs.paused;
+      const emptyPending = !!cs.response && !cs.response.docs.length && cs.tiers === undefined;
+      if (!partialShort && !emptyPending) {
+        return {
+          query: text, response: cs.response, tiers: cs.tiers, error: cs.error, settled: !!cs.error || cs.tiers !== undefined,
+        };
+      }
+    }
+    if (cs.held) {
+      return {
+        query: cs.held.query, response: cs.held.response, tiers: cs.held.tiers, error: null, settled: false,
+      };
+    }
+    return {
+      query: text, response: null, tiers: null, error: null, settled: false,
+    };
+  };
   searchInput.addEventListener('input', () => {
+    const was = searching();
     filterText = searchInput.value;
     searchField.classList.toggle('has-text', !!filterText);
     syncClearTitle();
-    if (fullTextResults && !filterText) fullTextResults = null;
-    if (!fullTextResults) render();
-    else if (barSwapped) syncBar();
+    if (!searching()) {
+      if (was) endSearch();
+      render();
+      return;
+    }
+    const text = filterText.trim();
+    contentSearch.forced = null;
+    contentSearch.paused = false;
+    clearTimeout(contentSearch.pauseTimer);
+    contentSearch.pauseTimer = window.setTimeout(() => {
+      contentSearch.paused = true;
+      if (contentSearch.query === text && contentSearch.response?.partial) revealPartial();
+    }, SEARCH_PAUSE_MS);
+    if (wantContent(text)) requestContent(text);
+    else contentSearch.wanted = null;
+    render();
   });
   searchInput.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
       if (searchInput.value) {
-        searchInput.value = '';
-        filterText = '';
-        searchField.classList.remove('has-text');
-        fullTextResults = null;
-        render();
+        clearSearch();
         return;
       }
       if (finderBar?.iconAtRest() && barSwapped) {
@@ -11058,53 +11402,22 @@ export function createLibraryInstance(viewer, opts) {
       else searchInput.blur();
       return;
     }
-    if (e.key === 'ArrowDown' && !e.isComposing && fullTextResults && searchInput.value.trim() === fullTextQuery && results.focusList()) {
+    if (e.key === 'ArrowDown' && !e.isComposing && searching() && results.focusList()) {
       e.preventDefault();
       return;
     }
-    if (e.key === 'Enter') runFullTextSearch();
-  });
-  /**
-   * Search inside the documents for the field's text, and show the results once the answer lands.
-   * @param {?string} [standing] - A query whose results are showing, to be answered again.
-   */
-  const runFullTextSearch = (standing = null) => {
-    const query = standing ?? searchInput.value.trim();
-    if (!query) return;
-    const superseded = () => (standing === null ? searchInput.value.trim() !== query : !fullTextResults || fullTextQuery !== standing);
-    /** @type {?import('./search/searchClient.js').SearchResponse} */
-    let answered = null;
-    const allowed = fieldFiltersOn() ? allowedPaths() : null;
-    const hashes = allowed ? /** @type {string[]} */ ([...new Set([...allowed].map((p) => manifest?.docs[p]?.hash).filter((h) => !!h))]) : null;
-    engine.query(query, hashes ? { hashes } : undefined, (tiers) => {
-      if (destroyed || !answered || engineResponse !== answered) return;
-      engineTiers = tiers;
-      results.appendTiers();
-    }).then((response) => {
-      if (destroyed || !store || superseded()) return;
-      fullTextQuery = query;
-      fullTextAllowed = allowed;
-      answered = response;
-      engineResponse = response;
-      engineTiers = response.tiersPending ? undefined : null;
-      engineError = null;
-      fullTextResults = response.docs.map((d) => ({ hash: d.hash, pages: d.pages.map((p) => p.page) }));
-      render();
-    }).catch((err) => {
-      console.error('Library search failed.', err);
-      if (destroyed || !store || superseded()) return;
-      fullTextQuery = query;
-      fullTextAllowed = allowed;
-      engineResponse = null;
-      engineTiers = null;
-      engineError = err instanceof Error ? err.message : String(err);
-      fullTextResults = [];
-      render();
-    });
-  };
-  searchInsideBtn.addEventListener('click', () => {
-    runFullTextSearch();
-    searchInput.focus();
+    if (e.key === 'Enter' && searching()) {
+      const text = filterText.trim();
+      if (!wantContent(text)) {
+        contentSearch.forced = text;
+        requestContent(text);
+        render();
+      } else if (!contentSearch.paused && contentSearch.response?.partial && shortTrailing(text)) {
+        clearTimeout(contentSearch.pauseTimer);
+        contentSearch.paused = true;
+        revealPartial();
+      }
+    }
   });
   // A blurred input scrolls back to the head of its value, so the browser's own caret placement would land there.
   searchInput.addEventListener('mousedown', (e) => {
@@ -11119,11 +11432,7 @@ export function createLibraryInstance(viewer, opts) {
       return;
     }
     if (finderBar && barSwapped) finderBar.focus();
-    searchInput.value = '';
-    filterText = '';
-    searchField.classList.remove('has-text');
-    fullTextResults = null;
-    render();
+    clearSearch();
     searchInput.focus();
   });
 
@@ -11206,7 +11515,7 @@ export function createLibraryInstance(viewer, opts) {
     syncViewUI();
     // The results view is mode-independent, so a toggle there must not rebuild anything.
     // The new mode applies when the reader goes back to the grid.
-    if (!fullTextResults) render();
+    if (!searching()) render();
   };
   gridViewBtn.addEventListener('click', () => setViewMode('grid'));
   listViewBtn.addEventListener('click', () => setViewMode('list'));
@@ -11466,8 +11775,8 @@ export function createLibraryInstance(viewer, opts) {
   };
   document.addEventListener('keydown', onFindShortcut, true);
   const goBack = () => {
-    if (fullTextResults) {
-      leaveResults();
+    if (searching()) {
+      clearSearch();
       return;
     }
     if (dirHistAt === 0) return;
@@ -11475,7 +11784,7 @@ export function createLibraryInstance(viewer, opts) {
     openDir(dirHistory[dirHistAt], { push: false });
   };
   const goForward = () => {
-    if (fullTextResults || dirHistAt >= dirHistory.length - 1) return;
+    if (searching() || dirHistAt >= dirHistory.length - 1) return;
     dirHistAt += 1;
     openDir(dirHistory[dirHistAt], { push: false });
   };

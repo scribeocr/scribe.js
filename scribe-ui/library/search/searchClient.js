@@ -10,7 +10,7 @@ export const createSearchClient = (settings = {}) => {
   let nextId = 1;
   /** @type {Map<number, {resolve: (v: any) => void, reject: (e: Error) => void, timer: ReturnType<typeof setTimeout>}>} */
   const pending = new Map();
-  /** @type {Map<number, (tiers: ?SearchResponse) => void>} */
+  /** @type {Map<number, (tiers: ?SearchResponse, cancelled: boolean) => void>} */
   const tierHandlers = new Map();
   /** @type {?{libraryId: ?string}} */
   let openArgs = null;
@@ -27,19 +27,19 @@ export const createSearchClient = (settings = {}) => {
     pending.clear();
     const waiting = [...tierHandlers.values()];
     tierHandlers.clear();
-    for (const handler of waiting) handler(null);
+    for (const handler of waiting) handler(null, false);
   };
   const spawn = () => {
     worker = new Worker(new URL('./searchWorker.js', import.meta.url), { type: 'module' });
     worker.onmessage = (e) => {
       const {
-        id, ok, result, error, phase,
+        id, ok, result, error, phase, cancelled,
       } = e.data;
       if (phase === 'tiers') {
         const handler = tierHandlers.get(id);
         tierHandlers.delete(id);
         if (!ok) console.warn(`search worker: the fallback tiers failed: ${error}`);
-        if (handler) handler(ok ? result : null);
+        if (handler) handler(ok ? result : null, !!cancelled);
         return;
       }
       const p = pending.get(id);
@@ -60,7 +60,7 @@ export const createSearchClient = (settings = {}) => {
   /**
    * @param {string} op
    * @param {Object} [args]
-   * @param {(tiers: ?SearchResponse) => void} [onTiers]
+   * @param {(tiers: ?SearchResponse, canceled: boolean) => void} [onTiers]
    * @returns {Promise<any>}
    */
   const call = (op, args = {}, onTiers = undefined) => new Promise((resolve, reject) => {
@@ -94,7 +94,7 @@ export const createSearchClient = (settings = {}) => {
   /**
    * @param {string} op
    * @param {Object} [args]
-   * @param {(tiers: ?SearchResponse) => void} [onTiers]
+   * @param {(tiers: ?SearchResponse, canceled: boolean) => void} [onTiers]
    */
   const serial = (op, args, onTiers = undefined) => {
     // Each call waits here for the one before it to settle, so its timeout never counts time spent queued behind a slow call in the worker.
@@ -155,8 +155,9 @@ export const createSearchClient = (settings = {}) => {
     hasDoc: (hash) => serial('hasDoc', { hash }),
     /**
      * @param {string} query
-     * @param {{bound?: number, hashes?: string[]}} [opts] - `hashes` keeps the answer to those documents.
-     * @param {(tiers: ?SearchResponse) => void} [onTiers] - Called at most once, after the query resolves, with the fallback tiers' answer or null when they were skipped, canceled or failed.
+     * @param {{bound?: number, hashes?: string[]}} [opts] - `hashes` restricts results to those documents.
+     * @param {(tiers: ?SearchResponse, canceled: boolean) => void} [onTiers] - Called at most once after the query resolves with fallback-tier results, or null when skipped or failed.
+     *   Passes null with `canceled` set to true when a later message cancels the fallback tiers.
      * @returns {Promise<SearchResponse>}
      */
     query: (query, opts, onTiers) => {

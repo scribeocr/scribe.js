@@ -1,6 +1,3 @@
-// The library's full-text search results: ranked hit rows with snippets and page thumbnails.
-// The built view is retained rather than rebuilt, so returning to an unchanged result set restores scroll and paint intact.
-
 import { titleOf } from './libraryStore.js';
 /**
  * @param {?{dims: {width: number, height: number}, rects: Array<{left: number, top: number, right: number, bottom: number}>, per: number}} m
@@ -19,140 +16,232 @@ const markOverlayHTML = (m) => {
   return html;
 };
 
-/** How many documents, and pages within each, the list shows before a "more" button. */
+/** How many documents, pages within each, and file rows in a run the list shows before a "more" button. */
 const RESULT_DOC_LIMIT = 20;
 const RESULT_PAGES_PER_DOC = 4;
 const RESULT_PAGES_PER_CLICK = 10;
-const PARTIAL_SUMMARY = 'Partial results — narrow your search';
+const RESULT_FILE_LIMIT = 100;
 /** Longest the warm lane waits for an idle moment once the rows have painted. */
 const IDLE_CALLBACK_TIMEOUT_MS = 100;
 
 /**
- * Create the document library's full-text search results view controller.
+ * Whether every word of `query` begins a word of `path`.
+ * @param {string} path
+ * @param {string} query
+ */
+const startsWords = (path, query) => {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return false;
+  const tokens = path.toLowerCase().split(/[^\p{L}\p{N}§]+/u).filter(Boolean);
+  return words.every((w) => tokens.some((t) => t.startsWith(w)));
+};
+
+/**
+ * Append `text` to `host` with its first occurrence of `query`, case ignored, in a `b`.
+ * @param {HTMLElement} host
+ * @param {string} text
+ * @param {string} query
+ * @param {boolean} [wbr] - Let the text wrap after its separators before it breaks inside a word.
+ */
+const appendMarked = (host, text, query, wbr = false) => {
+  const q = query.toLowerCase();
+  const at = q ? text.toLowerCase().indexOf(q) : -1;
+  /** @type {Array<[string, boolean]>} */
+  const pieces = at < 0 ? [[text, false]] : [[text.slice(0, at), false], [text.slice(at, at + q.length), true], [text.slice(at + q.length), false]];
+  for (const [piece, hit] of pieces) {
+    if (!piece) continue;
+    const target = hit ? document.createElement('b') : host;
+    if (wbr) {
+      piece.split(/([_\-.])/).forEach((part, k) => {
+        target.append(part);
+        if (k % 2) target.appendChild(document.createElement('wbr'));
+      });
+    } else target.append(piece);
+    if (hit) host.appendChild(target);
+  }
+};
+
+/** @param {string} relPath */
+const dirOf = (relPath) => relPath.slice(0, Math.max(0, relPath.lastIndexOf('/')));
+
+/**
+ * The content answer the list shows.
+ * @typedef {Object} SearchContent
+ * @property {string} query - The query string these results match, which trails the search field while previous results are held.
+ * @property {?import('./search/searchClient.js').SearchResponse} response
+ * @property {?import('./search/searchClient.js').SearchResponse|undefined} tiers - Undefined while the ranked pass runs, null when no ranked pass will run.
+ * @property {?string} error
+ * @property {boolean} settled - Whether this is the final answer for the current query, so an empty list means no matches.
+ */
+/**
+ * Everything the list is built from.
+ * @typedef {Object} SearchAnswer
+ * @property {string} key - Changes whenever anything the list shows changes, so the view knows a rebuild from a reattach.
+ * @property {string} query - The field's trimmed text.
+ * @property {'all'|'names'|'contents'} tab
+ * @property {{dirs: string[], docs: Array<[string, import('./libraryStore.js').LibraryDocEntry]>, others: string[]}} listed - The name matches, in browse order.
+ * @property {?SearchContent} content - Null while the content search waits for Enter.
+ */
+
+/**
+ * Create the document library's search results view controller.
  * @param {Object} deps
  * @param {() => HTMLElement} deps.host
  * @param {import('./docSession.js').DocSessions} deps.sessions
  * @param {ReturnType<typeof import('./libraryDocLoads.js').createDocLoads>} deps.loads
  * @param {() => ?import('./libraryStore.js').LibraryStore} deps.getStore
  * @param {() => ?import('./libraryStore.js').LibraryManifest} deps.getManifest
- * @param {() => Array<{hash: string, pages: number[]}>} deps.getResults
- * @param {() => ?Set<string>} deps.getAllowed - Paths permitted by the active filter, or null when no filter is active.
- * @param {() => string} deps.getQuery
+ * @param {() => ?SearchAnswer} deps.getAnswer
+ * @param {() => ?Set<string>} deps.getAllowed - The documents the search reaches, or null when it reaches every document.
+ * @param {() => string} deps.getCurrentDir
+ * @param {() => string} deps.rootName - The root folder's name, shown as the location of a document at the root.
+ * @param {string} deps.folderGlyph - The folder icon's markup for a folder row.
  * @param {(relPath: string, entry: import('./libraryStore.js').LibraryDocEntry,
- *   target: {pageN: number, query: string, near: import('./libraryDocLoads.js').NearMatches, group?: number}, keep: boolean) => Promise<void>} deps.openEntry
- *   Open the matched page as a replaceable preview, or keep the tab open when `keep` is true.
+ *   target: {pageN?: number, query: string, near: import('./libraryDocLoads.js').NearMatches, group?: number}, keep: boolean) => Promise<void>} deps.openEntry
+ *   Open the document, on the matched page when `pageN` is given, as a replaceable preview, or keep the tab open when `keep` is true.
  *   `target.group` is the editor group to open in.
  *   When omitted, the page opens where a click would open it.
- * @param {(clientX: number, clientY: number, relPath: string, anchor: HTMLElement, openHit: (group: number) => void) => void} deps.openCardMenu
+ * @param {(dirPath: string) => void} deps.openDir - Leave the search for a folder.
+ * @param {(row: HTMLElement, relPath: string, entry: import('./libraryStore.js').LibraryDocEntry) => void} deps.ring - Draw a document's searchability ring on its row.
+ * @param {(clientX: number, clientY: number, relPath: string, anchor: HTMLElement, openHit?: (group: number) => void) => void} deps.openCardMenu
  *   Open a search result's context menu at the pointer.
  * @param {() => void} deps.focusField
+ * @param {() => void} deps.syncBar - The counts the bar shows may have changed.
  * @param {() => ReturnType<typeof import('./search/searchClient.js').createSearchClient>} deps.getEngine
- * @param {() => ?import('./search/searchClient.js').SearchResponse} deps.getEngineResponse
- * @param {() => ?import('./search/searchClient.js').SearchResponse|undefined} deps.getEngineTiers - Ranked-pass response.
- *   Returns undefined while the pass is running and null when no ranked response will arrive.
- * @param {() => ?string} deps.getEngineError
  * @param {() => boolean} deps.indexing - Whether documents are still being indexed.
- * @param {() => number} deps.pausedUnindexed - Unindexed documents matching the active filter while bulk indexing is paused, or 0 otherwise.
+ * @param {() => number} deps.pausedUnindexed - Unindexed documents the search reaches while bulk indexing is paused, or 0 otherwise.
  * @param {() => void} deps.resumeIndexing
  * @param {() => {paths: string[], noText: number, lowQuality: number, running: boolean}} deps.unsearchable
- *   Filtered documents needing recognition and whether recognition is running.
+ *   Reached documents needing recognition and whether recognition is running.
  *   `noText` counts pages in documents with no searchable text.
  *   `lowQuality` counts pages in documents with incomplete or untrusted searchable text.
  * @param {(paths: string[]) => void} deps.recognize - Queue documents for recognition.
  */
 export function createResultsView({
-  host, sessions, loads, getStore, getManifest, getResults, getAllowed, getQuery, openEntry, openCardMenu, focusField,
-  getEngine, getEngineResponse, getEngineTiers, getEngineError, indexing, pausedUnindexed, resumeIndexing, unsearchable, recognize,
+  host, sessions, loads, getStore, getManifest, getAnswer, getAllowed, getCurrentDir, rootName, folderGlyph, openEntry, openDir, ring, openCardMenu, focusField, syncBar,
+  getEngine, indexing, pausedUnindexed, resumeIndexing, unsearchable, recognize,
 }) {
   /**
-   * The retained search-results view: the built DOM plus its interaction state.
+   * One hit row's thumbnail work item.
+   * `warmed` records that the background warmer already spent its one render attempt on this page.
+   * @typedef {{relPath: string, entry: import('./libraryStore.js').LibraryDocEntry, hash: string, pageN: number, img: HTMLElement, marks?: string, warmed?: boolean}} ThumbItem
+   */
+  /**
+   * A retained search-results view with its built DOM and interaction state.
    * @typedef {Object} ResultsBuild
-   * @property {Object} results
+   * @property {string} key
+   * @property {string} query
+   * @property {'all'|'names'|'contents'} tab
    * @property {HTMLElement} wrap
    * @property {() => void} snapshot
+   * @property {() => number} scrollTopKept
+   * @property {() => ?string} activeKey
+   * @property {() => Map<string, ThumbItem>} thumbs
    * @property {() => void} attach
    * @property {() => void} repump
-   * @property {() => void} tiers
-   * @property {() => void} summary
+   * @property {() => void} empty
+   * @property {() => ?{total: number, bounded: boolean, bound: number, settled: boolean}} counts
    * @property {() => boolean} focus
    * @property {() => void} dispose
    */
   /** @type {?ResultsBuild} */
-  let resultsView = null;
-  /** Abandons in-flight result-row work when a fresh results build replaces the old one. */
+  let view = null;
+  /** Generation counter used to abandon in-flight result-row work when a fresh build replaces the old one. */
   let resultsGen = 0;
+  /**
+   * Per-query list expansion state preserved across rebuilds for the same query.
+   * @type {{query: string, pagesShown: Map<string, number>, moreDocs: boolean, moreFiles: boolean}}
+   */
+  const kept = {
+    query: '', pagesShown: new Map(), moreDocs: false, moreFiles: false,
+  };
 
   const renderResults = () => {
-    const results = getResults();
-    const fullTextQuery = getQuery();
+    const answer = getAnswer();
+    if (!answer) return;
     const manifest = getManifest();
     const hostEl = host();
-    // The same result set reattaches the retained view untouched.
-    if (resultsView && resultsView.results === results) {
-      hostEl.appendChild(resultsView.wrap);
-      resultsView.attach();
+    if (view && view.key === answer.key) {
+      hostEl.appendChild(view.wrap);
+      view.attach();
       // Rasters stored while the view was away fill blank rows on this retry.
-      resultsView.repump();
-      resultsView.tiers();
+      view.repump();
       return;
     }
-    if (resultsView) {
-      resultsView.dispose();
-      resultsView = null;
+    let scrollTop = 0;
+    /** @type {?string} */
+    let activeKey = null;
+    /**
+     * Thumbnails carried over from the previous build.
+     * @type {Map<string, ThumbItem>}
+     */
+    const prevThumbs = new Map();
+    if (view) {
+      if (view.query === answer.query) {
+        if (view.tab === answer.tab) scrollTop = view.scrollTopKept();
+        activeKey = view.activeKey();
+      }
+      for (const [k, t] of view.thumbs()) prevThumbs.set(k, t);
+      view.dispose();
+      view = null;
     }
+    if (kept.query !== answer.query) {
+      kept.query = answer.query;
+      kept.pagesShown.clear();
+      kept.moreDocs = false;
+      kept.moreFiles = false;
+    }
+    const {
+      query, tab, listed, content,
+    } = answer;
+    const response = content?.response ?? null;
     const myGen = ++resultsGen;
     const engine = getEngine();
     const wrap = document.createElement('div');
     wrap.className = 'scribe-library-rwrap';
     wrap.tabIndex = 0;
     wrap.setAttribute('aria-label', 'Search results');
+    // Tests read data-settled to know when the list shows the final results for the current query.
+    wrap.dataset.settled = !content || content.settled ? '1' : '0';
     hostEl.appendChild(wrap);
     const scroller = () => wrap.parentElement ?? wrap;
 
-    const summary = document.createElement('div');
-    summary.className = 'scribe-library-rsummary';
-    const summaryN = document.createElement('span');
-    summaryN.className = 'n';
-    const engineError = getEngineError();
-    const response = getEngineResponse();
-    if (engineError) {
-      summaryN.textContent = `Search failed for “${fullTextQuery}”, so no matches are shown: ${engineError}`;
-      summary.dataset.paintedAt = String(performance.now());
-    }
-    summary.appendChild(summaryN);
-    // macOS selects the word under a right-click before `contextmenu` fires, so whether the user had selected text is read at the press.
-    let selectedAtPress = false;
-    summary.addEventListener('pointerdown', () => { selectedAtPress = window.getSelection()?.isCollapsed === false; });
-    summary.addEventListener('contextmenu', (e) => {
-      if (selectedAtPress) return;
-      e.preventDefault();
-      window.getSelection()?.removeAllRanges();
-    });
-    wrap.appendChild(summary);
-
     const allowed = getAllowed();
+    const listedDocs = new Map(listed.docs);
+    /**
+     * The manifest entry each content hit is listed under.
+     * @type {Map<string, {relPath: string, entry: import('./libraryStore.js').LibraryDocEntry, rank: number}>}
+     */
     const byHash = new Map();
-    // Two identical files share a hash, and a hit on it is listed under a path the filter lets through.
-    if (manifest) for (const [relPath, e] of Object.entries(manifest.docs)) if (!allowed || allowed.has(relPath)) byHash.set(e.hash, { relPath, entry: e });
+    if (manifest) {
+      for (const [relPath, e] of Object.entries(manifest.docs)) {
+        if (!e.hash || (allowed && !allowed.has(relPath))) continue;
+        const rank = listedDocs.has(relPath) ? (startsWords(relPath, query) ? 0 : 1) : 2;
+        const have = byHash.get(e.hash);
+        if (!have || rank <= have.rank) byHash.set(e.hash, { relPath, entry: e, rank });
+      }
+    }
     /**
      * Find where a listed document is now.
-     * @param {{relPath: string, entry: import('./libraryStore.js').LibraryDocEntry, hash: string}} listed
-     * @returns {{relPath: string, entry: import('./libraryStore.js').LibraryDocEntry}}
+     * @param {{relPath: string, entry: ?import('./libraryStore.js').LibraryDocEntry, hash?: string}} listedRef
+     * @returns {{relPath: string, entry: ?import('./libraryStore.js').LibraryDocEntry}}
      */
-    const whereNow = (listed) => {
+    const whereNow = (listedRef) => {
       const manifestNow = getManifest();
-      if (!manifestNow) return listed;
+      if (!manifestNow || !listedRef.hash) return listedRef;
       const { docs } = manifestNow;
       // The listed path is tried first, because two identical files share a hash.
-      const relPath = docs[listed.relPath] ? listed.relPath : Object.keys(docs).find((p) => docs[p].hash === listed.hash) ?? listed.relPath;
-      return { relPath, entry: docs[relPath] ?? listed.entry };
+      const relPath = docs[listedRef.relPath] ? listedRef.relPath : Object.keys(docs).find((p) => docs[p].hash === listedRef.hash) ?? listedRef.relPath;
+      return { relPath, entry: docs[relPath] ?? listedRef.entry };
     };
 
     /**
-     * @type {Array<{relPath: string, entry: import('./libraryStore.js').LibraryDocEntry, hash: string, pageN: number, count: number, row: HTMLElement,
-     *   lowerTier?: boolean, tier?: number, marks?: Array<[number, number]>}>}
+     * One keyboard-selectable row in the search results list.
+     * @typedef {{kind: 'folder'|'file'|'page', relPath: string, entry: ?import('./libraryStore.js').LibraryDocEntry, hash?: string, pageN?: number, count?: number, row: HTMLElement,
+     *   lowerTier?: boolean, tier?: number, marks?: Array<[number, number]>}} ListRow
      */
-    const hits = [];
+    /** @type {ListRow[]} */
+    const rows = [];
     let active = -1;
     let opening = false;
     /**
@@ -160,6 +249,8 @@ export function createResultsView({
      * @type {?[boolean, (number|undefined)]}
      */
     let queued = null;
+    /** @param {ListRow} r */
+    const keyOf = (r) => (r.kind === 'page' ? `${r.hash}:${r.pageN}` : `${r.kind}:${r.relPath}`);
     /**
      * @param {boolean} keep
      * @param {number} [group] - The editor group to open in, by default the one a click opens in.
@@ -170,18 +261,23 @@ export function createResultsView({
         queued = [keep, group];
         return;
       }
-      const h = hits[active];
-      const now = whereNow(h);
+      const r = rows[active];
+      if (r.kind === 'folder') {
+        if (keep) openDir(r.relPath);
+        return;
+      }
+      const now = whereNow(r);
+      if (!now.entry) return;
       opening = true;
       try {
-        await openEntry(now.relPath, now.entry, {
-          pageN: h.pageN,
-          query: fullTextQuery,
-          near: h.lowerTier && h.marks ? [{
-            page: h.pageN, tier: /** @type {number} */ (h.tier), count: h.count, marks: h.marks,
+        await openEntry(now.relPath, now.entry, r.kind === 'page' ? {
+          pageN: r.pageN,
+          query: /** @type {SearchContent} */ (content).query,
+          near: r.lowerTier && r.marks ? [{
+            page: /** @type {number} */ (r.pageN), tier: /** @type {number} */ (r.tier), count: /** @type {number} */ (r.count), marks: r.marks,
           }] : [],
           group,
-        }, keep);
+        } : { query, near: [], group }, keep);
       } finally {
         opening = false;
         if (queued !== null) {
@@ -192,43 +288,44 @@ export function createResultsView({
       }
     };
 
-    const selectHit = (i) => {
+    /** @param {number} i */
+    const selectRow = (i) => {
       active = i;
-      hits.forEach((h, j) => h.row.classList.toggle('on', j === i));
-      hits[i].row.scrollIntoView({ block: 'nearest' });
+      rows.forEach((r, j) => r.row.classList.toggle('on', j === i));
+      rows[i].row.scrollIntoView({ block: 'nearest' });
       openActive(false);
     };
 
     /**
-     * Open a hit's page as a tab that stays, with its row the selected one.
-     * @param {typeof hits[number]} hit
+     * Select a row and open its document in a non-preview tab.
+     * @param {ListRow} r
      * @param {number} [group]
      */
-    const keepHit = (hit, group) => {
-      active = hits.indexOf(hit);
-      hits.forEach((h, j) => h.row.classList.toggle('on', j === active));
+    const keepRow = (r, group) => {
+      active = rows.indexOf(r);
+      rows.forEach((x, j) => x.row.classList.toggle('on', j === active));
       openActive(true, group);
     };
 
     /**
-     * Select a hit and leave the keyboard in the list.
+     * Select a row and focus the results list.
      * @param {number} i
      */
-    const pickHit = (i) => {
-      // A name left highlighted would stay so, and the copy shortcut would go on taking it instead of this hit's name.
+    const pickRow = (i) => {
+      // Clear any text selection in the list so Ctrl/Cmd+C copies this row's title instead of the old selection.
       const selection = window.getSelection();
       if (selection && wrap.contains(selection.anchorNode)) selection.removeAllRanges();
-      selectHit(i);
+      selectRow(i);
       wrap.focus({ preventScroll: true });
     };
 
     wrap.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        if (active < hits.length - 1) selectHit(active + 1);
+        if (active < rows.length - 1) selectRow(active + 1);
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        if (active > 0) selectHit(active - 1);
+        if (active > 0) selectRow(active - 1);
         else focusField();
       } else if (e.key === 'Escape' && !wrap.querySelector('.context')) {
         // With a result's menu open, the key closes the menu and nothing more.
@@ -238,12 +335,13 @@ export function createResultsView({
         openActive(true);
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c' && active >= 0 && window.getSelection()?.isCollapsed !== false) {
         e.preventDefault();
-        navigator.clipboard?.writeText(titleOf(whereNow(hits[active]).relPath)).catch(() => { });
+        navigator.clipboard?.writeText(titleOf(whereNow(rows[active]).relPath)).catch(() => { });
       } else if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && active >= 0) {
         e.preventDefault();
-        const hit = hits[active];
-        const rect = hit.row.getBoundingClientRect();
-        openCardMenu(rect.left + 40, rect.top + 20, whereNow(hit).relPath, hit.row, (group) => keepHit(hit, group));
+        const r = rows[active];
+        const rect = r.row.getBoundingClientRect();
+        if (r.kind === 'folder') openCardMenu(rect.left + 40, rect.top + 20, `${r.relPath}/`, r.row);
+        else openCardMenu(rect.left + 40, rect.top + 20, whereNow(r).relPath, r.row, (group) => keepRow(r, group));
       }
     });
     wrap.addEventListener('copy', (e) => {
@@ -254,15 +352,10 @@ export function createResultsView({
       e.preventDefault();
     });
     wrap.addEventListener('focus', () => {
-      // The list shows keyboard focus as an outline on its selected result, so focus arriving by keyboard with none selected would be invisible.
-      if (active < 0 && hits.length && wrap.matches(':focus-visible')) selectHit(0);
+      // The list shows keyboard focus as an outline on its selected row, so focus arriving by keyboard with none selected would be invisible.
+      if (active < 0 && rows.length && wrap.matches(':focus-visible')) selectRow(0);
     });
 
-    /**
-     * One hit row's thumbnail work item.
-     * `warmed` records that the background warmer already spent its one render attempt on this page.
-     * @typedef {{relPath: string, entry: import('./libraryStore.js').LibraryDocEntry, hash: string, pageN: number, img: HTMLElement, marks?: string, warmed?: boolean}} ThumbItem
-     */
     /**
      * Resolve once no query is in flight and an idle callback has run.
      * @returns {Promise<boolean>} Whether this build is still the one showing.
@@ -274,6 +367,8 @@ export function createResultsView({
       } while (engine.querying() && myGen === resultsGen);
       return myGen === resultsGen;
     };
+    /** @type {Map<string, ThumbItem>} Every page row's thumbnail, by document hash and page, for the build that replaces this one. */
+    const thumbs = new Map();
     /** @type {Array<ThumbItem>} */
     const thumbQueue = [];
     let thumbsRunning = false;
@@ -316,6 +411,7 @@ export function createResultsView({
       if (now) warmOnDrain = true;
       requestAnimationFrame(() => { window.setTimeout(pumpThumbs, 0); });
     };
+    /** @param {string} hash @param {number} n */
     const onRaster = (hash, n) => {
       const idx = rasterless.findIndex((r) => r.hash === hash && r.pageN === n);
       if (idx < 0) return;
@@ -376,7 +472,7 @@ export function createResultsView({
      * @returns {T[]}
      */
     const tiesByName = (docs, best, relPath) => {
-      const key = (d) => { const p = best(d); return `${p.tier ?? 1}|${p.count}|${p.score ?? 0}`; };
+      const key = (/** @type {T} */ d) => { const p = best(d); return `${p.tier ?? 1}|${p.count}|${p.score ?? 0}`; };
       const out = [];
       for (let i = 0; i < docs.length;) {
         let j = i + 1;
@@ -414,19 +510,48 @@ export function createResultsView({
       ? markOverlayHTML({ dims: info.dims, rects: info.rects.flat(), per: info.rects[0].length }) : undefined);
 
     /**
+     * The index in `rows` right after the last row at or before `el` in the list.
+     * @param {Element} el
+     */
+    const rowIndexAfter = (el) => {
+      /** @type {?Element} */
+      let prev = el;
+      while (prev && !(prev instanceof HTMLElement && prev.dataset.row)) prev = prev.previousElementSibling;
+      return prev ? rows.findIndex((r) => r.row === prev) + 1 : 0;
+    };
+
+    /**
+     * Attach click, double-click, and context-menu handlers to a result row.
+     * @param {ListRow} r
+     */
+    const wireRow = (r) => {
+      r.row.addEventListener('click', () => pickRow(rows.indexOf(r)));
+      r.row.addEventListener('dblclick', (e) => {
+        if (e.shiftKey || e.ctrlKey || e.metaKey) return;
+        keepRow(r);
+      });
+      r.row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        if (r.kind === 'folder') openCardMenu(e.clientX, e.clientY, `${r.relPath}/`, r.row);
+        else openCardMenu(e.clientX, e.clientY, whereNow(r).relPath, r.row, (group) => keepRow(r, group));
+      });
+    };
+
+    /**
      * @param {{relPath: string, entry: import('./libraryStore.js').LibraryDocEntry, hash: string}} docRef
      * @param {number} pageN
      * @param {{count: number, snippet: ?DocumentFragment, tier?: number, marks?: Array<[number, number]>, sn?: HTMLElement, rects?: ?Array<Array<import('./search/searchClient.js').Box>>,
      *   dims?: ?{width: number, height: number}, thumb?: ThumbItem}} info
      *   A null `snippet` leaves the snippet span empty and hands it back in `sn` to fill later.
      *   The row's thumbnail item is handed back in `thumb`, for marks that arrive later.
-     * @param {number} insertAt - Position in `hits`, so expanded rows keep list order for stepping.
+     * @param {number} insertAt - Position in `rows`, so expanded rows keep list order for stepping.
      * @param {boolean} [lowerTier]
      * @returns {HTMLElement}
      */
     const buildHitRow = (docRef, pageN, info, insertAt, lowerTier = false) => {
       const row = document.createElement('div');
       row.className = 'scribe-library-hit';
+      row.dataset.row = 'page';
       const slot = document.createElement('span');
       slot.className = 'phs';
       const ph = document.createElement('span');
@@ -452,26 +577,25 @@ export function createResultsView({
       else info.sn = sn;
       hm.appendChild(sn);
       row.appendChild(hm);
-      const hit = {
-        relPath: docRef.relPath, entry: docRef.entry, hash: docRef.hash, pageN, count: info.count, row, lowerTier, tier: info.tier, marks: info.marks,
+      /** @type {ListRow} */
+      const r = {
+        kind: 'page', relPath: docRef.relPath, entry: docRef.entry, hash: docRef.hash, pageN, count: info.count, row, lowerTier, tier: info.tier, marks: info.marks,
       };
-      hits.splice(insertAt, 0, hit);
-      row.addEventListener('click', () => pickHit(hits.indexOf(hit)));
-      row.addEventListener('dblclick', (e) => {
-        if (e.shiftKey || e.ctrlKey || e.metaKey) return;
-        keepHit(hit);
-      });
-      row.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        openCardMenu(e.clientX, e.clientY, whereNow(hit).relPath, row, (group) => keepHit(hit, group));
-      });
+      rows.splice(insertAt, 0, r);
+      wireRow(r);
       /** @type {ThumbItem} */
       const thumb = {
         relPath: docRef.relPath, entry: docRef.entry, hash: docRef.hash, pageN, img: ph, marks: marksOf(info),
       };
-      if (thumb.marks) ph.innerHTML = thumb.marks;
+      const key = `${docRef.hash}:${pageN}`;
+      const prev = prevThumbs.get(key);
+      const painted = prev ? prev.img.querySelector('img') : null;
+      if (painted) ph.appendChild(painted);
+      if (thumb.marks) ph.insertAdjacentHTML('beforeend', thumb.marks);
+      if (prev) thumb.warmed = prev.warmed;
       info.thumb = thumb;
-      thumbQueue.push(thumb);
+      thumbs.set(key, thumb);
+      if (!painted) thumbQueue.push(thumb);
       return row;
     };
 
@@ -489,9 +613,6 @@ export function createResultsView({
     const restDocs = [];
     /** @type {?HTMLButtonElement} */
     let moreDocs = null;
-    /** @type {?import('./search/searchClient.js').SearchResponse|undefined} */
-    let second = response && response.tiersPending ? undefined : null;
-    let secondDone = false;
 
     /** @param {import('./search/searchClient.js').ResponsePage} p @returns {ListedPage} */
     const listedPage = (p) => ({
@@ -504,78 +625,6 @@ export function createResultsView({
     };
     /** @param {Array<{tier: number, count: number}>} pages */
     const matchesOn = (pages) => pages.reduce((sum, p) => sum + (p.tier === 5 ? 1 : p.count), 0);
-
-    /** Write the line above the results, which holds the search's counts or says what became of it. */
-    const fillSummary = () => {
-      // A failed search has no answer, and its line already says so.
-      if (!response) return;
-      const partial = response.partial || !!(second && second.partial);
-      const docCount = groups.size + restDocs.length;
-      const total = response.matches + (second ? second.docs.reduce((sum, d) => sum + matchesOn(d.pages), 0) : 0);
-      const counted = !partial && (response.bounded || total > 0);
-      const stillIndexing = indexing();
-      const unindexed = pausedUnindexed();
-      /** Append the paused unindexed count and Resume button. */
-      const notePaused = (/** @type {string} */ noun) => {
-        if (!unindexed) return;
-        const resume = document.createElement('button');
-        resume.type = 'button';
-        resume.className = 'scribe-library-retry';
-        resume.textContent = 'Resume';
-        resume.addEventListener('click', (e) => {
-          e.stopPropagation();
-          resumeIndexing();
-        });
-        summaryN.append(` · ${unindexed}${noun ? ` ${noun}${unindexed === 1 ? '' : 's'}` : ''} not indexed `, resume);
-      };
-      /** Append the count of pages recognition would process and the Recognize button, or the active recognition status. */
-      const noteUnsearchable = () => {
-        const {
-          paths, noText, lowQuality, running,
-        } = unsearchable();
-        if (running) {
-          summaryN.append(' · recognizing…');
-          return;
-        }
-        const pages = noText + lowQuality;
-        if (!pages) return;
-        const go = document.createElement('button');
-        go.type = 'button';
-        go.className = 'scribe-library-retry';
-        go.textContent = 'Recognize';
-        go.addEventListener('click', (e) => {
-          e.stopPropagation();
-          recognize(paths);
-        });
-        const kind = noText && lowQuality ? 'missing or low-quality text' : noText ? 'no searchable text' : 'incomplete or low-quality text';
-        summaryN.append(` · ${pages} page${pages === 1 ? '' : 's'} with ${kind} `, go);
-      };
-      // The "Searching" line gives way to the counts, so it is set as they are.
-      summary.classList.toggle('count', counted || (!partial && second === undefined));
-      if (partial) {
-        summaryN.textContent = PARTIAL_SUMMARY;
-      } else if (!counted) {
-        const queryShown = /["“”„‟＂]/.test(fullTextQuery) ? fullTextQuery : `“${fullTextQuery}”`;
-        summaryN.textContent = second === undefined ? 'Searching…' : `No matches for ${queryShown}${stillIndexing ? ' yet · indexing…' : ''}`;
-        if (second !== undefined) {
-          notePaused('document');
-          noteUnsearchable();
-        }
-      } else {
-        const matches = document.createElement('b');
-        matches.textContent = response.bounded ? `${response.bound}+` : String(total);
-        const docs = document.createElement('b');
-        docs.textContent = String(docCount);
-        summaryN.replaceChildren(
-          matches,
-          ` match${!response.bounded && total === 1 ? '' : 'es'} · `,
-          docs,
-          ` document${docCount === 1 ? '' : 's'}${!response.bounded && second === undefined ? ' · searching…' : ''}${stillIndexing ? ' · indexing…' : ''}`,
-        );
-        notePaused('');
-        noteUnsearchable();
-      }
-    };
 
     /**
      * @param {string} hash
@@ -604,16 +653,6 @@ export function createResultsView({
     };
 
     /**
-     * @param {Element} el
-     */
-    const hitIndexAfter = (el) => {
-      /** @type {?Element} */
-      let prev = el;
-      while (prev && !prev.classList.contains('scribe-library-hit')) prev = prev.previousElementSibling;
-      return prev ? hits.findIndex((h) => h.row === prev) + 1 : 0;
-    };
-
-    /**
      * @param {DocGroup} g @param {number} upTo
      */
     const showPages = (g, upTo) => {
@@ -622,7 +661,7 @@ export function createResultsView({
       while (g.shown < Math.min(upTo, g.pages.length)) {
         const pp = g.pages[g.shown++];
         const after = g.lastRow ?? g.head;
-        const row = buildHitRow(g.docRef, pp.pageN, pp, hitIndexAfter(after), pp.tier >= 3);
+        const row = buildHitRow(g.docRef, pp.pageN, pp, rowIndexAfter(after), pp.tier >= 3);
         after.after(row);
         g.lastRow = row;
         batch.push(pp);
@@ -634,6 +673,7 @@ export function createResultsView({
         more.className = 'scribe-library-rmore';
         more.type = 'button';
         more.addEventListener('click', () => {
+          kept.pagesShown.set(g.docRef.hash, g.shown + RESULT_PAGES_PER_CLICK);
           showPages(g, g.shown + RESULT_PAGES_PER_CLICK);
           pump(true);
         });
@@ -658,14 +698,17 @@ export function createResultsView({
       head.className = 'scribe-library-rdoc';
       const name = document.createElement('span');
       name.className = 't';
-      // A long name wraps after its separators before it breaks inside a word.
-      titleOf(d.relPath).split(/([_\-.])/).forEach((part, k) => {
-        name.append(part);
-        if (k % 2) name.appendChild(document.createElement('wbr'));
-      });
+      appendMarked(name, titleOf(d.relPath), query, true);
       const meta = document.createElement('span');
       meta.className = 'm';
       head.append(name, ' ', meta);
+      const dir = dirOf(d.relPath);
+      if (dir !== getCurrentDir()) {
+        const path = document.createElement('span');
+        path.className = 'path';
+        path.textContent = dir || rootName();
+        head.appendChild(path);
+      }
       // macOS selects the word under a right-click before `contextmenu` fires, so whether the user had selected text is read at the press.
       let hadSelection = false;
       head.addEventListener('pointerdown', () => { hadSelection = window.getSelection()?.isCollapsed === false; });
@@ -673,8 +716,8 @@ export function createResultsView({
         if (hadSelection) return;
         e.preventDefault();
         window.getSelection()?.removeAllRanges();
-        const top = hits.find((h) => h.hash === d.hash);
-        if (top) openCardMenu(e.clientX, e.clientY, whereNow(d).relPath, head, (group) => keepHit(top, group));
+        const top = rows.find((r) => r.kind === 'page' && r.hash === d.hash);
+        if (top) openCardMenu(e.clientX, e.clientY, whereNow(d).relPath, head, (group) => keepRow(top, group));
       });
       wrap.insertBefore(head, before);
       /** @type {DocGroup} */
@@ -682,7 +725,7 @@ export function createResultsView({
         docRef: d, head, meta, pages: info.perPage, shown: 0, more: null, lastRow: null,
       };
       groups.set(d.hash, g);
-      showPages(g, RESULT_PAGES_PER_DOC);
+      showPages(g, kept.pagesShown.get(d.hash) ?? RESULT_PAGES_PER_DOC);
     };
 
     const syncMoreDocs = () => {
@@ -697,6 +740,7 @@ export function createResultsView({
         button.type = 'button';
         button.style.paddingLeft = '16px';
         button.addEventListener('click', () => {
+          kept.moreDocs = true;
           for (const info of restDocs.splice(0)) appendGroup(info, button);
           syncMoreDocs();
           pump(true);
@@ -707,65 +751,265 @@ export function createResultsView({
       moreDocs.textContent = `+ ${restDocs.length} more document${restDocs.length === 1 ? '' : 's'}`;
     };
 
+    /**
+     * Append a row for a matching subfolder.
+     * @param {string} dir
+     */
+    const appendFolderRow = (dir) => {
+      const row = document.createElement('div');
+      row.className = 'scribe-library-row folder';
+      row.dataset.row = 'folder';
+      row.dataset.path = `${dir}/`;
+      const nm = document.createElement('span');
+      nm.className = 'nm';
+      const icon = document.createElement('span');
+      icon.className = 'fi';
+      icon.innerHTML = folderGlyph;
+      const title = document.createElement('span');
+      title.className = 't';
+      appendMarked(title, dir.split('/').pop() || dir, query);
+      title.title = dir;
+      nm.append(icon, title);
+      row.appendChild(nm);
+      /** @type {ListRow} */
+      const r = {
+        kind: 'folder', relPath: dir, entry: null, row,
+      };
+      wrap.appendChild(row);
+      rows.splice(row.previousElementSibling ? rowIndexAfter(row.previousElementSibling) : 0, 0, r);
+      wireRow(r);
+    };
+
+    /**
+     * Insert a row for a document matched only by name.
+     * @param {string} relPath
+     * @param {import('./libraryStore.js').LibraryDocEntry} entry
+     * @param {?Element} before
+     */
+    const appendFileRow = (relPath, entry, before) => {
+      const row = document.createElement('div');
+      row.className = 'scribe-library-row';
+      row.dataset.row = 'file';
+      row.dataset.path = relPath;
+      const nm = document.createElement('span');
+      nm.className = 'nm';
+      const title = document.createElement('span');
+      title.className = 't';
+      appendMarked(title, titleOf(relPath), query);
+      title.title = relPath;
+      nm.appendChild(title);
+      row.appendChild(nm);
+      const where = document.createElement('span');
+      where.className = 'where';
+      where.textContent = dirOf(relPath) || rootName();
+      row.appendChild(where);
+      ring(row, relPath, entry);
+      /** @type {ListRow} */
+      const r = {
+        kind: 'file', relPath, entry, hash: entry.hash, row,
+      };
+      wrap.insertBefore(row, before);
+      rows.splice(row.previousElementSibling ? rowIndexAfter(row.previousElementSibling) : 0, 0, r);
+      wireRow(r);
+    };
+
+    /**
+     * Append rows for documents matched only by name.
+     * @param {Array<[string, import('./libraryStore.js').LibraryDocEntry]>} items
+     */
+    const appendFileRun = (items) => {
+      const shownNow = kept.moreFiles ? items : items.slice(0, RESULT_FILE_LIMIT);
+      for (const [relPath, entry] of shownNow) appendFileRow(relPath, entry, null);
+      const rest = items.slice(shownNow.length);
+      if (!rest.length) return;
+      const button = document.createElement('button');
+      button.className = 'scribe-library-rmore';
+      button.type = 'button';
+      button.style.paddingLeft = '16px';
+      button.textContent = `+ ${rest.length} more file${rest.length === 1 ? '' : 's'}`;
+      button.addEventListener('click', () => {
+        kept.moreFiles = true;
+        for (const [relPath, entry] of rest) appendFileRow(relPath, entry, button);
+        button.remove();
+      });
+      wrap.appendChild(button);
+    };
+
+    /**
+     * Append a non-interactive row for a non-PDF file.
+     * @param {string} relPath
+     */
+    const appendOtherRow = (relPath) => {
+      const row = document.createElement('div');
+      row.className = 'scribe-library-row other';
+      row.title = 'Not a PDF — Scribe can’t open it';
+      const nm = document.createElement('span');
+      nm.className = 'nm';
+      const title = document.createElement('span');
+      title.className = 't';
+      appendMarked(title, titleOf(relPath), query);
+      nm.appendChild(title);
+      row.appendChild(nm);
+      wrap.appendChild(row);
+    };
+
+    /**
+     * Documents with matching pages from the exact and ranked content passes.
+     * @type {Array<{docRef: DocGroup['docRef'], perPage: ListedPage[]}>}
+     */
+    const contentDocs = [];
+    let tierPages = 0;
     if (getStore() && response) {
-      const ranked = tiesByName(
+      const seen = new Map();
+      for (const info of tiesByName(
         /** @type {Array<NonNullable<ReturnType<typeof docInfo>>>} */ (response.docs.map(docInfo).filter(Boolean)),
         (d) => d.perPage[0],
         (d) => d.docRef.relPath,
-      );
-      for (const info of ranked.slice(0, RESULT_DOC_LIMIT)) appendGroup(info, null);
-      restDocs.push(...ranked.slice(RESULT_DOC_LIMIT));
-      syncMoreDocs();
-      fillSummary();
-      // Timing tools outside the app read `paintedAt` as the moment the answer's summary painted.
-      summary.dataset.paintedAt = String(performance.now());
-      pump();
-    }
-
-    /**
-     * @param {?import('./search/searchClient.js').SearchResponse} tiers
-     */
-    const appendSecond = (tiers) => {
-      if (secondDone) return;
-      secondDone = true;
-      second = tiers;
-      let pages = 0;
-      if (tiers) {
-        const infos = tiesByName(
-          /** @type {Array<NonNullable<ReturnType<typeof docInfo>>>} */ (tiers.docs.map(docInfo).filter(Boolean)),
+      )) {
+        contentDocs.push(info);
+        seen.set(info.docRef.hash, info);
+      }
+      if (content?.tiers) {
+        for (const info of tiesByName(
+          /** @type {Array<NonNullable<ReturnType<typeof docInfo>>>} */ (content.tiers.docs.map(docInfo).filter(Boolean)),
           (d) => d.perPage[0],
           (d) => d.docRef.relPath,
-        );
-        for (const info of infos) {
-          pages += info.perPage.length;
-          const g = groups.get(info.docRef.hash);
-          if (g) {
-            g.pages.push(...info.perPage);
-            showPages(g, RESULT_PAGES_PER_DOC);
-            continue;
+        )) {
+          tierPages += info.perPage.length;
+          const have = seen.get(info.docRef.hash);
+          if (have) have.perPage.push(...info.perPage);
+          else {
+            contentDocs.push(info);
+            seen.set(info.docRef.hash, info);
           }
-          const hidden = restDocs.find((r) => r.docRef.hash === info.docRef.hash);
-          if (hidden) hidden.perPage.push(...info.perPage);
-          else if (groups.size < RESULT_DOC_LIMIT) appendGroup(info, moreDocs);
-          else restDocs.push(info);
         }
-        syncMoreDocs();
-        pump();
       }
-      // Timing tools outside the app read `tierPages` and `tiersAt`, so both are set even when the ranked pass adds no page.
-      wrap.dataset.tierPages = String(pages);
-      wrap.dataset.tiersAt = String(performance.now());
-      fillSummary();
+    }
+    /**
+     * Append document groups up to the shared visible limit.
+     * @param {Array<{docRef: DocGroup['docRef'], perPage: ListedPage[]}>} docs
+     */
+    const appendGroups = (docs) => {
+      const shownNow = kept.moreDocs ? docs : docs.slice(0, Math.max(0, RESULT_DOC_LIMIT - groups.size));
+      for (const info of shownNow) appendGroup(info, moreDocs);
+      restDocs.push(...docs.slice(shownNow.length));
+      syncMoreDocs();
     };
-    if (getEngineTiers() !== undefined) appendSecond(getEngineTiers() ?? null);
 
-    let listScrollTop = 0;
-    resultsView = {
-      results,
+    if (tab === 'names') {
+      for (const dir of listed.dirs) appendFolderRow(dir);
+      appendFileRun(listed.docs);
+      for (const relPath of listed.others) appendOtherRow(relPath);
+    } else if (tab === 'contents') {
+      appendGroups(contentDocs);
+    } else {
+      const contentPaths = new Set(contentDocs.map((d) => d.docRef.relPath));
+      const wordStart = (/** @type {string} */ p) => startsWords(p, query);
+      for (const dir of listed.dirs) if (wordStart(dir)) appendFolderRow(dir);
+      const dual = contentDocs.filter((d) => listedDocs.has(d.docRef.relPath) && wordStart(d.docRef.relPath));
+      const dualSet = new Set(dual);
+      appendGroups(dual);
+      appendFileRun(listed.docs.filter(([p]) => !contentPaths.has(p) && wordStart(p)));
+      appendGroups(contentDocs.filter((d) => !dualSet.has(d)));
+      for (const dir of listed.dirs) if (!wordStart(dir)) appendFolderRow(dir);
+      appendFileRun(listed.docs.filter(([p]) => !contentPaths.has(p) && !wordStart(p)));
+    }
+    // Timing tools outside the app read `paintedAt` as the moment the answer painted, and `tierPages` and `tiersAt` once the ranked pass is in.
+    wrap.dataset.paintedAt = String(performance.now());
+    if (content && content.tiers !== undefined) {
+      wrap.dataset.tierPages = String(tierPages);
+      wrap.dataset.tiersAt = String(performance.now());
+    }
+    pump();
+
+    /** @type {?HTMLElement} */
+    let emptyEl = null;
+    /** Render or clear the empty-state message for the results list. */
+    const fillEmpty = () => {
+      const settledHere = tab === 'names' || !content || content.settled;
+      if (rows.length || !settledHere) {
+        emptyEl?.remove();
+        emptyEl = null;
+        return;
+      }
+      if (!emptyEl) {
+        emptyEl = document.createElement('div');
+        emptyEl.className = 'scribe-library-empty miss';
+        wrap.appendChild(emptyEl);
+      }
+      const line = document.createElement('div');
+      line.className = 't';
+      const queryShown = /["“”„‟＂]/.test(query) ? query : `“${query}”`;
+      if (tab !== 'names' && content?.error) {
+        line.textContent = `Search failed for ${queryShown}, so no matches are shown: ${content.error}`;
+        emptyEl.replaceChildren(line);
+        return;
+      }
+      if (tab === 'contents' && !content) {
+        const key = document.createElement('kbd');
+        key.textContent = '↵';
+        line.append('Press ', key, ' to search document contents.');
+        emptyEl.replaceChildren(line);
+        return;
+      }
+      const what = tab === 'names' ? 'No files or folders match' : tab === 'contents' ? 'No pages contain' : 'No files or pages match';
+      line.textContent = `${what} ${queryShown}${tab !== 'names' && indexing() ? ' yet · indexing…' : ''}`;
+      if (tab !== 'names') {
+        const unindexed = pausedUnindexed();
+        if (unindexed) {
+          const resume = document.createElement('button');
+          resume.type = 'button';
+          resume.className = 'scribe-library-retry';
+          resume.textContent = 'Resume';
+          resume.addEventListener('click', (e) => {
+            e.stopPropagation();
+            resumeIndexing();
+          });
+          line.append(` · ${unindexed} document${unindexed === 1 ? '' : 's'} not indexed `, resume);
+        }
+        const {
+          paths, noText, lowQuality, running,
+        } = unsearchable();
+        if (running) line.append(' · recognizing…');
+        else if (noText + lowQuality) {
+          const pages = noText + lowQuality;
+          const go = document.createElement('button');
+          go.type = 'button';
+          go.className = 'scribe-library-retry';
+          go.textContent = 'Recognize';
+          go.addEventListener('click', (e) => {
+            e.stopPropagation();
+            recognize(paths);
+          });
+          const kind = noText && lowQuality ? 'missing or low-quality text' : noText ? 'no searchable text' : 'incomplete or low-quality text';
+          line.append(` · ${pages} page${pages === 1 ? '' : 's'} with ${kind} `, go);
+        }
+      }
+      emptyEl.replaceChildren(line);
+    };
+    fillEmpty();
+
+    if (activeKey !== null) {
+      const at = rows.findIndex((r) => keyOf(r) === activeKey || (activeKey.startsWith('file:') && r.kind === 'page' && `file:${r.relPath}` === activeKey));
+      if (at >= 0) {
+        active = at;
+        rows[at].row.classList.add('on');
+      }
+    }
+    if (scrollTop) scroller().scrollTop = scrollTop;
+
+    let listScrollTop = scrollTop;
+    view = {
+      key: answer.key,
+      query,
+      tab,
       wrap,
       snapshot: () => {
         listScrollTop = scroller().scrollTop;
       },
+      scrollTopKept: () => listScrollTop,
+      activeKey: () => (active >= 0 ? keyOf(rows[active]) : null),
+      thumbs: () => thumbs,
       attach: () => {
         scroller().scrollTop = listScrollTop;
       },
@@ -774,14 +1018,25 @@ export function createResultsView({
         thumbQueue.push(...rasterless.splice(0));
         pump();
       },
-      tiers: () => {
-        const tiers = getEngineTiers();
-        if (myGen === resultsGen && tiers !== undefined) appendSecond(tiers);
+      empty: fillEmpty,
+      counts: () => {
+        if (!content) return null;
+        if (content.error) {
+          return {
+            total: 0, bounded: false, bound: 0, settled: true,
+          };
+        }
+        if (!response) return null;
+        return {
+          total: response.matches + (content.tiers ? content.tiers.docs.reduce((sum, d) => sum + matchesOn(d.pages), 0) : 0),
+          bounded: response.bounded,
+          bound: response.bound,
+          settled: content.settled,
+        };
       },
-      summary: fillSummary,
       focus: () => {
-        if (!hits.length) return false;
-        pickHit(Math.max(0, active));
+        if (!rows.length) return false;
+        pickRow(Math.max(0, active));
         return true;
       },
       dispose: () => {
@@ -789,6 +1044,7 @@ export function createResultsView({
         sessions.rasterListeners.delete(onRaster);
       },
     };
+    syncBar();
   };
 
   return {
@@ -796,34 +1052,33 @@ export function createResultsView({
 
     /** Capture scroll state before the host clears the surface, so a reattach can restore it. */
     snapshot: () => {
-      if (resultsView && resultsView.wrap.isConnected) resultsView.snapshot();
+      if (view && view.wrap.isConnected) view.snapshot();
     },
 
     /** Drop the retained view and abandon its in-flight row work. */
     dispose: () => {
-      if (!resultsView) return;
-      resultsView.dispose();
-      resultsView = null;
+      if (!view) return;
+      view.dispose();
+      view = null;
     },
 
     /** Retry the rows left blank at pump time, after rasters landed elsewhere. */
-    repump: () => resultsView?.repump(),
+    repump: () => view?.repump(),
+
+    /** Refresh the empty-state message in the results list. */
+    syncEmpty: () => view?.empty(),
 
     /**
-     * Take the ranked pass's answer into the current results' view.
-     * Call it also when no answer will come.
+     * Return match counts for the displayed content results.
+     * Returns null when no content result is shown.
      */
-    appendTiers: () => {
-      if (resultsView && resultsView.results === getResults()) resultsView.tiers();
-    },
-
-    /** Write the summary line again, after indexing has started or stopped. */
-    syncSummary: () => resultsView?.summary(),
+    counts: () => view?.counts() ?? null,
 
     /**
-     * Put the keyboard in the list, on its selected result or else its first.
-     * @returns {boolean} Whether the list is showing with a result to take it.
+     * Move keyboard focus to the results list.
+     * Selects the active row, or the first row when none is active.
+     * @returns {boolean} Whether the results list is visible and has a row to focus.
      */
-    focusList: () => !!resultsView && resultsView.wrap.isConnected && resultsView.focus(),
+    focusList: () => !!view && view.wrap.isConnected && view.focus(),
   };
 }

@@ -226,10 +226,11 @@ globalThis.addEventListener('message', (e) => {
           }
           const job = { cancelled: false, pause };
           tiersJob = job;
-          // The tiers run beside `queue` and yield between slices of work, so the requests that arrive meanwhile are answered.
+          // Run `engine.tiers` outside `queue` so incoming requests can proceed while it yields between work slices.
+          // Report cancellation from `tiers === null`, not the cancel flag on `job`, because a later message can set that flag while a finished pass is reading snippets.
           engine.tiers(args.query, job, args.opts || {}).then(
             (tiers) => globalThis.postMessage({
-              id, phase: 'tiers', ok: true, result: tiers,
+              id, phase: 'tiers', ok: true, result: tiers, cancelled: tiers === null,
             }),
             (err) => globalThis.postMessage({
               id, phase: 'tiers', ok: false, error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
