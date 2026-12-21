@@ -619,7 +619,7 @@ export function createDragReorder({
    */
   const updateGap = (d, force = false) => {
     if (!mainGridElem || !d.line) return;
-    const cards = /** @type {HTMLElement[]} */ ([...mainGridElem.querySelectorAll(':scope > .scribe-library-card:not(.folder)')]);
+    const cards = /** @type {HTMLElement[]} */ ([...mainGridElem.querySelectorAll(':scope > .scribe-library-card:not(.folder):not(.vacated)')]);
     const among = gapAt(cards, d.lastX, d.lastY);
     const gap = among + (cards.length ? Math.max(0, gridPaths.indexOf(cards[0].dataset.relPath ?? '')) : 0);
     if (gap !== d.gap && (force || d.sinceGap >= GAP_HYSTERESIS)) {

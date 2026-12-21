@@ -840,18 +840,21 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-card.folder .meta > .fact + .fact { margin-left: auto; padding-left: 2px; }
 .scribe-pdf-viewer .scribe-library-card.folder .meta > .fact > .sep { display: none; }
 /* The undo line never wraps: its text gives way so Undo is not the part the one-line height hides. */
-.scribe-pdf-viewer .scribe-library-card.folder .meta.live { opacity: 1; color: var(--scribe-ink-2); gap: 6px; flex-wrap: nowrap; white-space: nowrap; }
-.scribe-pdf-viewer .scribe-library-card.folder .meta.live > .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.scribe-pdf-viewer .scribe-library-card.folder .meta.live > .undo { flex: none; }
-.scribe-pdf-viewer .scribe-library-card.folder .meta .undo, .scribe-pdf-viewer .scribe-library-row.folder .undo { color: var(--scribe-accent); font-weight: 600; cursor: pointer; }
-.scribe-pdf-viewer .scribe-library-card.folder .meta .undo:hover, .scribe-pdf-viewer .scribe-library-row.folder .undo:hover { text-decoration: underline; }
+.scribe-pdf-viewer .scribe-library-card.folder .meta.live, .scribe-pdf-viewer .scribe-library-card.vacated.doc .meta.live { opacity: 1; color: var(--scribe-ink-2); gap: 6px; flex-wrap: nowrap; white-space: nowrap; }
+.scribe-pdf-viewer .scribe-library-card.folder .meta.live > .t, .scribe-pdf-viewer .scribe-library-card.vacated.doc .meta.live > .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.scribe-pdf-viewer .scribe-library-card.folder .meta.live > .undo, .scribe-pdf-viewer .scribe-library-card.vacated.doc .meta.live > .undo { flex: none; }
+/* Too narrow for any word beside Undo: the word and its dot go, and Undo's tooltip carries the sentence. */
+.scribe-pdf-viewer .scribe-library-surface .live.bare > :not(.undo) { display: none; }
+.scribe-pdf-viewer .scribe-library-card.folder .meta .undo, .scribe-pdf-viewer .scribe-library-card.vacated.doc .meta .undo, .scribe-pdf-viewer .scribe-library-row.folder .undo { color: var(--scribe-accent); font-weight: 600; cursor: pointer; }
+.scribe-pdf-viewer .scribe-library-card.folder .meta .undo:hover, .scribe-pdf-viewer .scribe-library-card.vacated.doc .meta .undo:hover, .scribe-pdf-viewer .scribe-library-row.folder .undo:hover { text-decoration: underline; }
 @media (prefers-reduced-motion: reduce) { .scribe-pdf-viewer .scribe-library-fold .paper, .scribe-pdf-viewer .scribe-library-fold .paper img, .scribe-pdf-viewer .scribe-library-fold .paper::after, .scribe-pdf-viewer .scribe-library-fold .front { transition: none; } }
 .scribe-pdf-viewer .scribe-library-row.folder .roll { color: var(--scribe-ink-3); font-variant-numeric: tabular-nums; font-size: 12.5px; }
 .scribe-pdf-viewer .scribe-library-row.folder .roll.pg { font-size: 13px; }
 /* A zero flex basis makes the tally yield its whole width before the name yields any. */
 .scribe-pdf-viewer .scribe-library-row.folder .cnt { display: block; color: var(--scribe-ink-3); font-size: 12.5px; flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .scribe-pdf-viewer .scribe-library-row.folder .cnt > * + * { margin-left: 5px; }
-.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-row.folder:not(.cf) .cnt { display: none; }
+/* The undo line is the exception: its Undo must stay reachable in the compact rows too. */
+.scribe-pdf-viewer .scribe-library-surface.column .scribe-library-row.folder:not(.cf) .cnt:not(.live) { display: none; }
 .scribe-pdf-viewer .scribe-library-row .fi { width: 18px; height: 18px; color: var(--scribe-ink-2); flex-shrink: 0; }
 /* 42px is a page thumbnail's width with its border, so names start on one edge whatever fills the slot. */
 .scribe-pdf-viewer .scribe-library-row.cf .fthumb { width: 42px; height: 52px; display: flex; align-items: center; justify-content: center; color: var(--scribe-ink-2); flex-shrink: 0; }
@@ -875,6 +878,10 @@ const addLibraryStyles = () => {
 .scribe-pdf-viewer .scribe-library-row.vacated.doc .nm img { opacity: .35; }
 .scribe-pdf-viewer .scribe-library-row.vacated.doc .nm .t { color: var(--scribe-ink-3); }
 .scribe-pdf-viewer .scribe-library-row.vacated.doc .nm .cnt { margin-left: 8px; }
+.scribe-pdf-viewer .scribe-library-card.vacated.doc { border-style: dashed; cursor: default; }
+.scribe-pdf-viewer .scribe-library-card.vacated.doc:hover { border-color: color-mix(in srgb, var(--scribe-ink) 14%, transparent); }
+.scribe-pdf-viewer .scribe-library-card.vacated.doc img.thumb { opacity: .35; }
+.scribe-pdf-viewer .scribe-library-card.vacated.doc .title { color: var(--scribe-ink-3); }
 .scribe-pdf-viewer .scribe-library-picker { position: absolute; z-index: 66; width: 300px; box-sizing: border-box; background: var(--scribe-surface); border: 1px solid var(--scribe-line); border-radius: 8px; box-shadow: var(--scribe-menu-shadow); font-size: 13px; line-height: 18px; color: var(--scribe-ink); -webkit-user-select: none; user-select: none; }
 .scribe-pdf-viewer .scribe-library-picker .pk-head { display: flex; align-items: center; gap: 8px; padding: 9px 8px 7px 12px; cursor: grab; border-bottom: 1px solid var(--scribe-line); }
 .scribe-pdf-viewer .scribe-library-picker .pk-head.dragging { cursor: grabbing; }
@@ -3672,7 +3679,7 @@ export function createLibraryInstance(viewer, opts) {
         if (docLabel) docLabel.textContent = `Documents · ${shown.length}`;
         const mainGrid = band('main-grid');
         if (mainGrid) {
-          setItems(mainGrid, shown);
+          setItems(mainGrid, withVacatedDoc(shown));
           drag.setMainGrid(mainGrid, shown.map(([p]) => p));
         }
         if (listGroups) {
@@ -3941,7 +3948,9 @@ export function createLibraryInstance(viewer, opts) {
       const grid = document.createElement('div');
       grid.className = 'scribe-library-grid main';
       grid.dataset.band = 'main-grid';
-      addBand(grid, shown, ([p]) => p, ([p]) => p, ([p, e]) => buildCard(p, manifest.docs[p] ?? e, !flat), (node, [p, e]) => updateCard(node, p, manifest.docs[p] ?? e));
+      addBand(grid, withVacatedDoc(shown), (item) => (typeof item === 'string' ? VACATED : item[0]), (item) => (typeof item === 'string' ? '' : item[0]),
+        (item) => (typeof item === 'string' ? buildVacatedDocCard() : buildCard(item[0], manifest.docs[item[0]] ?? item[1], !flat)),
+        (node, item) => { if (typeof item !== 'string') updateCard(node, item[0], manifest.docs[item[0]] ?? item[1]); });
       body.appendChild(grid);
       drag.setMainGrid(grid, shown.map(([p]) => p));
     }
@@ -4509,6 +4518,7 @@ export function createLibraryInstance(viewer, opts) {
       tallying = false;
       dirStatsAll = null;
     }
+    fitLiveLines(body.querySelectorAll('.live'));
     pinMoved();
     if (menuTargetElem && !menuTargetElem.isConnected) closeCardMenu();
   };
@@ -5824,10 +5834,9 @@ export function createLibraryInstance(viewer, opts) {
   const landings = new Map();
 
   /**
-   * The last move, while it can still be taken back.
-   * `slot` is the place a moved folder left when its destination is off screen, where a placeholder carries the undo line.
-   * A `doc` slot is the row a document left.
-   * @type {?{dir: string, moves: LibraryMove[], slot: ?{kind: 'dir' | 'doc', dir: string, index: number, name: string, text: string, to: string}}}
+   * The last move while it can still be undone.
+   * When the destination is not in the current view, `slot` records the vacated folder or document position where a placeholder shows the undo line.
+   * @type {?{dir: string, moves: LibraryMove[], slot: ?{kind: 'dir' | 'doc', dir: string, index: number, name: string, texts: string[], to: string}}}
    */
   let undoInfo = null;
   let undoTimer = 0;
@@ -5865,14 +5874,43 @@ export function createLibraryInstance(viewer, opts) {
   const foldersLabel = (dirs) => (dirs.length ? `Folders · ${dirs.length}` : 'Folders');
 
   /**
-   * @param {HTMLElement} host
-   * @param {string} text
+   * Candidate undo-line texts, widest first, keyed by each line's text span.
+   * @type {WeakMap<Element, string[]>}
    */
-  const fillUndoLine = (host, text) => {
+  const liveTexts = new WeakMap();
+
+  /**
+   * Set each undo line in `hosts` to the widest candidate text that fits on one line beside the Undo button.
+   * @param {Iterable<Element>} hosts
+   */
+  const fitLiveLines = (hosts) => {
+    for (const host of hosts) {
+      const t = host.querySelector(':scope > .t');
+      const texts = t ? liveTexts.get(t) : undefined;
+      if (!(host instanceof HTMLElement) || !(t instanceof HTMLElement) || !texts || !host.clientWidth) continue;
+      host.classList.remove('bare');
+      const fits = () => t.scrollWidth <= t.clientWidth && host.scrollWidth <= host.clientWidth;
+      for (const text of texts) {
+        t.textContent = text;
+        if (fits()) break;
+      }
+      const undo = host.querySelector(':scope > .undo');
+      if (undo instanceof HTMLElement) undo.title = fits() ? '' : texts[0];
+      if (!fits()) host.classList.add('bare');
+    }
+  };
+
+  /**
+   * Populate `host` with an undo status line and Undo button.
+   * @param {HTMLElement} host
+   * @param {string[]} texts - Candidate labels from widest to narrowest, with the first also used as the tooltip.
+   */
+  const fillUndoLine = (host, texts) => {
     const t = document.createElement('span');
     t.className = 't';
-    t.textContent = text;
-    t.title = text;
+    [t.textContent] = texts;
+    [t.title] = texts;
+    liveTexts.set(t, texts);
     host.appendChild(t);
     const sep = document.createElement('span');
     sep.textContent = '·';
@@ -5895,6 +5933,7 @@ export function createLibraryInstance(viewer, opts) {
       }
     });
     host.appendChild(undo);
+    if (host.isConnected) fitLiveLines([host]);
   };
 
   const slotTooltip = () => (undoInfo ? undoInfo.moves.map((m) => titleOf(m.from)).join('\n') : '');
@@ -5917,7 +5956,7 @@ export function createLibraryInstance(viewer, opts) {
     cardBody.appendChild(title);
     const meta = document.createElement('div');
     meta.className = 'meta live';
-    fillUndoLine(meta, slot.text);
+    fillUndoLine(meta, slot.texts);
     cardBody.appendChild(meta);
     card.appendChild(cardBody);
     return card;
@@ -5945,7 +5984,7 @@ export function createLibraryInstance(viewer, opts) {
       stack.appendChild(title);
       const line = document.createElement('span');
       line.className = 'm2 live';
-      fillUndoLine(line, slot.text);
+      fillUndoLine(line, slot.texts);
       stack.appendChild(line);
       nm.appendChild(stack);
     } else {
@@ -5955,7 +5994,7 @@ export function createLibraryInstance(viewer, opts) {
       nm.append(icon, title);
       const line = document.createElement('span');
       line.className = 'cnt live';
-      fillUndoLine(line, slot.text);
+      fillUndoLine(line, slot.texts);
       nm.appendChild(line);
     }
     row.appendChild(nm);
@@ -5966,6 +6005,33 @@ export function createLibraryInstance(viewer, opts) {
       row.appendChild(cell);
     }
     return row;
+  };
+
+  const buildVacatedDocCard = () => {
+    const slot = /** @type {NonNullable<ReturnType<typeof vacatedDocHere>>} */ (vacatedDocHere());
+    const card = document.createElement('div');
+    card.className = 'scribe-library-card vacated doc';
+    card.dataset.key = VACATED;
+    const img = document.createElement('img');
+    img.className = 'thumb';
+    img.alt = '';
+    img.draggable = false;
+    const entry = manifest?.docs[slot.to];
+    if (entry) setThumbSrc(img, entry);
+    card.appendChild(img);
+    const cardBody = document.createElement('div');
+    cardBody.className = 'body';
+    const title = document.createElement('div');
+    title.className = 'title';
+    title.textContent = slot.name;
+    title.title = slotTooltip();
+    cardBody.appendChild(title);
+    const meta = document.createElement('div');
+    meta.className = 'meta live';
+    fillUndoLine(meta, slot.texts);
+    cardBody.appendChild(meta);
+    card.appendChild(cardBody);
+    return card;
   };
 
   const buildVacatedDocRow = () => {
@@ -5992,14 +6058,14 @@ export function createLibraryInstance(viewer, opts) {
       stack.appendChild(title);
       const line = document.createElement('span');
       line.className = 'm2 live';
-      fillUndoLine(line, slot.text);
+      fillUndoLine(line, slot.texts);
       stack.appendChild(line);
       nm.appendChild(stack);
     } else {
       nm.appendChild(title);
       const line = document.createElement('span');
       line.className = 'cnt live';
-      fillUndoLine(line, slot.text);
+      fillUndoLine(line, slot.texts);
       nm.appendChild(line);
     }
     row.appendChild(nm);
@@ -6027,7 +6093,8 @@ export function createLibraryInstance(viewer, opts) {
     if (undoInfo && undoInfo.dir === dirPath) {
       host.classList.add('live');
       const dirs = undoInfo.moves.filter((m) => m.kind === 'dir').length;
-      fillUndoLine(host, dirs === undoInfo.moves.length ? `Moved ${dirs} folder${dirs === 1 ? '' : 's'}` : `Moved ${undoInfo.moves.length} here`);
+      const count = undoInfo.moves.length;
+      fillUndoLine(host, dirs === count ? [`Moved ${dirs} folder${dirs === 1 ? '' : 's'}`, `${dirs} folder${dirs === 1 ? '' : 's'}`, 'Moved'] : [`Moved ${count} here`, `${count} moved`, 'Moved']);
       return;
     }
     if (card) {
@@ -6140,7 +6207,8 @@ export function createLibraryInstance(viewer, opts) {
     clearUndo();
     const firstDir = moves.find((m) => m.kind === 'dir');
     const firstDoc = moves.find((m) => m.kind === 'doc');
-    const nowIn = `Now in ${[store?.root.name ?? opts.name, ...(dirPath ? dirPath.split('/') : [])].join(' › ')}`;
+    const rootName = store?.root.name ?? opts.name;
+    const nowIn = [`Now in ${[rootName, ...(dirPath ? dirPath.split('/') : [])].join(' › ')}`, `In ${dirPath ? dirPath.slice(dirPath.lastIndexOf('/') + 1) : rootName}`, 'Moved'];
     const dirCount = moves.filter((m) => m.kind === 'dir').length;
     const docCount = moves.length - dirCount;
     const tally = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
@@ -6149,18 +6217,25 @@ export function createLibraryInstance(viewer, opts) {
         : dirCount ? tally(dirCount, 'folder') : tally(docCount, 'document');
     /** @type {NonNullable<typeof undoInfo>['slot']} */
     let slot = null;
-    if (!elem && fromDir === currentDir) {
+    // Match by path instead of checking `elem`, because a destination in the current view may be unmounted while scrolled out of its band.
+    const destShown = (dirPath.includes('/') ? dirPath.slice(0, dirPath.lastIndexOf('/')) : '') === currentDir;
+    if (!destShown && fromDir === currentDir) {
       if (firstDir) {
         slot = {
-          kind: 'dir', dir: fromDir, index: firstDir.index, name: slotName, text: nowIn, to: firstDir.to,
+          kind: 'dir', dir: fromDir, index: firstDir.index, name: slotName, texts: nowIn, to: firstDir.to,
         };
-      } else if (firstDoc && viewMode !== 'grid') {
-        // The row stays in place until the render that follows, so its index among the documents is read off the list.
-        const rows = [...body.querySelectorAll('[data-band="rows"] > .scribe-library-row:not(.folder):not(.vacated)')];
-        const index = rows.findIndex((r) => /** @type {HTMLElement} */(r).dataset.relPath === firstDoc.from);
-        slot = {
-          kind: 'doc', dir: fromDir, index: Math.max(0, index), name: slotName, text: nowIn, to: firstDoc.to,
-        };
+      } else if (firstDoc) {
+        // Grouped grids have no `main-grid` band, so they skip the vacated placeholder.
+        const gridItems = bands.find((b) => b.host.dataset.band === 'main-grid')?.items ?? [];
+        const rows = viewMode === 'grid' ? [] : [...body.querySelectorAll('[data-band="rows"] > .scribe-library-row:not(.folder):not(.vacated)')];
+        const index = viewMode === 'grid'
+          ? gridItems.findIndex((item) => Array.isArray(item) && item[0] === firstDoc.from)
+          : rows.findIndex((r) => /** @type {HTMLElement} */(r).dataset.relPath === firstDoc.from);
+        if (viewMode !== 'grid' || index >= 0) {
+          slot = {
+            kind: 'doc', dir: fromDir, index: Math.max(0, index), name: slotName, texts: nowIn, to: firstDoc.to,
+          };
+        }
       }
     }
     undoInfo = { dir: dirPath, moves, slot };
@@ -6187,6 +6262,9 @@ export function createLibraryInstance(viewer, opts) {
   const undoMoves = async () => {
     const info = undoInfo;
     if (!info || !store || !manifest || fsOpBusy) return;
+    const openStore = store;
+    const openManifest = manifest;
+    const queue = ingest;
     clearUndo();
     const order = coverOrder.get(info.dir);
     if (order) coverOrder.set(info.dir, order.filter((hash) => !info.moves.some((move) => move.kind === 'doc' && move.hash === hash)));
@@ -6204,14 +6282,14 @@ export function createLibraryInstance(viewer, opts) {
     const restoredDirs = [];
     /** @type {Array<[string, string]>} */
     const pairs = [];
-    if (!(await store.ensureWritable())) {
-      viewer._showToast(`Couldn't move them back — editing ${store.root.name} wasn't allowed.`);
+    if (!(await openStore.ensureWritable())) {
+      viewer._showToast(`Couldn't move them back — editing ${openStore.root.name} wasn't allowed.`);
       // The undo is spent, so a render takes away its line and any vacated slot.
       drag.renderWithSlide();
       return;
     }
     fsOpBusy = true;
-    if (ingest) ingest.paused = true;
+    if (queue) queue.paused = true;
     let partial = false;
     for (const move of info.moves) {
       const cut = move.from.lastIndexOf('/');
@@ -6219,7 +6297,7 @@ export function createLibraryInstance(viewer, opts) {
       if (move.kind === 'dir') {
         try {
           // The folder takes its old name back, unless something else took it meanwhile.
-          const back = await store.moveDir(move.to, backDir, titleOf(move.from));
+          const back = await openStore.moveDir(move.to, backDir, titleOf(move.from));
           pairs.push(...rekeyDirRecords(move.to, back.relPath, back.mtimes));
           selectedPaths.add(`${back.relPath}/`);
           restoredDirs.push(back.relPath);
@@ -6229,15 +6307,15 @@ export function createLibraryInstance(viewer, opts) {
         }
         continue;
       }
-      const entry = manifest.docs[move.to];
+      const entry = openManifest.docs[move.to];
       if (!entry) continue;
       try {
-        const back = await store.moveFile(move.to, backDir);
-        delete manifest.docs[move.to];
-        manifest.docs[back.relPath] = entry;
-        ingest?.rekeyPath(move.to, back.relPath);
+        const back = await openStore.moveFile(move.to, backDir);
+        delete openManifest.docs[move.to];
+        openManifest.docs[back.relPath] = entry;
+        queue?.rekeyPath(move.to, back.relPath);
         pairs.push([move.to, back.relPath]);
-        entry.mtime = back.mtime;
+        entry.mtime = back.mtime ?? entry.mtime;
         if (move.arrivedBefore) entry.arrived = move.arrivedBefore;
         else delete entry.arrived;
         selectedPaths.add(back.relPath);
@@ -6247,16 +6325,16 @@ export function createLibraryInstance(viewer, opts) {
       }
     }
     try {
-      await store.writeManifest(manifest);
+      await openStore.writeManifest(openManifest);
     } catch {
       saveManifestSoon();
     }
     await moveDetails(pairs);
-    if (ingest) ingest.paused = false;
+    if (queue) queue.paused = false;
     // A failed folder transfer may have left a partial tree, and a scan reconciles whatever state the disk is in.
-    if (partial) await ingest?.scan().catch(() => { });
+    if (partial) await queue?.scan().catch(() => { });
     fsOpBusy = false;
-    ingest?.start();
+    queue?.start();
     const now = folderElemOf(info.dir);
     if (now) (now.classList.contains('scribe-library-card') ? updateFolderCard : updateFolderRow)(now, info.dir);
     drag.renderWithSlide();
@@ -6813,40 +6891,43 @@ export function createLibraryInstance(viewer, opts) {
       render();
       return false;
     }
+    const openStore = store;
+    const openManifest = manifest;
+    const queue = ingest;
     fsOpBusy = true;
     // A drag armed by the same pointerdown that blurred the editor must die before the disk move it could race.
     drag.cancel();
-    if (ingest) ingest.paused = true;
+    if (queue) queue.paused = true;
     const cut = oldDirPath.lastIndexOf('/');
     const newDirPath = cut < 0 ? newName : `${oldDirPath.slice(0, cut)}/${newName}`;
     const oldName = oldDirPath.slice(cut + 1);
     /** @type {Map<string, number>} */
     let mtimes;
     try {
-      mtimes = await store.renameDir(oldDirPath, newDirPath);
+      mtimes = await openStore.renameDir(oldDirPath, newDirPath);
     } catch (err) {
       viewer._showToast(`Couldn't rename “${oldName}” — ${err instanceof Error ? err.message : 'the folder could not be renamed'}.`);
-      if (ingest) {
-        ingest.paused = false;
+      if (queue) {
+        queue.paused = false;
         // The failure may have left a partial transfer, and a scan reconciles whatever state the disk is in.
-        await ingest.scan().catch(() => { });
+        await queue.scan().catch(() => { });
       }
       fsOpBusy = false;
       render();
-      ingest?.start();
+      queue?.start();
       return false;
     }
     const pairs = rekeyDirRecords(oldDirPath, newDirPath, mtimes);
     try {
-      await store.writeManifest(manifest);
+      await openStore.writeManifest(openManifest);
     } catch {
       saveManifestSoon();
     }
     await moveDetails(pairs);
-    if (ingest) ingest.paused = false;
+    if (queue) queue.paused = false;
     fsOpBusy = false;
     render();
-    ingest?.start();
+    queue?.start();
     return true;
   };
 
@@ -6889,7 +6970,8 @@ export function createLibraryInstance(viewer, opts) {
       const entry = manifest.docs[p];
       delete manifest.docs[p];
       manifest.docs[np] = entry;
-      // The transfer writes a fresh file time, and without the matching entry time the next scan would queue a pointless verify.
+      // Update mtime for copied files so the next scan does not re-verify them.
+      // Moved files keep their original mtime and are omitted from `mtimes`.
       entry.mtime = mtimes.get(np) ?? entry.mtime;
     }
     manifest.dirs = (manifest.dirs ?? []).map(rekey).sort();
@@ -6934,11 +7016,14 @@ export function createLibraryInstance(viewer, opts) {
     /** @type {LibraryMove[]} */
     const moves = [];
     if (!store || !manifest || fsOpBusy) return { moves, failed: keys };
+    const openStore = store;
+    const openManifest = manifest;
+    const queue = ingest;
     const label = keys.length === 1 ? `“${titleOf(keys[0].endsWith('/') ? keys[0].slice(0, -1) : keys[0])}”` : `${keys.length} items`;
     let writable = false;
     try {
-      writable = await store.ensureWritable();
-      if (!writable) viewer._showToast(`Couldn't move ${label} — editing ${store.root.name} wasn't allowed.`);
+      writable = await openStore.ensureWritable();
+      if (!writable) viewer._showToast(`Couldn't move ${label} — editing ${openStore.root.name} wasn't allowed.`);
     } catch (err) {
       viewer._showToast(`Couldn't move ${label} — ${err instanceof Error ? err.message : 'the folder could not be edited'}.`);
     }
@@ -6948,7 +7033,7 @@ export function createLibraryInstance(viewer, opts) {
     /** @type {Array<[string, string]>} */
     const pairs = [];
     fsOpBusy = true;
-    if (ingest) ingest.paused = true;
+    if (queue) queue.paused = true;
     const arrivedAt = Date.now();
     let partial = false;
     for (const key of keys) {
@@ -6958,7 +7043,7 @@ export function createLibraryInstance(viewer, opts) {
         const slotIndex = (bands.find((band) => band.host.dataset.band === 'folders-grid' || band.host.dataset.band === 'rows')?.items ?? [])
           .map((item) => (Array.isArray(item) ? (item[0] === 'dir' ? item[1] : null) : (item === VACATED ? null : item))).filter((d) => d !== null).indexOf(dirPath);
         try {
-          const moved = await store.moveDir(dirPath, destDir);
+          const moved = await openStore.moveDir(dirPath, destDir);
           pairs.push(...rekeyDirRecords(dirPath, moved.relPath, moved.mtimes));
           selectedPaths.delete(`${moved.relPath}/`);
           moves.push({
@@ -6971,18 +7056,18 @@ export function createLibraryInstance(viewer, opts) {
         }
         continue;
       }
-      const entry = manifest.docs[key];
+      const entry = openManifest.docs[key];
       if (!entry) {
         failed.push(key);
         continue;
       }
       try {
-        const moved = await store.moveFile(key, destDir);
-        delete manifest.docs[key];
-        manifest.docs[moved.relPath] = entry;
-        ingest?.rekeyPath(key, moved.relPath);
+        const moved = await openStore.moveFile(key, destDir);
+        delete openManifest.docs[key];
+        openManifest.docs[moved.relPath] = entry;
+        queue?.rekeyPath(key, moved.relPath);
         pairs.push([key, moved.relPath]);
-        entry.mtime = moved.mtime;
+        entry.mtime = moved.mtime ?? entry.mtime;
         moves.push({
           kind: 'doc', from: key, to: moved.relPath, hash: entry.hash, arrivedBefore: entry.arrived ?? null,
         });
@@ -6995,17 +7080,17 @@ export function createLibraryInstance(viewer, opts) {
     }
     if (moves.length) {
       try {
-        await store.writeManifest(manifest);
+        await openStore.writeManifest(openManifest);
       } catch {
         saveManifestSoon();
       }
       await moveDetails(pairs);
     }
-    if (ingest) ingest.paused = false;
+    if (queue) queue.paused = false;
     // A failed folder transfer may have left a partial tree, and a scan reconciles whatever state the disk is in.
-    if (partial) await ingest?.scan().catch(() => { });
+    if (partial) await queue?.scan().catch(() => { });
     fsOpBusy = false;
-    ingest?.start();
+    queue?.start();
     return { moves, failed };
   };
 
@@ -7038,11 +7123,9 @@ export function createLibraryInstance(viewer, opts) {
     if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       await Promise.all(elems.map((e) => e.animate([{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(.9)' }], { duration: 140, easing: 'ease', fill: 'forwards' }).finished));
     }
-    const { moves } = await moveItems(keys, destDir);
-    if (!moves.length) {
-      for (const e of elems) for (const a of e.getAnimations()) a.cancel();
-      return;
-    }
+    const { moves, failed } = await moveItems(keys, destDir);
+    for (const key of failed) for (const a of bandElemOf(key)?.getAnimations() ?? []) a.cancel();
+    if (!moves.length) return;
     finishLanding(destDir, moves, fromDir);
     drag.renderWithSlide();
   };
@@ -10937,6 +11020,7 @@ export function createLibraryInstance(viewer, opts) {
     closeMovePicker();
     const folderTabs = viewer._tabs.filter((t) => (ownsTab(t) && (t.libraryHash || t.libraryRelPath)) || t.draftOwner === instanceId);
     for (const tab of folderTabs) await saveTabIfDirty(tab);
+    while (fsOpBusy) await new Promise((resolve) => { setTimeout(resolve, 50); });
     ingest?.close();
     resetRunState();
     storageOpen = false;
