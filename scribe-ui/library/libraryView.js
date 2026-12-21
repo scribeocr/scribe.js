@@ -4989,7 +4989,7 @@ export function createLibraryInstance(viewer, opts) {
   /**
    * Aggregated searchability ring state for all documents under a folder at any depth.
    * `queued` and `failed` count documents, while `left`, `queuedPages`, `noText`, and `lowQuality` count pages.
-   * `noText` counts pages in documents with no searchable text.
+   * `noText` counts pages in documents with missing or incomplete text (all pages scheduled for recognition under a trusted layer).
    * `lowQuality` counts pages in documents with incomplete or untrusted searchable text.
    * @typedef {{active: boolean, left: number, queued: number, queuedPages: number, failed: number, noText: number, lowQuality: number, done: boolean}} TextTally
    */
@@ -5099,7 +5099,7 @@ export function createLibraryInstance(viewer, opts) {
 
   /**
    * Count the pages to recognize across `paths`.
-   * Pages from documents with no searchable text are counted in `noText`.
+   * Pages from documents with missing or incomplete text (all pages scheduled under a trusted layer) are counted in `noText`.
    * Pages from documents with incomplete or untrusted searchable text are counted in `lowQuality`.
    * @param {string[]} paths - Document paths present in the manifest.
    */
@@ -5146,7 +5146,7 @@ export function createLibraryInstance(viewer, opts) {
     if (pages > 0) {
       const lowQuality = entry.layerTrusted === false || pages < entry.pageCount;
       return {
-        state: 'unsearchable', frac: 0, tip: `${lowQuality ? 'Incomplete or low-quality text' : 'No searchable text'} · ${pagesText}`, act: 'Recognize',
+        state: 'unsearchable', frac: 0, tip: `${lowQuality ? 'Incomplete or low-quality text' : 'Missing or incomplete text'} · ${pagesText}`, act: 'Recognize',
       };
     }
     return doneHere.has(relPath) ? {
@@ -5202,7 +5202,7 @@ export function createLibraryInstance(viewer, opts) {
       };
     }
     if (tally.noText || tally.lowQuality) {
-      const kind = tally.noText && tally.lowQuality ? 'Missing or low-quality text' : tally.noText ? 'No searchable text' : 'Incomplete or low-quality text';
+      const kind = tally.noText && tally.lowQuality ? 'Missing or low-quality text' : tally.noText ? 'Missing or incomplete text' : 'Incomplete or low-quality text';
       return {
         state: 'unsearchable', frac: 0, tip: `${kind} · ${pagesText(tally.noText + tally.lowQuality)}`, act: 'Recognize',
       };
@@ -8160,7 +8160,7 @@ export function createLibraryInstance(viewer, opts) {
       backlogStrip.remove();
     } else {
       backlogText.textContent = `${countFormat.format(pages)} pages in ${countFormat.format(waiting.length)} document${waiting.length === 1 ? '' : 's'} have `
-        + `${noText && lowQuality ? 'missing or low-quality' : noText ? 'no' : 'incomplete or low-quality'} searchable text.`;
+        + `${noText && lowQuality ? 'missing or low-quality' : noText ? 'missing or incomplete' : 'incomplete or low-quality'} searchable text.`;
       if (host.firstElementChild !== backlogStrip) host.prepend(backlogStrip);
     }
     if (shown !== backlogStrip.isConnected) placeBandsSoon();

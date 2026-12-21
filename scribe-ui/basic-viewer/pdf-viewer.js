@@ -5127,7 +5127,7 @@ class ScribePDFViewer {
         if (offer.pages > 0) {
           const pages = `${offer.pages} page${offer.pages === 1 ? '' : 's'}`;
           const text = offer.trusted && offer.pages >= doc.pageMetrics.length
-            ? `This document has no searchable text (${pages}).` : `Searchable text looks incomplete or low-quality (${pages}).`;
+            ? `Searchable text is missing or incomplete (${pages}).` : `Searchable text looks incomplete or low-quality (${pages}).`;
           line = { text, action: 'Recognize Text', act: () => this._startRecognition() };
         }
       }

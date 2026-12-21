@@ -113,7 +113,7 @@ const dirOf = (relPath) => relPath.slice(0, Math.max(0, relPath.lastIndexOf('/')
  * @param {() => void} deps.resumeIndexing
  * @param {() => {paths: string[], noText: number, lowQuality: number, running: boolean}} deps.unsearchable
  *   Reached documents needing recognition and whether recognition is running.
- *   `noText` counts pages in documents with no searchable text.
+ *   `noText` counts pages in documents with missing or incomplete text (all pages scheduled for recognition under a trusted layer).
  *   `lowQuality` counts pages in documents with incomplete or untrusted searchable text.
  * @param {(paths: string[]) => void} deps.recognize - Queue documents for recognition.
  */
@@ -981,7 +981,7 @@ export function createResultsView({
             e.stopPropagation();
             recognize(paths);
           });
-          const kind = noText && lowQuality ? 'missing or low-quality text' : noText ? 'no searchable text' : 'incomplete or low-quality text';
+          const kind = noText && lowQuality ? 'missing or low-quality text' : noText ? 'missing or incomplete text' : 'incomplete or low-quality text';
           line.append(` · ${pages} page${pages === 1 ? '' : 's'} with ${kind} `, go);
         }
       }
