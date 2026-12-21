@@ -1,8 +1,9 @@
 import {
   resolveArrayValue, parsePdfDate, resolveBoolValue, resolveNameValue, resolveNumValue, resolveIntValue,
-  resolveStringValue, parsePdfLiteralString, resolveDictValue, decodePdfString, scopeDictKeys,
+  resolveStringValue, parsePdfLiteralString, resolveDictValue, decodePdfString, scopeDictKeys, bytesToLatin1,
 } from './pdfPrimitives.js';
 import { resolveItemDest } from './parseOutline.js';
+import { tokenizeContentStream } from './contentStream.js';
 
 // Bounding-box size in pixels imposed on a /Text annotation.
 // The size is nominal because the marker renders at a fixed on-screen size regardless of the box.
@@ -82,14 +83,27 @@ function parseAnnotPdfString(annotKeys, key, objCache) {
 const SHAPE_SUBTYPE_RE = /\/Subtype\s*\/(Square|Circle|Line|Polygon|PolyLine)\b/;
 
 /**
- * True when a shape annotation carries only properties the writer reproduces.
- * Those are stroke and interior color, opacity, border width, and geometry.
- * A shape that fails this keeps its source object, because re-emitting it would redraw it from that subset alone.
+ * Return a shape annotation's border width in points.
+ * @param {{ keyText: (key: string) => string }} annotKeys
+ * @param {import('./objectCache.js').ObjectCache} objCache
+ * @returns {number}
+ */
+function shapeBorderWidth(annotKeys, objCache) {
+  const bs = resolveDictValue(annotKeys.keyText('BS'), 'BS', objCache);
+  if (bs) return resolveNumValue(bs, 'W', objCache, 1) ?? 1;
+  const border = resolveArrayValue(annotKeys.keyText('Border'), 'Border', objCache);
+  const nums = border ? border.trim().split(/\s+/).map(Number) : null;
+  return nums && nums.length >= 3 && !Number.isNaN(nums[2]) ? nums[2] : 1;
+}
+
+/**
+ * Return true when a shape annotation uses only properties and appearance operators the writer can reproduce.
+ * @param {string} subtype - The /Subtype name: Square, Circle, Line, Polygon or PolyLine.
  * @param {{ keyText: (key: string) => string, has: (key: string) => boolean }} annotKeys
  * @param {import('./objectCache.js').ObjectCache} objCache
  * @returns {boolean}
  */
-function shapeIsReproducible(annotKeys, objCache) {
+function shapeIsReproducible(subtype, annotKeys, objCache) {
   // Cloudy borders (/BE), rect insets (/RD), line endings (/LE), rich-text bodies (/RC), and blend modes (/BM) have no representation in the lifted copy.
   if (['BE', 'RD', 'LE', 'RC', 'BM'].some((key) => annotKeys.has(key))) return false;
   // The writer emits a solid border of one width, so a dashed or non-solid /BS is out of reach.
@@ -98,6 +112,37 @@ function shapeIsReproducible(annotKeys, objCache) {
   // A legacy /Border array carries its dash pattern in a fourth element.
   const border = resolveArrayValue(annotKeys.keyText('Border'), 'Border', objCache);
   if (border && border.trim() && border.trim().split(/\s+/).length > 3) return false;
+  const apDict = resolveDictValue(annotKeys.keyText('AP'), 'AP', objCache);
+  if (!apDict) return true;
+  const apKeys = scopeDictKeys(apDict);
+  if (!apKeys.has('N')) return true;
+  // Reject per-state /AP /N subdictionaries, whether inline or an indirect object without /BBox.
+  const normalRef = /^<<\s*\/N\s+(\d+)\s+\d+\s+R\s*>>$/.exec(apKeys.keyText('N').trim());
+  if (!normalRef) return false;
+  const apObjNum = Number(normalRef[1]);
+  const apObjText = objCache.getObjectText(apObjNum);
+  // The renderer skips passthrough annotations whose appearance object is missing, so lifting the shape keeps it visible.
+  if (!apObjText) return true;
+  if (!/\/BBox(?![A-Za-z0-9])/.test(apObjText)) return false;
+  const apBytes = objCache.getStreamBytes(apObjNum);
+  if (!apBytes) return true;
+  const icNums = (resolveArrayValue(annotKeys.keyText('IC'), 'IC', objCache) || '').trim().split(/\s+/).map(Number);
+  const paintsFill = subtype !== 'Line' && subtype !== 'PolyLine' && icNums.length >= 3 && !icNums.some(Number.isNaN);
+  const paintsNothing = !(shapeBorderWidth(annotKeys, objCache) > 0) && !paintsFill;
+  let afterName = false;
+  for (const token of tokenizeContentStream(bytesToLatin1(apBytes))) {
+    if (token.type === 'inlineImage') return false;
+    if (token.type !== 'operator') {
+      afterName = token.type === 'name';
+      continue;
+    }
+    const op = token.value;
+    if (op === 'Do' || op === 'sh' || op === 'Tj' || op === 'TJ' || op === "'" || op === '"') return false;
+    // A name operand to scn or SCN selects a pattern.
+    if ((op === 'scn' || op === 'SCN') && afterName) return false;
+    if (paintsNothing && (op === 'S' || op === 's' || op === 'f' || op === 'F' || op === 'f*' || op === 'B' || op === 'B*' || op === 'b' || op === 'b*')) return false;
+    afterName = false;
+  }
   return true;
 }
 
@@ -118,7 +163,8 @@ export function annotIsModelManaged(annotText, objCache) {
   if (flags & 1 || flags & 2 || flags & 32) return false;
   // /Squiggly is deliberately absent: it stays a passthrough annotation.
   if (/\/Subtype\s*\/(?:Highlight|Underline|StrikeOut)\b/.test(subtypeText) || /\/Subtype\s*\/FreeText\b/.test(subtypeText)) return true;
-  if (SHAPE_SUBTYPE_RE.test(subtypeText)) return shapeIsReproducible(annotKeys, objCache);
+  const shapeMatch = SHAPE_SUBTYPE_RE.exec(subtypeText);
+  if (shapeMatch) return shapeIsReproducible(shapeMatch[1], annotKeys, objCache);
   // Replies (/IRT) are excluded here because they are lifted into their root's thread instead.
   return /\/Subtype\s*\/Text\b/.test(subtypeText) && !annotKeys.has('IRT');
 }
@@ -629,9 +675,6 @@ export function extractPdfAnnotations(objCache, pageObjText) {
       const icNums = icStr ? icStr.split(/\s+/).map(Number) : null;
       const lStr = resolveArrayValue(annotKeys.keyText('L'), 'L', objCache);
       const vStr = resolveArrayValue(annotKeys.keyText('Vertices'), 'Vertices', objCache);
-      const bsDict = resolveDictValue(annotKeys.keyText('BS'), 'BS', objCache);
-      const borderStr = bsDict ? null : resolveArrayValue(annotKeys.keyText('Border'), 'Border', objCache);
-      const borderNums = borderStr ? borderStr.trim().split(/\s+/).map(Number) : null;
       const shapeCreatedAt = parseAnnotPdfString(annotKeys, 'CreationDate', objCache);
       shapes.push({
         objNum: annotRef,
@@ -641,8 +684,7 @@ export function extractPdfAnnotations(objCache, pageObjText) {
         interiorColor: icNums && icNums.length >= 3 && !icNums.some(Number.isNaN)
           ? [icNums[0], icNums[1], icNums[2]] : null,
         opacity,
-        borderWidth: bsDict ? (resolveNumValue(bsDict, 'W', objCache, 1) ?? 1)
-          : (borderNums && borderNums.length >= 3 && !Number.isNaN(borderNums[2]) ? borderNums[2] : 1),
+        borderWidth: shapeBorderWidth(annotKeys, objCache),
         points: lStr ? lStr.split(/\s+/).map(Number) : null,
         vertices: vStr ? vStr.split(/\s+/).map(Number) : null,
         comment: parseAnnotPdfString(annotKeys, 'Contents', objCache),
