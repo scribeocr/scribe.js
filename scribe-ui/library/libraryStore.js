@@ -162,6 +162,8 @@ export const folderNameProblem = (name) => {
  * @property {boolean} [portfolio] - The file is a PDF portfolio (a catalog with a collection dictionary), so opening it lists its embedded files rather than showing its cover page.
  * @property {boolean} [checkHash] - The next ingest must find the file's bytes still under `hash`, and badges the entry changed when it does not.
  * @property {string} [coverOf] - What the stored cover pictures: the first page's source page, its rotation and a hash of the edits to its content.
+ * @property {boolean} [indexStale] - Whether the search index may be missing the document's last save after teardown.
+ *    The next launch re-adds the document from its saved files and clears the flag.
  */
 
 /**
@@ -887,9 +889,13 @@ export class LibraryStore {
     return { version: MANIFEST_VERSION, docs: {} };
   }
 
-  /** @param {LibraryManifest} manifest */
-  async writeManifest(manifest) {
-    await this.beforeManifestWrite?.();
+  /**
+   * @param {LibraryManifest} manifest
+   * @param {{flush?: boolean}} [options] - Pass `flush: false` to skip the `beforeManifestWrite` index flush.
+   *   When skipping the flush, the caller must record in `manifest` any documents that may be missing from the search index.
+   */
+  async writeManifest(manifest, { flush = true } = {}) {
+    if (flush) await this.beforeManifestWrite?.();
     await writeFileIn(/** @type {FileSystemDirectoryHandle} */ (this.dataDir), MANIFEST_FILE, new Blob([JSON.stringify(manifest)]));
   }
 

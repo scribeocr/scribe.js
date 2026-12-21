@@ -16,8 +16,12 @@ export const createSearchClient = (settings = {}) => {
   let openArgs = null;
   let reopen = false;
   let terminated = false;
-  /** @type {Set<string>} Document hashes added since the last completed `flush`, `reset`, `close`, or worker replacement. */
-  const unwritten = new Set();
+  /**
+   * Documents with `addDoc` calls posted since the last completed `flush`, `reset`, `close`, or worker replacement, keyed by hash.
+   * @type {Map<string, {seq: number, resolved: boolean}>}
+   */
+  const unwritten = new Map();
+  let postSeq = 0;
   /** @param {Error} err */
   const failAll = (err) => {
     for (const [, p] of pending) {
@@ -78,7 +82,7 @@ export const createSearchClient = (settings = {}) => {
       worker?.terminate();
       spawn();
       reopen = openArgs !== null;
-      const lost = [...unwritten];
+      const lost = [...unwritten.keys()];
       unwritten.clear();
       if (lost.length) client.onLost?.(lost);
       reject(new Error(`search worker: ${op} did not answer in ${Math.round(limit / 1000)} s`));
@@ -130,15 +134,34 @@ export const createSearchClient = (settings = {}) => {
      * @param {Blob} records
      * @param {?Blob} work
      */
-    addDoc: (hash, records, work) => serial('addDoc', { hash, records, work }).then((added) => {
-      unwritten.add(hash);
-      return added;
-    }),
+    addDoc: (hash, records, work) => {
+      const seq = ++postSeq;
+      unwritten.set(hash, { seq, resolved: false });
+      return serial('addDoc', { hash, records, work }).then((added) => {
+        const held = unwritten.get(hash);
+        if (held && held.seq === seq) held.resolved = true;
+        return added;
+      });
+    },
     /**
      * Flush any buffered documents in the search index to storage.
      * @returns {Promise<void>}
      */
-    flush: () => (unwritten.size ? serial('flush').then(() => unwritten.clear()) : Promise.resolve()),
+    flush: () => {
+      if (!unwritten.size) return Promise.resolve();
+      const taken = new Map([...unwritten].map(([hash, held]) => [hash, held.seq]));
+      return serial('flush').then(() => {
+        for (const [hash, seq] of taken) {
+          const held = unwritten.get(hash);
+          if (held && held.seq === seq && held.resolved) unwritten.delete(hash);
+        }
+      });
+    },
+    /**
+     * Return document hashes with `addDoc` calls posted since the last completed `flush`, `reset`, `close`, or worker replacement.
+     * Includes calls that are still pending, failed, or awaiting a flush.
+     */
+    unflushed: () => new Set(unwritten.keys()),
     /**
      * Store a run of page records in the worker for `findRuns`.
      * Replaces any existing run under `hash`.

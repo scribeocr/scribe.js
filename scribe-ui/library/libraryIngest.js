@@ -117,7 +117,7 @@ export const renderCover = async (doc) => {
 
 /**
  * A task on the index lanes.
- * @typedef {{relPath: string, kind: 'ingest'|'verify', resetSidecar?: boolean, added?: boolean, ocrName?: string}} IndexTask
+ * @typedef {{relPath: string, kind: 'ingest'|'verify'|'refresh', resetSidecar?: boolean, added?: boolean, ocrName?: string}} IndexTask
  *   `ocrName` names the text file the app copied in beside the document, which the directory's listing may predate.
  */
 
@@ -252,7 +252,7 @@ export class LibraryIngest {
      * `workers` is how many PDF workers the document opens with.
      * `leasing` stays true until the document has taken them from the pool.
      * `indexing` is true once the document is closed and only the search worker's add is awaited.
-     * @type {Array<{relPath: string, kind: 'ingest'|'verify'|'recognize', bulk: boolean, size: number, workers: number, leasing: boolean, indexing: boolean, ocrName?: string,
+     * @type {Array<{relPath: string, kind: 'ingest'|'verify'|'refresh'|'recognize', bulk: boolean, size: number, workers: number, leasing: boolean, indexing: boolean, ocrName?: string,
      *   auto?: boolean, urgent?: boolean}>}
      */
     this.inFlight = [];
@@ -348,6 +348,8 @@ export class LibraryIngest {
     for (const t of this.inFlight) if (t.kind !== 'recognize') queued.add(t.relPath);
     /** Hash by path for indexed documents confirmed unchanged on disk. @type {Map<string, string>} */
     const current = new Map();
+    /** Hashes with a refresh queued in this walk. @type {Set<string>} */
+    const refreshing = new Set();
     for (const f of files.values()) {
       const entry = this.manifest.docs[f.relPath];
       if (!entry) {
@@ -390,6 +392,10 @@ export class LibraryIngest {
             entry.checkHash = true;
             this.discoveryLane.push({ relPath: f.relPath, kind: 'ingest' });
           }
+        }
+        if (entry.indexStale && !entry.checkHash && !queued.has(f.relPath) && !refreshing.has(entry.hash)) {
+          refreshing.add(entry.hash);
+          this.discoveryLane.push({ relPath: f.relPath, kind: 'refresh' });
         }
       }
       if (entry?.ocrQueued && !this.recognizeLane.some((r) => r.relPath === f.relPath) && !this.inFlight.some((t) => t.kind === 'recognize' && t.relPath === f.relPath)) {
@@ -738,6 +744,7 @@ export class LibraryIngest {
           const run = (async () => {
             try {
               if (started.kind === 'verify') await this._verify(started.relPath);
+              else if (started.kind === 'refresh') await this._refresh(started.relPath);
               else if (started.kind === 'recognize') await this._recognize(started.relPath, started.run);
               else await this._ingest(started.relPath, !!started.resetSidecar);
             } catch (err) {
@@ -877,6 +884,33 @@ export class LibraryIngest {
     }
     // An index rebuilt while the file was missing or changed does not hold it, so the file is imported again.
     if (entry.status === 'indexed' && !(await this.engine.hasDoc(entry.hash).catch(() => true))) await this._ingest(relPath);
+  }
+
+  /**
+   * Re-add a document with a stale search index entry from its saved records and sidecar.
+   * @param {string} relPath
+   */
+  async _refresh(relPath) {
+    const entry = this.manifest.docs[relPath];
+    if (!entry?.hash || entry.status !== 'indexed' || !entry.indexStale) return;
+    const { hash } = entry;
+    // Saves update `editedAt` only on the first manifest entry with this hash, which may not be `entry`.
+    const marked = Object.values(this.manifest.docs).find((e) => e.hash === hash) ?? entry;
+    // When `indexStale` is set, the in-flight save runs `addDoc` even without text edits and clears `indexStale` itself.
+    if (this.savesInFlight.has(hash)) return;
+    const editedAtRead = marked.editedAt;
+    const records = await this.store.recordsBlob(hash);
+    if (!records) {
+      await this._ingest(relPath);
+      return;
+    }
+    const work = await this.store.sidecarBlob(hash);
+    if (this.closed) return;
+    // No await sits between this check and the add, so a save that lands afterwards queues behind it.
+    if (marked.editedAt !== editedAtRead || this.savesInFlight.has(hash)) return;
+    await this.engine.addDoc(hash, records, work);
+    if (marked.editedAt !== editedAtRead) return;
+    for (const e of Object.values(this.manifest.docs)) if (e.hash === hash) delete e.indexStale;
   }
 
   /**
@@ -1145,7 +1179,10 @@ export class LibraryIngest {
         delete entry.error;
         delete entry.errorKind;
         delete entry.retried;
-        if (outcome === 'indexed') this.arrived.add(relPath);
+        if (outcome === 'indexed') {
+          this.arrived.add(relPath);
+          delete entry.indexStale;
+        }
       }
     } catch (err) {
       if (!this.closed) {

@@ -296,6 +296,8 @@ const countFormat = new Intl.NumberFormat();
 let instanceCounter = 0;
 
 const AUTOSAVE_INTERVAL_MS = 60000;
+/** Maximum time teardown waits for the search index to flush pending writes. */
+const TEARDOWN_FLUSH_MS = 500;
 
 let stylesInjected = false;
 const addLibraryStyles = () => {
@@ -1618,6 +1620,8 @@ export function createLibraryInstance(viewer, opts) {
   /** @type {?number} */
   let manifestTimer = null;
   let destroyed = false;
+  /** Whether shell teardown has started. */
+  let tearingDown = false;
   /**
    * The open-tab record the previous page load left in sessionStorage.
    * The first `openLibrary` consumes it, so a later folder switch cannot replay it.
@@ -2716,7 +2720,7 @@ export function createLibraryInstance(viewer, opts) {
   let revertUndo = null;
 
   /**
-   * Bring the manifest and the cover up to date after a sidecar checkpoint.
+   * Bring the manifest entry up to date after a sidecar checkpoint.
    * @param {string} hash
    * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
    * @param {boolean} recognized - Whether a recognition run completed since the previous checkpoint.
@@ -2755,19 +2759,31 @@ export function createLibraryInstance(viewer, opts) {
     // previewKeysOf records pages from other files only as -1 in pageSources, so changes to them can leave before unchanged.
     if (JSON.stringify([entry.pageCount, entry.pageSources ?? null, entry.pageEdits ?? null]) !== before || keys.pageSources?.includes(-1)) sessions.resetPages(hash, retired);
     saveManifestSoon();
+  };
+
+  /**
+   * Store a new cover for a document whose first page no longer matches the stored one.
+   * Updates the manifest entry in memory without saving, so the caller must persist the manifest when this resolves to true.
+   * @param {string} hash
+   * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
+   * @returns {Promise<boolean>} Whether a new cover was stored.
+   */
+  const updateCover = async (hash, doc) => {
+    if (!store || !manifest) return false;
+    const entry = Object.values(manifest.docs).find((e) => e.hash === hash);
+    if (!entry) return false;
     try {
       const pictured = await coverOf(doc);
-      if (pictured !== (entry.coverOf ?? PRISTINE_COVER)) {
-        const cover = await renderCover(doc);
-        if (cover) {
-          await store.writeThumb(hash, cover);
-          sessions.setCover(hash, cover);
-          // Recorded only once the cover is stored, so a save cut short before that leaves the next save to write it.
-          entry.coverOf = pictured;
-          saveManifestSoon();
-        }
-      }
-    } catch { /* The card keeps the cover it had. */ }
+      if (pictured === (entry.coverOf ?? PRISTINE_COVER)) return false;
+      const cover = await renderCover(doc);
+      if (!cover) return false;
+      await store.writeThumb(hash, cover);
+      sessions.setCover(hash, cover);
+      entry.coverOf = pictured;
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   /**
@@ -2775,9 +2791,10 @@ export function createLibraryInstance(viewer, opts) {
    * Resolves once no save of the tab is under way, so a caller that closes the document next never closes it under a save.
    * @param {?{doc: Object, name?: string, libraryHash?: string, libraryDirty?: boolean, librarySaving?: ?Promise<void>, libraryRecognized?: boolean,
    *   librarySaveFailed?: string}} tab - `librarySaveFailed` holds the report of a failed save until a save goes through.
-   * @param {{lift?: boolean}} [options] - `lift` writes a session's unsaved edits, which a checkpoint otherwise leaves in memory until the session's Save.
+   * @param {{lift?: boolean, deferCover?: boolean}} [options] - `lift` writes a session's unsaved edits, which a checkpoint otherwise leaves in memory until the session's Save.
+   *   `deferCover` skips updating the cover so the caller can update it later.
    */
-  const saveTabIfDirty = async (tab, { lift = false } = {}) => {
+  const saveTabIfDirty = async (tab, { lift = false, deferCover = false } = {}) => {
     if (tab && tab.draftOwner === instanceId) {
       const draftDoc = tab.doc;
       if (!lift || !store || !ingest || !manifest || draftDoc.pageMetrics.length === 0) return;
@@ -2865,20 +2882,44 @@ export function createLibraryInstance(viewer, opts) {
         }
         doc.sessionMarks.editedAt = now;
         if (recognized) doc.sessionMarks.recognizedAt = now;
-        const records = await store.recordsBlob(tab.libraryHash);
+        const entriesOf = () => (manifest ? Object.values(manifest.docs).filter((e) => e.hash === hash) : []);
+        const records = await store.recordsBlob(hash);
+        // writeSavedDoc updates doc._saved before the sidecar is written to disk.
+        // Restoring it on write failure keeps a later retry from seeing saved.textChanged as false and skipping the search index update.
+        const savedBefore = doc._saved;
         const saved = await writeSavedDoc(doc);
         const sidecar = new Blob(saved.parts);
-        // Enqueue addDoc before awaiting writeSidecar so any search started during writeSidecar runs after the index updates.
-        const indexed = saved.textChanged && records
-          ? engine.addDoc(tab.libraryHash, records, sidecar).catch(() => { })
-          : null;
-        await store.writeSidecar(tab.libraryHash, sidecar, saved.origins);
-        sessions.dropPixels(tab.libraryHash);
+        try {
+          await store.writeSidecar(hash, sidecar, saved.origins);
+        } catch (err) {
+          doc._saved = savedBefore;
+          throw err;
+        }
+        // Post the index update only after writeSidecar succeeds so a failed write does not index text that never reached disk.
+        // LibraryIngest._refresh skips a stale document while its save is in flight, so re-index when indexStale is set even if no text changed.
+        if (records && (saved.textChanged || entriesOf().some((e) => e.indexStale))) {
+          engine.addDoc(hash, records, sidecar).then(() => {
+            if (tearingDown || destroyed) return;
+            // Only clear indexStale if no newer save has updated editedAt while this detached addDoc was in flight.
+            const entries = entriesOf();
+            if (entries.some((e) => e.indexStale) && entries[0].editedAt === now) {
+              for (const e of entries) delete e.indexStale;
+              saveManifestSoon();
+            }
+          }, () => {
+            if (tearingDown || destroyed) return;
+            const entries = entriesOf();
+            if (!entries.length) return;
+            for (const e of entries) e.indexStale = true;
+            saveManifestSoon();
+          });
+        }
+        sessions.dropPixels(hash);
         tab.libraryRecognized = false;
         if (tab.librarySaveFailed && viewer._banner?.querySelector('.scribe-banner-text')?.textContent === tab.librarySaveFailed) viewer._hideBanner();
         tab.librarySaveFailed = undefined;
-        await indexed;
-        await afterSidecarSaved(tab.libraryHash, tab.doc, recognized);
+        await afterSidecarSaved(hash, tab.doc, recognized);
+        if (!deferCover && await updateCover(hash, tab.doc)) saveManifestSoon();
         persistVisited();
       } catch (err) {
         tab.libraryDirty = true;
@@ -12130,7 +12171,28 @@ export function createLibraryInstance(viewer, opts) {
       // The shell's teardown decides which window a relaunch resumes, overriding the role that focus gave.
       viewer._resumeOwner = resume;
       writeResumeRecord();
-      for (const tab of viewer._tabs) await saveTabIfDirty(tab);
+      tearingDown = true;
+      // Close ingest before saving so pending imports cannot queue search-index updates ahead of dirty tabs.
+      ingest?.close();
+      await Promise.all(viewer._tabs.map((tab) => saveTabIfDirty(tab, { deferCover: true }).catch(() => { })));
+      if (!store || !manifest) return;
+      await Promise.race([engine.flush().catch(() => { }), new Promise((resolve) => { setTimeout(resolve, TEARDOWN_FLUSH_MS); })]);
+      // Mark unflushed entries stale so the next launch re-indexes them.
+      // This lets writeManifest pass { flush: false } instead of blocking teardown on engine.flush().
+      const stale = engine.unflushed();
+      for (const entry of Object.values(manifest.docs)) if (entry.hash && stale.has(entry.hash)) entry.indexStale = true;
+      if (manifestTimer !== null) {
+        window.clearTimeout(manifestTimer);
+        manifestTimer = null;
+      }
+      await store.writeManifest(manifest, { flush: false }).catch(() => { });
+      // Update covers last so a slow first-page render cannot push sidecar and manifest writes past the desktop shell's teardown timeout.
+      let covers = false;
+      for (const tab of viewer._tabs) {
+        if (!ownsTab(tab) || !tab.libraryHash) continue;
+        covers = (await updateCover(tab.libraryHash, tab.doc)) || covers;
+      }
+      if (covers) await store.writeManifest(manifest, { flush: false }).catch(() => { });
     },
     ...(isLibrary ? {
       syncResume: () => {
