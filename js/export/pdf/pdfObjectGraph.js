@@ -1,7 +1,7 @@
 import { extractRawStreamBytes, findInfoObjNum } from '../../pdf/parsePdfUtils.js';
 import {
   extractDict, extractDictFromBytes, byteIndexOf, bytesToLatin1, resolveIntValue, findTopLevelKeyIndex,
-  parseDictEntries, toUtf16BeHex, formatPdfDate,
+  matchesStreamEnd, parseDictEntries, toUtf16BeHex, formatPdfDate,
 } from '../../pdf/pdfPrimitives.js';
 import { md5 } from '../../pdf/pdfCrypto.js';
 
@@ -480,35 +480,18 @@ export function copyRawObjectBytes(pdfBytes, objCache, entry, objNum = -1) {
   }
 
   if (hasStream) {
-    // PDF spec permits 0/1/2 EOL bytes between stream data and `endstream`.
-    // Accept the source's /Length when the gap matches any of those,
-    // otherwise rewrite it to the actual byte count so strict readers don't reject the stream.
+    // Rewrite wrong or missing /Length values so strict readers do not reject the stream.
+    // Check /Length before scanning for endstream, because unfiltered stream payloads can contain literal endstream bytes.
     const dictText = bytesToLatin1(pdfBytes, range.start, range.streamStart);
     const streamKw = dictText.lastIndexOf('stream');
     const headerStr = streamKw >= 0 ? dictText.substring(0, streamKw) : dictText;
-    const declaredMatch = /\/Length\s+(\d+)(?!\s+\d+\s+R)/.exec(headerStr);
-    const declared = declaredMatch ? Number(declaredMatch[1]) : null;
-    const endStreamIdx = byteIndexOf(pdfBytes, 'endstream', range.streamStart);
+    const declared = resolveIntValue(headerStr, 'Length', objCache, -1);
+    const consistent = declared >= 0 && matchesStreamEnd(pdfBytes, range.streamStart + declared);
+    const endStreamIdx = consistent ? range.streamStart + declared : byteIndexOf(pdfBytes, 'endstream', range.streamStart);
     if (endStreamIdx >= 0) {
-      let actualLength;
-      if (declared !== null) {
-        const expectedEnd = range.streamStart + declared;
-        const consistent = endStreamIdx === expectedEnd
-          || (endStreamIdx === expectedEnd + 1
-              && (pdfBytes[expectedEnd] === 0x0A || pdfBytes[expectedEnd] === 0x0D))
-          || (endStreamIdx === expectedEnd + 2
-              && pdfBytes[expectedEnd] === 0x0D && pdfBytes[expectedEnd + 1] === 0x0A);
-        if (consistent) {
-          actualLength = declared;
-        } else {
-          // Don't strip a trailing EOL — it may be the data's last byte (e.g. a CFF binary ending in 0x0A).
-          // Filters tolerate trailing bytes past their end marker.
-          actualLength = endStreamIdx - range.streamStart;
-        }
-      } else {
-        // Indirect /Length or no /Length in the dict — fall back to the full gap.
-        actualLength = endStreamIdx - range.streamStart;
-      }
+      // On the fallback, don't strip a trailing EOL, since it may be the data's last byte (e.g. a CFF binary ending in 0x0A).
+      // Filters tolerate trailing bytes past their end marker.
+      const actualLength = consistent ? declared : endStreamIdx - range.streamStart;
       const updatedHeader = setStreamLength(headerStr, actualLength);
       const headerBytes = new Uint8Array(updatedHeader.length);
       for (let i = 0; i < updatedHeader.length; i++) headerBytes[i] = updatedHeader.charCodeAt(i) & 0xFF;

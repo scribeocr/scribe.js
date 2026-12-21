@@ -6,7 +6,7 @@ import { inflate as pakoInflate, inflatePartial as pakoInflatePartial } from '..
 import { aesDecrypt, computeObjectKey, rc4 } from './pdfCrypto.js';
 import {
   byteIndexOf, byteLastIndexOf, bytesEqualAt, bytesToLatin1, extractDict, extractDictFromBytes,
-  findTopLevelKeyIndex, isAsciiDigit, isPdfWhitespace, matchesBareXrefEntry, matchesObjHeader,
+  findTopLevelKeyIndex, isAsciiDigit, isPdfWhitespace, matchesBareXrefEntry, matchesObjHeader, matchesStreamEnd,
   objTextEnd, readInt, resolveBoolValue, resolveIntValue, resolveArrayValue, resolveNumArray,
   resolveNameValue, resolveDictValue, parseDictEntries, scopeDictKeys,
 } from './pdfPrimitives.js';
@@ -429,16 +429,9 @@ export function extractRawStreamBytes(pdfBytes, objOffset, encryptionKey, encryp
   if (streamLength < 0) streamLength = len - streamStart;
   let data = pdfBytes.slice(streamStart, streamStart + streamLength);
 
-  // The PDF spec permits 0, 1 or 2 EOL bytes between the stream data and endstream, so /Length is consistent with any of those three end positions.
-  const endstreamIdx = byteIndexOf(pdfBytes, 'endstream', objOffset + streamKeyword);
-  if (endstreamIdx !== -1) {
-    const expectedEnd = streamStart + streamLength;
-    const consistent = endstreamIdx === expectedEnd
-      || (endstreamIdx === expectedEnd + 1
-          && (pdfBytes[expectedEnd] === 0x0A || pdfBytes[expectedEnd] === 0x0D))
-      || (endstreamIdx === expectedEnd + 2
-          && pdfBytes[expectedEnd] === 0x0D && pdfBytes[expectedEnd + 1] === 0x0A);
-    if (!consistent) {
+  if (!matchesStreamEnd(pdfBytes, streamStart + streamLength)) {
+    const endstreamIdx = byteIndexOf(pdfBytes, 'endstream', objOffset + streamKeyword);
+    if (endstreamIdx !== -1) {
       let actualEnd = endstreamIdx;
       if (actualEnd >= 2 && pdfBytes[actualEnd - 2] === 0x0D && pdfBytes[actualEnd - 1] === 0x0A) {
         actualEnd -= 2;

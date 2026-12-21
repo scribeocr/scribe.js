@@ -2,7 +2,9 @@ import {
   findXrefOffset, parseXref, extractRawStreamBytes, findRootObjNum,
   getPageObjects, collectPageTreeObjNums,
 } from '../../pdf/parsePdfUtils.js';
-import { bytesToLatin1, byteIndexOf, extractDict } from '../../pdf/pdfPrimitives.js';
+import {
+  bytesToLatin1, byteIndexOf, extractDict, matchesStreamEnd, resolveIntValue,
+} from '../../pdf/pdfPrimitives.js';
 import { ObjectCache } from '../../pdf/objectCache.js';
 import { readPageLabelRanges, pageLabelAt, pageLabelsTree } from '../../pdf/structTree.js';
 import {
@@ -248,25 +250,16 @@ export async function mergePdfs(pdfInputs, options = {}) {
             streamBytes = raw.data;
             trailerText = '\nendstream\nendobj';
           } else {
-            // PDF allows an optional EOL (CR / LF / CRLF) between stream data and endstream,
-            // which is not counted in /Length.
+            // Check /Length before scanning for endstream, because unfiltered stream payloads can contain literal endstream bytes.
             const headerStr = bytesToLatin1(src.pdfBytes, range.start, range.streamStart - 7);
-            const declaredMatch = /\/Length\s+(\d+)(?!\s+\d+\s+R)/.exec(headerStr);
-            const declared = declaredMatch ? Number(declaredMatch[1]) : null;
-            const endStreamIdx = byteIndexOf(src.pdfBytes, 'endstream', range.streamStart);
+            const declared = resolveIntValue(headerStr, 'Length', src.objCache, -1);
+            const consistent = declared >= 0 && matchesStreamEnd(src.pdfBytes, range.streamStart + declared);
             let actualLength = range.streamEnd - range.streamStart;
-            if (endStreamIdx >= 0) {
-              if (declared !== null) {
-                const expectedEnd = range.streamStart + declared;
-                const consistent = endStreamIdx === expectedEnd
-                  || (endStreamIdx === expectedEnd + 1
-                      && (src.pdfBytes[expectedEnd] === 0x0A || src.pdfBytes[expectedEnd] === 0x0D))
-                  || (endStreamIdx === expectedEnd + 2
-                      && src.pdfBytes[expectedEnd] === 0x0D && src.pdfBytes[expectedEnd + 1] === 0x0A);
-                actualLength = consistent ? declared : (endStreamIdx - range.streamStart);
-              } else {
-                actualLength = endStreamIdx - range.streamStart;
-              }
+            if (consistent) {
+              actualLength = declared;
+            } else {
+              const endStreamIdx = byteIndexOf(src.pdfBytes, 'endstream', range.streamStart);
+              if (endStreamIdx >= 0) actualLength = endStreamIdx - range.streamStart;
             }
             const fullHeader = bytesToLatin1(src.pdfBytes, range.start, range.streamStart);
             headerText = setStreamLength(fullHeader, actualLength);

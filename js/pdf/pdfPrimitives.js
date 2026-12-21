@@ -228,6 +228,17 @@ export function bytesEqualAt(bytes, off, needle) {
 }
 
 /**
+ * True when `endstream` follows the stream data that ends at `end`, after the 0, 1 or 2 EOL bytes the PDF spec permits there.
+ * @param {Uint8Array} bytes
+ * @param {number} end
+ */
+export function matchesStreamEnd(bytes, end) {
+  if (bytesEqualAt(bytes, end, 'endstream')) return true;
+  if ((bytes[end] === 0x0A || bytes[end] === 0x0D) && bytesEqualAt(bytes, end + 1, 'endstream')) return true;
+  return bytes[end] === 0x0D && bytes[end + 1] === 0x0A && bytesEqualAt(bytes, end + 2, 'endstream');
+}
+
+/**
  * Extract a balanced << ... >> dictionary string directly from PDF bytes.
  * @param {Uint8Array} bytes
  * @param {number} start - byte offset of the first '<' of '<<'
