@@ -120,7 +120,7 @@ describe('Trailing punctuation across italic/roman style boundaries (070823vanli
   });
 });
 
-describe('Check stext import function language support.', () => {
+describe('Check PDF text import language support.', () => {
   beforeAll(async () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/chi_eng_mixed_sample.pdf`]);
   });

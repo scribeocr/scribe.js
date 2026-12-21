@@ -86,14 +86,12 @@ declare global {
         boldItalic: FontContainerFont;
     };
 
-    type FontContainerFamilyUpload = {
+    type FontContainerFamily = {
         normal: FontContainerFont | null;
         italic: FontContainerFont | null;
         bold: FontContainerFont | null;
         boldItalic: FontContainerFont | null;
     };
-
-    type FontContainerFamily = FontContainerFamilyBuiltIn | FontContainerFamilyUpload;
 
     type FontContainer = {
         Carlito: FontContainerFamilyBuiltIn;
@@ -108,16 +106,9 @@ declare global {
 
     type fontSrcBuiltIn = {
         normal: ArrayBuffer;
-        italic: ArrayBuffer;
-        bold: ArrayBuffer;
-        boldItalic: ArrayBuffer;
-    };
-
-    type fontSrcUpload = {
-        normal: ArrayBuffer | null;
-        italic: ArrayBuffer | null;
-        bold: ArrayBuffer | null;
-        boldItalic: ArrayBuffer | null;
+        italic?: ArrayBuffer;
+        bold?: ArrayBuffer;
+        boldItalic?: ArrayBuffer;
     };
 
     type opentypeFont = import("./font-parser/src/index.js").Font;
@@ -1048,7 +1039,7 @@ declare global {
     }
 
     // Recognition model types (for custom/external recognition models)
-    type RecognitionOutputFormat = 'textract' | 'google_vision' | 'google_doc_ai' | 'azure_doc_intel' | 'hocr' | 'abbyy' | 'alto' | 'stext' | 'text';
+    type RecognitionOutputFormat = 'textract' | 'google_vision' | 'google_doc_ai' | 'azure_doc_intel' | 'hocr' | 'abbyy' | 'alto' | 'text';
 
     type RecognitionResult = {
         success: boolean;

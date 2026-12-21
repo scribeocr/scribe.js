@@ -279,7 +279,7 @@ export function syncBuiltInFontsToWorkers() {
     await gs.schedulerReady;
     if (!gs.schedulerInner) return;
 
-    const input = { opt: false, kind: 'raw', src: {} };
+    const input = { opt: false, src: {} };
     for (const [key, value] of Object.entries(fonts)) {
       if (!value || !value.normal) continue;
       input.src[key] = { normal: value.normal.src };
@@ -398,8 +398,7 @@ export async function enableOpt(docFonts, enableOptArg, forceOptArg) {
 }
 
 /**
- * Push this document's optimized/document fonts and font settings/metrics to every worker, keyed by
- * `docFonts.id`. The process-wide raw fonts are sent separately via `syncBuiltInFontsToWorkers`.
+ * Push this document's optimized fonts, metrics, and font settings to every worker.
  * @param {DocFonts} docFonts
  */
 export async function syncToWorkers(docFonts) {
@@ -409,23 +408,18 @@ export async function syncToWorkers(docFonts) {
   const { id } = docFonts;
   docFonts.inWorkers = true;
 
-  for (const kind of /** @type {Array<'opt'|'doc'>} */ (['opt', 'doc'])) {
-    const cont = docFonts[kind];
-    if (!cont) continue;
-
-    const input = {
-      opt: kind === 'opt', kind, docId: id, src: {},
-    };
-    for (const [key, value] of Object.entries(cont)) {
+  if (docFonts.opt) {
+    const input = { opt: true, docId: id, src: {} };
+    for (const [key, value] of Object.entries(docFonts.opt)) {
       if (!value || !value.normal) continue;
       input.src[key] = { normal: value.normal.src };
       if (value.italic) input.src[key].italic = value.italic.src;
       if (value.bold) input.src[key].bold = value.bold.src;
       if (value.boldItalic) input.src[key].boldItalic = value.boldItalic.src;
     }
-    if (Object.keys(input.src).length === 0) continue;
-
-    await Promise.all(workers.map((worker) => worker.loadFontsWorker(input)));
+    if (Object.keys(input.src).length > 0) {
+      await Promise.all(workers.map((worker) => worker.loadFontsWorker(input)));
+    }
   }
 
   if (docFonts.id !== id) {

@@ -984,14 +984,7 @@ async function imageInfoToBitmap(imageInfo, objCache, maxW = 0, maxH = 0, roi = 
     try {
       jpegBitmap = await ca.createImageBitmapFromData(jpegData);
     } catch {
-      // Fill undecodable image data with black, matching mupdf's behavior.
-      const w = width || 1;
-      const h = height || 1;
-      const blackPixels = new Uint8ClampedArray(w * h * 4);
-      for (let i = 0; i < w * h; i++) {
-        blackPixels[i * 4 + 3] = 255;
-      }
-      return ca.createImageBitmapFromImageData(new ImageData(blackPixels, w, h));
+      return null;
     }
 
     // Separation pixel values are ink amounts (0=no ink, 255=full ink), but the browser decodes them as luminance (0=black, 255=white).
@@ -1130,17 +1123,7 @@ async function imageInfoToBitmap(imageInfo, objCache, maxW = 0, maxH = 0, roi = 
       return ca.createImageBitmapFromCanvas(canvas);
     }
 
-    if (jpegBitmap.width === width && jpegBitmap.height === height) {
-      return jpegBitmap;
-    }
-    const canvas = ca.makeCanvas(width, height);
-    const ctx = /** @type {OffscreenCanvasRenderingContext2D} */ (canvas.getContext('2d', { willReadFrequently: true }));
-    // Canvas defaults to transparent black, so fill explicitly to match mupdf.
-    ctx.fillStyle = 'black';
-    ctx.fillRect(0, 0, width, height);
-    ctx.drawImage(jpegBitmap, 0, 0);
-    ca.closeDrawable(jpegBitmap);
-    return ca.createImageBitmapFromCanvas(canvas);
+    return jpegBitmap;
   }
 
   if (filter === 'JPXDecode') {
@@ -4694,6 +4677,7 @@ async function renderSMaskToCanvas(smaskInfo, objCache, canvasWidth, canvasHeigh
       const bitmap = imageInfo.imageMask
         ? await imageMaskToBitmap(imageInfo, 'white', objCache)
         : await imageInfoToBitmap(imageInfo, objCache);
+      if (!bitmap) continue;
 
       maskCtx.save();
       if (op.fillAlpha < 1) maskCtx.globalAlpha = op.fillAlpha;
@@ -5997,7 +5981,6 @@ export async function renderPdfPageAsImage(
   const fullWidth = Math.ceil(pageWidthPts * scaleReq);
   const scale = fullWidth > maxCanvasWidth ? maxCanvasWidth / pageWidthPts : scaleReq;
 
-  // Match mupdf's fz_round_rect: ceil with a small epsilon tolerance for FP precision.
   const canvasWidth = Math.ceil(pageWidthPts * scale - 0.001);
   const canvasHeight = Math.ceil(pageHeightPts * scale - 0.001);
 
@@ -6538,6 +6521,7 @@ export async function renderPdfPageAsImage(
           const bitmap = imgInfo.imageMask
             ? await imageMaskToBitmap(imgInfo, tp.paintColor || pop.fillColor || 'black', objCache)
             : await imageInfoToBitmap(imgInfo, objCache);
+          if (!bitmap) continue;
           tileCtx.save();
           tileCtx.setTransform(
             pop.ctm[0] * tileScaleX, -pop.ctm[1] * tileScaleY,
@@ -7347,7 +7331,7 @@ export async function renderPdfPageAsImage(
           rCtx.strokeStyle = pathData.strokeColor || op.fillColor || 'black';
           // Stroke-based Type3 glyphs (e.g. Korean outline fonts) set a sub-pixel line width in glyph space (a hairline).
           // Skia renders that as nearly nothing, dropping whole glyphs.
-          // Clamp to a 1-device-pixel minimum, the thinnest visible line, matching how mupdf paints these strokes.
+          // Clamp to a 1-device-pixel minimum, the thinnest visible line.
           const glyphToDevice = Math.sqrt(Math.abs(op.transform[0] * op.transform[3] - op.transform[1] * op.transform[2])) * scale || 1;
           rCtx.lineWidth = Math.max(pathData.lineWidth || 1, 1 / glyphToDevice);
           if (pathData.dashArray && pathData.dashArray.length > 0) {
@@ -7378,6 +7362,7 @@ export async function renderPdfPageAsImage(
               const bitmap = imageInfo.imageMask
                 ? await imageMaskToBitmap(imageInfo, op.fillColor || 'rgb(0,0,0)', objCache)
                 : await imageInfoToBitmap(imageInfo, objCache, extentW, extentH);
+              if (!bitmap) return;
               rCtx.save();
               if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
               applyClips(rCtx, op);

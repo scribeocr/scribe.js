@@ -212,10 +212,6 @@ export function FontContainerFont(family, styleLookup, src, opt, opentypeObj, do
     return 'serif';
   })();
   this.smallCapsMult = 0.75;
-  /**
-   * @type {boolean} - Disable font. This is used to prevent a flawed font extracted from a PDF from being used.
-   */
-  this.disable = false;
 
   if (typeof FontFace !== 'undefined') {
     loadFontFace(this.fontFaceName, this.fontFaceStyle, this.fontFaceWeight, this.src);
@@ -230,7 +226,7 @@ export function FontContainerFont(family, styleLookup, src, opt, opentypeObj, do
 /**
  *
  * @param {string} family
- * @param {fontSrcBuiltIn|fontSrcUpload} src
+ * @param {fontSrcBuiltIn} src
  * @param {boolean} opt
  * @param {number} [docId=0] - Owning document id, used to scope optimized-font names.
  * @returns {Promise<FontContainerFamily>}
@@ -262,7 +258,7 @@ export async function loadFontContainerFamily(family, src, opt = false, docId = 
 }
 
 /**
- * @param {Object<string, fontSrcBuiltIn|fontSrcUpload>} srcObj
+ * @param {Object<string, fontSrcBuiltIn>} srcObj
  * @param {boolean} opt
  * @param {number} [docId=0] - Owning document id, used to scope optimized-font names.
  * @returns
@@ -348,10 +344,6 @@ export class GlobalFonts {
 
     const styleLookup = getStyleLookup(style);
 
-    if (docFonts.doc?.[family]?.[styleLookup] && !docFonts.doc?.[family]?.[styleLookup]?.disable) {
-      return docFonts.doc[family][styleLookup];
-    }
-
     if (lang === 'chi_sim') {
       if (!GlobalFonts.supp.chi_sim) throw new Error('chi_sim font does not exist.');
       return GlobalFonts.supp.chi_sim;
@@ -421,8 +413,7 @@ export class GlobalFonts {
 }
 
 /**
- * Per-document font state: optimized fonts derived from this document's text, fonts embedded in or
- * uploaded for this document, font-evaluation metrics, and font-selection settings.
+ * Per-document font state for optimized fonts, font-evaluation metrics, and font-selection settings.
  * The built-in raw and supplemental fonts are shared process-wide on `GlobalFonts`.
  */
 export class DocFonts {
@@ -441,9 +432,6 @@ export class DocFonts {
 
   /** @type {?FontContainer} */
   opt = null;
-
-  /** @type {?Object<string, FontContainerFamilyUpload>} */
-  doc = null;
 
   /** @type {?Awaited<ReturnType<import('../fontEval.js').evaluateFonts>>} */
   rawMetrics = null;
@@ -486,64 +474,6 @@ export class DocFonts {
 
   /** @param {string} family */
   useOptFamily(family) { return GlobalFonts.useOptFamily(family, this); }
-
-  /**
-   * Load fonts from an ArrayBuffer containing arbitrary font data.
-   * Supports .ttf, .otf, and .woff formats.
-   * This function should only be used for fonts we do not provide, such as user-uploaded fonts.
-   * @param {ArrayBuffer} src
-   */
-  addFontFromFile = async (src) => {
-    let fontObj;
-    let fontData;
-    try {
-      fontObj = await loadOpentype(src);
-      // It is common for raw fonts embedded in PDFs to be invalid and rejected by the OTS, but running them through opentype.js fixes them.
-      // This appears to be because of the way that fonts are subsetted in PDFs.
-      fontData = fontObj.toArrayBuffer();
-    } catch (error) {
-      console.error('Error loading font.');
-      console.error(error);
-      return;
-    }
-
-    const fontNameEmbedded = fontObj.names.postScriptName.en;
-
-    let styleLookup = /** @type {StyleLookup} */ ('normal');
-    if (fontNameEmbedded.match(/boldit|bdit/i)) {
-      styleLookup = 'boldItalic';
-    } else if (fontNameEmbedded.match(/italic/i)) {
-      styleLookup = 'italic';
-    } else if (fontNameEmbedded.match(/bold/i)) {
-      styleLookup = 'bold';
-    }
-
-    // mupdf makes changes to font names, so we need to do the same.
-    // Font names in the form `MEDJCO+CenturySchoolbook` are changed to `CenturySchoolbook`.
-    // Spaces are replaced with underscores.
-    const fontName = fontNameEmbedded.replace(/[^+]+\+/g, '').replace(/\s/g, '_');
-
-    if (!this.doc?.[fontName]?.[styleLookup]) {
-      try {
-        const fontContainer = new FontContainerFont(fontName, styleLookup, fontData, false, fontObj);
-        await fontContainer.registered;
-
-        if (!this.doc) {
-          this.doc = {};
-        }
-
-        if (!this.doc[fontName]) {
-          this.doc[fontName] = {};
-        }
-
-        this.doc[fontName][styleLookup] = fontContainer;
-      } catch (error) {
-        console.error(`Error loading font ${fontName} ${styleLookup}.`);
-      }
-    } else {
-      console.warn(`Font ${fontName} ${styleLookup} already exists.`);
-    }
-  };
 
   /**
    * Reset this document's font state. Does not unload process-wide built-in fonts.
@@ -591,10 +521,6 @@ export class FontCont {
 
   static set opt(v) { activeDocFonts.opt = v; }
 
-  static get doc() { return activeDocFonts.doc; }
-
-  static set doc(v) { activeDocFonts.doc = v; }
-
   static get rawMetrics() { return activeDocFonts.rawMetrics; }
 
   static set rawMetrics(v) { activeDocFonts.rawMetrics = v; }
@@ -612,8 +538,6 @@ export class FontCont {
   static getWordFont = (word) => GlobalFonts.getFont(word.style, activeDocFonts, word.lang);
 
   static useOptFamily = (family) => GlobalFonts.useOptFamily(family, activeDocFonts);
-
-  static addFontFromFile = (src) => activeDocFonts.addFontFromFile(src);
 
   static clear = () => activeDocFonts.clear();
 

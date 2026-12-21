@@ -249,24 +249,17 @@ export const recognize = async ({ image, options, output }) => {
 
 /**
  * Set font data in this worker.
- * Built-in raw fonts (`kind` unset and `opt` false) are stored globally.
- * Optimized and document fonts are stored per document under `docId`.
+ * Built-in raw fonts (`opt` false) are stored globally; optimized fonts are stored per document under `docId`.
  * @param {Object} args
  * @param {Parameters<loadFontsFromSource>[0]} args.src
  * @param {Parameters<loadFontsFromSource>[1]} args.opt
  * @param {number} [args.docId]
- * @param {('raw'|'opt'|'doc')} [args.kind]
  */
-async function loadFontsWorker({
-  src, opt, docId, kind,
-}) {
+async function loadFontsWorker({ src, opt, docId }) {
   const fonts = await loadFontsFromSource(src, opt, docId);
-  if (kind === 'opt' || (kind === undefined && opt)) {
+  if (opt) {
     const docFonts = getWorkerFonts(docId);
     docFonts.opt = docFonts.opt ? Object.assign(docFonts.opt, fonts) : fonts;
-  } else if (kind === 'doc') {
-    const docFonts = getWorkerFonts(docId);
-    docFonts.doc = docFonts.doc ? Object.assign(docFonts.doc, fonts) : fonts;
   } else {
     GlobalFonts.raw = GlobalFonts.raw ? Object.assign(GlobalFonts.raw, fonts) : fonts;
   }

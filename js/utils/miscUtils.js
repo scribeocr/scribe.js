@@ -218,8 +218,6 @@ export function unescapeXml(string) {
     .replace(/\u00AD/g, '-'); // Replace soft hyphen with regular hyphen. This is unrelated to XML escaping, but should be done for all inputs.
 }
 
-// TODO: There may be duplicated approaches between `calcLang` and `getTextScript`.
-// Consider whether a unified approach can be taken across the stext and hocr parsers.
 /**
  * Calculates the language of a string.
  * The only return values are 'chi_sim' and 'eng', with 'chi_sim' being returned if any character is in the range of CJK Unified Ideographs.

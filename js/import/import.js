@@ -756,7 +756,6 @@ export async function importFiles(doc, files, options = {}) {
   let format;
 
   if (doc.inputData.pdfMode) {
-    // If no XML data is provided, page sizes are calculated using muPDF alone
     await doc.images.openMainPDF(pdfFiles[0], { usePdfSharedBuffer, pdfWorkerN: options.pdfWorkerN, pinned: options.pinned });
 
     pageCountImage = doc.images.pageCount;

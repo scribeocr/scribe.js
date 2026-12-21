@@ -520,12 +520,6 @@ export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts) => {
     await addFontFamilyRef(familyKeyI, familyObjI);
   }
 
-  if (fonts.doc) {
-    for (const familyKeyI of Object.keys(fonts.doc)) {
-      await addFontFamilyRef(familyKeyI, fonts.doc[familyKeyI]);
-    }
-  }
-
   if (GlobalFonts.supp.chi_sim && ocrArr) {
     const charArr = Object.keys(charsByFace.get(`${GlobalFonts.supp.chi_sim.family}|`) || {});
 

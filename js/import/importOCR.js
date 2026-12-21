@@ -32,7 +32,6 @@ const detectOcrFormat = (ocrStr, ext) => {
     if (/^<(?:\w+:)?alto[\s>]/i.test(root) && /loc\.gov\/standards\/alto/i.test(root)) {
       return 'alto';
     }
-    // mupdf's stext shares its root name with ABBYY's format and carries no namespace.
     if (/^<(?:\w+:)?document[\s>]/i.test(root)) {
       return /abbyy\.com/i.test(root) ? 'abbyy' : 'stext';
     }

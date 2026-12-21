@@ -980,7 +980,7 @@ async function recognizeCustomModel(doc, options, ocrPageMask, nativeLayer) {
   // untouched to avoid mutating a user-supplied reference.
   const modelOptionsWithSignal = { ...modelOptions, signal };
 
-  const knownFormats = ['hocr', 'abbyy', 'alto', 'textract', 'azure_doc_intel', 'google_doc_ai', 'google_vision', 'stext', 'text'];
+  const knownFormats = ['hocr', 'abbyy', 'alto', 'textract', 'azure_doc_intel', 'google_doc_ai', 'google_vision', 'text'];
   if (!knownFormats.includes(outputFormat) && !model.convertPage) {
     throw new Error(`Model output format '${outputFormat}' is not supported. Provide a convertPage method on the model.`);
   }

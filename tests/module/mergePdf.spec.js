@@ -14,7 +14,7 @@ scribe.opt.workerN = 1;
 scribe.opt.langPath = LANG_PATH;
 
 /**
- * Count pages in a PDF without loading mupdf.
+ * Count pages in a PDF.
  * @param {ArrayBuffer|Uint8Array} buf
  */
 function countPdfPages(buf) {

@@ -185,16 +185,6 @@ export class RenderSource {
   sleepWhenIdle = false;
 
   /**
-   * The source document's optimized substitute fonts, carried for overlay fidelity of pages copied out of it.
-   * Placeholder in v1 (the basic editor is invisible-text-only), populated when font fidelity lands.
-   * @type {?Object}
-   */
-  optFonts = null;
-
-  /** @type {?Object} The source document's user-uploaded fonts, carried the same way. Placeholder in v1. */
-  uploadedFonts = null;
-
-  /**
    * @param {number} id
    * @param {?() => Promise<?(ArrayBuffer | Uint8Array)>} [loadBytes] - Reads the PDF bytes of a source restored from saved work.
    */
