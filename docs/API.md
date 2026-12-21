@@ -148,7 +148,7 @@ list.
 | `workerN` | `?number` | `null` | Worker count. `null` means up to 6 (browser) / 8 (Node). |
 | `pageBudget` | `number` | `300000` | Maximum words of decoded page text kept in memory across open documents. Least-recently-read pages above the budget are stored as compact records until read again. |
 | `langPath` | `?string` | `null` | Directory containing `<lang>.traineddata.gz`. `null` means fetch from the jsdelivr CDN. |
-| `usePdfSharedBuffer` | `boolean` | `false` | Share the loaded PDF across PDF workers via `SharedArrayBuffer` instead of cloning per worker. Requires a supported environment (Chrome with COOP/COEP, Node with shared memory enabled). |
+| `usePdfSharedBuffer` | `boolean` | `true` | Share loaded PDF bytes across PDF workers via `SharedArrayBuffer` instead of copying per worker. In browsers it takes effect only on a cross-origin-isolated page (`COOP`/`COEP`). |
 | `progressHandler` | `(msg) => void` | no-op | Called with progress messages during recognition and export. |
 | `warningHandler` | `(msg) => void` | `console.warn` | Called when Scribe.js emits a warning. |
 | `errorHandler` | `(msg) => void` | `console.error` | Called when Scribe.js emits an error. |

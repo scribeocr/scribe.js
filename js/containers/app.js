@@ -44,7 +44,7 @@ export class opt {
    * Share the loaded PDF across PDF workers via `SharedArrayBuffer` instead of giving each worker its own clone.
    * In browsers it takes effect only on a cross-origin-isolated page.
    */
-  static usePdfSharedBuffer = typeof process !== 'undefined' && !!process.versions?.node;
+  static usePdfSharedBuffer = true;
 
   /**
    * Host-provided save, called instead of starting a browser download.

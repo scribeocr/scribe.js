@@ -467,6 +467,7 @@ Scribe.js has two layers of settings:
 // Languages and workers
 scribe.opt.langPath = null;   // dir of <lang>.traineddata.gz; null = CDN
 scribe.opt.workerN = null;    // worker count; null = up to 6 (browser) / 8 (Node)
+scribe.opt.usePdfSharedBuffer = true; // share PDF bytes across PDF workers; in browsers only on a cross-origin-isolated page (COOP/COEP)
 
 // Handlers
 scribe.opt.progressHandler = (msg) => {};

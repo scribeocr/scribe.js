@@ -2,6 +2,7 @@
 // The test suites never see the bundle, so this is what catches a build that succeeds but does not run.
 // Usage: `npm run build && node tests/smoke/distSmoke.mjs --browser chrome|firefox`
 import express from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { remote } from 'webdriverio';
@@ -21,6 +22,28 @@ const SCAN_ESTIMATE = 0.9512724132456202;
 
 // A fallback to the source tree would hide a file missing from dist/.
 const app = express();
+// Combine duplicate headers across matching dist/_headers rules as the host does, so repeating COOP or COEP across rules breaks cross-origin isolation here too.
+/** @type {Array<{pattern: RegExp, headers: Array<[string, string]>}>} */
+const headerRules = [];
+for (const line of fs.readFileSync(path.join(DIST, '_headers'), 'utf8').split('\n')) {
+  if (!line.trim()) continue;
+  if (!/^\s/.test(line)) {
+    headerRules.push({ pattern: new RegExp(`^${line.trim().replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`), headers: [] });
+  } else {
+    const colon = line.indexOf(':');
+    headerRules[headerRules.length - 1].headers.push([line.slice(0, colon).trim(), line.slice(colon + 1).trim()]);
+  }
+}
+app.use((req, res, next) => {
+  for (const rule of headerRules) {
+    if (!rule.pattern.test(req.path)) continue;
+    for (const [name, value] of rule.headers) {
+      const prior = res.getHeader(name);
+      res.setHeader(name, prior ? `${prior}, ${value}` : value);
+    }
+  }
+  next();
+});
 app.use(express.static(DIST));
 app.use('/tests/test-assets', express.static(path.join(ROOT, 'tests/test-assets')));
 app.use('/tests/test-lang-data', express.static(path.join(ROOT, 'tests/test-lang-data')));
@@ -72,10 +95,17 @@ try {
     await viewer.importFile(new File([buf], 'smoke.pdf', { type: 'application/pdf' }), 0);
     const { doc } = viewer.scribe;
     if (doc.textReady) await doc.textReady;
-    return { pages: doc.activeLayer ? doc.pageCount : 0, lines: doc.getPage(0) ? doc.getPage(0).lines.length : -1 };
+    return {
+      pages: doc.activeLayer ? doc.pageCount : 0,
+      lines: doc.getPage(0) ? doc.getPage(0).lines.length : -1,
+      isolated: window.crossOriginIsolated === true,
+      shared: typeof SharedArrayBuffer !== 'undefined' && doc.images.pdfData.buffer instanceof SharedArrayBuffer,
+    };
   }, PDF, 60000);
   if (opened.pages !== 1) throw new Error(`open PDF: expected 1 page, got ${opened.pages}`);
   if (opened.lines !== NATIVE_LINES) throw new Error(`open PDF: expected ${NATIVE_LINES} extracted lines, got ${opened.lines}`);
+  if (!opened.isolated) throw new Error('open PDF: the page is not cross-origin isolated, so dist/_headers does not carry the Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy headers');
+  if (!opened.shared) throw new Error('open PDF: the open PDF is not held in a SharedArrayBuffer, so each PDF worker clones it');
 
   await runInPage('OCR init', async (langPath) => {
     globalThis.df.scribe.opt.langPath = langPath;

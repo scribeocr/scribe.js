@@ -34,6 +34,8 @@ const SHARED_VITE_OPTIONS = {
   // local Tesseract trained data via fetch (used as a CDN replacement).
   server: {
     fs: { allow: ['.'] },
+    // Enable cross-origin isolation so browser tests exercise the default SharedArrayBuffer PDF path, matching the deployed web app and the desktop app.
+    headers: { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' },
   },
   // @scribe.js/canvas is a Node-only native binding. scribe.js only imports
   // it via `await import(...)` gated on `typeof process !== 'undefined'`,
