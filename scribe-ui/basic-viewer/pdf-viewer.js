@@ -634,8 +634,6 @@ function attachSheetDrag(sheet, handle, {
  * @property {string} name
  * @property {number} lastPage - 0-based page index the tab was left on.
  * @property {number} lastUse - Monotonic use counter from the tab's last activation.
- * @property {boolean} asleep - Worker pools are suspended while main-thread state is kept.
- * @property {boolean} waking - Worker pools are respawning during activation.
  * @property {?{kind: 'danger'|'warn', lead: string, text: string}} notice - Dismissible load message shown in a banner when the tab is active.
  * @property {0|1} group - 0 for the left lane, 1 for the right group.
  * @property {boolean} preview - Replaced by the next preview tab opened in the same group.
@@ -2431,7 +2429,7 @@ class ScribePDFViewer {
 
   /**
    * Replace `tab`'s document in place with `seed`, keeping its strip position, page, and zoom.
-   * @param {{doc: import('../../js/containers/scribeDoc.js').ScribeDoc, lastPage: number, asleep: boolean, waking: boolean}} tab
+   * @param {{doc: import('../../js/containers/scribeDoc.js').ScribeDoc, lastPage: number}} tab
    * @param {ProvisionalSeed} seed
    */
   async _replaceTabDoc(tab, seed) {
@@ -2440,8 +2438,6 @@ class ScribePDFViewer {
     const page = Math.min(seed.initialPage ?? tab.lastPage ?? 0, Math.max(0, doc.inputData.pageCount - 1));
     tab.doc = doc;
     tab.lastPage = page;
-    tab.asleep = false;
-    tab.waking = false;
     this._modes.rebase(tab);
     const g = this._rightGroup;
     if (this.doc === prev) {
@@ -2890,7 +2886,7 @@ class ScribePDFViewer {
    */
   _newTab(doc, name) {
     return {
-      doc, name, lastPage: 0, lastUse: ++this._tabUseCounter, asleep: false, waking: false, notice: null, group: 0, preview: false,
+      doc, name, lastPage: 0, lastUse: ++this._tabUseCounter, notice: null, group: 0, preview: false,
     };
   }
 
@@ -2971,9 +2967,8 @@ class ScribePDFViewer {
   }
 
   /**
-   * Suspend the worker pools of documents outside the warm set of most recently used tabs, marking those tabs asleep.
-   * A sleeping document keeps its main-thread state (text, edits, undo, thumbnails).
-   * Activating its tab respawns the pools.
+   * Suspend the worker pools of documents outside the warm set of most recently used tabs.
+   * A suspended document keeps its main-thread state (text, edits, undo, thumbnails), and its next render respawns the pool.
    */
   _applyTabResourcePolicy() {
     const warmN = this._phoneUi ? 1 : 3;
@@ -2984,16 +2979,13 @@ class ScribePDFViewer {
     // Cross-document page copies share image sources, so a cold tab's source can still feed a warm document's renders.
     const warmSources = new Set();
     for (const tab of warm) for (const src of tab.doc.images.sources.values()) warmSources.add(src);
-    let changed = false;
     for (const tab of this._tabs) {
       // Pool teardown would kill an in-flight text extraction, so still-extracting documents stay warm.
-      if (tab.view || warm.has(tab) || tab.waking || tab.doc._textReadySettle) continue;
-      let suspendedAny = false;
+      if (tab.view || warm.has(tab) || tab.doc._textReadySettle) continue;
       for (const src of tab.doc.images.sources.values()) {
         if (warmSources.has(src) || !src.scheduler) continue;
         if (!src.scheduler.busy) {
           src.suspend().catch(() => {});
-          suspendedAny = true;
         } else if (!src.sleepWhenIdle) {
           // Suspending a source drops its running renders, so a busy one sleeps once they settle.
           // Nothing will look at its staged renders meanwhile, and the policy comes back on the idle callback.
@@ -3005,12 +2997,7 @@ class ScribePDFViewer {
           });
         }
       }
-      if (suspendedAny && !tab.asleep) {
-        tab.asleep = true;
-        changed = true;
-      }
     }
-    if (changed) this._renderTabs();
   }
 
   /** Workers the active tier holds on this machine: three on twelve or more hardware threads, else two, and one on the phone. */
@@ -3294,23 +3281,16 @@ class ScribePDFViewer {
     const tab = this._tabs[i];
     this._activeTab = i;
     tab.lastUse = ++this._tabUseCounter;
-    if (tab.doc === this.doc && !tab.asleep) {
+    if (tab.doc === this.doc) {
       this._renderTabs();
       this._syncTabNotice();
       for (const inst of this._libraryInstances) inst.docOpened({ keepSurface });
       this._applyTabResourcePolicy();
       return;
     }
-    if (tab.asleep) tab.waking = true;
     this._renderTabs();
     this._syncTabNotice();
-    await this._wakeTab(tab);
     await this._setDoc(tab.doc, tab.lastPage, false, false, { keepSurface });
-    if (tab.waking) {
-      tab.waking = false;
-      tab.asleep = false;
-      this._renderTabs();
-    }
     this._applyTabResourcePolicy();
   }
 
@@ -4174,18 +4154,6 @@ class ScribePDFViewer {
   }
 
   /**
-   * Respawn a sleeping tab's suspended pool before its document attaches.
-   * @param {Object} tab
-   */
-  async _wakeTab(tab) {
-    if (!tab.waking || !tab.doc.images.pdfData) return;
-    const respawn = tab.doc.images.getPdfScheduler().catch(() => {
-      this._showToast(`Couldn't restart the page renderer for “${tab.name}” — pages will retry as they come into view.`);
-    });
-    await Promise.race([respawn, new Promise((resolve) => { setTimeout(resolve, 10000); })]);
-  }
-
-  /**
    * Show `tab` in the group to the right, at the page it was left on.
    * @param {Object} tab
    */
@@ -4203,7 +4171,7 @@ class ScribePDFViewer {
     if (tab.view) tab.lastPage = this.scribe.state.cp.n;
     tab.lastUse = ++this._tabUseCounter;
     this._setGroupNotice(null);
-    if (g.viewer.doc === tab.doc && !tab.asleep) {
+    if (g.viewer.doc === tab.doc) {
       // The document is the one shown, so an address is left for the caller to scroll to.
       // A stale placement must not stop that scroll.
       delete tab.openAddress;
@@ -4214,10 +4182,7 @@ class ScribePDFViewer {
       if (tab.view && prev !== tab) await this._showSideView(tab);
       return;
     }
-    if (tab.asleep) tab.waking = true;
     this._renderTabs();
-    await this._wakeTab(tab);
-    if (this._rightGroup !== g || g.active !== tab) return;
     g.viewer.doc = tab.doc;
     for (const inst of this._libraryInstances) inst.showingChanged();
     if (this._activeGroup === 1) this._disarmMarkers();
@@ -4253,11 +4218,6 @@ class ScribePDFViewer {
       tab.doc.textReady?.then(() => { if (this._rightGroup === g && g.viewer.doc === tab.doc) this._syncDocGatedControls(); }).catch(() => {});
     } else {
       this._groupDocChanged(g, tab.doc);
-    }
-    if (tab.waking) {
-      tab.waking = false;
-      tab.asleep = false;
-      this._renderTabs();
     }
     this._applyTabResourcePolicy();
     if (this._activeGroup === 1) this._syncPageBox();

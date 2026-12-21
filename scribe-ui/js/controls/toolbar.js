@@ -635,8 +635,6 @@ const TAB_FADE_WIDTH = 24;
  * A tab as the strip draws it.
  * @typedef {Object} StripTab
  * @property {string} name
- * @property {boolean} [asleep]
- * @property {boolean} [waking]
  * @property {boolean} [preview] - Preview tab.
  * @property {Object} [view] - A view item, a mode's second view of another tab's document.
  * @property {string} [icon] - Markup drawn before the name.
@@ -1020,7 +1018,6 @@ export function createTabStrip({
   function buildTab(tab, i, count, active) {
     const tabElem = document.createElement('div');
     tabElem.className = active ? 'scribe-tab active' : 'scribe-tab';
-    if (tab.asleep) tabElem.classList.add('asleep');
     if (tab.preview) {
       tabElem.classList.add('preview');
       tabElem.addEventListener('dblclick', () => { if (onKeep) onKeep(i); });
@@ -1028,7 +1025,7 @@ export function createTabStrip({
     const wide = !!tab.view && count === 1;
     if (tab.view) tabElem.classList.add('view');
     if (wide) tabElem.classList.add('wide');
-    tabElem.title = tab.asleep && !tab.waking ? `${tab.name} — asleep to save memory` : (tab.sub ? `${tab.name} · ${tab.sub}` : tab.name);
+    tabElem.title = tab.sub ? `${tab.name} · ${tab.sub}` : tab.name;
     tabElem.addEventListener('contextmenu', (event) => {
       event.preventDefault();
       openTabMenu(event.clientX, event.clientY, i, tab.name, count);
@@ -1058,24 +1055,17 @@ export function createTabStrip({
       tabElem.appendChild(sub);
     }
 
-    if (tab.waking) {
-      const spin = document.createElement('span');
-      spin.className = 'scribe-tab-spin';
-      tabElem.appendChild(spin);
-    } else {
-      const close = document.createElement('span');
-      close.className = 'scribe-tab-close';
-      close.textContent = '×';
-      close.role = 'button';
-      close.ariaLabel = tab.unsaved ? `Close ${tab.name}, which has unsaved edits` : `Close ${tab.name}`;
-      if (tab.unsaved) close.classList.add('unsaved');
-      tabElem.appendChild(close);
-      // Stop the click reaching the tab, so closing it never also selects it.
-      close.addEventListener('click', (event) => {
-        event.stopPropagation();
-        onClose(i);
-      });
-    }
+    const close = document.createElement('span');
+    close.className = 'scribe-tab-close';
+    close.textContent = '×';
+    close.role = 'button';
+    close.ariaLabel = tab.unsaved ? `Close ${tab.name}, which has unsaved edits` : `Close ${tab.name}`;
+    if (tab.unsaved) close.classList.add('unsaved');
+    tabElem.appendChild(close);
+    close.addEventListener('click', (event) => {
+      event.stopPropagation();
+      onClose(i);
+    });
 
     tabElem.addEventListener('click', () => {
       if (suppressClick) return;
@@ -3003,8 +2993,6 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       user-select: none;
     }
 
-    .${r} .scribe-tab.asleep .scribe-tab-name { color: var(--scribe-ink-3); }
-
     .${r} .scribe-tab-pin { display: flex; align-items: stretch; flex: none; }
     .${r} .scribe-tab-pin .scribe-tab { min-width: 0; }
     .${r} .scribe-tab-pin-sep { width: 1px; background: var(--scribe-line-strong); margin: 6px 4px; flex-shrink: 0; }
@@ -3058,20 +3046,6 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-tab-note::before { content: ''; position: absolute; top: -5px; left: 18px; width: 8px; height: 8px; background: var(--scribe-surface); border-left: 1px solid var(--scribe-line); border-top: 1px solid var(--scribe-line); transform: rotate(45deg); }
     .${r} .scribe-tab-note-action { background: none; border: none; border-radius: 7px; padding: 5px 9px; color: var(--scribe-accent); font-weight: 600; font-size: 13px; line-height: 1; font-family: inherit; cursor: pointer; }
     .${r} .scribe-tab-note-action:hover { background: var(--scribe-hover); }
-
-    .${r} .scribe-tab-spin {
-      flex: none;
-      width: 12px;
-      height: 12px;
-      border: 1.6px solid var(--scribe-ink-3);
-      border-top-color: transparent;
-      border-radius: 50%;
-      animation: scribe-tab-spin .7s linear infinite;
-    }
-    @keyframes scribe-tab-spin { to { transform: rotate(360deg); } }
-    @media (prefers-reduced-motion: reduce) {
-      .${r} .scribe-tab-spin { animation: none; opacity: .5; }
-    }
 
     .${r} .scribe-tab:hover {
       color: var(--scribe-ink);
