@@ -203,6 +203,11 @@ export class ViewerImageCache {
      */
     this._fromStored = new Set();
     /**
+     * Pages in the latest render window, mapped to their lane.
+     * @type {Map<number, 'display'|'prefetch'>}
+     */
+    this._renderWindow = new Map();
+    /**
      * Wrappers in `_srcRasters` taken from the document's stored raster.
      * @type {WeakSet<object>}
      */
@@ -692,7 +697,17 @@ export class ViewerImageCache {
       this._canvasLru.delete(n);
       this._canvasLru.add(n);
       viewer._releaseRasterWaiters(n);
-      if (this._fromStored.delete(n) && (this._srcWidths[n] ?? 0) !== this._wantSrcWidth(n)) this.addPageCanvas(n, lane);
+      if (this._fromStored.delete(n)) {
+        if ((this._srcWidths[n] ?? 0) !== this._wantSrcWidth(n)) this.addPageCanvas(n, lane);
+      } else {
+        // Re-render if zoom changed while this render was in flight, since any earlier re-raster saw pageCanvasProps[n] unset and treated the page as a cache hit.
+        const laneNow = this._renderWindow.get(n);
+        if (laneNow && this._usesViewerRaster() && (this._srcWidths[n] ?? 0) !== this._wantSrcWidth(n)
+          && !viewer.drag.isPinching && !viewer._rerasterTimer && !viewer._rasterDeferred
+          && !(this._iosDeepZoom() && n !== viewer.state.cp.n)) {
+          this.addPageCanvas(n, laneNow);
+        }
+      }
     }).catch(() => {
       // pageCanvasProps[n] stayed null, so the reuse check would read the leftover rejected promise as a cache hit and never re-render the page.
       if (this.pageCanvases[n] === canvasPromise) this.pageCanvases[n] = null;
@@ -824,6 +839,7 @@ export class ViewerImageCache {
     this._srcCompressPromises.length = 0;
     this._capUpgrades.length = 0;
     this._fromStored.clear();
+    this._renderWindow = new Map();
     this.dropRecognitionRaster();
     this._drawSettled.length = 0;
     this._iosRenderChain = Promise.resolve();
@@ -961,8 +977,16 @@ export class ViewerImageCache {
     }
 
     // A glide tail keeps its row, whose other page may still be rendering from the last full window.
-    const keep = currOnly ? new Set([curr, ...(row === null ? [] : viewer.rowPages(row))]) : new Set([...onScreen, ...beyond]);
-    viewer.doc.images.setViewerFocus?.(curr, keep, this);
+    /** @type {Map<number, 'display'|'prefetch'>} */
+    const wanted = new Map();
+    if (currOnly) {
+      for (const n of [curr, ...(row === null ? [] : viewer.rowPages(row))]) wanted.set(n, 'display');
+    } else {
+      for (const n of onScreen) wanted.set(n, 'display');
+      for (const n of beyond) wanted.set(n, 'prefetch');
+    }
+    this._renderWindow = wanted;
+    viewer.doc.images.setViewerFocus?.(curr, new Set(wanted.keys()), this);
 
     this.sweepCaches(curr);
 
