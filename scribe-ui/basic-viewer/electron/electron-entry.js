@@ -1,5 +1,5 @@
 import {
-  ScribeViewer, pdfViewer, handleHighlights, handleLoadFile,
+  ScribeViewer, pdfViewer, handleHighlights, offerShellFiles, loadShellFiles,
 } from '../example-app.js';
 import { scribe } from '../pdf-viewer.js';
 import { shortcutLabel } from '../../js/platform.js';
@@ -126,13 +126,33 @@ if (platform !== 'darwin') {
 let eventQueue = Promise.resolve();
 const enqueue = (fn) => { eventQueue = eventQueue.then(fn); };
 
-// The bytes arrive with the message, so the reader handleLoadFile expects is a pass-through.
-window.electronAPI.onLoadFile(({
-  file, name, bytes, page,
-}) => enqueue(() => handleLoadFile(file, page, async () => ({ buffer: bytes, name }))));
-window.electronAPI.onFileMissing(({ name, listed }) => pdfViewer._showToast(listed
-  ? `“${name}” is no longer there and was removed from Recent.`
-  : `Couldn't open “${name}” — the file is no longer there.`));
+window.electronAPI.onOpenOffer((offer) => enqueue(async () => {
+  const { want, shown } = await offerShellFiles(offer);
+  window.electronAPI.openWant(offer.batch, want, shown);
+}));
+// Wait for the whole batch before opening so a PDF pairs with any sidecar alongside it.
+/** @type {Map<number, Array<{id: number, file: string, name: string, bytes: Uint8Array, page: ?number}>>} */
+const arriving = new Map();
+window.electronAPI.onLoadFiles(({ batch, last, ...file }) => {
+  const files = arriving.get(batch) ?? [];
+  if (!last) {
+    files.push(file);
+    arriving.set(batch, files);
+    return;
+  }
+  arriving.delete(batch);
+  enqueue(() => loadShellFiles(files, (opened, failed) => window.electronAPI.openResult(batch, opened, failed)));
+});
+const UNSUPPORTED = (/** @type {string} */ name) => `Can't open “${name}”: only PDFs, PNG, JPEG or WebP images, and scanned-text files can be opened.`;
+/** @type {Object<string, (name: string, listed: boolean) => string>} */
+const REFUSALS = {
+  missing: (name, listed) => (listed ? `“${name}” is no longer there and was removed from Recent.` : `Couldn't open “${name}” — the file is no longer there.`),
+  'too-large': (name) => `Couldn't open “${name}” — files larger than 2 GB can't be opened.`,
+  unreadable: (name) => `Couldn't open “${name}” — the file couldn't be read.`,
+  unsupported: UNSUPPORTED,
+  'not-a-file': UNSUPPORTED,
+};
+window.electronAPI.onFileRefused(({ name, reason, listed }) => pdfViewer._showToast((REFUSALS[reason] ?? REFUSALS.unreadable)(name, listed)));
 window.electronAPI.onNavigate(({ page }) => enqueue(() => ScribeViewer.displayPage(page, true, false)));
 window.electronAPI.onHighlight(({ highlights }) => enqueue(() => handleHighlights(highlights)));
 

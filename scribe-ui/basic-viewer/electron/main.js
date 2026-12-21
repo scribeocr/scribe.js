@@ -1,5 +1,5 @@
 const {
-  app, BrowserWindow, ipcMain, powerMonitor, powerSaveBlocker, nativeTheme, Menu, shell, protocol, net, screen, session,
+  app, BrowserWindow, ipcMain, powerMonitor, powerSaveBlocker, nativeTheme, Menu, shell, protocol, net, screen, session, dialog,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -24,8 +24,11 @@ protocol.registerSchemesAsPrivileged([{
 /**
  * One open window and what the shell tracks about it.
  * @typedef {{win: import('electron').BrowserWindow, shuttingDown: boolean, rendererReady: boolean, closeQuery: boolean,
- *   menuState: ?MenuState, folderId: ?string, finish: ?(() => void), beginTeardown: ?(() => void), holdAwake: boolean}} WindowState
+ *   menuState: ?MenuState, folderId: ?string, finish: ?(() => void), beginTeardown: ?(() => void), holdAwake: boolean,
+ *   openDialog: boolean, heldFiles: Array<{file: string, page: ?number}>}} WindowState
  *   `holdAwake` is true while the window is running user-initiated text recognition.
+ *   `openDialog` is true while the window's Open dialog is up.
+ *   `heldFiles` are files to offer once the page has loaded.
  */
 /** @type {Map<number, WindowState>} */
 const windows = new Map();
@@ -232,7 +235,7 @@ function createWindow({ fresh = false } = {}) {
   });
   /** @type {WindowState} */
   const state = {
-    win, shuttingDown: false, rendererReady: false, closeQuery: false, menuState: null, folderId: null, finish: null, beginTeardown: null, holdAwake: false,
+    win, shuttingDown: false, rendererReady: false, closeQuery: false, menuState: null, folderId: null, finish: null, beginTeardown: null, holdAwake: false, openDialog: false, heldFiles: [],
   };
   windows.set(win.id, state);
   if (shellState.isMaximized && !cascade) win.maximize();
@@ -315,8 +318,12 @@ function createWindow({ fresh = false } = {}) {
 
   win.loadURL(`${APP_SCHEME}://bundle/scribe-ui/basic-viewer/electron/electron.html`);
 
-  win.webContents.on('render-process-gone', () => { state.rendererReady = false; });
+  win.webContents.on('render-process-gone', () => {
+    state.rendererReady = false;
+    dropBatchesOf(state);
+  });
   win.webContents.on('did-finish-load', () => {
+    dropBatchesOf(state);
     state.rendererReady = true;
     pushRecentFiles();
     // A focus change that arrived before the renderer listened was lost, so the window's role is restated here.
@@ -329,14 +336,17 @@ function createWindow({ fresh = false } = {}) {
       sendArgsToRenderer(launchArgs, state);
     }
     launchArgs = {};
+    if (state.heldFiles.length) offerFiles(state, state.heldFiles.splice(0));
     if (pendingMenuAction) {
-      runMenuAction(win, pendingMenuAction);
+      if (pendingMenuAction === 'open') showOpenDialogFor(state);
+      else runMenuAction(win, pendingMenuAction);
       pendingMenuAction = null;
     }
   });
 
   win.on('closed', () => {
     windows.delete(win.id);
+    dropBatchesOf(state);
     syncSleepBlocker();
     pushFoldersOpenElsewhere();
     if (quitting || process.platform !== 'darwin' || windows.size) return;
@@ -389,34 +399,172 @@ function sendArgsToRenderer(args, target = targetWindow()) {
 
   // Default: load file
   if (!args.file) return;
-  const file = path.resolve(args.file);
-  // Main reads the bytes itself, so no IPC channel accepts a filesystem path from the renderer.
-  // The path still rides along because the renderer uses it as the identity key for same-file navigation.
-  fs.promises.readFile(file).then((bytes) => {
-    if (win.isDestroyed()) return;
-    recordRecentFile(file);
-    // Send null instead of 0 when no page is specified so the renderer keeps an already-open tab on its current page.
-    const page = args.page === undefined ? NaN : Number(args.page);
-    win.webContents.send('load-file', {
-      file,
-      name: path.basename(file),
-      bytes,
-      page: Number.isInteger(page) ? page : null,
-    });
-  }).catch((err) => {
-    if (!isGone(err)) {
-      console.error(`Could not read ${file}: ${err.message}`);
-      return;
-    }
+  // Send null instead of 0 when no page is specified so the renderer keeps an already-open tab on its current page.
+  const page = args.page === undefined ? NaN : Number(args.page);
+  offerFiles(target, [{ file: path.resolve(args.file), page: Number.isInteger(page) ? page : null }]);
+}
+
+// Mirrors SUPPORTED_OPEN_EXT in pdf-viewer.js, which this CommonJS file cannot import and which ships apart from it in the packaged app.
+const OPEN_EXTENSIONS = new Set(['pdf', 'png', 'jpg', 'jpeg', 'webp', 'hocr', 'xml', 'html', 'htm', 'stext', 'gz', 'json', 'scribe']);
+// fs.promises.readFile refuses a larger file.
+const MAX_OPEN_BYTES = 2 ** 31 - 1;
+/** @param {string} file */
+const isDocPath = (file) => /\.(pdf|scribe)$/i.test(file);
+
+/**
+ * Files offered to a window's page and not yet reported on, by batch number.
+ * The renderer replies with these IDs so no IPC channel reads a filesystem path supplied by the renderer.
+ * @type {Map<number, {state: WindowState, stage: 'offered'|'loading', files: Map<number, {file: string, name: string, size: number, page: ?number}>}>}
+ */
+const openBatches = new Map();
+let nextBatch = 0;
+let nextFileId = 0;
+/** @param {WindowState} state */
+function dropBatchesOf(state) {
+  for (const [batch, b] of openBatches) if (b.state === state) openBatches.delete(batch);
+}
+/**
+ * Whether `ids` names files of `batch`, each once at most.
+ * @param {{files: Map<number, unknown>}} batch
+ * @param {unknown} ids
+ * @returns {ids is number[]}
+ */
+const idsOf = (batch, ids) => Array.isArray(ids) && ids.every((id) => Number.isInteger(id) && batch.files.has(id)) && new Set(ids).size === ids.length;
+
+/**
+ * Tell a window's page that a file was not opened.
+ * Removes the file from Recent when `reason` is `'missing'`.
+ * @param {WindowState} state
+ * @param {string} file
+ * @param {'missing'|'not-a-file'|'too-large'|'unsupported'|'unreadable'} reason
+ */
+function refuseFile(state, file, reason) {
+  let listed = false;
+  if (reason === 'missing') {
     const kept = shellState.recentFiles.filter((f) => fileKey(f) !== fileKey(file));
-    const listed = kept.length !== shellState.recentFiles.length;
+    listed = kept.length !== shellState.recentFiles.length;
     if (listed) {
       setRecentFiles(kept);
       pushRecentFiles();
     }
-    if (!win.isDestroyed()) win.webContents.send('file-missing', { name: path.basename(file), listed });
+  }
+  if (!state.win.isDestroyed()) state.win.webContents.send('file-refused', { name: path.basename(file), reason, listed });
+}
+
+/**
+ * Validate and offer files to a window's page.
+ * @param {WindowState} state
+ * @param {Array<{file: string, page: ?number}>} entries - Absolute paths chosen by the main process.
+ */
+async function offerFiles(state, entries) {
+  if (state.win.isDestroyed() || state.shuttingDown) return;
+  if (!state.rendererReady) {
+    state.heldFiles.push(...entries);
+    return;
+  }
+  const files = new Map();
+  for (const { file, page } of entries) {
+    if (!OPEN_EXTENSIONS.has(path.extname(file).slice(1).toLowerCase())) {
+      refuseFile(state, file, 'unsupported');
+      continue;
+    }
+    let stat;
+    try {
+      stat = await fs.promises.stat(file);
+    } catch (err) {
+      refuseFile(state, file, isGone(err) ? 'missing' : 'unreadable');
+      continue;
+    }
+    if (!stat.isFile()) refuseFile(state, file, 'not-a-file');
+    else if (stat.size > MAX_OPEN_BYTES) refuseFile(state, file, 'too-large');
+    else {
+      files.set(++nextFileId, {
+        file, name: path.basename(file), size: stat.size, page,
+      });
+    }
+  }
+  if (!files.size || state.win.isDestroyed()) return;
+  const batch = ++nextBatch;
+  openBatches.set(batch, { state, stage: 'offered', files });
+  state.win.webContents.send('open-offer', {
+    batch,
+    files: [...files].map(([id, f]) => ({
+      id, file: f.file, name: f.name, size: f.size, page: f.page,
+    })),
   });
 }
+
+ipcMain.on('open-want', (event, batch, want, shown) => {
+  const b = openBatches.get(batch);
+  const s = stateOf(event.sender);
+  if (!b || !s || b.state !== s || b.stage !== 'offered' || !idsOf(b, want) || !idsOf(b, shown)) return;
+  // Switch to loading synchronously before any await so a duplicate open-want cannot read and send the batch twice.
+  b.stage = 'loading';
+  for (const id of shown) {
+    const { file } = /** @type {{file: string}} */ (b.files.get(id));
+    if (isDocPath(file)) recordRecentFile(file);
+  }
+  if (!want.length) {
+    openBatches.delete(batch);
+    return;
+  }
+  (async () => {
+    for (const id of want) {
+      const f = /** @type {{file: string, name: string, page: ?number}} */ (b.files.get(id));
+      let bytes;
+      try {
+        bytes = await fs.promises.readFile(f.file);
+      } catch (err) {
+        if (!isGone(err)) console.error(`Could not read ${f.file}: ${err.message}`);
+        refuseFile(s, f.file, isGone(err) ? 'missing' : 'unreadable');
+        continue;
+      }
+      if (s.win.isDestroyed()) return;
+      s.win.webContents.send('load-files', {
+        batch, id, file: f.file, name: f.name, bytes, page: f.page,
+      });
+    }
+    if (!s.win.isDestroyed()) s.win.webContents.send('load-files', { batch, last: true });
+  })();
+});
+
+ipcMain.on('open-result', (event, batch, opened, failed) => {
+  const b = openBatches.get(batch);
+  const s = stateOf(event.sender);
+  if (!b || !s || b.state !== s || b.stage !== 'loading' || !idsOf(b, opened) || !idsOf(b, failed)) return;
+  openBatches.delete(batch);
+  /** @param {number} id */
+  const pathOf = (id) => /** @type {{file: string}} */ (b.files.get(id)).file;
+  for (const file of opened.map(pathOf)) if (isDocPath(file)) recordRecentFile(file);
+  const gone = failed.map(pathOf).filter(isDocPath).map(fileKey);
+  const kept = shellState.recentFiles.filter((f) => !gone.includes(fileKey(f)));
+  if (kept.length !== shellState.recentFiles.length) {
+    setRecentFiles(kept);
+    pushRecentFiles();
+  }
+});
+
+/**
+ * Show the native Open dialog for a window and offer the selected files to it.
+ * @param {?WindowState} state
+ */
+async function showOpenDialogFor(state) {
+  if (!state || state.openDialog || state.win.isDestroyed()) return;
+  state.openDialog = true;
+  let picked;
+  try {
+    picked = await dialog.showOpenDialog(state.win, {
+      properties: ['openFile', 'multiSelections'],
+      // Omit an All Files filter because offerFiles rejects any file whose extension is not in OPEN_EXTENSIONS.
+      filters: [{ name: 'Documents and images', extensions: [...OPEN_EXTENSIONS] }],
+    });
+  } finally {
+    state.openDialog = false;
+  }
+  if (picked.canceled) return;
+  offerFiles(state, picked.filePaths.map((file) => ({ file, page: null })));
+}
+ipcMain.on('open-file-dialog', (event) => { showOpenDialogFor(stateOf(event.sender)); });
 
 let closeFolderLabel = 'Close Folder';
 let closeTabShown = false;
@@ -453,7 +601,16 @@ function buildAppMenu(closeLabel, closeTab) {
       label: 'File',
       submenu: [
         { id: 'new-window', label: 'New Window', accelerator: 'CmdOrCtrl+N', click: () => createWindow({ fresh: true }) },
-        { id: 'open', label: 'Open…', accelerator: 'CmdOrCtrl+O', click: send('open') },
+        {
+          id: 'open',
+          label: 'Open…',
+          accelerator: 'CmdOrCtrl+O',
+          click: () => {
+            const target = targetWindow();
+            if (target) showOpenDialogFor(target);
+            else send('open')();
+          },
+        },
         { label: 'Open Recent', role: 'recentDocuments', submenu: [{ label: 'Clear Menu', role: 'clearRecentDocuments' }] },
         { id: 'open-folder', label: 'Open Folder…', enabled: false, click: send('open-folder') },
         { id: 'close-folder', label: closeLabel, enabled: false, click: send('close-folder') },

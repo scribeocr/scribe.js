@@ -1179,6 +1179,9 @@ class ScribePDFViewer {
     this._print = null;
     /** @type {?ReturnType<typeof createOpenControls>} */
     this._open = null;
+    const openFileDialog = /** @type {Window & {electronAPI?: {openFileDialog?: () => void}}} */ (window).electronAPI?.openFileDialog;
+    /** @type {?(() => void)} */
+    this._openPicker = typeof openFileDialog === 'function' ? () => openFileDialog() : null;
     /** @type {?ReturnType<typeof createAppMenu>} */
     this._appMenu = null;
     /** @type {?ReturnType<typeof createTabStrip>} */
@@ -1296,7 +1299,7 @@ class ScribePDFViewer {
       const rotate = createRotateControls(barViewer);
       const print = createPrintControls(this.scribe, this.pdfViewerElem);
       this._print = print;
-      const open = createOpenControls(this.scribe, this.pdfViewerElem, (files) => this.openFiles(files));
+      const open = createOpenControls(this.scribe, this.pdfViewerElem, (files) => this.openFiles(files), this._openPicker);
       this._open = open;
 
       // The hidden Open and Print controls stay in the DOM so their file input, Ctrl/Cmd+O and +P shortcuts, and busy state keep working.
@@ -1503,6 +1506,7 @@ class ScribePDFViewer {
         height: initHeight - this.toolbarHeight,
         top: this.toolbarHeight,
         onFiles: (files) => this.openFiles(files),
+        openPicker: this._openPicker,
       });
       this.pdfViewerElem.appendChild(dropZone);
       this.dropZone = dropZone;
@@ -2723,15 +2727,21 @@ class ScribePDFViewer {
    * All non-PDF files (images, OCR, `.scribe`) are opened together into a single document/tab, the way the core import combines them.
    * The last opened tab becomes active.
    * @param {File[] | FileList} files
-   * @param {{group?: 0|1, onOpenFailed?: (name: string) => void, initialPage?: number}} [options] - `group` is the editor group the tabs open in, which becomes the active group.
+   * @param {{group?: 0|1, onOpenFailed?: (name: string) => void, initialPage?: number,
+   *   onOutcome?: (outcome: {opened: Array<{file: ?File, tab: ?ViewerTab}>, failed: File[]}) => void}} [options] - `group` is the editor group the tabs open in, which becomes the active group.
    *   The tabs open in the lane without it, and the active group stays as it is.
    *   `onOpenFailed` is called in place of the viewer's toast, with the name of a file whose bytes could not be opened.
    *   `initialPage` is the 0-based starting page index for each opened document, clamped to its page range and defaulting to 0.
+   *   `onOutcome` is called once after all files finish opening and tabs are created, before deferred text extraction completes.
+   *   Each `opened` entry has the source `file` (the PDF, the sole non-PDF file, or null for a multi-file group) and its `tab` (null for a portfolio).
+   *   `failed` lists every file whose document could not be loaded.
    * @returns {Promise<ViewerTab[]>} The tabs opened, in file order.
    *   Files that could not be opened add no tab.
    *   A PDF portfolio opens in the document library view instead of creating a tab.
    */
-  async openFiles(files, { group, onOpenFailed, initialPage } = {}) {
+  async openFiles(files, {
+    group, onOpenFailed, initialPage, onOutcome,
+  } = {}) {
     const list = Array.from(files || []);
     if (list.length === 0) return [];
 
@@ -2762,8 +2772,12 @@ class ScribePDFViewer {
       others = others.filter((f) => !taken.has(f.name || ''));
     }
 
-    /** @type {Array<{ doc: import('../../js/containers/scribeDoc.js').ScribeDoc, name: string, notice?: ?{kind: 'danger'|'warn', lead: string, text: string} }>} */
+    /** @type {Array<{ doc: import('../../js/containers/scribeDoc.js').ScribeDoc, name: string, file: ?File, notice?: ?{kind: 'danger'|'warn', lead: string, text: string} }>} */
     const opened = [];
+    /** @type {File[]} The files whose document could not be loaded. */
+    const failed = [];
+    /** @type {File[]} The PDFs that opened as portfolios, which get no tab here. */
+    const portfolios = [];
     /** @param {number} n */
     const pages = (n) => `${n} page${n === 1 ? '' : 's'}`;
     for (const pdf of pdfs) {
@@ -2802,18 +2816,20 @@ class ScribePDFViewer {
           // A portfolio's page is only its cover sheet, so the files inside are what opens.
           startText();
           await this._openPortfolio(doc, pdf.name || 'Portfolio');
+          portfolios.push(pdf);
           continue;
         }
         if (textFileUsed) this._textFileDocs.add(doc);
         const match = doc.inputData.ocrPageMatch;
         if (match) notice = { kind: 'warn', lead: 'Text misalignment repaired', text: `PDF has ${pages(doc.inputData.pageCount)}, text data has ${pages(match.ocrPages)}. Text data auto-aligned with PDF.` };
         opened.push({
-          doc, name: pdf.name || 'Document', notice, startText,
+          doc, name: pdf.name || 'Document', file: pdf, notice, startText,
         });
       } catch (err) {
         // The cause is unknown here (a read error like NotFound, unusable bytes, an internal format we don't handle, ...), so the message stays generic.
         console.error(`Failed to open ${pdf.name}:`, err);
         if (doc) await doc.close().catch(() => {});
+        failed.push(pdf);
         if (onOpenFailed) onOpenFailed(pdf.name || '');
         else this._showToast(`Couldn't open “${pdf.name}” — the file couldn't be loaded.`);
       }
@@ -2830,17 +2846,21 @@ class ScribePDFViewer {
         if (!doc || doc.inputData.pageCount === 0) throw new Error('no pages');
         if (others.some((f) => !IMAGE_EXTENSIONS.includes(extOf(f)) && extOf(f) !== 'scribe')) this._textFileDocs.add(doc);
         const name = others.length === 1 ? others[0].name : `${others[0].name} +${others.length - 1}`;
-        opened.push({ doc, name });
+        opened.push({ doc, name, file: others.length === 1 ? others[0] : null });
       } catch (err) {
         console.error('Failed to open files:', err);
         if (doc) await doc.close().catch(() => {});
+        failed.push(...others);
         const single = others.length === 1;
         const label = single ? `“${others[0].name}”` : 'the selected files';
         if (onOpenFailed) onOpenFailed(single ? others[0].name || '' : label);
         else this._showToast(`Couldn't open ${label} — ${single ? 'the file' : 'they'} couldn't be loaded.`);
       }
     }
-    if (opened.length === 0) return [];
+    if (opened.length === 0) {
+      if (onOutcome) onOutcome({ opened: portfolios.map((file) => ({ file, tab: null })), failed });
+      return [];
+    }
 
     const tabGroup = group === 1 && !this._phoneUi && this._tabStrip ? 1 : 0;
     if (tabGroup === 1 && !this._rightGroup) this._openGroup({ program: true });
@@ -2850,6 +2870,8 @@ class ScribePDFViewer {
       ...this._newTab(t.doc, t.name), notice: t.notice || null, group: tabGroup, lastPage: Math.min(startPage, Math.max(0, t.doc.inputData.pageCount - 1)),
     }));
     this._tabs.push(...tabs);
+    // Fire before awaiting `doc.textReady`, which can take minutes on large scans, so callers recording opened files do not stall on text extraction.
+    if (onOutcome) onOutcome({ opened: [...portfolios.map((file) => ({ file, tab: null })), ...opened.map((t, i) => ({ file: t.file, tab: tabs[i] }))], failed });
     await this._activateTab(this._tabs.length - 1);
     if (group !== undefined) this._setActiveGroup(tabGroup);
     // The active tab has asked for its first screen, so the parse pumps may start behind it.

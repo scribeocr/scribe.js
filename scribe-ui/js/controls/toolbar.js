@@ -424,14 +424,15 @@ export const OPEN_SVG = appMenuIcon('<path d="M2.5 4.5a1 1 0 0 1 1-1h2l1 1h6a1 1
 export const RECENT_SVG = appMenuIcon('<circle cx="7.5" cy="7.5" r="5"/><path d="M7.5 4.5v3l2 2"/>');
 
 /**
- * Build the "Open" control: a button (and a hidden multi-file input) that hands the chosen files to `onFiles`,
- * plus a scoped Ctrl/Cmd+O shortcut that opens the same picker.
+ * Build the Open button, hidden multi-file input, and scoped Ctrl/Cmd+O shortcut.
  * @param {import('../../viewer.js').ScribeViewer} scribe
  * @param {HTMLElement} rootElem - The app's root element (used to scope the Ctrl/Cmd+O shortcut).
  * @param {(files: File[]) => void} onFiles - Called with the chosen files.
+ * @param {?(() => void)} [openPicker] - Custom file picker (such as a native desktop dialog) used instead of the hidden file input.
+ *   When provided, chosen files are delivered by the host rather than `onFiles`.
  * @returns {{ openControls: HTMLSpanElement, openElem: HTMLSpanElement, installOpenShortcut: () => (() => void) }}
  */
-export function createOpenControls(scribe, rootElem, onFiles) {
+export function createOpenControls(scribe, rootElem, onFiles, openPicker = null) {
   const openControls = document.createElement('span');
   const openElem = makeIconButton('Open', OPEN_SVG);
   openControls.appendChild(openElem);
@@ -442,7 +443,8 @@ export function createOpenControls(scribe, rootElem, onFiles) {
   inputElem.style.display = 'none';
   openControls.appendChild(inputElem);
 
-  openElem.addEventListener('click', () => inputElem.click());
+  const pick = openPicker ?? (() => inputElem.click());
+  openElem.addEventListener('click', pick);
   inputElem.addEventListener('change', () => {
     if (inputElem.files && inputElem.files.length > 0) onFiles([...inputElem.files]);
     // Clear so picking the same file again still fires `change`.
@@ -464,7 +466,7 @@ export function createOpenControls(scribe, rootElem, onFiles) {
       const inScope = scribe.opt.keyboardScope === 'global' ? isActive : (insideThis || isActive);
       if (!inScope) return;
       event.preventDefault();
-      inputElem.click();
+      pick();
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);

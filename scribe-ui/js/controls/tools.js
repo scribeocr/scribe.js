@@ -2901,12 +2901,13 @@ export function createRedactTool(initialViewer, rootElem, { onMark } = {}) {
  * @param {string} [cfg.buttonLabel]
  * @param {string} [cfg.hint] - The line under the button.
  * @param {string} [cfg.loadingLabel] - The line beside the spinner while `onFiles` runs.
+ * @param {?(() => void)} [cfg.openPicker] - Custom file picker (such as a native desktop dialog) used instead of the hidden file input.
  * @returns {{ dropZone: HTMLDivElement, openFileInputElem: HTMLInputElement }}
  */
 export function createDropZone({
   width, height, top, onFiles,
   title: titleText = 'Drop a PDF to get started', titleTouch = 'Open a PDF to get started', buttonLabel = 'Choose file',
-  hint: hintText = 'or drag a file anywhere', loadingLabel = 'Opening…',
+  hint: hintText = 'or drag a file anywhere', loadingLabel = 'Opening…', openPicker = null,
 }) {
   const dropZone = document.createElement('div');
   dropZone.className = 'scribe-drop-zone';
@@ -2945,6 +2946,14 @@ export function createDropZone({
   const buttonText = document.createElement('span');
   buttonText.textContent = buttonLabel;
   button.append(buttonText, openFileInputElem);
+  // Ignore clicks dispatched directly on `openFileInputElem` as they bubble through the label so callers can still trigger the file input.
+  if (openPicker) {
+    button.addEventListener('click', (event) => {
+      if (event.target === openFileInputElem) return;
+      event.preventDefault();
+      openPicker();
+    });
+  }
 
   const hint = document.createElement('div');
   hint.className = 'scribe-drop-hint';

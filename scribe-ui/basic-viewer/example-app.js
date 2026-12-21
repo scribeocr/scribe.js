@@ -6,6 +6,7 @@
 import {
   scribe, ScribeViewer, ScribePDFViewer, applyHighlight,
 } from './pdf-viewer.js';
+import { filesNamedForPdf } from '../js/controls/tools.js';
 import { DOCUMENT_LIBRARY, AUTOMATE } from '../devFlags.js';
 
 const pdfViewerContElem = /** @type {HTMLDivElement|null} */(document.getElementById('pdfViewerCont'));
@@ -59,6 +60,23 @@ window.addEventListener('vite:preloadError', () => {
 });
 
 /**
+ * Bring the tab open from `file` forward and turn it to `page`.
+ * @param {ScribePDFViewer} viewer
+ * @param {string} file - The path the tab was opened from.
+ * @param {?number} page - 0-based page to show, or null to keep the tab's page.
+ * @returns {Promise<boolean>} Whether a tab was open from the file.
+ */
+async function bringTabForward(viewer, file, page) {
+  const openTab = viewer._tabs.find((t) => t.filePath === file);
+  if (!openTab) return false;
+  await viewer._activateTab(viewer._tabs.indexOf(openTab));
+  viewer._setActiveGroup(openTab.group || 0);
+  const shown = viewer._viewerShowing(openTab.doc) ?? viewer.scribe;
+  if (page != null && shown.state.cp.n !== page) await shown.displayPage(page, true, false);
+  return true;
+}
+
+/**
  * Open `file` in a tab, or bring its tab forward if it is already open.
  * @param {string} file - Absolute path used to match later loads of the same file.
  * @param {?number} page - 0-based page index to show.
@@ -69,15 +87,7 @@ window.addEventListener('vite:preloadError', () => {
 async function handleLoadFile(file, page, readFileFn, { onOpenFailed } = {}) {
   if (!pdfViewer) throw new Error('handleLoadFile requires the auto-instantiated viewer. Use ScribePDFViewer + openFiles directly when embedding.');
   if (pdfViewer.dropZone) pdfViewer.dropZone.style.display = 'none';
-
-  const openTab = pdfViewer._tabs.find((t) => t.filePath === file);
-  if (openTab) {
-    await pdfViewer._activateTab(pdfViewer._tabs.indexOf(openTab));
-    pdfViewer._setActiveGroup(openTab.group || 0);
-    const shown = pdfViewer._viewerShowing(openTab.doc) ?? pdfViewer.scribe;
-    if (page != null && shown.state.cp.n !== page) await shown.displayPage(page, true, false);
-    return;
-  }
+  if (await bringTabForward(pdfViewer, file, page)) return;
   const { buffer, name } = await readFileFn(file);
   // The type decides how the viewer opens the file, so a .scribe session file must not be labeled a PDF.
   const fileObj = new File([buffer], name, { type: /\.pdf$/i.test(name) ? 'application/pdf' : '' });
@@ -85,6 +95,84 @@ async function handleLoadFile(file, page, readFileFn, { onOpenFailed } = {}) {
   // The user can copy the tab into the document library while openFiles awaits textReady.
   // Leave filePath unset then so reopening the original file does not activate the document library copy.
   if (tab && tab.libraryOwner == null) tab.filePath = file;
+}
+
+/**
+ * A file a desktop shell picked or was asked to open, as its main process describes it.
+ * @typedef {{id: number, file: string, name: string, page: ?number}} ShellFile
+ */
+
+/** @param {string} name */
+const isShellDoc = (name) => /\.(pdf|scribe)$/i.test(name);
+
+/**
+ * Bring forward already-open tabs for standalone documents in `files` and split them from the rest.
+ * A PDF paired with a matching sidecar stays in `left` so it reopens with that sidecar.
+ * @template {ShellFile} T
+ * @param {ScribePDFViewer} viewer
+ * @param {T[]} files
+ * @returns {Promise<{shown: T[], left: T[]}>}
+ */
+async function splitShellFiles(viewer, files) {
+  const names = files.map((f) => f.name);
+  /** @type {T[]} */
+  const shown = [];
+  /** @type {T[]} */
+  const left = [];
+  for (const f of files) {
+    const named = /\.pdf$/i.test(f.name) ? filesNamedForPdf(f.name, names) : null;
+    const alone = isShellDoc(f.name) && !(named && (named.ocrFiles.length > 0 || named.scribeFiles.length > 0));
+    if (alone && await bringTabForward(viewer, f.file, f.page)) shown.push(f);
+    else left.push(f);
+  }
+  return { shown, left };
+}
+
+/**
+ * Bring forward already-open tabs for a desktop shell's file offer and report which offered files still need to be read.
+ * @param {{files: ShellFile[]}} offer
+ * @returns {Promise<{want: number[], shown: number[]}>} The ids to read and the ids brought forward, each in offer order.
+ */
+async function offerShellFiles({ files }) {
+  if (!pdfViewer) throw new Error('offerShellFiles requires the auto-instantiated viewer.');
+  const { shown, left } = await splitShellFiles(pdfViewer, files);
+  return { want: left.map((f) => f.id), shown: shown.map((f) => f.id) };
+}
+
+/**
+ * Open the files a desktop shell read for one offer and report which succeeded or failed.
+ * @param {Array<ShellFile & {bytes: ArrayBuffer | Uint8Array}>} files
+ * @param {(opened: number[], failed: number[]) => void} report - Called once before document text loads, with opened (or brought-forward) and failed `.pdf`/`.scribe` ids.
+ */
+async function loadShellFiles(files, report) {
+  if (!pdfViewer) throw new Error('loadShellFiles requires the auto-instantiated viewer.');
+  if (pdfViewer.dropZone) pdfViewer.dropZone.style.display = 'none';
+  // Re-check because another open of the same path may have finished while the shell was reading these files.
+  const { shown, left } = await splitShellFiles(pdfViewer, files);
+  const openedIds = shown.filter((f) => isShellDoc(f.name)).map((f) => f.id);
+  if (left.length === 0) {
+    report(openedIds, []);
+    return;
+  }
+  const byFile = new Map(left.map((f) => [new File([f.bytes], f.name, { type: /\.pdf$/i.test(f.name) ? 'application/pdf' : '' }), f]));
+  await pdfViewer.openFiles([...byFile.keys()], {
+    initialPage: left[0].page ?? 0,
+    onOutcome: ({ opened, failed }) => {
+      for (const { file, tab } of opened) {
+        const entry = file && byFile.get(file);
+        if (!entry || !isShellDoc(entry.name)) continue;
+        // Copying a tab into the document library clears tab.filePath, so setting it here before text loads is safe.
+        if (tab && tab.libraryOwner == null) tab.filePath = entry.file;
+        openedIds.push(entry.id);
+      }
+      const failedIds = [];
+      for (const file of failed) {
+        const entry = byFile.get(file);
+        if (entry && isShellDoc(entry.name)) failedIds.push(entry.id);
+      }
+      report(openedIds, failedIds);
+    },
+  });
 }
 
 async function handleHighlights(highlights) {
@@ -133,5 +221,5 @@ async function handleHighlights(highlights) {
 }
 
 export {
-  scribe, ScribeViewer, applyHighlight, pdfViewer, ScribePDFViewer, handleLoadFile, handleHighlights,
+  scribe, ScribeViewer, applyHighlight, pdfViewer, ScribePDFViewer, handleLoadFile, handleHighlights, offerShellFiles, loadShellFiles,
 };
