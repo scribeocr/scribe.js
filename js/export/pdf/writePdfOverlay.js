@@ -650,9 +650,12 @@ export async function overlayPdfText({
   }
 
   if (allNewObjects.length === 0) {
-    // The returned PDF must not alias the worker pool's shared memory.
-    if (typeof SharedArrayBuffer !== 'undefined' && pdfBytes.buffer instanceof SharedArrayBuffer) return pdfBytes.slice();
-    return basePdfData;
+    if (basePdfData instanceof ArrayBuffer) return basePdfData;
+    const shared = typeof SharedArrayBuffer !== 'undefined' && pdfBytes.buffer instanceof SharedArrayBuffer;
+    if (!shared && pdfBytes.byteOffset === 0 && pdfBytes.byteLength === pdfBytes.buffer.byteLength) return pdfBytes.buffer;
+    const copy = new Uint8Array(pdfBytes.byteLength);
+    copy.set(pdfBytes);
+    return copy.buffer;
   }
 
   // A candidate the updated document still reaches is spared from the in-place scrub below, because another page can still draw it.

@@ -6,7 +6,7 @@ import {
   acquireWorkers, releaseWorkers, destroyAllPdfWorkers, poolCap, poolRoom, poolStats,
 } from '../../js/pdfWorkerPool.js';
 import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
-import { ASSETS_PATH } from './_paths.js';
+import { ASSETS_PATH, readAssetBytes } from './_paths.js';
 
 // The lease size is pinned so the crash-containment counts below are exact on any machine.
 scribe.opt.workerN = 3;
@@ -159,5 +159,102 @@ describe('Shared PDF worker pool capacity', () => {
       await pinned.close();
     }
     expect(poolStats().leased, 'every worker is back once the leases and documents are released').toBe(0);
+  }, 60000);
+});
+
+describe('Shared PDF worker pool byte sharing', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  afterAll(async () => {
+    await scribe.terminate();
+  });
+
+  /** Count every `SharedArrayBuffer` allocation of `size` bytes made after this call. */
+  const countAllocations = (size) => {
+    const Real = SharedArrayBuffer;
+    const sizes = [];
+    class Spy extends Real {
+      constructor(n, o) {
+        super(n, o);
+        sizes.push(n);
+      }
+    }
+    vi.stubGlobal('SharedArrayBuffer', Spy);
+    return () => sizes.filter((n) => n === size).length;
+  };
+
+  /** Width and height a PNG's header declares. */
+  const pngSize = (bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return [view.getUint32(16), view.getUint32(20)];
+  };
+
+  test('a document opened from a File holds one shared copy of its bytes through lease growth, shrink, suspend and wake, and exports plain memory', async () => {
+    const bytes = await readAssetBytes(`${ASSETS_PATH}/academic_article_1.pdf`);
+    const fullCopies = countAllocations(bytes.byteLength);
+    const doc = await scribe.openDocument([new File([bytes], 'academic_article_1.pdf', { type: 'application/pdf' })], { pdfWorkerN: 1, usePdfSharedBuffer: true });
+    const view = doc.images.pdfData;
+    expect([view instanceof Uint8Array, view.buffer instanceof SharedArrayBuffer, view.byteLength, fullCopies()],
+      'the open keeps the document\'s bytes as one shared view and copies the file once').toEqual([true, true, 14663, 1]);
+    await doc.images.setWorkerTarget(3);
+    expect([(await doc.images.getPdfScheduler()).workers.length, fullCopies(), doc.images.pdfData === view],
+      'a promotion copies nothing and the new workers read the same shared buffer').toEqual([3, 1, true]);
+    await doc.images.setWorkerTarget(1);
+    await doc.images.setWorkerTarget(3);
+    expect(fullCopies(), 'a second promotion copies nothing').toBe(1);
+    const src = doc.images.sources.get(doc.images.primarySourceId);
+    await src.suspend();
+    expect(src.scheduler, 'precondition: the suspended source has no pool').toBe(null);
+    const woken = await doc.images.getPdfScheduler();
+    const render = await woken.renderPdfPage({ pageIndex: 0, targetWidth: 300, outputFormat: 'png' }, 'background');
+    expect([fullCopies(), doc.images.pdfData === view, render.ok, pngSize(render.bytes)],
+      'a woken document reloads its shared view without a copy and its worker renders the page').toEqual([1, true, true, [300, 445]]);
+    const pdf = await doc.exportData('pdf', { displayMode: 'invis', addOverlay: true });
+    expect([pdf instanceof ArrayBuffer, pdf.byteLength], 'an export of an unchanged document is plain memory of the file\'s size, not the shared view').toEqual([true, 14663]);
+    const back = await scribe.openDocument([new File([pdf], 'back.pdf', { type: 'application/pdf' })], { pdfWorkerN: 1 });
+    expect((await back.exportData('text')).length, 'the exported PDF reads back whole').toBe(3375);
+    await back.close();
+    await doc.close();
+  }, 60000);
+
+  test('a source restored from saved work reads its bytes once into one shared view and reuses it at its next wake', async () => {
+    const bytes = await readAssetBytes(`${ASSETS_PATH}/academic_article_1.pdf`);
+    const fullCopies = countAllocations(bytes.byteLength);
+    const doc = await scribe.openDocument([`${ASSETS_PATH}/academic_article_1.pdf`], { pdfWorkerN: 1 });
+    const base = fullCopies();
+    let reads = 0;
+    const src = doc.images.addSavedSource(1, async () => {
+      reads += 1;
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    });
+    const first = await src.getScheduler();
+    const r1 = await first.renderPdfPage({ pageIndex: 0, targetWidth: 300, outputFormat: 'png' }, 'background');
+    expect([src.pdfData instanceof Uint8Array, src.pdfData.buffer instanceof SharedArrayBuffer, src.loadBytes, fullCopies() - base, reads, r1.ok, pngSize(r1.bytes)],
+      'the first wake reads the stored PDF once into one shared view, drops the reader, and renders').toEqual([true, true, null, 1, 1, true, [300, 445]]);
+    const view = src.pdfData;
+    await src.suspend();
+    const second = await src.getScheduler();
+    const r2 = await second.renderPdfPage({ pageIndex: 0, targetWidth: 300, outputFormat: 'png' }, 'background');
+    expect([fullCopies() - base, reads, src.pdfData === view, r2.ok, pngSize(r2.bytes)],
+      'the second wake reloads the shared view with no read and no copy, and renders').toEqual([1, 1, true, true, [300, 445]]);
+    await doc.close();
+  }, 60000);
+
+  test('a document opened with usePdfSharedBuffer false stays unshared through lease growth and wake', async () => {
+    const bytes = await readAssetBytes(`${ASSETS_PATH}/academic_article_1.pdf`);
+    const fullCopies = countAllocations(bytes.byteLength);
+    const doc = await scribe.openDocument([new File([bytes], 'academic_article_1.pdf', { type: 'application/pdf' })], { pdfWorkerN: 1, usePdfSharedBuffer: false });
+    expect([doc.images.pdfData instanceof ArrayBuffer, fullCopies()], 'the open keeps a plain buffer and allocates no shared memory').toEqual([true, 0]);
+    await doc.images.setWorkerTarget(3);
+    expect([(await doc.images.getPdfScheduler()).workers.length, fullCopies()], 'a promotion clones the plain buffer to the new workers and allocates no shared memory').toEqual([3, 0]);
+    const src = doc.images.sources.get(doc.images.primarySourceId);
+    await src.suspend();
+    const woken = await doc.images.getPdfScheduler();
+    const render = await woken.renderPdfPage({ pageIndex: 0, targetWidth: 300, outputFormat: 'png' }, 'background');
+    expect([fullCopies(), doc.images.pdfData instanceof ArrayBuffer, render.ok, pngSize(render.bytes)],
+      'a wake reloads the plain buffer, allocates no shared memory, and renders').toEqual([0, true, true, [300, 445]]);
+    await doc.close();
   }, 60000);
 });

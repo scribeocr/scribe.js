@@ -10817,7 +10817,8 @@ export function createLibraryInstance(viewer, opts) {
     const fromIndex = viewer._tabs.indexOf(tab);
     if (fromIndex < 0) return;
     const fileName = /\.pdf$/i.test(tab.name) ? tab.name : `${tab.name}.pdf`;
-    const file = new File([bytes], fileName, { type: 'application/pdf', lastModified: Date.now() });
+    const plain = typeof SharedArrayBuffer !== 'undefined' && bytes instanceof Uint8Array && bytes.buffer instanceof SharedArrayBuffer ? bytes.slice() : bytes;
+    const file = new File([plain], fileName, { type: 'application/pdf', lastModified: Date.now() });
     let relPath;
     try {
       relPath = await store.importSourceFile(fileName, file, '');

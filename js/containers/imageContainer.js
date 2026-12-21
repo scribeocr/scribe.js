@@ -81,24 +81,6 @@ function poolCanShare(scheduler) {
   return scheduler instanceof PdfScheduler && scheduler.workers.length > 0 && canUseSharedArrayBuffer();
 }
 
-/**
- * The bytes to hand a scheduler's `loadPdfInAllWorkers`.
- * @param {ArrayBuffer | Uint8Array} pdfData
- * @param {boolean} usePdfSharedBuffer
- * @param {import('../pdfWorkerMain.js').PdfScheduler | import('../pdfWorkerMain.js').PdfSchedulerInProcess} scheduler
- * @returns {Uint8Array}
- */
-function pdfBytesForScheduler(pdfData, usePdfSharedBuffer, scheduler) {
-  const bytes = pdfData instanceof Uint8Array ? pdfData : new Uint8Array(pdfData);
-  if (typeof SharedArrayBuffer !== 'undefined' && bytes.buffer instanceof SharedArrayBuffer) return bytes;
-  if (usePdfSharedBuffer && poolCanShare(scheduler)) {
-    const shared = new Uint8Array(new SharedArrayBuffer(bytes.byteLength));
-    shared.set(bytes);
-    return shared;
-  }
-  return bytes;
-}
-
 let renderSourceIdCounter = 0;
 
 /** The renderer's decoded-image cache budget for a lease above one worker, the document the reader is moving around in. */
@@ -148,8 +130,9 @@ export class RenderSource {
 
   /**
    * Original PDF bytes.
-   * It can alias the worker pool's shared memory, so it must never be written to.
-   * Null for a source restored from saved work until `bytes` first reads them.
+   * May be a `Uint8Array` backed by a `SharedArrayBuffer` shared with PDF workers, so treat it as read-only.
+   * Copy a shared view with `slice()` before passing it to APIs that reject shared buffers, such as `Blob`, `File`, digests, or file writes.
+   * Null for a source restored from saved work until loaded.
    * @type {?(ArrayBuffer | Uint8Array)}
    */
   pdfData = null;
@@ -160,6 +143,9 @@ export class RenderSource {
    * @type {?() => Promise<?(ArrayBuffer | Uint8Array)>}
    */
   loadBytes = null;
+
+  /** @type {boolean} Whether to share PDF bytes across workers using a `SharedArrayBuffer` when supported. */
+  usePdfSharedBuffer = opt.usePdfSharedBuffer;
 
   /** @type {?Promise<?(ArrayBuffer | Uint8Array)>} */
   #bytesLoading = null;
@@ -226,8 +212,26 @@ export class RenderSource {
     if (!this.pdfData && this.loadBytes) {
       this.#bytesLoading ??= this.loadBytes().finally(() => { this.#bytesLoading = null; });
       this.pdfData = await this.#bytesLoading;
+      if (this.pdfData) this.loadBytes = null;
     }
     return this.pdfData;
+  };
+
+  /**
+   * Return the PDF bytes to load into a scheduler.
+   * Copies a plain buffer into a `SharedArrayBuffer` and stores that view on `pdfData` when sharing is enabled and supported.
+   * @param {import('../pdfWorkerMain.js').PdfScheduler | import('../pdfWorkerMain.js').PdfSchedulerInProcess} scheduler
+   * @returns {Uint8Array}
+   */
+  schedulerBytes = (scheduler) => {
+    const data = /** @type {ArrayBuffer | Uint8Array} */ (this.pdfData);
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (typeof SharedArrayBuffer !== 'undefined' && bytes.buffer instanceof SharedArrayBuffer) return bytes;
+    if (!this.usePdfSharedBuffer || !poolCanShare(scheduler)) return bytes;
+    const shared = new Uint8Array(new SharedArrayBuffer(bytes.byteLength));
+    shared.set(bytes);
+    this.pdfData = shared;
+    return shared;
   };
 
   /**
@@ -243,7 +247,7 @@ export class RenderSource {
         if (this.#reloadOnWake && !data) throw new Error('The saved copy of the file this page came from is missing.');
         const s = await initPdfScheduler(this.workerN ?? undefined);
         if (data) {
-          await s.loadPdfInAllWorkers(pdfBytesForScheduler(data, opt.usePdfSharedBuffer, s));
+          await s.loadPdfInAllWorkers(this.schedulerBytes(s));
           this.#reloadOnWake = false;
         }
         this.scheduler = s;
@@ -306,7 +310,7 @@ export class RenderSource {
         await releaseWorkers(fresh);
         return;
       }
-      const bytes = pdfBytesForScheduler(this.pdfData, opt.usePdfSharedBuffer, s);
+      const bytes = this.schedulerBytes(s);
       await Promise.all(fresh.map((w) => w.loadPdfForParsing({ pdfBytes: bytes })));
       if (this.scheduler !== s || this.workerN !== n) {
         await releaseWorkers(fresh);
@@ -938,6 +942,7 @@ export class ImageStore {
     src.refCount = 1;
     src.workerN = 1;
     src.sourcePageCount = pageCount;
+    if (this.#primarySource) src.usePdfSharedBuffer = this.#primarySource.usePdfSharedBuffer;
     this.sources.set(src.id, src);
     return src;
   };
@@ -955,7 +960,9 @@ export class ImageStore {
 
   /**
    * Loaded PDF bytes for this document's own source.
-   * @type {?ArrayBuffer}
+   * May be a `Uint8Array` backed by a `SharedArrayBuffer` shared with PDF workers, so treat it as read-only.
+   * Copy a shared view with `slice()` before passing it to APIs that reject shared buffers, such as `Blob`, `File`, digests, file writes, or IPC.
+   * @type {?(ArrayBuffer | Uint8Array)}
    */
   get pdfData() { return this.#primarySource?.pdfData ?? null; }
 
@@ -1479,16 +1486,29 @@ export class ImageStore {
    * @param {boolean} [options.pinned] - Keep the source's workers out of the pool's room-making from its first lease.
    */
   openMainPDF = async (fileData, options = {}) => {
-    const usePdfSharedBuffer = options.usePdfSharedBuffer ?? opt.usePdfSharedBuffer;
-    if (options.pdfWorkerN) this.#ensurePrimarySource().workerN = options.pdfWorkerN;
-    if (options.pinned) this.#ensurePrimarySource().pinned = true;
+    const src = this.#ensurePrimarySource();
+    src.usePdfSharedBuffer = options.usePdfSharedBuffer ?? opt.usePdfSharedBuffer;
+    if (options.pdfWorkerN) src.workerN = options.pdfWorkerN;
+    if (options.pinned) src.pinned = true;
 
     const pdfScheduler = await this.getPdfScheduler();
+    const share = src.usePdfSharedBuffer && poolCanShare(pdfScheduler);
 
     /** @type {ArrayBuffer | Uint8Array} */
     let pdfData;
-    if (usePdfSharedBuffer && poolCanShare(pdfScheduler) && 'sharedBytes' in fileData && typeof fileData.sharedBytes === 'function') {
+    if (share && 'sharedBytes' in fileData && typeof fileData.sharedBytes === 'function') {
       pdfData = await fileData.sharedBytes();
+    } else if (share && 'stream' in fileData && typeof fileData.stream === 'function') {
+      const view = new Uint8Array(new SharedArrayBuffer(fileData.size));
+      const reader = fileData.stream().getReader();
+      let read = 0;
+      let chunk = await reader.read();
+      while (!chunk.done) {
+        view.set(chunk.value, read);
+        read += chunk.value.byteLength;
+        chunk = await reader.read();
+      }
+      pdfData = read === view.byteLength ? view : view.subarray(0, read);
     } else if (fileData instanceof ArrayBuffer) {
       pdfData = fileData;
     } else if (typeof fileData.arrayBuffer === 'function') {
@@ -1500,7 +1520,7 @@ export class ImageStore {
 
     const {
       pageCount, pages, outline, attachments,
-    } = await pdfScheduler.loadPdfInAllWorkers(pdfBytesForScheduler(pdfData, usePdfSharedBuffer, pdfScheduler));
+    } = await pdfScheduler.loadPdfInAllWorkers(src.schedulerBytes(pdfScheduler));
 
     this.pageCount = pageCount;
     this.#ensurePrimarySource().sourcePageCount = pageCount;
