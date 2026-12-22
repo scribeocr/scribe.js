@@ -465,18 +465,21 @@ const coreBox = (word, orientation, pageDims) => {
  * @param {("stats"|"comb")} [params.options.mode='stats'] - If `mode = 'stats'` stats quantifying the number of matches/mismatches are returned.
  *    If `mode = 'comb'` a new version of `pageA`, with text and confidence metrics informed by comparisons with pageB, is created.
  *    The losing reading of each conflict whose words align one-to-one or two-to-one is kept in the first surviving word's `readings`.
- * @param {boolean} [params.options.editConf] - Whether confidence metrics should be updated when `mode = 'stats'`,
- *    rather than simply setting `compTruth`/`matchTruth`. Enabled when using recognition to update confidence metrics, but not when comparing to ground truth.
+ * @param {boolean} [params.options.editConf] - Whether confidence metrics should be updated when `mode = 'stats'`, rather than simply setting `compTruth`/`matchTruth`.
+ *    Enabled when using recognition to update confidence metrics, but not when comparing to ground truth.
  * @param {boolean} [params.options.useBboxB] - Use bounding boxes from `pageB` in combined output.
  * @param {boolean} [params.options.combinedA] - Whether `pageA` is a combined run of the built-in engine.
  *    Its words keep their confidence where `pageB` has no counterpart.
  *    On a conflict, a word at confidence 100, which both engines agreed on, keeps its reading at confidence 80.
  * @param {string} [params.options.debugLabel]
- * @param {boolean} [params.options.evalConflicts] - Whether to evaluate word quality on conflicts. If `false` the text from `pageB` is always assumed correct.
+ * @param {boolean} [params.options.evalConflicts] - Whether to evaluate word quality on conflicts.
+ *    If `false` the text from `pageB` is always assumed correct.
  *    This option is useful for combining the style from Tesseract Legacy with the text from Tesseract LSTM.
  * @param {boolean} [params.options.supplementComp] - Whether to run additional recognition jobs for words in `pageA` not in `pageB`
- * @param {Tesseract.Worker} [params.options.tessWorker] - Tesseract worker to use for recognizing text. Must be provided if `supplementComp` is `true`.
- * @param {boolean} [params.options.ignorePunct]
+ * @param {Tesseract.Worker} [params.options.tessWorker] - Tesseract worker to use for recognizing text.
+ *    Must be provided if `supplementComp` is `true`.
+ * @param {boolean} [params.options.ignorePunct] - Ignore any character that is neither a letter nor a number, in any script, when comparing words.
+ *    Punctuation next to a digit stays.
  * @param {boolean} [params.options.ignoreCap]
  * @param {number} [params.options.confThreshHigh]
  * @param {number} [params.options.confThreshMed]
@@ -554,7 +557,7 @@ export async function compareOCRPageImp({
   // Punctuation next to a number is never ignored, as it is usually substantive there ("-$1,000" vs "$1,000", "$100" vs "$1.00").
   const compText = (text) => {
     let t = ocr.asciiPunctuation(ocr.replaceLigatures(text));
-    if (ignorePunct) t = t.replace(/(^|\D)[\W_]($|\D)/g, '$1$2');
+    if (ignorePunct) t = t.replace(/(^|\D)[^\p{L}\p{N}]($|\D)/gu, '$1$2');
     if (ignoreCap) t = t.toLowerCase();
     return t;
   };
@@ -647,7 +650,7 @@ export async function compareOCRPageImp({
           //    some of the stats may not add up.
           // If option is set to ignore punctuation and the current "word" conly contains punctuation,
           // exit early with options that will result in the word being printed in green.
-          if (ignorePunct && !wordA.text.replace(/[\W_]/g, '')) {
+          if (ignorePunct && !wordA.text.replace(/[^\p{L}\p{N}]/gu, '')) {
             wordA.compTruth = true;
             wordA.matchTruth = true;
             if (mode === 'comb') wordA.conf = 100;
@@ -997,13 +1000,13 @@ export async function compareOCRPageImp({
 
   // Delete any punctuation-only words from the stats if they are being ignored.
   if (ignorePunct) {
-    const punctOnlyIDsA = ocr.getPageWords(pageA).filter((x) => !x.text.replace(/[\W_]/g, '')).map((x) => x.id);
+    const punctOnlyIDsA = ocr.getPageWords(pageA).filter((x) => !x.text.replace(/[^\p{L}\p{N}]/gu, '')).map((x) => x.id);
     punctOnlyIDsA.forEach((x) => {
       delete hocrAAll[x];
       delete hocrAOverlap[x];
       delete hocrACorrect[x];
     });
-    const punctOnlyIDsB = ocr.getPageWords(pageB).filter((x) => !x.text.replace(/[\W_]/g, '')).map((x) => x.id);
+    const punctOnlyIDsB = ocr.getPageWords(pageB).filter((x) => !x.text.replace(/[^\p{L}\p{N}]/gu, '')).map((x) => x.id);
     punctOnlyIDsB.forEach((x) => {
       delete hocrBAll[x];
       delete hocrBOverlap[x];
@@ -1135,8 +1138,8 @@ export async function checkWords(wordsA, binaryImage, angle, tessWorker, options
   if (ignorePunct) {
     // Punctuation next to numbers is not ignored, even if this setting is enabled, as punctuation differences are
     // often/usually substantive in this context (e.g. "-$1,000" vs $1,000" or "$100" vs. "$1.00")
-    wordTextA = wordTextA.replace(/(^|\D)[\W_]($|\D)/g, '$1$2');
-    wordTextB = wordTextB.replace(/(^|\D)[\W_]($|\D)/g, '$1$2');
+    wordTextA = wordTextA.replace(/(^|\D)[^\p{L}\p{N}]($|\D)/gu, '$1$2');
+    wordTextB = wordTextB.replace(/(^|\D)[^\p{L}\p{N}]($|\D)/gu, '$1$2');
   }
   if (ignoreCap) {
     wordTextA = wordTextA.toLowerCase();

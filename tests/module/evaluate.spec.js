@@ -187,6 +187,70 @@ describe('Check evaluate function.', () => {
     expect([added.compTruth, added.matchTruth], 'an added word one source alone read is marked uncompared').toEqual([false, false]);
   });
 
+  test('Punctuation-insensitive comparison treats accented letters as letters', async () => {
+    const page = doc.getPage(0);
+    const truth = doc.getPage(0, { layer: 'Ground Truth' });
+    /** @type {Array<[string, string, string, string]>} The OCR word's id and new text, then the truth word's id and new text. */
+    const retyped = [
+      ['word_1_53', 'cafe', 'word_1_5_1', 'café'],
+      ['word_1_54', 'caf', 'word_1_5_2', 'café'],
+      ['word_1_55', 'café', 'word_1_5_3', 'café.'],
+      ['word_1_56', 'Strasse', 'word_1_5_4', 'Straße'],
+      ['word_1_57', 'Strae', 'word_1_5_5', 'Straße'],
+      ['word_1_58', 'uvre', 'word_1_5_6', 'œuvre'],
+      ['word_1_59', 'à', 'word_1_5_7', 'à'],
+      ['word_1_60', 'e', 'word_1_5_8', 'è'],
+      ['word_1_61', 'per', 'word_1_5_9', 'per,'],
+      ['word_1_62', '-', 'word_1_5_10', '–'],
+      ['word_1_63', '$1000', 'word_1_5_11', '$1,000'],
+      ['word_1_64', 'ab', 'word_1_5_12', 'a_b'],
+    ];
+    for (const [idA, textA, idB, textB] of retyped) {
+      const wordA = scribe.utils.ocr.getPageWord(page, idA);
+      const wordB = scribe.utils.ocr.getPageWord(truth, idB);
+      if (!wordA || !wordB || wordA.text !== wordB.text) throw new Error(`the fixture and its ground truth no longer hold the same word as ${idA} and ${idB}`);
+      wordA.text = textA;
+      wordB.text = textB;
+    }
+    const exact = await doc.compareOCR('active', 'Ground Truth', { ignorePunct: false });
+    const loose = await doc.compareOCR('active', 'Ground Truth', { ignorePunct: true });
+    const matched = (res) => Object.fromEntries(retyped.map(([idA, textA, , textB]) => [`${textB} read as ${textA}`, scribe.utils.ocr.getPageWord(res.ocr[0], idA).matchTruth]));
+    expect(matched(exact), 'with punctuation compared, only a word read letter for letter and mark for mark matches the truth').toEqual({
+      'café read as cafe': false,
+      'café read as caf': false,
+      'café. read as café': false,
+      'Straße read as Strasse': false,
+      'Straße read as Strae': false,
+      'œuvre read as uvre': false,
+      'à read as à': true,
+      'è read as e': false,
+      'per, read as per': false,
+      '– read as -': true,
+      '$1,000 read as $1000': false,
+      'a_b read as ab': false,
+    });
+    expect(matched(loose), 'with punctuation ignored, an accented letter still counts as a letter, an underscore is punctuation, and punctuation beside a digit stays').toEqual({
+      'café read as cafe': false,
+      'café read as caf': false,
+      'café. read as café': true,
+      'Straße read as Strasse': false,
+      'Straße read as Strae': false,
+      'œuvre read as uvre': false,
+      'à read as à': true,
+      'è read as e': false,
+      'per, read as per': true,
+      '– read as -': true,
+      '$1,000 read as $1000': false,
+      'a_b read as ab': true,
+    });
+    expect(scribe.utils.calcEvalStatsDoc(exact.metrics), 'with punctuation compared, the ten retyped words that differ in a letter or a mark count as incorrect').toMatchObject({
+      total: 655, correct: 640, incorrect: 14, missed: 1, extra: 0,
+    });
+    expect(scribe.utils.calcEvalStatsDoc(loose.metrics), 'with punctuation ignored, a one-letter accented word stays in the count and a punctuation-only word leaves it').toMatchObject({
+      total: 652, correct: 640, incorrect: 11, missed: 1, extra: 0,
+    });
+  });
+
   afterAll(async () => {
     await scribe.terminate();
   });
