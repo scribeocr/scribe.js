@@ -57,9 +57,16 @@ function addAutomateStyles(rootClass) {
     }
     .${r} .scribe-am-resize:hover { background: var(--scribe-hover); }
     .${r} .scribe-am-hd {
-      display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px 0 12px;
+      display: flex; align-items: center; gap: 8px; height: 36px; box-sizing: border-box; padding: 0 8px 0 12px;
       border-bottom: 1px solid var(--scribe-line); flex: none;
     }
+    /* A sub-view's way back while the mode banner stands in for the header. */
+    .${r} .scribe-am-subnav {
+      display: flex; align-items: center; gap: 6px; height: 32px; box-sizing: border-box; padding: 0 8px 0 12px; flex: none;
+      border-bottom: 1px solid var(--scribe-line); background: var(--scribe-canvas); font-size: 12px; font-weight: 600; color: var(--scribe-ink-2);
+    }
+    .${r} .scribe-am-subnav .scribe-am-ib { color: var(--scribe-accent); }
+    .${r} .scribe-am-subnav-title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .${r} .scribe-am-hd-ic { width: 16px; height: 16px; color: var(--scribe-ink-2); flex: none; }
     .${r} .scribe-am-hd-title {
       font-size: 13px; font-weight: 600; color: var(--scribe-ink); min-width: 0;
@@ -761,6 +768,19 @@ export function createAutomatePanel(app, rootClass, hooks) {
   closeBtn.innerHTML = '×';
   hd.append(backBtn, hdIcon, hdTitle, hdGrow, plusBtn, closeBtn);
 
+  const subnav = document.createElement('div');
+  subnav.className = 'scribe-am-subnav';
+  subnav.style.display = 'none';
+  const subnavBack = document.createElement('span');
+  subnavBack.className = 'scribe-am-ib';
+  subnavBack.role = 'button';
+  subnavBack.tabIndex = 0;
+  subnavBack.title = 'Back to the fonts list';
+  subnavBack.innerHTML = BACK_SVG;
+  const subnavTitle = document.createElement('span');
+  subnavTitle.className = 'scribe-am-subnav-title';
+  subnav.append(subnavBack, subnavTitle);
+
   // Pinned strip for a live (or freshly finished, unseen) run while the catalog is showing.
   const strip = document.createElement('div');
   strip.className = 'scribe-am-strip';
@@ -856,7 +876,7 @@ export function createAutomatePanel(app, rootClass, hooks) {
   cbox.append(cinput, cbar);
   composer.appendChild(cbox);
 
-  panelElem.append(hd, strip, tray, catalog, chatsElem, thread, asstThread, tablesElem, inspectElem, compareElem, redactElem, bulkElem, composer);
+  panelElem.append(hd, subnav, strip, tray, catalog, chatsElem, thread, asstThread, tablesElem, inspectElem, compareElem, redactElem, bulkElem, composer);
 
   const resizeHandle = document.createElement('div');
   resizeHandle.className = 'scribe-am-resize';
@@ -879,10 +899,27 @@ export function createAutomatePanel(app, rootClass, hooks) {
   let activeRun = null;
   /** What the strip currently pins, so its buttons act on the right thing. */
   let stripMode = 'auto';
+  /** Whether the mode banner runs over the panel and stands in for its header. */
+  let unified = false;
+  /** @type {?string} The font the Inspect Document workspace has open, or null at its list. */
+  let subviewTitle = null;
+
+  /** Update the panel header, or show the sub-view bar when the mode banner replaces it. */
+  const syncHeader = () => {
+    hd.style.display = unified ? 'none' : '';
+    subnav.style.display = unified && view === 'inspect' && subviewTitle ? '' : 'none';
+    subnavTitle.textContent = subviewTitle ? `Fonts · ${subviewTitle}` : '';
+    if (view !== 'inspect') return;
+    backBtn.style.display = subviewTitle || automations ? '' : 'none';
+    backBtn.title = subviewTitle ? 'Back to the fonts list' : 'Back to all automations';
+    hdIcon.style.display = subviewTitle || automations ? 'none' : '';
+    hdTitle.textContent = subviewTitle || 'Inspect Document';
+  };
 
   const setView = (next) => {
     // The workspace's canvas marks and pick mode belong to its view, so leaving the view ends them.
     if (view === 'bulk' && next !== 'bulk') closeBulkWorkspace();
+    const ownedBefore = ownedView();
     view = next;
     modelDropdown.close();
     const rest = next === 'rest';
@@ -919,6 +956,9 @@ export function createAutomatePanel(app, rootClass, hooks) {
       const live = st.activeRec ? st.live.get(st.activeRec) : st.draft;
       if (live) live.unseen = false;
     }
+    syncHeader();
+    // Viewer banners span over the panel only while it shows the active mode's workspace, so switching to or from that view must reposition them.
+    if (openState && ownedView() !== ownedBefore) hooks.onLayoutChange();
     if (!automations) return;
     syncStrip();
     paintTray();
@@ -2396,6 +2436,8 @@ export function createAutomatePanel(app, rootClass, hooks) {
    * @type {?{view: string, open: boolean}}
    */
   let beforeModes = null;
+  /** The mode whose workspace the open panel shows, or null while it shows anything else. */
+  const ownedView = () => (openState && modeView && view === modeView ? modeView : null);
   /**
    * Show a mode's workspace in the panel, recording what it displaces.
    * @param {'tables'|'inspect'|'compare'} key
@@ -2403,8 +2445,8 @@ export function createAutomatePanel(app, rootClass, hooks) {
   const takePanel = (key) => {
     if (!beforeModes) beforeModes = { view, open: openState };
     modeView = key;
-    open();
     setView(key);
+    open();
   };
   /** Restore the panel view and open state saved before a mode workspace took over. */
   const restorePanel = () => {
@@ -2467,13 +2509,9 @@ export function createAutomatePanel(app, rootClass, hooks) {
     if (view !== 'inspect' || inspectHandle) return;
     inspectElem.textContent = '';
     inspectHandle = module.buildInspectWorkspace({ app, viewer: app.scribe }, inspectElem, {
-      // With no automations catalog there is no list to go back to, so the back control appears only for a sub-view.
       setSubview: (title) => {
-        if (view !== 'inspect') return;
-        backBtn.style.display = title || automations ? '' : 'none';
-        backBtn.title = title ? 'Back to the fonts list' : 'Back to all automations';
-        hdIcon.style.display = title || automations ? 'none' : '';
-        hdTitle.textContent = title || 'Inspect Document';
+        subviewTitle = title;
+        syncHeader();
       },
     });
   }
@@ -2548,6 +2586,12 @@ export function createAutomatePanel(app, rootClass, hooks) {
     if (view === 'inspect' && inspectHandle?.back()) return;
     if (activeRun && activeRun.status === 'form') activeRun = null;
     setView('rest');
+  });
+  subnavBack.addEventListener('click', () => { inspectHandle?.back(); });
+  subnavBack.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    inspectHandle?.back();
   });
   stripStop.addEventListener('click', stopTurn);
   stripResume.addEventListener('click', () => {
@@ -2684,6 +2728,16 @@ export function createAutomatePanel(app, rootClass, hooks) {
     open,
     close,
     isOpen: () => openState,
+    ownedView,
+    /**
+     * Let the mode banner stand in for the panel's header, or give the header back.
+     * @param {boolean} on
+     */
+    setUnified: (on) => {
+      if (unified === on) return;
+      unified = on;
+      syncHeader();
+    },
     /**
      * Restore the panel if no mode workspace holds it and refresh the catalog for the active mode.
      * @param {?string} name

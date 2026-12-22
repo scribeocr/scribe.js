@@ -129,7 +129,7 @@ function clearPageClipboard() {
  *   rebuild: (activeN?: number) => void, cancelCut: () => void, setActive: (n: number) => void,
  *   setVisible: (v: boolean) => void, setWidth: (px: number) => number,
  *   setCompact: (on: boolean) => void, setRoomMode: (mode: ?('browse'|'edit')) => void,
- *   setPageEditMode: (on: boolean) => void, setTopInset: (px: number) => void, restyleRows: () => void, clearSelection: () => void,
+ *   setPageEditMode: (on: boolean) => void, restyleRows: () => void, clearSelection: () => void,
  *   beginStructureSlide: () => (() => void), refit: () => void,
  *   getResizeBounds: () => { min: number, max: number },
  *   gridGeometry: () => { count: number, cols: number, cellW: number, pad: number, strideX: number,
@@ -347,7 +347,6 @@ export function createThumbnailPanel(scribe, {
   /** @type {?('browse'|'edit')} */
   let roomMode = null;
   let pageEditMode = false;
-  let topInset = 0;
   // Whether a drag moves pages.
   // Hosts that never install an Edit Pages control have no gate, so their rail stays armed under `enablePageEditing` alone.
   // The phone room is exempt either way, since its own Edit mode governs there.
@@ -372,7 +371,6 @@ export function createThumbnailPanel(scribe, {
     selected,
     mounted,
     PAD,
-    get topInset() { return topInset; },
     get offsets() { return offsets; },
     get heights() { return heights; },
     get lefts() { return lefts; },
@@ -1066,15 +1064,13 @@ export function createThumbnailPanel(scribe, {
     layoutMode = gridCols > 1 ? 'grid' : 'rail';
     if (onGridChange && gridCols !== colsBefore) onGridChange(gridCols);
 
-    // Offsets start at `topInset`, the leading space reserved for host chrome overlaying the rail's top edge.
-    // Baking it into the offsets shifts every consumer consistently: row tops, hit tests, slides, and the scroll range.
     if (layoutMode === 'grid') {
       // Centre the compact grid, which is narrower than its full-width sheet.
       // The desktop rail is sized to its columns, so only the phone sheet needs centring.
       const gridInnerW = gridCols * cellW + (gridCols - 1) * GRID_GAP;
       const sidePad = compact ? Math.max(PAD, Math.round((viewportW - gridInnerW) / 2)) : PAD;
       // Rows differ in height, so each row's stride is recorded here for `rowAt` to search instead of dividing by one stride.
-      let rowTop = topInset;
+      let rowTop = 0;
       for (let start = 0; start < pageCount; start += gridCols) {
         const end = Math.min(pageCount, start + gridCols);
         let rowBox = 1;
@@ -1093,7 +1089,7 @@ export function createThumbnailPanel(scribe, {
       }
       total = rowTop;
     } else {
-      let acc = topInset;
+      let acc = 0;
       for (let n = 0; n < pageCount; n++) {
         boxHeights[n] = boxHeightOf(n);
         heights[n] = boxHeights[n] + rowOverhead;
@@ -1435,25 +1431,6 @@ export function createThumbnailPanel(scribe, {
       }
       pageEditAppliedW = 0;
     }
-    if (visible) updateWindow(true);
-  }
-
-  /**
-   * Reserve leading space in the rail's scroll content for host chrome that overlays its top edge.
-   * At the top of the scroll range the first row starts below the chrome, keeping its controls reachable.
-   * Scrolled away from the top, rows pass beneath the chrome like any content under a fixed header, so the rail keeps its full height.
-   * @param {number} px
-   */
-  function setTopInset(px) {
-    const next = Math.max(0, Math.round(px));
-    if (topInset === next) return;
-    const delta = next - topInset;
-    topInset = next;
-    computeGeometry();
-    // Mid-scroll the change must not move the rows on screen, so the scroll position absorbs it.
-    // At the top the rows shift down to clear the chrome (or back up to reclaim its space).
-    if (scrollElem.scrollTop > 0) scrollElem.scrollTop += delta;
-    for (const [n, entry] of mounted) restyleRow(entry, n);
     if (visible) updateWindow(true);
   }
 
@@ -2500,10 +2477,9 @@ export function createThumbnailPanel(scribe, {
     if (!visible || pageCount === 0 || n < 0 || !heights[n]) return;
     const top = offsets[n];
     const bottom = top + heights[n];
-    // Host chrome overlays the first `topInset` px of the scrollport, so a row scrolled up must land below it, not under it.
-    const viewTop = scrollElem.scrollTop + topInset - PAD;
+    const viewTop = scrollElem.scrollTop - PAD;
     const viewBottom = scrollElem.scrollTop - PAD + viewportH;
-    if (top < viewTop) railScrollTo(Math.max(0, top + PAD - 8 - topInset));
+    if (top < viewTop) railScrollTo(Math.max(0, top + PAD - 8));
     else if (bottom > viewBottom) railScrollTo(bottom + PAD - viewportH + 8);
     updateWindow(true);
   }
@@ -2769,7 +2745,6 @@ export function createThumbnailPanel(scribe, {
     setCompact,
     setRoomMode,
     setPageEditMode,
-    setTopInset,
     restyleRows: () => { for (const [i, entry] of mounted) restyleRow(entry, i); },
     clearSelection,
     beginStructureSlide,

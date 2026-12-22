@@ -674,7 +674,7 @@ export function createExportTool(app) {
       e.preventDefault();
       const slot = placed.get(Number(href.slice(5)));
       // Set directly, not through scrollPaneTo, so the pane's scroll listener does not ignore it as an echo and the lane follows.
-      if (slot) pane.scrollTop = Math.max(0, slot.top * paneScale - band());
+      if (slot) pane.scrollTop = Math.max(0, slot.top * paneScale);
       return;
     }
     if (link && /^(https?:|mailto:)/i.test(href)) {
@@ -775,9 +775,6 @@ export function createExportTool(app) {
   };
 
   const layoutPane = () => {
-    // Beside the page the banner lies over the pane's top, so a document or summary starts below it.
-    // Pages keep the lane's geometry, their tops under the banner like the page beside them.
-    paneBody.style.paddingTop = pane.classList.contains('scribe-export-pane-lane') || surfaceOf() === 'pages' ? '' : `${band()}px`;
     if (surfaceOf() !== 'pages') {
       paneBody.style.zoom = '';
       paneBody.style.width = '';
@@ -1118,11 +1115,6 @@ export function createExportTool(app) {
 
   // ---- The scroll link. ----
   const linkState = { on: true, expectLane: NaN, expectPane: NaN };
-  /**
-   * The mode banner's height.
-   * The banner lies over the top of both sides.
-   */
-  const band = () => (app._modeBanner && app._modeBanner.style.display !== 'none' ? app._modeBanner.offsetHeight : 0);
   /** @param {number} target */
   const scrollPaneTo = (target) => {
     if (Math.abs(pane.scrollTop - target) < 1) return;
@@ -1277,6 +1269,7 @@ export function createExportTool(app) {
     if (!box) return;
     pane.style.left = `${box.left}px`;
     pane.style.width = `${box.width}px`;
+    pane.style.top = app.scribe.scrollContainer.style.marginTop || '0px';
   };
   /** @type {?ResizeObserver} */
   let laneObserver = null;
@@ -1298,6 +1291,7 @@ export function createExportTool(app) {
     } else {
       pane.style.left = '';
       pane.style.width = '';
+      pane.style.top = '';
     }
     host.appendChild(pane);
     layoutPane();
@@ -1891,12 +1885,12 @@ export function createExportTool(app) {
       goToPage: (n) => {
         if (blockSurface()) {
           const idx = articleBlocks.findIndex((el) => Number(el.dataset.page) >= n);
-          if (idx >= 0) scrollPaneTo(Math.max(0, blockTops[idx] - band()));
+          if (idx >= 0) scrollPaneTo(Math.max(0, blockTops[idx]));
           return;
         }
         const shown = placedOrder.find((p) => p >= n) ?? placedOrder[placedOrder.length - 1];
         const slot = shown === undefined ? null : placed.get(shown);
-        if (slot) scrollPaneTo(Math.max(0, slot.top * paneScale - band()));
+        if (slot) scrollPaneTo(Math.max(0, slot.top * paneScale));
       },
       configure: async () => {
         const g = app._rightGroup;

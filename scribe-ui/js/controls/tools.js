@@ -5983,6 +5983,7 @@ export function createInspectDocumentTool(app) {
     if (workspace()?.closeWordField?.()) { e.preventDefault(); return; }
     if (workspace()?.leaveEditMode?.()) { e.preventDefault(); return; }
     if (workspace()?.clearGlyph?.()) { e.preventDefault(); return; }
+    if (workspace()?.back?.()) { e.preventDefault(); return; }
     if (clearPin()) e.preventDefault();
   };
   /** @type {?() => void} */

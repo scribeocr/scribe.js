@@ -180,6 +180,10 @@ const TOOLBAR_HEIGHT_MAX = 80;
 const TAB_STRIP_HEIGHT = 30;
 const GROUP_NOTICE_HEIGHT = 32;
 const GROUP_MIN_WIDTH = 240;
+/** Minimum width in px for the lane when it shows its own mode banner in a narrow split. */
+const LANE_BANNER_MIN_WIDTH = 185;
+/** The least width the right group keeps while the lane holds its own minimum. */
+const GROUP_NARROW_MIN_WIDTH = 110;
 
 /**
  * Mirror scroll and zoom between two viewers of one document, both ways, until the returned function is called.
@@ -258,8 +262,17 @@ const AUTO_FIT_MAX_RASTER_PX = 3500;
 /** Default drop hint shown when an open document has no pages. */
 const EMPTY_DOC_HINT = 'or drop PDFs or images here';
 
-/** Height of the mode bar (the strip carrying the active tool mode's identity, description, and controls), in px, matching its CSS. */
-const MODE_BANNER_HEIGHT = 40;
+/**
+ * Height of the mode bar in px.
+ * Must match its CSS height and SIDEBAR_TABS_HEIGHT.
+ * In Edit Pages the mode bar takes the view-switch strip's slot above the thumbnail rail, so a taller bar covers the first row of thumbnails.
+ */
+const MODE_BANNER_HEIGHT = 36;
+/** Minimum width in px for the mode bar's hint before it is hidden. */
+const MODE_BANNER_HINT_MIN_WIDTH = 120;
+/** The `?` on the mode bar's help button. */
+const MODE_BANNER_HELP_SVG = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+  + '<circle cx="7" cy="7" r="5.6"/><path d="M5.45 5.45a1.55 1.55 0 1 1 2.25 1.38c-.52.26-.7.55-.7 1.12"/><circle cx="7" cy="10.2" r=".55" fill="currentColor" stroke="none"/></svg>';
 /** The three dots on the mode bar's Tools button. */
 const MODE_BANNER_FOLD_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>';
 /**
@@ -303,7 +316,7 @@ const TRACK_VIEW_SVG = '<svg viewBox="0 0 17 17" fill="none" stroke="currentColo
   + '<path d="M5.5 2.5v10l2-2 1 1v1l1 1v1h1l1-1-1-1v-1l-1-1v-1h3z"/></svg>';
 
 /** Height of the dismissible message banner, in px, matching its CSS. */
-const MESSAGE_BANNER_HEIGHT = 40;
+const MESSAGE_BANNER_HEIGHT = 36;
 
 /** Close glyph for the message banner's dismiss button. */
 const BANNER_CLOSE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
@@ -826,6 +839,14 @@ class ScribePDFViewer {
     this._modeBannerShed = 0;
     /** @type {?{btn: HTMLButtonElement, menu: HTMLDivElement, close: () => void}} The mode bar's Tools button and the popover its folded tools move into. */
     this._modeBannerFold = null;
+    /** @type {?HTMLDivElement} The bubble the mode bar's `?` button opens. */
+    this._modeHelpTip = null;
+    /** The active mode's help note, empty for a mode without one. */
+    this._modeHelpText = '';
+    /** Whether the help bubble is pinned open by a click. */
+    this._modeHelpPinned = false;
+    /** @type {?() => void} Removes the listeners that dismiss a pinned help bubble. */
+    this._modeHelpUnpin = null;
     /** @type {?HTMLDivElement} The question over the document while a session's exit waits for an answer. */
     this._askScrim = null;
     /** @type {?HTMLSpanElement} The Mode control's "Left" tag while the right half is active. */
@@ -992,14 +1013,16 @@ class ScribePDFViewer {
     /** @type {?{ic: HTMLSpanElement, nm: HTMLSpanElement, status: HTMLSpanElement, save: HTMLButtonElement, discard: HTMLButtonElement, done: HTMLButtonElement}} */
     this._dockModeParts = null;
     /**
-     * @type {?{ic: HTMLSpanElement, name: HTMLSpanElement, doc: HTMLSpanElement, dot: HTMLSpanElement, hint: HTMLSpanElement, done: HTMLButtonElement,
-     *   save: HTMLButtonElement, discard: HTMLButtonElement, exit: HTMLSpanElement}}
+     * @type {?{ic: HTMLSpanElement, name: HTMLSpanElement, help: HTMLButtonElement, dot: HTMLSpanElement, hint: HTMLSpanElement, gap: HTMLSpanElement,
+     *   done: HTMLButtonElement, save: HTMLButtonElement, discard: HTMLButtonElement, exit: HTMLSpanElement}}
      */
     this._modeBannerParts = null;
     /** @type {?HTMLDivElement} Prompt banner that offers recognition for the lane's document or shows status for a recognition run. */
     this._recognizePrompt = null;
     /** Whether the recognition prompt banner is currently shown. */
     this._recognizePromptOn = false;
+    /** Whether the highlighter was armed at the last prompt sync. */
+    this._recognizePromptArmed = false;
     /** @type {WeakSet<object>} Documents eligible for the recognition prompt after a user search, selection, or highlight attempt. */
     this._recognizePrompted = new WeakSet();
     /** @type {WeakMap<object, boolean>} Whether each document outside a document library keeps its existing OCR layer. */
@@ -2142,6 +2165,8 @@ class ScribePDFViewer {
       this._proofFollowElem = null;
       /** @type {?HTMLButtonElement[]} The Scan + text, Text only and Side by side buttons, in that order. */
       this._proofSegBtns = null;
+      /** @type {?HTMLSpanElement} Container for Proofread Text's view-switch buttons. */
+      this._proofSegElem = null;
       /** The widest count reading pinned so far. */
       this._proofreadCountWidest = '';
       if (this._modeTrackRow1) {
@@ -2181,18 +2206,8 @@ class ScribePDFViewer {
         this._modeTrackRow1.insertBefore(this._exportTool.toolbarElem, this._modeTrackChev);
       }
 
-      if (this._editTextTool) this._editTextTool.toolbarElem.dataset.modeHint = 'Click a line to select it · double-click to edit';
-      if (this._graphicsEditTool) this._graphicsEditTool.toolbarElem.dataset.modeHint = 'Click or drag to select images and shapes · Delete or right-click removes them';
-      this._fillSignTool.toolbarElem.dataset.modeHint = 'Place checks, crosses, and signatures';
-      if (this._editPagesTool) this._editPagesTool.toolbarElem.dataset.modeHint = 'Drag pages to reorder · select pages to delete';
-      if (this._recognizeTool) this._recognizeTool.toolbarElem.dataset.modeHint = 'Makes scanned pages selectable and searchable';
-      if (this._proofreadTool) this._proofreadTool.toolbarElem.dataset.modeHint = `Click a word to select it · double-click to edit · Tab: next word to check · ${IS_MAC ? '⌥Space' : 'Ctrl+Space'}: show the scan`;
-      if (this._extractTablesTool) {
-        this._extractTablesTool.toolbarElem.dataset.modeHint = 'Drag lines to fix a table · right-click to split or merge rows and columns · click a page-break tab to link or unlink';
-      }
-      if (this._inspectTool) this._inspectTool.toolbarElem.dataset.modeHint = 'Metadata, fonts, images and size · right-click a word to identify its font';
-      if (this._compareTool) this._compareTool.toolbarElem.dataset.modeHint = 'Click a change on the page or in the list · Enter: next change';
-      if (this._exportTool) this._exportTool.toolbarElem.dataset.modeHint = 'Pick a format to preview it \u00b7 scroll either side to move the other \u00b7 click a block\u2019s chip to set its role';
+      if (this._editTextTool) this._editTextTool.toolbarElem.dataset.modeHelp = 'Edit visible PDF text. Use \'Proofread Text\' to edit invisible text layer.';
+      if (this._proofreadTool) this._proofreadTool.toolbarElem.dataset.modeHelp = 'View and edit invisible text layer. Use \'Edit Text\' to edit visible PDF text.';
 
       // Registered in the order the Mode control lists them.
       if (this._editTextTool) {
@@ -4826,28 +4841,46 @@ class ScribePDFViewer {
   /** Stack the mode banner, recognition prompt, and message banner across the top of the document area. */
   _positionBanners() {
     const top = this._topBarsHeight();
-    const panelW = (!this._phoneUi && this._automatePanel?.isOpen()) ? this._automatePanel.width : 0;
+    const phone = this._phoneUi;
+    const am = this._automatePanel;
+    const panelOpen = !phone && !!am?.isOpen();
+    const panelW = panelOpen ? am.width : 0;
     const g = this._rightGroup;
-    // The highlighter's prompt covers the lane alone, since its button opens Recognize Text on the left document.
-    const bannerLeft = `${this._columnWidth()}px`;
-    const bannerRight = `${panelW}px`;
-    const modeH = this._modeBanner && this._modeBanner.style.display !== 'none' ? MODE_BANNER_HEIGHT : 0;
+    const colW = this._columnWidth();
+    const modeShown = !!this._modeBanner && this._modeBanner.style.display !== 'none';
+    const modeH = modeShown ? MODE_BANNER_HEIGHT : 0;
     const promptH = this._recognizePromptOn ? MODE_BANNER_HEIGHT : 0;
-    if (this._modeBanner) Object.assign(this._modeBanner.style, { top: `${top}px`, right: bannerRight, left: bannerLeft });
-    if (this._recognizePrompt) Object.assign(this._recognizePrompt.style, { top: `${top + modeH}px`, right: `${panelW + (g ? this._groupW : 0)}px`, left: bannerLeft });
-    if (this._banner) Object.assign(this._banner.style, { top: `${top + modeH + promptH}px`, right: bannerRight, left: bannerLeft });
     const messageH = (this._banner && this._banner.style.display !== 'none') ? MESSAGE_BANNER_HEIGHT : 0;
-    // The message banner is measured, since its border and any wrapped line make it taller than its nominal height.
-    const bandsH = modeH + promptH + (messageH ? this._banner.offsetHeight : 0);
-    if (this._searchBar) this._searchBar.findGroupElem.style.top = (bandsH && !this._phoneUi) ? `calc(100% + ${(top - this.toolbarHeight) + bandsH + 6}px)` : '';
-    // The banners span the sidebar too, so the rail reserves leading scroll space for them to keep its first row's controls reachable.
-    // The view-switch strip's band already holds the rows that much lower, so only the overlap past it needs reserving.
-    const stripH = (this._sidebarTabsElem && !this._phoneUi) ? SIDEBAR_TABS_HEIGHT : 0;
-    // Edit Pages needs the reserve on desktop, since its selection checkboxes overhang the first row's top edge.
-    const railModeH = (this._phoneUi || messageH > 0 || (this._editPagesTool && this._editPagesTool.isActive()))
-      ? modeH + promptH : 0;
-    if (this._thumbnailPanel) this._thumbnailPanel.setTopInset(Math.max(0, railModeH + messageH - stripH));
+    const laneLeft = phone ? 0 : (this._laneBox ? this._laneBox.left : colW);
+    const modeLeft = !phone && this._editPagesTool?.isActive() ? colW : laneLeft;
+    // One bar cannot reach a mode-owned panel across a reference document the mode leaves uncovered, so the panel keeps its own header then.
+    const coversGroup = !g || this._bannerCoversGroup();
+    const unified = modeShown && panelOpen && am.ownedView() !== null && coversGroup;
+    const groupW = g ? this._groupW : 0;
+    const modeRight = (unified ? 0 : panelW) + (coversGroup ? 0 : groupW);
+    const promptRight = panelW + groupW;
+    // Match the right edge of the banner directly above so the message banner never extends over a pane that banner left uncovered.
+    const messageRight = this._recognizePromptOn ? promptRight : (modeShown ? modeRight : panelW);
+    if (this._modeBanner) Object.assign(this._modeBanner.style, { top: `${top}px`, right: `${modeRight}px`, left: `${modeLeft}px` });
+    if (this._recognizePrompt) Object.assign(this._recognizePrompt.style, { top: `${top + modeH}px`, right: `${promptRight}px`, left: `${laneLeft}px` });
+    if (this._banner) Object.assign(this._banner.style, { top: `${top + modeH + promptH}px`, right: `${messageRight}px`, left: `${laneLeft}px` });
+    const bandsH = modeH + promptH + messageH;
+    if (this._searchBar) this._searchBar.findGroupElem.style.top = (bandsH && !phone) ? `calc(100% + ${(top - this.toolbarHeight) + bandsH + 6}px)` : '';
+    if (am && !phone) {
+      am.setUnified(unified);
+      const shift = unified ? modeH + (messageH && !this._recognizePromptOn ? messageH : 0) : 0;
+      am.panelElem.style.top = `${top + shift}px`;
+      am.panelElem.style.height = `${this._height - top - shift}px`;
+    }
     this._shedModeBanner();
+  }
+
+  /** Whether the mode banner also covers the right group. */
+  _bannerCoversGroup() {
+    const g = this._rightGroup;
+    if (!g) return false;
+    const key = this._modes.current() || this._modes.activeRecord()?.mode || null;
+    return key === 'compare' || !!g.active?.view;
   }
 
   /**
@@ -5104,8 +5137,11 @@ class ScribePDFViewer {
     const mode = this._modes.current();
     // An empty viewer still holds a document object, so a document counts as open only when it has pages.
     const open = !!this._recognizeTool && !this._phoneUi && !!doc && doc.pageMetrics.length > 0 && !this._frontSurface();
-    if (open && this._highlightTool?.isArmed()) this._recognizePrompted.add(doc);
-    /** @type {?{text: string, action: string, act: () => void, disabled?: boolean}} */
+    // Offer recognition only when the highlighter becomes armed so a dismissed prompt stays closed until the highlighter is armed again.
+    const armed = open && !!this._highlightTool?.isArmed();
+    if (armed && !this._recognizePromptArmed) this._recognizePrompted.add(doc);
+    this._recognizePromptArmed = armed;
+    /** @type {?{text: string, action: string, act: () => void, disabled?: boolean, closable?: boolean}} */
     let line = null;
     if (open && mode !== 'recognize') {
       const run = this._runOn(doc);
@@ -5128,7 +5164,9 @@ class ScribePDFViewer {
           const pages = `${offer.pages} page${offer.pages === 1 ? '' : 's'}`;
           const text = offer.trusted && offer.pages >= doc.pageMetrics.length
             ? `Searchable text is missing or incomplete (${pages}).` : `Searchable text looks incomplete or low-quality (${pages}).`;
-          line = { text, action: 'Recognize Text', act: () => this._startRecognition() };
+          line = {
+            text, action: 'Recognize Text', act: () => this._startRecognition(), closable: true,
+          };
         }
       }
     }
@@ -5142,24 +5180,34 @@ class ScribePDFViewer {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'scribe-mode-banner-run';
-      prompt.append(text, button);
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'scribe-banner-close';
+      close.setAttribute('aria-label', 'Dismiss');
+      close.innerHTML = BANNER_CLOSE_SVG;
+      close.addEventListener('click', () => {
+        if (this.doc) this._recognizePrompted.delete(this.doc);
+        this._syncRecognizePrompt();
+      });
+      prompt.append(text, button, close);
       this.pdfViewerElem.appendChild(prompt);
       this._recognizePrompt = prompt;
     }
     const prompt = this._recognizePrompt;
     if (!prompt) return;
     if (line) {
-      const button = /** @type {HTMLButtonElement} */ (prompt.lastElementChild);
+      const button = /** @type {HTMLButtonElement} */ (prompt.querySelector('.scribe-mode-banner-run'));
       /** @type {HTMLElement} */ (prompt.firstElementChild).textContent = line.text;
       button.textContent = line.action;
       button.disabled = !!line.disabled;
       button.onclick = line.act;
+      /** @type {HTMLElement} */ (prompt.querySelector('.scribe-banner-close')).style.display = line.closable ? '' : 'none';
     }
     if (!!line === this._recognizePromptOn) return;
     this._recognizePromptOn = !!line;
     prompt.style.display = line ? 'flex' : 'none';
     if (this.scribe.scrollContainer) this._relayout();
-    this._positionBanners();
+    else this._positionBanners();
   }
 
   /**
@@ -5175,13 +5223,11 @@ class ScribePDFViewer {
     // That bar changes the bottom inset, so the document lays out again when it comes or goes.
     const fsBarOn = this._phoneUi && !!this._fillSignTool && activeBtn === this._fillSignTool.toolbarElem;
     this.pdfViewerElem.classList.toggle('scribe-fsbar-on', fsBarOn);
-    // The desktop mode banner reserves its band at the top of whichever lane(s) it covers rather than floating over them.
-    // Floating, it would cover the first page's top strip at every scroll position, and that strip can be what the mode is for (a web printout's URL header).
-    // The phone shows the mode in its dock instead, so no banner is shown there.
-    // Keep the 40 px band reserved while a full-pane view covers the tab's set-aside mode so toggling that view does not relayout pages.
+    this.pdfViewerElem.classList.toggle('scribe-edit-pages-on', !this._phoneUi && !!this._editPagesTool?.isActive());
+    // Keep the mode banner's band reserved while a full-pane view covers an active mode so toggling that view does not relayout pages.
     const heldUnder = !activeBtn && this._modesCovered && !!this._modes.activeRecord()?.mode;
     const modeBannerOn = (!!activeBtn || heldUnder) && !(this._phoneUi && this._dockModeRow);
-    const bannerMask = (modeBannerOn ? 3 : 0) | (modeBannerOn && !!this._rightGroup ? 4 : 0);
+    const bannerMask = (modeBannerOn ? 3 : 0) | (modeBannerOn && this._bannerCoversGroup() ? 4 : 0);
     const needRelayout = fsBarOn !== !!this._fsBarOn || bannerMask !== (this._modeBannerMask || 0);
     this._fsBarOn = fsBarOn;
     this._modeBannerOn = modeBannerOn;
@@ -5193,6 +5239,7 @@ class ScribePDFViewer {
       if (this._recognizeExtras) this._recognizeExtras.remove();
       this._recognizeDockUi?.remove();
       this._proofreadExtras?.remove();
+      this._proofSegElem?.remove();
       this._compareExtras?.remove();
       this.scribe.proofFollow = null;
       this._applyProofView('scan');
@@ -5202,6 +5249,7 @@ class ScribePDFViewer {
       const idlePal = this._fillSignTool?.paletteElem();
       if (idlePal && idlePal.parentElement !== this.pdfViewerElem) this.pdfViewerElem.appendChild(idlePal);
       this._modeBannerBtn = null;
+      this._hideModeHelpTip();
       this._syncModeExitButtons();
       if (this._modeTrackWrap) this._syncModeTrackValue();
       this._syncPhoneVerbBar();
@@ -5253,13 +5301,24 @@ class ScribePDFViewer {
       ic.className = 'scribe-mode-banner-ic';
       const name = document.createElement('span');
       name.className = 'scribe-mode-banner-name';
-      const docName = document.createElement('span');
-      docName.className = 'scribe-mode-banner-doc';
+      const help = document.createElement('button');
+      help.type = 'button';
+      help.className = 'scribe-mode-banner-help';
+      help.innerHTML = MODE_BANNER_HELP_SVG;
+      help.style.display = 'none';
+      help.addEventListener('mouseenter', () => this._showModeHelpTip());
+      help.addEventListener('mouseleave', () => { if (!this._modeHelpPinned) this._modeHelpTip?.classList.remove('on'); });
+      help.addEventListener('focus', () => { if (help.matches(':focus-visible')) this._showModeHelpTip(); });
+      help.addEventListener('blur', () => { if (!this._modeHelpPinned) this._modeHelpTip?.classList.remove('on'); });
+      help.addEventListener('click', () => this._setModeHelpPinned(!this._modeHelpPinned));
+      this._teardownCallbacks.push(() => this._setModeHelpPinned(false));
       const dot = document.createElement('span');
       dot.className = 'scribe-mode-banner-dot';
       dot.textContent = '·';
       const hint = document.createElement('span');
       hint.className = 'scribe-mode-banner-hint';
+      const gap = document.createElement('span');
+      gap.className = 'scribe-mode-banner-gap';
       const done = document.createElement('button');
       done.type = 'button';
       done.className = 'scribe-mode-banner-done';
@@ -5278,21 +5337,21 @@ class ScribePDFViewer {
       const exit = document.createElement('span');
       exit.className = 'scribe-mode-banner-exit';
       exit.append(save, discard, done);
-      banner.append(ic, name, docName, dot, hint, exit);
+      banner.append(ic, name, help, dot, hint, gap, exit);
       this.pdfViewerElem.appendChild(banner);
       this._modeBanner = banner;
       this._modeBannerParts = {
-        ic, name, doc: docName, dot, hint, done, save, discard, exit,
+        ic, name, help, dot, hint, gap, done, save, discard, exit,
       };
     }
+    if (this._modeBannerBtn !== activeBtn) this._hideModeHelpTip();
     this._modeBannerBtn = activeBtn;
     this._modeBannerParts.ic.innerHTML = activeBtn.querySelector('.cr-icon')?.innerHTML || '';
     this._modeBannerParts.name.textContent = activeBtn.ariaLabel;
-    const otherShown = !!this._rightGroup?.active && !this._rightGroup.active.view && !(this._compareTool && activeBtn === this._compareTool.toolbarElem);
-    const laneName = otherShown && this._activeTab >= 0 ? (this._tabs[this._activeTab]?.name || '') : '';
-    this._modeBannerParts.doc.textContent = laneName ? `\u00b7 ${laneName}` : '';
-    this._modeBannerParts.doc.style.display = laneName ? '' : 'none';
-    this._modeBannerParts.hint.textContent = activeBtn.dataset.modeHint ?? '';
+    this._modeHelpText = activeBtn.dataset.modeHelp || '';
+    this._modeBannerParts.help.style.display = this._modeHelpText ? '' : 'none';
+    this._modeBannerParts.help.ariaLabel = `${activeBtn.ariaLabel} help`;
+    this._modeBannerParts.hint.textContent = activeBtn.dataset.modeNote ?? '';
     this._modeBannerParts.hint.classList.remove('scribe-mode-banner-hint-armed');
 
     // The lines above just wrote the mode's own hint, so an armed tool's instruction has to be put back.
@@ -5326,7 +5385,7 @@ class ScribePDFViewer {
     const xtSeg = this._extractTablesTool ? this._extractTablesTool.viewSegElem() : null;
     if (xtSeg) {
       if (activeBtn === this._extractTablesTool.toolbarElem) {
-        if (xtSeg.parentElement !== this._modeBanner) this._modeBanner.insertBefore(xtSeg, this._modeBannerParts.doc.nextSibling);
+        if (xtSeg.parentElement !== this._modeBanner) this._modeBanner.insertBefore(xtSeg, this._modeBannerParts.dot);
       } else {
         xtSeg.remove();
       }
@@ -5336,7 +5395,7 @@ class ScribePDFViewer {
       const xSeg = this._exportTool.viewSegElem();
       const xTools = this._exportTool.toolsElem();
       if (activeBtn === this._exportTool.toolbarElem) {
-        if (xSeg.parentElement !== this._modeBanner) this._modeBanner.insertBefore(xSeg, this._modeBannerParts.doc.nextSibling);
+        if (xSeg.parentElement !== this._modeBanner) this._modeBanner.insertBefore(xSeg, this._modeBannerParts.dot);
         if (xTools.parentElement !== this._modeBanner) this._modeBanner.insertBefore(xTools, this._modeBannerParts.exit);
       } else {
         xSeg.remove();
@@ -5370,6 +5429,7 @@ class ScribePDFViewer {
 
     if (this._proofreadTool && activeBtn === this._proofreadTool.toolbarElem && !proofNote) {
       this._ensureProofreadExtras();
+      if (this._proofSegElem.parentElement !== this._modeBanner) this._modeBanner.insertBefore(this._proofSegElem, this._modeBannerParts.dot);
       const freshMount = this._proofreadExtras.parentElement !== this._modeBanner;
       if (freshMount) this._modeBanner.insertBefore(this._proofreadExtras, this._modeBannerParts.exit);
       this._syncProofreadRow({ freshMount });
@@ -5378,6 +5438,7 @@ class ScribePDFViewer {
       this._applyProofView(this._proofView);
     } else {
       this._proofreadExtras?.remove();
+      this._proofSegElem?.remove();
       this.scribe.proofFollow = null;
       this._applyProofView('scan');
     }
@@ -5411,10 +5472,10 @@ class ScribePDFViewer {
     if (!docA || !docB || !g) { this._modes.endActive('compare'); return; }
     /**
      * @type {{docA: Object, docB: Object, diff: ?import('../../js/textDiff.js').TextDiff, cur: number, link: boolean, suspendLink: boolean,
-     *   chip: ?HTMLElement, unlink: ?(() => void), marksA: ?Map<number, Object>, marksB: ?Map<number, Object>}}
+     *   chip: ?HTMLElement, unlink: ?(() => void), marksA: ?Map<number, Object>, marksB: ?Map<number, Object>, expectScroll: ?((pane: 0|1, top: number) => void)}}
      */
     const state = {
-      docA, docB, diff: null, cur: 0, link: true, suspendLink: false, chip: null, unlink: null, marksA: null, marksB: null,
+      docA, docB, diff: null, cur: 0, link: true, suspendLink: false, chip: null, unlink: null, marksA: null, marksB: null, expectScroll: null,
     };
     this._compare = state;
     this._syncModeBanner();
@@ -5478,6 +5539,8 @@ class ScribePDFViewer {
     const panes = viewers.map((v) => v.scrollContainer);
     const docs = [state.docA, state.docB];
     const linked = [NaN, NaN];
+    // Mark scroll shifts from banner height changes as echoes so the left pane's shift does not re-scroll the right pane.
+    state.expectScroll = (pane, top) => { linked[pane] = top; };
     /** @type {?Array<Map<string, {orientation: number, left: number, top: number}>>} Per draft, map from diff-referenced word ID to its line's orientation and top-left position. */
     let lineOf = null;
     /** @type {?{key: string, pairs: Array<[number, number]>}} */
@@ -5583,9 +5646,7 @@ class ScribePDFViewer {
     /** @param {number} from */
     const follow = (from) => {
       const to = 1 - from;
-      // The line the reader sees first lies under the mode banner's edge, not at the scroll top.
-      const band = this._modeBanner && this._modeBanner.style.display !== 'none' ? this._modeBanner.offsetHeight : 0;
-      panes[to].scrollTop = Math.max(0, mapY(from, panes[from].scrollTop + band) - band);
+      panes[to].scrollTop = Math.max(0, mapY(from, panes[from].scrollTop));
       linked[to] = panes[to].scrollTop;
     };
     const onScroll = [0, 1].map((from) => () => {
@@ -5805,8 +5866,9 @@ class ScribePDFViewer {
       return b;
     };
     this._proofSegBtns = [segButton('Scan + text', 'scan', 'Scan'), segButton('Text only', 'text', 'Text'), segButton('Side by side', 'beside', 'Beside')];
+    this._proofSegElem = seg;
     this._proofFollowElem = follow;
-    tools.append(follow, seg, stepButton('Previous word to check', PROOF_PREV_SVG, -1), count, stepButton('Next word to check', PROOF_NEXT_SVG, 1));
+    tools.append(follow, stepButton('Previous word to check', PROOF_PREV_SVG, -1), count, stepButton('Next word to check', PROOF_NEXT_SVG, 1));
     this._proofreadExtras = tools;
     this._proofreadCountElem = count;
   }
@@ -6283,11 +6345,11 @@ class ScribePDFViewer {
     // After a run the banner shows its receipt in the hint, which a queue event must not replace with the offer.
     if (!receipt && this._modeBannerParts && this._recognizeTool && this._modeBannerBtn === this._recognizeTool.toolbarElem) {
       const { hint } = this._modeBannerParts;
-      if (run) hint.textContent = this._modeBannerBtn.dataset.modeHint ?? '';
+      if (run) hint.textContent = '';
       else if (waiting) hint.textContent = WAITING_HINTS[held?.waitingOn ?? 'queue'];
       else if (offer.pages === 0) hint.textContent = offer.again ? 'Text is already searchable. Recognize again to replace it.' : 'Text is already selectable on every page';
       else if (!offer.trusted) hint.textContent = 'Searchable text looks incomplete or low-quality. Recognize text to replace it.';
-      else hint.textContent = this._modeBannerBtn.dataset.modeHint ?? '';
+      else hint.textContent = '';
     }
     if (waiting) {
       ui.progLabel.textContent = 'Waiting…';
@@ -6778,14 +6840,77 @@ class ScribePDFViewer {
     return this._modeBannerFold;
   }
 
+  /** Show the active mode's help note under the banner's `?` button. */
+  _showModeHelpTip() {
+    const parts = this._modeBannerParts;
+    if (!parts || !this._modeHelpText || !this._modeBanner) return;
+    if (!this._modeHelpTip) {
+      const tip = document.createElement('div');
+      tip.className = 'scribe-tip scribe-mode-help-tip';
+      tip.setAttribute('role', 'tooltip');
+      this.pdfViewerElem.appendChild(tip);
+      this._modeHelpTip = tip;
+    }
+    const tip = this._modeHelpTip;
+    tip.textContent = this._modeHelpText;
+    const root = this.pdfViewerElem.getBoundingClientRect();
+    const a = parts.help.getBoundingClientRect();
+    const b = this._modeBanner.getBoundingClientRect();
+    tip.style.left = `${Math.round(Math.max(6, Math.min(a.left - root.left - 6, root.width - tip.offsetWidth - 6)))}px`;
+    tip.style.top = `${Math.round(b.bottom - root.top + 5)}px`;
+    tip.classList.add('on');
+  }
+
+  /** Hide and unpin the mode help note. */
+  _hideModeHelpTip() {
+    this._setModeHelpPinned(false);
+    this._modeHelpTip?.classList.remove('on');
+  }
+
+  /**
+   * Pin or unpin the mode help note.
+   * While pinned, the note stays open across pointer and focus changes until Escape, another click on `?`, or a press elsewhere.
+   * @param {boolean} on
+   */
+  _setModeHelpPinned(on) {
+    if (this._modeHelpPinned === on) return;
+    this._modeHelpPinned = on;
+    this._modeBannerParts?.help.classList.toggle('on', on);
+    if (!on) {
+      this._modeHelpUnpin?.();
+      this._modeHelpUnpin = null;
+      this._modeHelpTip?.classList.remove('on');
+      return;
+    }
+    const onPress = (/** @type {PointerEvent} */ e) => {
+      if (e.target instanceof Node && this._modeBannerParts?.help.contains(e.target)) return;
+      this._setModeHelpPinned(false);
+    };
+    // Listen in the capture phase so Escape closes the note before the viewer's Escape handler exits the mode.
+    const onKey = (/** @type {KeyboardEvent} */ e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      this._setModeHelpPinned(false);
+    };
+    document.addEventListener('pointerdown', onPress, true);
+    document.addEventListener('keydown', onKey, true);
+    this._modeHelpUnpin = () => {
+      document.removeEventListener('pointerdown', onPress, true);
+      document.removeEventListener('keydown', onKey, true);
+    };
+    this._showModeHelpTip();
+  }
+
   /** Progressive-fit pass that sheds mode-banner items until the row fits its width. */
   _shedModeBanner() {
     const banner = this._modeBanner;
     const parts = this._modeBannerParts;
     if (!banner || !parts || banner.style.display === 'none') { this._modeBannerShed = 0; return; }
     const fold = this._ensureModeBannerFold();
-    const fixed = new Set([parts.ic, parts.name, parts.doc, parts.dot, parts.hint, parts.exit, fold.btn, fold.menu]);
-    const wasShort = this._modeBannerShed >= 2;
+    const fixed = new Set([parts.ic, parts.name, parts.help, parts.dot, parts.hint, parts.gap, parts.exit, fold.btn, fold.menu]);
+    // Check the DOM labels instead of `this._modeBannerShed` because a tool cluster remounted after a document switch keeps its prior labels.
+    const wasShort = [...banner.querySelectorAll('[data-short]')].some((el) => el.dataset.short !== el.dataset.long && el.textContent === el.dataset.short);
     fold.close();
     for (const el of /** @type {HTMLElement[]} */ ([...fold.menu.children])) {
       banner.insertBefore(el, el.dataset.bannerSlot === 'head' ? parts.dot : parts.exit);
@@ -6793,10 +6918,13 @@ class ScribePDFViewer {
     }
     fold.btn.style.display = 'none';
     fold.btn.classList.remove('icon-only');
-    banner.classList.remove('scribe-mode-banner-nokbd');
+    banner.classList.remove('scribe-mode-banner-nokbd', 'scribe-mode-banner-compact');
+    parts.name.style.display = '';
+    parts.ic.style.display = '';
+    const hasHint = !!parts.hint.textContent;
     const showHint = (/** @type {boolean} */ on) => {
-      parts.hint.style.display = on ? '' : 'none';
-      parts.dot.style.display = on ? '' : 'none';
+      parts.hint.style.display = on && hasHint ? '' : 'none';
+      parts.dot.style.display = on && hasHint ? '' : 'none';
     };
     const setLabels = (/** @type {boolean} */ short) => {
       for (const el of /** @type {NodeListOf<HTMLElement>} */ (banner.querySelectorAll('[data-short]'))) {
@@ -6810,10 +6938,9 @@ class ScribePDFViewer {
     };
     showHint(true);
     if (wasShort) setLabels(false);
-    parts.doc.style.display = parts.doc.textContent ? '' : 'none';
     this._modeBannerShed = 0;
     const fits = () => banner.scrollWidth <= banner.clientWidth + 0.5;
-    if (fits() && parts.hint.scrollWidth <= parts.hint.clientWidth + 0.5) return;
+    if (fits() && (!hasHint || parts.hint.clientWidth >= MODE_BANNER_HINT_MIN_WIDTH)) return;
     showHint(false);
     this._modeBannerShed = 1;
     if (fits()) return;
@@ -6827,14 +6954,18 @@ class ScribePDFViewer {
     fold.btn.style.display = tools.length ? '' : 'none';
     this._modeBannerShed = 3;
     if (fits()) return;
-    parts.doc.style.display = 'none';
+    fold.btn.classList.add('icon-only');
     this._modeBannerShed = 4;
     if (fits()) return;
-    fold.btn.classList.add('icon-only');
+    banner.classList.add('scribe-mode-banner-nokbd');
     this._modeBannerShed = 5;
     if (fits()) return;
-    banner.classList.add('scribe-mode-banner-nokbd');
+    parts.name.style.display = 'none';
     this._modeBannerShed = 6;
+    if (fits()) return;
+    parts.ic.style.display = 'none';
+    banner.classList.add('scribe-mode-banner-compact');
+    this._modeBannerShed = 7;
   }
 
   /**
@@ -6926,7 +7057,6 @@ class ScribePDFViewer {
     if (this._phoneUi && this._dockElem) {
       this.pdfViewerElem.style.setProperty('--scribe-phone-menu-max', `${Math.max(120, this._height - this._bottomBarsHeight() - 24)}px`);
     }
-    this._positionBanners();
     // The view-switch strip owns a band under the toolbar, and every view starts below it.
     const stripH = (this._sidebarTabsElem && !this._phoneUi) ? SIDEBAR_TABS_HEIGHT : 0;
     const panelTop = top + stripH;
@@ -6943,13 +7073,7 @@ class ScribePDFViewer {
       this._commentsPanel.panelElem.style.top = `${panelTop}px`;
       this._commentsPanel.panelElem.style.height = `${this._height - panelTop}px`;
     }
-    if (this._automatePanel) {
-      this._automatePanel.panelElem.style.top = `${top}px`;
-      this._automatePanel.panelElem.style.height = `${this._height - top}px`;
-      // The panel is desktop-only, so the phone layout reclaims its width.
-      // Closing re-enters `_relayout` once with the panel already closed, so the recursion ends there.
-      if (this._phoneUi && this._automatePanel.isOpen()) this._automatePanel.close();
-    }
+    if (this._phoneUi && this._automatePanel?.isOpen()) this._automatePanel.close();
     // A sidebar animation owns the document inset on its own clock, so only the tween's own calls, which pass the frame's inset, run past here.
     // The panel top/height set above are still safe to keep in sync every frame.
     if (this._sidebarAnim && tweenInset === null) return;
@@ -6973,13 +7097,15 @@ class ScribePDFViewer {
     const areaW = this._width - colW - inset - rightW;
     const areaH = this._height - top - this._docBottomInset();
     const group = this._rightGroup;
-    const groupW = group ? Math.round(Math.max(GROUP_MIN_WIDTH, Math.min(areaW - GROUP_MIN_WIDTH, areaW * this._rightGroupFrac))) : 0;
-    this._rightGroupAreaW = areaW;
-    // The banners were placed above with the previous group width, so they are placed again once it changes.
-    if (this._groupW !== groupW) {
-      this._groupW = groupW;
-      this._positionBanners();
+    const coversGroup = !!group && this._modeBannerOn && this._bannerCoversGroup();
+    let groupW = 0;
+    if (group && this._modeBannerOn && !coversGroup && areaW < 2 * GROUP_MIN_WIDTH) {
+      groupW = Math.round(Math.max(GROUP_NARROW_MIN_WIDTH, Math.min(areaW - LANE_BANNER_MIN_WIDTH, areaW * this._rightGroupFrac)));
+    } else if (group) {
+      groupW = Math.round(Math.max(GROUP_MIN_WIDTH, Math.min(areaW - GROUP_MIN_WIDTH, areaW * this._rightGroupFrac)));
     }
+    this._rightGroupAreaW = areaW;
+    this._groupW = groupW;
     if (this._sidebarTabsElem) this._sidebarTabsElem.style.left = `${colW}px`;
     for (const key of SIDEBAR_VIEW_KEYS) {
       const panel = this._panelFor(key);
@@ -6988,16 +7114,23 @@ class ScribePDFViewer {
     // Both overlay tracks are positioned against the full-width container, so each is moved to the document's edge by hand.
     const modeInset = this._modeBannerOn ? MODE_BANNER_HEIGHT : 0;
     const topInset = modeInset + (this._recognizePromptOn ? MODE_BANNER_HEIGHT : 0);
-    const groupTopInset = this._modeBannerOn && group ? MODE_BANNER_HEIGHT : 0;
+    const groupTopInset = coversGroup ? MODE_BANNER_HEIGHT : 0;
     this._modeBannerMask = (this._modeBannerOn ? 1 : 0) | (modeInset ? 2 : 0) | (groupTopInset ? 4 : 0);
     if (this._vScrollTrack) {
       this._vScrollTrack.style.right = `${rightW + groupW}px`;
       this._vScrollTrack.style.top = `${topInset}px`;
     }
     if (this._hScrollTrack) this._hScrollTrack.style.left = `${colW + inset}px`;
-    this.scribe.scrollContainer.style.marginLeft = `${colW + inset}px`;
-    this.scribe.scrollContainer.style.marginTop = `${topInset}px`;
+    const sc = this.scribe.scrollContainer;
+    const laneScroll = sc.scrollTop;
+    const laneDelta = topInset - (parseFloat(sc.style.marginTop) || 0);
+    sc.style.marginLeft = `${colW + inset}px`;
+    sc.style.marginTop = `${topInset}px`;
     this.scribe.resize(areaW - groupW, areaH - topInset);
+    if (laneDelta && laneScroll > 0) {
+      sc.scrollTop = laneScroll + laneDelta;
+      this._compare?.expectScroll?.(0, sc.scrollTop);
+    }
     if (this._tabStripElem) {
       this._tabStripElem.style.marginLeft = colW ? `${colW}px` : '';
       this._tabStripElem.style.width = group ? `${inset + areaW - groupW}px` : (colW ? `${this._width - colW}px` : '');
@@ -7005,6 +7138,7 @@ class ScribePDFViewer {
     this._laneBox = {
       left: colW + inset, top, width: areaW - groupW, height: areaH,
     };
+    this._positionBanners();
     if (this._emptyDocZone) {
       Object.assign(this._emptyDocZone.style, {
         left: `${colW + inset}px`, top: `${top + topInset}px`, width: `${areaW - groupW}px`, height: `${areaH - topInset}px`,
@@ -7015,12 +7149,19 @@ class ScribePDFViewer {
       const band = this._tabStripVisible ? TAB_STRIP_HEIGHT + 1 : 0;
       const groupTop = top - band;
       const noticeH = group.notice.style.display === 'none' ? 0 : GROUP_NOTICE_HEIGHT;
+      const gsc = group.viewer.scrollContainer;
+      const groupScroll = gsc.scrollTop;
+      const groupDelta = groupTopInset - (parseFloat(group.strip.tabStripElem.style.marginBottom) || 0);
       group.strip.tabStripElem.style.marginBottom = groupTopInset ? `${groupTopInset}px` : '';
       Object.assign(group.el.style, {
         left: `${left}px`, top: `${groupTop}px`, width: `${groupW}px`, height: `${areaH + band}px`,
       });
       Object.assign(group.sash.style, { left: `${left}px`, top: `${groupTop}px`, height: `${areaH + band}px` });
       layoutGroupSidebar(group, groupW, Math.max(1, areaH + band - TAB_STRIP_HEIGHT - 1 - groupTopInset - noticeH));
+      if (groupDelta && groupScroll > 0) {
+        gsc.scrollTop = groupScroll + groupDelta;
+        this._compare?.expectScroll?.(1, gsc.scrollTop);
+      }
     }
     for (const inst of this._libraryInstances) inst.positionSurface?.();
     if (this.dropZone && group) this.dropZone.style.width = `${colW + inset + areaW - groupW - 6}px`;
@@ -8532,7 +8673,7 @@ class ScribePDFViewer {
   _setToolHint(tool) {
     if (!tool || !this._modeBannerParts || this._modeBannerBtn !== tool.toolbarElem) return;
     const armed = tool.hintText();
-    this._modeBannerParts.hint.textContent = armed ?? tool.toolbarElem.dataset.modeHint ?? '';
+    this._modeBannerParts.hint.textContent = armed ?? tool.toolbarElem.dataset.modeNote ?? '';
     this._modeBannerParts.hint.classList.toggle('scribe-mode-banner-hint-armed', !!armed);
     this._shedModeBanner();
   }
@@ -9141,11 +9282,8 @@ class ScribePDFViewer {
         if (flags & 2) pathsIneligibleSomewhere = true;
         return (flags & 1) !== 0;
       }));
-      if (!disabled && pathsIneligibleSomewhere) {
-        graphicsBtn.dataset.modeHint = 'Click or drag to select images and shapes · Some pages have too many shapes to edit';
-      } else {
-        graphicsBtn.dataset.modeHint = 'Click or drag to select images and shapes · Delete or right-click removes them';
-      }
+      if (!disabled && pathsIneligibleSomewhere) graphicsBtn.dataset.modeNote = 'Some pages have too many shapes to edit';
+      else delete graphicsBtn.dataset.modeNote;
       dim(graphicsBtn, !hasGraphics && graphicsBtn !== running);
     }
     this._gatedNoPages = noPages;

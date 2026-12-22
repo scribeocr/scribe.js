@@ -150,7 +150,6 @@ class ThumbTouch {
  * @property {Set<number>} selected - The batch selection (mutated in place by the core).
  * @property {Map<number, ThumbRow>} mounted - The currently mounted rows (mutated in place).
  * @property {number} PAD - Panel top padding in px.
- * @property {number} topInset - Space in px reserved above the first row (live).
  * @property {number[]} offsets - Cumulative row tops (live).
  * @property {number[]} heights - Full row heights (live).
  * @property {number[]} lefts - Per-cell left offsets in px (live), equal to `PAD` in single-column mode.
@@ -500,7 +499,7 @@ export function installPageReorder(ctx) {
    * @param {number} g @returns {number}
    */
   function insertLineTop(g) {
-    if (ctx.pageCount === 0) return ctx.topInset;
+    if (ctx.pageCount === 0) return 0;
     const last = ctx.pageCount - 1;
     if (g < ctx.pageCount) return ctx.offsets[g];
     return ctx.gridCols <= 1 ? ctx.offsets[last] + ctx.heights[last] : ctx.offsets[last];

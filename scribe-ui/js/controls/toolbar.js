@@ -5295,13 +5295,13 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r}.scribe-coarse .scribe-toast-action { min-height: 40px; padding: 6px 12px; }
 
     .${r} .scribe-banner {
-      position: absolute; left: 0; right: 0; height: 40px; z-index: 35;
+      position: absolute; left: 0; right: 0; height: 36px; z-index: 35; box-sizing: border-box;
       display: flex; align-items: center; gap: 10px; padding: 0 14px;
       background: var(--scribe-danger-soft); border-bottom: 1px solid var(--scribe-line);
       color: var(--scribe-ink); font-size: 13px;
     }
     .${r} .scribe-banner.warn { background: var(--scribe-warn-soft); }
-    .${r} .scribe-banner-text { flex: 1 1 auto; line-height: 1.35; }
+    .${r} .scribe-banner-text { flex: 1 1 auto; min-width: 0; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .${r} .scribe-banner-text b { font-weight: 650; }
     .${r} .scribe-banner-close {
       flex: none; display: inline-grid; place-items: center; width: 26px; height: 26px;
@@ -5336,7 +5336,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-pane-msg-busy { display: flex; flex-direction: column; align-items: center; }
 
     .${r} .scribe-mode-banner, .${r} .scribe-hl-prompt {
-      position: absolute; left: 0; right: 0; height: 40px; z-index: 35; box-sizing: border-box;
+      position: absolute; left: 0; right: 0; height: 36px; z-index: 35; box-sizing: border-box;
       display: flex; align-items: center; gap: 8px; padding: 0 10px 0 14px;
       background: var(--scribe-accent-soft); border-bottom: 1px solid var(--scribe-line);
       color: var(--scribe-ink); user-select: none;
@@ -5347,11 +5347,24 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-mode-banner-ic { display: inline-flex; width: 17px; height: 17px; color: var(--scribe-accent); flex: none; }
     .${r} .scribe-mode-banner-name { font-size: 12.5px; font-weight: 650; white-space: nowrap; }
     .${r} .scribe-mode-banner-dot { color: var(--scribe-ink-3); }
-    .${r} .scribe-mode-banner-hint { font-size: 12px; color: var(--scribe-ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    .${r} .scribe-mode-banner-hint { flex: 0 1 auto; font-size: 12px; color: var(--scribe-ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    /* The gap takes the slack, so the clusters after it sit at the right edge whether or not a hint is shown. */
+    .${r} .scribe-mode-banner-gap { flex: 1 1 0; min-width: 0; align-self: stretch; }
+    .${r} .scribe-mode-banner-help {
+      flex: none; width: 16px; height: 16px; margin-left: -4px; padding: 0; border: none; border-radius: 50%; background: transparent;
+      color: var(--scribe-ink-3); display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+    }
+    .${r} .scribe-mode-banner-help:hover, .${r} .scribe-mode-banner-help:focus-visible, .${r} .scribe-mode-banner-help.on { background: var(--scribe-active); color: var(--scribe-accent); outline: none; }
+    .${r} .scribe-mode-banner-help svg { width: 13px; height: 13px; display: block; }
+    .${r} .scribe-mode-help-tip { max-width: 320px; padding: 5px 9px; line-height: 1.36; white-space: normal; }
+    .${r} .scribe-mode-banner-compact { padding: 0 6px; gap: 4px; }
+    .${r} .scribe-mode-banner-compact .scribe-mode-banner-done { padding: 3px 6px; }
+    /* Edit Pages works in the thumbnail rail, so its banner takes the rail's view-switch slot. */
+    .${r}.scribe-edit-pages-on > .scribe-sbtabs { display: none !important; }
     /* The hint and the prompt's sentence select as text; the bar's controls keep the bar's none, and the coarse state keeps the touch policy. */
     .${r}:not(.scribe-coarse) .scribe-mode-banner-hint, .${r}:not(.scribe-coarse) .scribe-hl-prompt-text { -webkit-user-select: text; user-select: text; }
     .${r} .scribe-mode-banner-done {
-      margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: 6px;
+      flex: none; display: inline-flex; align-items: center; gap: 6px;
       padding: 3px 12px; border: none; border-radius: 6px; background: transparent;
       font: inherit; font-size: 12.5px; font-weight: 650; color: var(--scribe-accent); cursor: pointer;
     }
@@ -5360,31 +5373,26 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       font-family: inherit; font-size: 10.5px; font-weight: 600; color: var(--scribe-ink-3);
       border: 1px solid var(--scribe-line-strong); border-radius: 4px; padding: 0 4px; line-height: 1.5;
     }
-    .${r} .scribe-mode-banner-exit { margin-left: auto; display: inline-flex; align-items: center; flex: none; }
+    .${r} .scribe-mode-banner-exit { display: inline-flex; align-items: center; flex: none; }
     .${r} .scribe-mode-banner-hint-armed { color: var(--scribe-accent); font-weight: 600; }
-    .${r} .scribe-mode-banner-exit .scribe-mode-banner-done { margin-left: 0; }
     .${r} .scribe-mode-banner-discard { font-weight: 600; }
     .${r} .scribe-mode-banner-save:disabled { color: var(--scribe-ink-3); cursor: default; }
     .${r} .scribe-mode-banner-save:disabled kbd { opacity: .6; }
     .${r} .scribe-mode-banner-save:disabled:hover { background: none; }
-    .${r} .scribe-mode-banner-tools { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex: none; }
-    .${r} .scribe-mode-banner-tools + .scribe-mode-banner-exit { margin-left: 0; }
-    .${r} .scribe-mode-banner-doc { flex: 0 0 auto; max-width: 240px; font-size: 12.5px; color: var(--scribe-ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .${r} .scribe-mode-banner-tools { display: inline-flex; align-items: center; gap: 6px; flex: none; }
     .${r} .scribe-mode-banner-fold {
-      margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: none; border-radius: 6px;
+      flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: none; border-radius: 6px;
       background: transparent; font: inherit; font-size: 12px; font-weight: 600; color: var(--scribe-ink-2); cursor: pointer; white-space: nowrap;
     }
     .${r} .scribe-mode-banner-fold:hover, .${r} .scribe-mode-banner-fold.active { background: var(--scribe-active); }
     .${r} .scribe-mode-banner-fold svg { width: 16px; height: 16px; display: block; }
     .${r} .scribe-mode-banner-fold.icon-only .scribe-mode-banner-fold-label { display: none; }
-    .${r} .scribe-mode-banner-fold + .scribe-mode-banner-exit { margin-left: 0; }
     .${r} .scribe-mode-banner-fold-menu {
       position: absolute; top: calc(100% + 6px); right: 10px; z-index: 6; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
       max-width: calc(100% - 20px); padding: 8px 10px; box-sizing: border-box; background: var(--scribe-surface); border: 1px solid var(--scribe-line);
       border-radius: 8px; box-shadow: var(--scribe-menu-shadow);
     }
     .${r} .scribe-mode-banner-fold-menu[hidden] { display: none; }
-    .${r} .scribe-mode-banner-fold-menu .scribe-mode-banner-tools, .${r} .scribe-mode-banner-fold-menu .scribe-export-tools, .${r} .scribe-mode-banner-fold-menu .scribe-fs-pal { margin-left: 0; }
     .${r} .scribe-mode-banner-nokbd kbd { display: none; }
 
     .${r} .scribe-ask-scrim { position: absolute; inset: 0; z-index: 70; background: rgba(15, 18, 26, .42); display: flex; align-items: center; justify-content: center; }
@@ -5414,10 +5422,9 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-mode-banner .scribe-fs-pal {
       position: relative; left: auto; bottom: auto; transform: none; z-index: auto;
       background: none; border: none; border-radius: 0; box-shadow: none; padding: 0;
-      cursor: default; margin-left: auto; flex: none;
+      cursor: default; flex: none;
     }
     .${r} .scribe-mode-banner .scribe-fs-grip { display: none; }
-    .${r} .scribe-mode-banner .scribe-fs-pal + .scribe-mode-banner-exit { margin-left: 0; }
     .${r} .scribe-mode-banner .scribe-fs-menu { bottom: auto; top: calc(100% + 6px); right: 0; }
     .${r} .scribe-recog-tools { gap: 20px; }
     /* The cancel glyph at the size of the banner's other icon buttons. */
@@ -5433,7 +5440,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-proof-follow .scribe-app-menu-switch { margin-left: 0; }
     .${r} .scribe-proof-follow.on .scribe-app-menu-switch { background: var(--scribe-accent); }
     .${r} .scribe-proof-follow.on .scribe-app-menu-switch::after { transform: translateX(13px); }
-    .${r} .scribe-proof-viewseg { display: inline-flex; border: 1px solid var(--scribe-line-strong); border-radius: 6px; overflow: hidden; flex: none; margin: 0 2px; }
+    .${r} .scribe-proof-viewseg { display: inline-flex; border: 1px solid var(--scribe-line-strong); border-radius: 6px; overflow: hidden; flex: none; margin: 0 2px 0 10px; }
     .${r} .scribe-proof-viewbtn { border: none; background: var(--scribe-surface); color: var(--scribe-ink-2); font-family: inherit; font-size: 11px; font-weight: 600; line-height: 1; padding: 4.5px 10px; cursor: pointer; }
     .${r} .scribe-proof-viewbtn + .scribe-proof-viewbtn { border-left: 1px solid var(--scribe-line-strong); }
     .${r} .scribe-proof-viewbtn.on { background: var(--scribe-accent); color: var(--scribe-accent-ink); cursor: default; }
@@ -5464,9 +5471,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-compare-chip:hover { color: var(--scribe-ink); }
     .${r} .scribe-compare-chip.on { color: var(--scribe-accent); border-color: var(--scribe-accent); }
     .${r} .scribe-export-pane { position: absolute; inset: 0; overflow: auto; padding: 6px 0; box-sizing: border-box; background: var(--scribe-canvas); z-index: 12; outline: none; }
-    .${r} .scribe-export-pane-lane { top: 40px; }
-    .${r} .scribe-export-tools { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex: none; position: relative; }
-    .${r} .scribe-export-tools + .scribe-mode-banner-exit { margin-left: 0; }
+    .${r} .scribe-export-tools { display: inline-flex; align-items: center; gap: 6px; flex: none; position: relative; }
     .${r} .scribe-export-bpick { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: none; border-radius: 6px; background: transparent; font: inherit; font-size: 12px; color: var(--scribe-ink-2); cursor: pointer; white-space: nowrap; }
     .${r} .scribe-export-bpick:hover, .${r} .scribe-export-bpick.active { background: var(--scribe-active); }
     .${r} .scribe-export-bpick svg { width: 11px; height: 11px; display: block; }
