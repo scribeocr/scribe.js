@@ -11,7 +11,7 @@ import {
   win1252Chars, macRomanChars, aglLookup, unicodeToAGL, wingdingsToUnicode, symbolToUnicode, dingbatsGlyphMap, dingbatsEncoding,
 } from './standardEncodings.js';
 import {
-  applyStandardFontWidths, getDingbatsGlyphWidth, getStandardLigatureWidth, normalizeBase14Name,
+  applyStandardFontWidths, getStandardGlyphWidth, normalizeBase14Name,
 } from './standardFontMetrics.js';
 import { cffCharsetNamesToUnicode } from './convertFontToOTF.js';
 import { parseCFFSummary } from '../../font-parser/src/cff.js';
@@ -666,6 +666,8 @@ export function glyphOutlineEmpty(fontInfo, charCode) {
  * @param {string} baseName
  */
 function disambiguateMacWinByWidths(widths, baseName) {
+  const stdName = normalizeBase14Name(baseName);
+  if (stdName === 'Symbol' || stdName === 'ZapfDingbats') return null;
   const stdWidths = new Map();
   applyStandardFontWidths(baseName, stdWidths);
   if (stdWidths.size === 0) return null;
@@ -1871,12 +1873,14 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       }
     }
 
+    const stdName = normalizeBase14Name(baseName);
+    const symbolicStd = stdName === 'Symbol' || stdName === 'ZapfDingbats';
     // Type0 fonts populate `widths` by CID from `/W` and `/DW` below, so filling WinAnsi codes 32-255 here would corrupt those CID widths.
     if (widths.size === 0 && !isType0Font) {
       const avgWidth = applyStandardFontWidths(baseName, widths);
       if (avgWidth !== null) defaultWidth = avgWidth;
 
-      if (namesMacRoman && widths.size > 0) {
+      if (namesMacRoman && widths.size > 0 && !symbolicStd) {
         const unicodeToWidth = new Map();
         for (let code = 32; code <= 255; code++) {
           const w = widths.get(code);
@@ -1895,7 +1899,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
         }
       }
 
-      if (differences && widths.size > 0) {
+      if (differences && widths.size > 0 && !symbolicStd) {
         const unicodeToWidth = new Map();
         for (let code = 32; code <= 255; code++) {
           const w = widths.get(code);
@@ -1915,22 +1919,28 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
         }
       }
 
-      // WinAnsi omits the fi/fl ligatures, so the Win1252-keyed width tables above have no entry for codes mapped to them.
+      // Also run for Latin Base-14 fonts because WinAnsi omits the fi and fl ligatures, which the Win1252 remaps above cannot fill.
       if (avgWidth !== null) {
         charCodeToGlyphName.forEach((glyphName, code) => {
-          const w = getStandardLigatureWidth(baseName, glyphName);
+          if (symbolicStd && baseChars && !namedEncodingAuthoritative && (!differences || differences[code] === undefined)) return;
+          const w = getStandardGlyphWidth(stdName, glyphName);
           if (w !== undefined) widths.set(code, w);
         });
+        // WinAnsi names no glyph at 0xA0, where it holds a nonbreaking space (ISO 32000-2 Annex D.2 note 6).
+        if (symbolicStd && baseChars === win1252Chars && namedEncodingAuthoritative && (!differences || differences[0xA0] === undefined)) {
+          const w = getStandardGlyphWidth(stdName, 'space');
+          if (w !== undefined) widths.set(0xA0, w);
+        }
       }
     }
 
-    // Dingbats /Differences typically remap charCodes below 32, which applyStandardFontWidths (keyed from code 32 up) leaves without widths.
-    if (isZapfDingbats && differences) {
+    // ZapfDingbats fonts with an explicit /Widths array can still map codes outside FirstChar..LastChar in /Differences.
+    if (stdName === 'ZapfDingbats' && differences) {
       const diffCodes = Object.keys(differences);
       for (let i = 0; i < diffCodes.length; i++) {
         const code = Number(diffCodes[i]);
         if (!widths.has(code)) {
-          const w = getDingbatsGlyphWidth(differences[diffCodes[i]]);
+          const w = getStandardGlyphWidth(stdName, differences[diffCodes[i]]);
           if (w !== undefined) widths.set(code, w);
         }
       }
