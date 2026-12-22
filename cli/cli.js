@@ -366,14 +366,14 @@ export const stripMetadataCLI = async (inputFile, output, options) => {
     const pdfBytes = new Uint8Array(fs.readFileSync(inputFile));
     const before = getMetadata(pdfBytes);
 
-    const scrubOpts = {
+    const sanitizeOpts = {
       stripStructTree: !!options?.stripTags,
       stripPageLabels: !!options?.stripPageLabels,
       stripViewerPrefs: !!options?.stripViewerPrefs,
       dropOCProperties: !!options?.dropLayers,
     };
     const warnings = [];
-    const cleaned = await stripMetadataPdf(pdfBytes, scrubOpts, (m) => warnings.push(m));
+    const cleaned = await stripMetadataPdf(pdfBytes, sanitizeOpts, (m) => warnings.push(m));
 
     output = output || '.';
     const intoDir = fs.existsSync(output) && fs.statSync(output).isDirectory();

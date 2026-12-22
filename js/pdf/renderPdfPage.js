@@ -2639,9 +2639,6 @@ function findTopLevelKey(dictText, key) {
  * @param {ObjectCache} objCache - PDF object cache
  */
 function parsePageColorSpaces(pageObjText, objCache) {
-  /** @type {Map<string, {type: string, tintSamples: Uint8Array|null, nComponents: number, deviceNGrid?: object|null, indexedInfo?: object|null, labWhitePoint?: number[]|null}>} */
-  const colorSpaces = new Map();
-
   // Narrow to the Resources dict first, because nested dicts (e.g. /Shading << /Sh10 << /ColorSpace /DeviceCMYK >>) carry their own /ColorSpace keys.
   let resourcesText = null;
   const resRefMatch = /\/Resources\s+(\d+)\s+\d+\s+R/.exec(pageObjText);
@@ -2654,7 +2651,18 @@ function parsePageColorSpaces(pageObjText, objCache) {
       if (dictStart !== -1) resourcesText = extractDict(pageObjText, dictStart);
     }
   }
-  if (!resourcesText) return colorSpaces;
+  if (!resourcesText) return new Map();
+  return parseResourcesColorSpaces(resourcesText, objCache);
+}
+
+/**
+ * Parse the named color spaces in a /Resources dict.
+ * @param {string} resourcesText
+ * @param {ObjectCache} objCache
+ */
+function parseResourcesColorSpaces(resourcesText, objCache) {
+  /** @type {Map<string, {type: string, tintSamples: Uint8Array|null, nComponents: number, deviceNGrid?: object|null, indexedInfo?: object|null, labWhitePoint?: number[]|null}>} */
+  const colorSpaces = new Map();
 
   const csStart = findTopLevelKey(resourcesText, '/ColorSpace');
   if (csStart === -1) return colorSpaces;
@@ -4317,6 +4325,25 @@ async function renderTilingPatternTileForSmask(tp, objCache, scale) {
  * @param {Map<string, any>} [fallbackColorSpaces] - page-level color-space registry used when op.colorSpaces is absent
  */
 async function decodeInlineImageBitmap(op, objCache, fallbackColorSpaces = new Map()) {
+  const samples = await decodeInlineImageSamples(op, objCache, fallbackColorSpaces);
+  if (!samples) return null;
+  if (samples.isImageMask) {
+    if (!op.fillColor || op.fillColor.includes('NaN')) return null;
+    return imageMaskToBitmap(samples.imageInfo, op.fillColor, objCache);
+  }
+  return imageInfoToBitmap(samples.imageInfo, objCache);
+}
+
+/**
+ * Parse an inline image's dictionary and decode its transport-filtered sample bytes.
+ * Image-codec filters remain undecoded with their name in `imageInfo.filter`.
+ * Sets `unknownFilter` when a filter name is unrecognized, leaving `imageInfo.imageData` undecoded.
+ * @param {{dictText: string, imageData: string, tilingPattern?: unknown, colorSpaces?: ReturnType<typeof parseResourcesColorSpaces>}} op
+ * @param {ObjectCache} objCache
+ * @param {ReturnType<typeof parseResourcesColorSpaces>} [fallbackColorSpaces] - Page-level color-space registry used when op.colorSpaces is absent.
+ * @returns {Promise<?{ imageInfo: import('./parsePdfImages.js').ImageInfo, isImageMask: boolean, unknownFilter: boolean }>} Null when the dictionary omits width or height.
+ */
+async function decodeInlineImageSamples(op, objCache, fallbackColorSpaces = new Map()) {
   const { dictText, imageData } = op;
   const getVal = (abbrev, full) => {
     const re = new RegExp(`/${abbrev}(?![a-zA-Z])\\s*/?([^\\s/<>]+)`);
@@ -4412,6 +4439,7 @@ async function decodeInlineImageBitmap(op, objCache, fallbackColorSpaces = new M
 
   // DCTDecode/JPXDecode are image codecs handled downstream by imageInfoToBitmap, so stop at the first one and pass its compressed bytes through unchanged.
   let imageCodec = null;
+  let unknownFilter = false;
   for (const filter of filters) {
     if (filter === 'DCTDecode' || filter === 'JPXDecode') { imageCodec = filter; break; }
     if (filter === 'ASCII85Decode') {
@@ -4485,6 +4513,8 @@ async function decodeInlineImageBitmap(op, objCache, fallbackColorSpaces = new M
         } else break;
       }
       data = new Uint8Array(output);
+    } else {
+      unknownFilter = true;
     }
   }
 
@@ -4518,12 +4548,7 @@ async function decodeInlineImageBitmap(op, objCache, fallbackColorSpaces = new M
     transparentWhite: !!op.tilingPattern,
   };
 
-  if (isImageMask) {
-    if (!op.fillColor || op.fillColor.includes('NaN')) return null;
-    return imageMaskToBitmap(imageInfo, op.fillColor, objCache);
-  }
-
-  if (resolvedCS) {
+  if (!isImageMask && resolvedCS) {
     if (resolvedCS.indexedInfo) {
       imageInfo.palette = resolvedCS.indexedInfo.palette;
       imageInfo.paletteBase = resolvedCS.indexedInfo.base;
@@ -4553,7 +4578,7 @@ async function decodeInlineImageBitmap(op, objCache, fallbackColorSpaces = new M
       imageInfo.colorSpace = 'Separation';
     }
   }
-  return imageInfoToBitmap(imageInfo, objCache);
+  return { imageInfo, isImageMask, unknownFilter };
 }
 
 /**
@@ -8901,3 +8926,5 @@ export { parseShadings as _parseShadings };
 export { cssGenericForFontObj as _cssGenericForFontObj };
 export { buildPngBytes as _buildPngBytes };
 export { imageInfoToBitmap as _imageInfoToBitmap };
+export { decodeInlineImageSamples as _decodeInlineImageSamples };
+export { parseResourcesColorSpaces as _parseResourcesColorSpaces };

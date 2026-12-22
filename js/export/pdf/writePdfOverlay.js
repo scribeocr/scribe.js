@@ -71,8 +71,8 @@ import { substituteFaceOutputObjects, recordFaceTag } from '../../pdf/substitute
  * @param {(message: string) => void} [params.warningHandler]
  * @param {?Array<import('../../objects/outlineObjects.js').OutlineNode>} [params.outline=null] - Bookmark tree with destinations indexed into the output page order.
  *   Null leaves the source's bookmarks unchanged; an empty array strips them.
- * @param {?{ opts?: ReturnType<typeof import('../../pdf/metadata/scrubMetadata.js').defaultScrubOpts> }} [params.scrub=null]
- *   When set, scrubs identifying metadata and forces a full rebuild.
+ * @param {?{ opts?: ReturnType<typeof import('../../pdf/metadata/sanitizeMetadata.js').defaultSanitizeOpts> }} [params.sanitize=null]
+ *   When set, sanitizes identifying metadata and forces a full rebuild.
  * @param {?Object<string, ?string>} [params.docInfo=null] - Document information entries overriding the source's; a null value drops that key.
  * @param {boolean} [params.flattenFormFields=false] - Paint each visible form widget's current appearance into the page content,
  *   then remove the widget annotations and the catalog's /AcroForm, so fields stop being interactive. Forces a full rebuild.
@@ -102,7 +102,7 @@ export async function overlayPdfText({
   docFonts,
   warningHandler,
   outline = null,
-  scrub = null,
+  sanitize = null,
   docInfo = null,
   flattenFormFields = false,
 }) {
@@ -254,7 +254,7 @@ export async function overlayPdfText({
   const isSubset = effectivePageArr.length !== pages.length
     || effectivePageArr.some((v, idx) => v !== idx);
   const hasUserRotation = !!(pageMetricsArr && pageMetricsArr.some((pm) => pm && pm.rotation));
-  // Scrub and redaction must rebuild because an incremental update preserves the source bytes, leaving the old metadata and the redacted content recoverable.
+  // Sanitization and redaction must rebuild because an incremental update preserves the source bytes, leaving the old metadata and the redacted content recoverable.
   const formFieldUpdates = buildFormFieldUpdates({
     objCache,
     pages,
@@ -293,7 +293,7 @@ export async function overlayPdfText({
     convertFullPages,
     convertBrokenType3ToPaths,
     warningHandler,
-    scrub,
+    sanitize,
     redactRegionsByPage,
     redactFrameByPage,
     textPatchesByPage,
@@ -305,13 +305,13 @@ export async function overlayPdfText({
     formFieldUpdates,
     flattenFormFields,
   });
-  if (isSubset || sourceEncrypted || sourceXrefMalformed || sourceLinearized || hasUserRotation || scrub || redactRegionsByPage.size > 0
+  if (isSubset || sourceEncrypted || sourceXrefMalformed || sourceLinearized || hasUserRotation || sanitize || redactRegionsByPage.size > 0
     || flattenFormFields) {
     return rebuild();
   }
 
   /** @type {Set<number>} */
-  const scrubObjNums = new Set();
+  const blankObjNums = new Set();
   /** @type {Set<number>} */
   const deadImageObjNums = new Set();
 
@@ -381,7 +381,7 @@ export async function overlayPdfText({
     });
 
     const stampEdits = pixelDims ? pageStampEdits({
-      objCache, pageInfo, pageAnnotations, liftedStamps: stampSourcesPages[i] ?? null, toRect: (b) => pageRectToContentRect(b, pixelDims, overlayBox, pageRotate), scrub: false, warningHandler,
+      objCache, pageInfo, pageAnnotations, liftedStamps: stampSourcesPages[i] ?? null, toRect: (b) => pageRectToContentRect(b, pixelDims, overlayBox, pageRotate), sanitize: false, warningHandler,
     }) : { replacements: [], dropObjNums: new Set() };
     for (const r of stampEdits.replacements) newObjects.push(r);
     const hasStampDrops = stampEdits.dropObjNums.size > 0;
@@ -462,9 +462,9 @@ export async function overlayPdfText({
         stripInvisibleText: true,
       });
       if (hasTextEdits || hasImageDeletes || hasPathDeletes) {
-        for (const o of stripConvertResult.supersededContentObjNums || []) scrubObjNums.add(o);
+        for (const o of stripConvertResult.supersededContentObjNums || []) blankObjNums.add(o);
       }
-      for (const o of stripConvertResult.deletedImageObjNums || []) scrubObjNums.add(o);
+      for (const o of stripConvertResult.deletedImageObjNums || []) blankObjNums.add(o);
       for (const o of stripConvertResult.deletedImageObjNums || []) deadImageObjNums.add(o);
 
       // When broken-Type3 conversion is the *only* reason this page is here
@@ -531,7 +531,7 @@ export async function overlayPdfText({
       if (fillResult) overlayXObjectsStr += fillResult.xobjEntriesStr;
       const overlayExtGStateStr = (hasText && ['proof', 'eval'].includes(textMode) ? `/GSO1 <</ca ${proofOpacity}>>` : '')
         + (fillTextObjStr ? '/GSF <</ca 1 /CA 1>>' : '');
-      // A name left in /XObject keeps a dead image reachable, so the byte scrub below would spare it.
+      // A name left in /XObject keeps a dead image reachable, so in-place blanking below would spare it.
       const imageDeleteDropNames = hasImageDeletes && stripConvertResult.redactedFormNames && stripConvertResult.redactedFormNames.size > 0
         ? stripConvertResult.redactedFormNames : null;
       const mergedResourcesStr = mergeResources(existingResourcesStr, overlayFontsStr, overlayExtGStateStr, objCache, overlayXObjectsStr,
@@ -554,19 +554,19 @@ export async function overlayPdfText({
       const highlightAnns = pageAnnotations.filter((a) => (a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type)) && !keptMarkup.has(a));
       const transformed = upgradeTextMarkupRows(highlightAnns, annotationOcrArr?.[i] || pageObj, docFonts)
         .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
-      const { objectTexts, annotRefs } = buildHighlightAnnotObjects(transformed, nextObjNum, outputDims, warningHandler, !!scrub);
+      const { objectTexts, annotRefs } = buildHighlightAnnotObjects(transformed, nextObjNum, outputDims, warningHandler, !!sanitize);
       for (const t of objectTexts) newObjects.push({ objNum: nextObjNum++, content: t });
       const shapeAnns = pageAnnotations.filter((a) => SHAPE_ANNOT_TYPES.has(a.type))
         .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
-      const shapes = buildShapeAnnotObjects(shapeAnns, nextObjNum, outputDims, warningHandler, !!scrub);
+      const shapes = buildShapeAnnotObjects(shapeAnns, nextObjNum, outputDims, warningHandler, !!sanitize);
       for (const t of shapes.objectTexts) newObjects.push({ objNum: nextObjNum++, content: t });
       const freeTextAnns = pageAnnotations.filter((a) => a.type === 'freetext' && !isFillTextRow(a))
         .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
-      const ft = buildFreeTextAnnotObjects(freeTextAnns, nextObjNum, outputDims, warningHandler, !!scrub);
+      const ft = buildFreeTextAnnotObjects(freeTextAnns, nextObjNum, outputDims, warningHandler, !!sanitize);
       for (const t of ft.objectTexts) newObjects.push({ objNum: nextObjNum++, content: t });
       const textAnns = pageAnnotations.filter((a) => a.type === 'text')
         .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
-      const textAnnots = buildTextAnnotObjects(textAnns, nextObjNum, outputDims, warningHandler, !!scrub);
+      const textAnnots = buildTextAnnotObjects(textAnns, nextObjNum, outputDims, warningHandler, !!sanitize);
       for (const t of textAnnots.objectTexts) newObjects.push({ objNum: nextObjNum++, content: t });
       const linkAnns = pageAnnotations.filter((a) => a.type === 'link')
         .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
@@ -658,13 +658,13 @@ export async function overlayPdfText({
     return copy.buffer;
   }
 
-  // A candidate the updated document still reaches is spared from the in-place scrub below, because another page can still draw it.
+  // A candidate the updated document still reaches is spared from in-place blanking below, because another page can still draw it.
   // The walk resolves references against the original file, so leaving the superseded objects in it would keep the dead objects reachable through them.
-  if (scrubObjNums.size > 0) {
-    for (const n of [...scrubObjNums]) {
+  if (blankObjNums.size > 0) {
+    for (const n of [...blankObjNums]) {
       const t = objCache.getObjectText(n);
       const sm = t && /\/SMask\s+(\d+)\s+\d+\s+R/.exec(t);
-      if (sm) scrubObjNums.add(Number(sm[1]));
+      if (sm) blankObjNums.add(Number(sm[1]));
     }
     const supersededObjNums = new Set(allNewObjects.map((o) => o.objNum));
     const startingTexts = [`<</Root ${rootRef}/Info ${outInfoRef || ''}>>`];
@@ -674,7 +674,7 @@ export async function overlayPdfText({
       else if (c && typeof c.header === 'string') startingTexts.push(c.header + (typeof c.trailer === 'string' ? c.trailer : ''));
     }
     const reachable = traceReferencedObjects(startingTexts, objCache, supersededObjNums);
-    // A deleted image that other pages name but none draws would keep its name in their live dictionaries if stubbed, so the export rebuilds instead.
+    // A deleted image that other pages name but none draws would keep its name in their live dictionaries if blanked in place, so the export rebuilds instead.
     const sparedDead = [...deadImageObjNums].filter((n) => reachable.has(n));
     if (sparedDead.length > 0) {
       /** @param {string} objText @param {boolean} [fromStart] */
@@ -697,8 +697,8 @@ export async function overlayPdfText({
       const drawnReachable = traceReferencedObjects(startingTexts, objCache, supersededObjNums, drawnOnly);
       if (sparedDead.some((n) => !drawnReachable.has(n))) return rebuild();
     }
-    for (const n of [...scrubObjNums]) {
-      if (reachable.has(n)) scrubObjNums.delete(n);
+    for (const n of [...blankObjNums]) {
+      if (reachable.has(n)) blankObjNums.delete(n);
     }
   }
 
@@ -744,17 +744,17 @@ export async function overlayPdfText({
   const result = new Uint8Array(pdfBytes.length + appendByteLen);
   result.set(pdfBytes);
 
-  // The source xref stays live in an incremental update, so a dead object is overwritten in place with a same-length stub rather than removed.
-  if (scrubObjNums.size > 0) {
-    for (const n of scrubObjNums) {
+  // The source xref stays live in an incremental update, so each dead object is blanked in place with a space-padded empty stream rather than removed.
+  if (blankObjNums.size > 0) {
+    for (const n of blankObjNums) {
       const entry = xrefEntries[n];
       if (!entry || entry.type !== 1) continue;
       const range = locateObjectByteRange(pdfBytes, objCache, entry);
       if (!range) continue;
-      const stub = `${n} 0 obj\n<</Length 0>>\nstream\nendstream\nendobj`;
-      if (range.end - range.start < stub.length) continue;
+      const emptyStream = `${n} 0 obj\n<</Length 0>>\nstream\nendstream\nendobj`;
+      if (range.end - range.start < emptyStream.length) continue;
       result.fill(0x20, range.start, range.end);
-      for (let si = 0; si < stub.length; si++) result[range.start + si] = stub.charCodeAt(si);
+      for (let si = 0; si < emptyStream.length; si++) result[range.start + si] = emptyStream.charCodeAt(si);
     }
   }
   let offset = pdfBytes.length;

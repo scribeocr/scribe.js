@@ -252,7 +252,7 @@ export class ScribeViewer {
 
     /**
      * Fired after every page-structure or rotation edit made through the viewer's page verbs, including undo/redo of them.
-     * For host UI that passively mirrors the page list (the phone filmstrip, the bookmarks/comments panels) and would otherwise go stale when an edit originates elsewhere.
+     * For host UI that passively mirrors the page list (the phone thumbnail bar, the bookmarks/comments panels) and would otherwise go stale when an edit originates elsewhere.
      * Rotation edits pass 'rotate', so a host can refresh surfaces that are unsafe to touch during structural edits' animations.
      * @type {?(kind?: 'rotate') => void}
      */

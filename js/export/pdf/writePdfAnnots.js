@@ -54,7 +54,7 @@ function buildReplyObjects(replies, parentObjNum, rectStr, startObjNum, omitIden
  * @param {number} startObjNum
  * @param {{ width: number, height: number }} outputDims
  * @param {(message: string) => void} [warningHandler] - Reports each annotation skipped on error.
- * @param {boolean} [omitIdentity] - When true (a sanitized/scrubbed export), suppress the author `/T` and `/CreationDate`.
+ * @param {boolean} [omitIdentity] - When true (a sanitized export), suppress the author `/T` and `/CreationDate`.
  * @returns {{ objectTexts: string[], annotRefs: string[] }} Object strings (the i-th numbered startObjNum + i) and their `/Annots` references.
  */
 export function buildHighlightAnnotObjects(annotations, startObjNum, outputDims, warningHandler, omitIdentity = false) {

@@ -58,7 +58,7 @@ function readPngChunks(pngBytes) {
  * @param {boolean} humanReadable - Wraps the stream in ASCIIHexDecode.
  * @returns {ImageObject}
  */
-function imageObject(objNum, entries, stream, filter, parms, humanReadable) {
+export function imageObject(objNum, entries, stream, filter, parms, humanReadable) {
   const dict = `${objNum} 0 obj\n<</Type /XObject\n/Subtype /Image\n${entries}`;
   if (humanReadable) {
     const hexStr = hex(stream);

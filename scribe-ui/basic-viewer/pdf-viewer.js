@@ -966,7 +966,7 @@ class ScribePDFViewer {
     this._redoBtnElem = null;
     /** @type {?HTMLDivElement} The phone bottom dock, built on first phone-mode entry. */
     this._dockElem = null;
-    /** @type {?ReturnType<typeof createCompanionStrip>} Persistent page filmstrip + scrubber above the dock (phone only). */
+    /** @type {?ReturnType<typeof createCompanionStrip>} Persistent phone thumbnail bar above the dock. */
     this._companionStrip = null;
     /** The session's tucked-bar choice, kept across documents but not across launches. */
     this._stripTucked = false;
@@ -1868,7 +1868,7 @@ class ScribePDFViewer {
     // Word edits committed by blur or teardown have no following key or pointer release, so sync the undo controls and proofreading count here.
     this.scribe.onWordTextChange = () => this._syncUndoState();
 
-    // Every page-structure or rotation edit must refresh the passive mirrors that render pages by index, or the filmstrip and the bookmarks/comments panels keep showing the pre-edit pages.
+    // Every page-structure or rotation edit must refresh the passive mirrors that render pages by index, or the thumbnail bar and the bookmarks/comments panels keep showing the pre-edit pages.
     this.scribe.onPageEditCallback = (kind) => {
       // Rotation can originate outside the rail (the page context menu, the touch menu rows), and its thumbs would keep the old aspect.
       // A structural edit's refresh would restyle rows mid-slide, and the rail already updates itself in place for those.

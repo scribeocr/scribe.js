@@ -12,7 +12,7 @@ import { subsetPdf } from './pdf/subsetPdf.js';
 import { mergePdfs } from './pdf/mergePdfs.js';
 import { fileIdHex } from './pdf/pdfObjectGraph.js';
 import { replaceType3FontsWithCorrected } from './pdf/replaceType3Fonts.js';
-import { defaultScrubOpts } from '../pdf/metadata/scrubMetadata.js';
+import { defaultSanitizeOpts } from '../pdf/metadata/sanitizeMetadata.js';
 import { remapOutline, pageArrIndexMap } from '../objects/outlineObjects.js';
 import { writeHocrChunks } from './writeHocr.js';
 import { writeTextChunks } from './writeText.js';
@@ -75,10 +75,11 @@ import { bytesToBase64 } from '../utils/imageUtils.js';
  * @property {boolean} [htmlFitWindow=false] - Scale HTML export pages down to the window width.
  *   Ignored when `reflow` is set.
  * @property {boolean} [dropPageHeadersFooters=false] - Omit page headers, footers, page numbers, and margin line numbers from reflowed text, Markdown, Word, and HTML exports.
- * @property {boolean} [sanitize=false] - Strip identifying metadata from the exported PDF, keeping the visible pages unchanged.
+ * @property {boolean | import('../pdf/metadata/sanitizeMetadata.js').SanitizeOptions} [sanitize=false] - Strip identifying metadata from the exported PDF, keeping the visible pages unchanged.
  *   Covers Info/XMP/PieceInfo, embedded files, image EXIF, actions, prior revisions, and signatures.
+ *   Pass `true` for the balanced defaults, or an options object (`stripStructTree`, `stripPageLabels`,
+ *   `stripViewerPrefs`, `dropOCProperties`, all `false` by default) to also remove additional PDF structures.
  *   Only applies to the PDF-overlay export path (PDF input, `addOverlay`, `displayMode !== 'ebook'`).
- * @property {object} [scrubOpts] - Additional PDF structures to strip when `sanitize` is set (`stripStructTree`, `stripPageLabels`, `stripViewerPrefs`, `dropOCProperties`, all `false` by default).
  * @property {boolean} [flattenFormFields=false] - Bake each form field's current appearance into the page content and remove the interactive fields.
  *   Only applies to the PDF-overlay export path (PDF input, `addOverlay`, `displayMode !== 'ebook'`).
  * @property {?Object<string, ?string>} [docInfo=null] - Document information entries (such as `Title`, `Author`, `Creator`) written into the exported PDF.
@@ -764,11 +765,14 @@ async function* exportChunks(doc, format, options) {
     // Surfaces per-annotation skips (a bad annotation no longer aborts the whole export).
     const warningHandler = (message) => doc.warningHandler({ message });
 
-    // A non-null scrub forces the overlay writer onto its rebuild path.
-    const scrub = options.sanitize ? { opts: { ...defaultScrubOpts(), ...(options.scrubOpts || {}) } } : null;
+    // A non-null sanitize config forces the overlay writer onto its rebuild path.
+    const sanitizeOpt = options.sanitize;
+    const sanitize = sanitizeOpt
+      ? { opts: { ...defaultSanitizeOpts(), ...(typeof sanitizeOpt === 'object' ? sanitizeOpt : {}) } }
+      : null;
 
     const docInfo = options.docInfo ?? null;
-    if (docInfo && scrub) {
+    if (docInfo && sanitize) {
       console.warn('docInfo is not applied when sanitize is set, which removes document metadata; ignoring.');
     }
 
@@ -1005,7 +1009,7 @@ async function* exportChunks(doc, format, options) {
             docFonts: doc.fonts,
             warningHandler,
             outline: outlineForOutput,
-            scrub,
+            sanitize,
             docInfo,
             flattenFormFields: options.flattenFormFields ?? false,
           });

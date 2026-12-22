@@ -266,7 +266,7 @@ export function buildIncrementalXrefAndTrailer(entries, totalSize, prevXrefOffse
  * @param {Set<number>} excludeObjNums - Object numbers to skip (page tree objects)
  * @param {((objText: string, fromStart?: boolean) => string) | null} [refTextTransform] - Optional filter applied to each object's text before its references are extracted.
  *   It receives true as its second argument for a starting text.
- *   The metadata scrub uses it to drop refs under keys it removes, so objects reachable only through those keys are not copied into the output.
+ *   Metadata sanitization uses it to drop refs under keys it removes, so objects reachable only through those keys are not copied into the output.
  */
 export function traceReferencedObjects(startingTexts, objCache, excludeObjNums, refTextTransform = null) {
   const visited = new Set();

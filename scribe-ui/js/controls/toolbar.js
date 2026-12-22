@@ -2817,7 +2817,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     }
 
     /* Browse-mode page peek: a buttonless preview that lives only under a held finger.
-       pointer-events: none throughout: nothing in it is pressable, and the scrub hit-test must pass through to the cells beneath.
+       pointer-events: none throughout: nothing in it is pressable, and the slide hit-test must pass through to the cells beneath.
        The hidden state also needs visibility: hidden.
        A merely transparent full-panel overlay still claims the compositor's touch hit-test, and pointer-events: none does not remove it.
        Chrome then treats every touch on the panel as non-cancelable scrolling, which pointercancels any hold gesture on the first movement. */
@@ -4568,14 +4568,6 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-bm-menu-item.disabled { color: var(--scribe-ink-3); cursor: default; }
     .${r} .scribe-bm-menu-item.disabled:hover { background: none; }
     .${r} .scribe-bm-menu-item.danger { color: var(--scribe-danger); }
-    .${r} .scribe-bm-menu-sep {
-      ${MENU_SEP_CSS}
-    }
-    .${r} .scribe-bm-menu-item.scribe-bm-menu-hand { display: flex; align-items: center; gap: 10px; }
-    .${r} .scribe-bm-menu-item.scribe-bm-menu-hand .scribe-bm-autoglyph { margin-left: auto; }
-    /* Sized explicitly because the glyph markup carries inline width and height of 100%, which would otherwise inflate it. */
-    .${r} .scribe-bm-autoglyph { width: 14px; height: 14px; flex: none; display: inline-flex; color: var(--scribe-ink-3); }
-    .${r} .scribe-bm-autoglyph svg { width: 14px; height: 14px; display: block; }
 
     .${r} .scribe-bm-rails { position: absolute; top: 0; left: 0; right: 0; pointer-events: none; z-index: 8; }
     .${r} .scribe-bm-rails i { position: absolute; top: 0; bottom: 0; border-left: 1px dashed var(--scribe-accent-ring); }
@@ -4671,9 +4663,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       white-space: nowrap;
     }
     .${r} .scribe-bm-empty-btn:hover { background: var(--scribe-hover); }
-    .${r} .scribe-bm-empty-btn svg { width: 14px; height: 14px; display: block; }
     .${r}.scribe-coarse .scribe-bm-empty-btn { min-height: 42px; font-size: 13px; padding: 7px 14px; }
-    .${r} .scribe-bm-empty-hint { font-size: 11px; color: var(--scribe-ink-3); max-width: 210px; }
 
     /* Comments panel: a flat list of every comment (highlight-anchored + freestanding notes), a sibling of the rails. */
     .${r} .scribe-comments-panel {

@@ -75,7 +75,7 @@ export class ThumbDrag {
 class ThumbTouch {
   /** @param {PointerEvent} e @param {number} n - Pressed page index. @param {?('browse'|'edit')} mode - `ctx.roomMode` at press. @param {number} scrollTop - The rail's scroll position at press. */
   constructor(e, n, mode, scrollTop) {
-    /** Page under the finger; a peek scrubs it to the hovered page. */
+    /** Page under the finger; a peek slides it to the hovered page. */
     this.primaryN = n;
     this.mode = mode;
     /** Whether the gesture is a checkbox range paint. */
@@ -177,7 +177,7 @@ class ThumbTouch {
  * @property {() => boolean} pageEditArmed - Whether dragging reorders pages.
  *   When false, dragging scrolls the rail and touch lift is disabled.
  * @property {() => boolean} gridInMotion - Whether the grid scrolled within the last settle window.
- * @property {(n: number) => void} peekShow - Show (or scrub to) the hold-to-peek page preview.
+ * @property {(n: number) => void} peekShow - Show (or slide to) the hold-to-peek page preview.
  * @property {() => void} peekHide
  * @property {(n: number) => void} peekWarm - Start the preview's crisp render during a still press, ahead of the preview popping.
  * @property {() => void} peekWarmEnd - Drop a warm render the press never consumed.
@@ -1243,7 +1243,7 @@ export function installPageReorder(ctx) {
     lastTouchT = Date.now();
     if (mode === 'edit') {
       // A press on a selected page grabs it outright: the lift starts at the press itself.
-      // A press on an unselected page stays read-only: a clean tap at most clears the selection, and a still hold peeks and scrubs like browse.
+      // A press on an unselected page stays read-only: a clean tap at most clears the selection, and a still hold peeks and slides like browse.
       ctx.suppressClick = true;
       // A press while the grid still glides is a catch-the-scroll gesture and must not lift or peek.
       if (ctx.gridInMotion()) {

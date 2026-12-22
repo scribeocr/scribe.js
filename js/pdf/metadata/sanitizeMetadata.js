@@ -1,5 +1,5 @@
 /**
- * Metadata scrubbing for the object-preserving PDF rebuild (subsetPdf/mergePdfs).
+ * PDF metadata and hidden-data sanitization for the object-preserving PDF rebuild (subsetPdf/mergePdfs).
  * Before each object is copied, this removes identifying metadata by dict parse, never regex:
  * it drops `/Metadata`, `/PieceInfo`, `/AA` top-level keys (the referenced streams then orphan and are not copied),
  * rewrites filename-leaking OCG layer names, and losslessly strips EXIF/XMP from embedded JPEG/JPX image streams.
@@ -14,7 +14,7 @@ import { stripJpegMetadata, stripJpxMetadata } from './imageMetadata.js';
 // `Info` is included because outside the trailer a `/Info` key is only ever a document-information dictionary.
 // `LastModified` is a modification-timestamp key that remains after /PieceInfo is dropped.
 const DROP_ALWAYS = new Set(['Metadata', 'PieceInfo', 'AA', 'Info', 'LastModified']);
-// Matches a string that looks like a source filename or path (a leak to scrub).
+// Matches a string that looks like a source filename or path (a leak to sanitize).
 // Requires a real file extension or an absolute path, not just a slash, so benign names like "Headers/Footers" don't match.
 const FILENAME_LIKE = /\.(pdf|ai|psd|indd|tiff?|jpe?g|png|docx?|xlsx?|pptx?|eps|svg)\b|[A-Za-z]:\\|\/(?:Users|home|Volumes)\//i;
 // A path-like /URI is blanked as a leaked local path unless it begins with one of these functional URI schemes.
@@ -37,7 +37,7 @@ function stripImageStreamMetadata(bytes, filter) {
 // A document-information dictionary can hang off any key, so it must be recognised by content, not by the referring key.
 // Any of these fields marks a dict as doc-info, because they never appear on functional objects (unlike `/Title`).
 const INFO_STRONG = ['Author', 'Creator', 'Producer', 'Company', 'Manager'];
-// These fields are scrubbed from a dict already identified as info-like.
+// These fields are stripped from a dict already identified as info-like.
 // `/Title` is in the set but only dropped from such a dict, never from a functional one such as an outline item.
 const INFO_FIELDS = new Set([...INFO_STRONG, 'Title', 'Subject', 'Keywords', 'CreationDate', 'ModDate', 'Trapped']);
 
@@ -58,7 +58,10 @@ function leakTestText(valueText, objCache) {
   return t;
 }
 
-/** True if a dict body is a document-information dictionary (see INFO_STRONG). */
+/**
+ * True if a dict body is a document-information dictionary (see INFO_STRONG).
+ * @param {string} body
+ */
 function bodyIsInfoLike(body) {
   for (const e of parseDictEntries(body)) if (INFO_STRONG.includes(e.name)) return true;
   return false;
@@ -86,14 +89,22 @@ function bodyIsMarkupAnnot(body) {
   return isAnnot && !isWidget && hasIdentity;
 }
 
+/**
+ * Additional PDF structures to remove during sanitization (all kept by default).
+ * @typedef {{ stripStructTree?: boolean, stripPageLabels?: boolean, stripViewerPrefs?: boolean, dropOCProperties?: boolean }} SanitizeOptions
+ */
+
 /** Balanced default: strip identifying data, keep accessibility/page-labels/viewer-prefs. */
-export function defaultScrubOpts() {
+export function defaultSanitizeOpts() {
   return {
     stripStructTree: false, stripPageLabels: false, stripViewerPrefs: false, dropOCProperties: false,
   };
 }
 
-/** True if a dict body has a top-level key this scrub would remove. */
+/**
+ * True if a dict body has a top-level key sanitization removes unconditionally.
+ * @param {string} body
+ */
 function bodyHasDropKey(body) {
   for (const e of parseDictEntries(body)) if (DROP_ALWAYS.has(e.name)) return true;
   return false;
@@ -101,6 +112,8 @@ function bodyHasDropKey(body) {
 
 /**
  * Rebuild a dict body keeping only non-dropped entries.
+ * @param {string} body
+ * @param {{ lengthOverride?: ?number, ocgLabel?: ?string, objCache?: ?import('../objectCache.js').ObjectCache }} [opts]
  * @returns {{dict: string, changed: boolean}} `dict` includes the `<<`/`>>` wrapper.
  */
 function rebuildDict(body, { lengthOverride = null, ocgLabel = null, objCache = null } = {}) {
@@ -135,10 +148,12 @@ function rebuildDict(body, { lengthOverride = null, ocgLabel = null, objCache = 
 }
 
 /**
- * Scrub a dict's text (non-stream): drop metadata keys and empty an info-like dict.
- * Also serves as the trace-ref transform, so refs under a dropped key are not followed.
+ * Sanitize a dict's text (non-stream): drop metadata keys and empty an info-like dict.
+ * Also serves as the reference-walk transform, so refs under a dropped key are not followed.
+ * @param {string} pageText
+ * @returns {string}
  */
-export function scrubPageDictText(pageText) {
+export function sanitizePageDictText(pageText) {
   const dictStart = pageText.indexOf('<<');
   if (dictStart === -1) return pageText;
   const dictText = extractDict(pageText, dictStart);
@@ -149,18 +164,18 @@ export function scrubPageDictText(pageText) {
 }
 
 /**
- * Scrub a referenced object that the rebuild is about to copy. Returns:
- *  - `null` if no scrub needed (caller keeps the fast byte-for-byte copy),
- *  - a string (scrubbed non-stream object),
- *  - a `{header, streamData, trailer}` binary object (scrubbed stream object).
+ * Sanitize a referenced object that the rebuild is about to copy. Returns:
+ *  - `null` if no sanitization needed (caller keeps the fast byte-for-byte copy),
+ *  - a string (sanitized non-stream object),
+ *  - a `{header, streamData, trailer}` binary object (sanitized stream object).
  *
  * @param {Uint8Array} pdfBytes
  * @param {import('../objectCache.js').ObjectCache} objCache
  * @param {{type:number, offset:number}} entry
  * @param {number} objNum
- * @param {{imageFilter:(n:number)=>string|null, ocgCounter:{n:number}}} scrubState
+ * @param {{imageFilter:(n:number)=>string|null, ocgCounter:{n:number}}} sanitizeState
  */
-export function scrubReferencedObject(pdfBytes, objCache, entry, objNum, scrubState) {
+export function sanitizeReferencedObject(pdfBytes, objCache, entry, objNum, sanitizeState) {
   const objText = objCache.getObjectText(objNum);
   if (!objText) return null;
   const dictStart = objText.indexOf('<<');
@@ -169,8 +184,8 @@ export function scrubReferencedObject(pdfBytes, objCache, entry, objNum, scrubSt
   const body = dictText.slice(2, -2);
 
   const isOCG = /\/Type\s*\/OCG\b/.test(objText);
-  const ocgLabel = isOCG ? `Layer ${scrubState.ocgCounter.n + 1}` : null;
-  const filter = scrubState.imageFilter ? scrubState.imageFilter(objNum) : null;
+  const ocgLabel = isOCG ? `Layer ${sanitizeState.ocgCounter.n + 1}` : null;
+  const filter = sanitizeState.imageFilter ? sanitizeState.imageFilter(objNum) : null;
   const isImage = /\/Subtype\s*\/Image\b/.test(objText);
 
   const dropKey = bodyHasDropKey(body);
@@ -189,7 +204,7 @@ export function scrubReferencedObject(pdfBytes, objCache, entry, objNum, scrubSt
   const strippableImage = isImage && isStream && filter && (filter.includes('DCTDecode') || filter.includes('JPXDecode'));
 
   if (!dropKey && !infoLike && !markupAnnot && !leakyOcg && !strippableImage && !leakyAlt && !leakyLink) return null;
-  if (isOCG && leakyOcg) scrubState.ocgCounter.n += 1;
+  if (isOCG && leakyOcg) sanitizeState.ocgCounter.n += 1;
 
   if (!isStream) {
     const { dict, changed } = rebuildDict(body, { ocgLabel, objCache });
@@ -211,9 +226,14 @@ export function scrubReferencedObject(pdfBytes, objCache, entry, objNum, scrubSt
   return { header: `${objNum} 0 obj\n${dict}\nstream\n`, streamData: data, trailer: '\nendstream\nendobj\n\n' };
 }
 
-/** Extract `/Key value` entries to carry forward onto the rebuilt catalog (keep-by-default structure). */
+/**
+ * Extract `/Key value` entries to carry forward onto the rebuilt catalog (keep-by-default structure).
+ * @param {string} catBody
+ * @param {SanitizeOptions} opts
+ */
 export function catalogKeepEntries(catBody, opts) {
   const keep = [];
+  /** @type {Record<string, boolean | undefined>} */
   const wants = {
     StructTreeRoot: !opts.stripStructTree,
     MarkInfo: !opts.stripStructTree,

@@ -1,4 +1,4 @@
-// Persistent page companion strip for the phone layout: a thin filmstrip pinned above the dock that stays visible while reading, the phone counterpart to the desktop thumbnail rail.
+// Persistent phone thumbnail bar: a thin row of page thumbnails pinned above the dock that stays visible while reading, the phone counterpart to the desktop thumbnail rail.
 // Thumbnails render lazily as cells scroll into view, so a 500-page document stays cheap.
 
 const CELL_H = 84;
@@ -77,7 +77,7 @@ const CHEV_UP_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" 
  * }} [handlers]
  *   `onExpand` fires as the strip is pulled up toward the full-height Pages room: `tap` for the pull tab, or `start`/`move`/`end` with the upward travel in px for a live drag.
  *   Travel is re-based to the gesture's engagement point, so `start` always reports 0.
- *   Omitting `onExpand` leaves the strip a pure filmstrip (no tab, no vertical gesture).
+ *   Omitting `onExpand` leaves the bar a plain thumbnail bar (no tab, no vertical gesture).
  *   `onTuckLayout` fires when a tuck or reveal drag engages, and for that gesture's lifetime the host must lay the document out as if the bar were absent.
  *   `onTuckChange` fires with the settled state at the end of every user-driven tuck or reveal, including one that reverts to the state it started from.
  *   `tuckPullSurface` (the phone dock) extends the tucked reveal's start zone: a press there arms a pull that begins riding once the finger crosses the surface's top edge.

@@ -12,14 +12,14 @@ import { stripTopLevelKey } from './writePdfFormFields.js';
  * @param {?Array<{srcRef: number, bbox: bbox}>} params.liftedStamps - The stamp annotations the import lifted from this page, with their boxes as read.
  *   Null when unknown, and then no deletion is detected.
  * @param {(bbox: bbox) => ?[number, number, number, number]} params.toRect - Maps a row's box to the page's user space.
- * @param {boolean} params.scrub - Strip the reviewer's identity (/T, /CreationDate, /M, /NM, /RC) from a rewritten annotation, as the scrub does to every other markup annotation.
+ * @param {boolean} params.sanitize - Strip the reviewer's identity (/T, /CreationDate, /M, /NM, /RC) from a rewritten annotation, as sanitization does to every other markup annotation.
  * @param {(message: string) => void} [params.warningHandler]
  * @returns {{ replacements: Array<{objNum: number, content: string}>, dropObjNums: Set<number> }}
  *   `replacements` are the rewritten annotation objects under their source numbers.
  *   `dropObjNums` are the source annotations to omit from the page's /Annots.
  */
 export function pageStampEdits({
-  objCache, pageInfo, pageAnnotations, liftedStamps, toRect, scrub, warningHandler,
+  objCache, pageInfo, pageAnnotations, liftedStamps, toRect, sanitize, warningHandler,
 }) {
   /** @type {Array<{objNum: number, content: string}>} */
   const replacements = [];
@@ -57,7 +57,7 @@ export function pageStampEdits({
     // Clear Locked (bit 8) so a moved or resized stamp annotation exports unlocked.
     const flags = resolveIntValue(annotKeys.keyText('F'), 'F', objCache, 0);
     if (flags) insert += ` /F ${flags & ~128}`;
-    if (scrub) {
+    if (sanitize) {
       for (const key of ['T', 'CreationDate', 'NM', 'RC']) dict = stripTopLevelKey(dict, key);
     } else {
       insert += ` /M (${formatPdfDate(new Date())})`;

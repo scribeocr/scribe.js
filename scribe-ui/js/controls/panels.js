@@ -433,8 +433,8 @@ export function createThumbnailPanel(scribe, {
     hide() { if (dropLine) { dropLine.remove(); dropLine = null; } },
   };
 
-  // A held page previews centered over the grid; the reorder subsystem's browse gesture drives it (open on hold, scrub on slide, hide on release).
-  // Buttonless: it lives only under the finger, so the whole overlay is pointer-events: none and the scrub hit-test passes through to the cells.
+  // A held page previews centered over the grid; the reorder subsystem's browse gesture drives it (open on hold, slide across pages, hide on release).
+  // Buttonless: it lives only under the finger, so the whole overlay is pointer-events: none and the slide hit-test passes through to the cells.
   const PEEK_W = 280; // width of the peeked page in px (a very tall page scales down to fit)
   const PEEK_SETTLE_MS = 160; // pause on one page before its crisp display-resolution upgrade
   /** @type {?HTMLDivElement} */
@@ -535,8 +535,8 @@ export function createThumbnailPanel(scribe, {
     }
     if (peekWarmN === n && peekWarmBusy) return; // the in-flight warm render applies itself on arrival
     // Crisp upgrade: a fresh render at device resolution for the box the peek shows (the rotated case swaps the img's box, so use its longer side).
-    // Immediate on the first show; on scrub retargets it waits out the settle pause so a sweep across pages does not issue a render per page.
-    // Guarded so a scrub-away or release between request and resolve drops the result.
+    // Immediate on the first show; when sliding to another page it waits out the settle pause so a sweep across pages does not issue a render per page.
+    // Guarded so sliding away or releasing between request and resolve drops the result.
     peekCrispT = setTimeout(() => {
       peekCrispT = null;
       const crispW = Math.round((rot % 180 === 90 ? h : w) * Math.min(window.devicePixelRatio || 1, 3));

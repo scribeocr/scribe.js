@@ -751,12 +751,14 @@ export function readPageLabels(pdfBytes) {
  * @param {import('./objectCache.js').ObjectCache} objCache
  * @param {string} catalogBody - Source catalog dict body without outer delimiters.
  * @param {{keptPageObjNums: Set<number>, allPageObjNums: Set<number>, outputAnnotsByPage: Map<number, Set<number>>,
- *   resourcesByPage: Map<number, string>, allocObjNum: () => number, scrubDictText: ?((dictText: string) => string)}} output
- *   Kept and total source page sets, per-page annotations and `/Resources` text, an object-number allocator, and an optional dict scrubber.
+ *   resourcesByPage: Map<number, string>, allocObjNum: () => number, sanitizeDictText: ?((dictText: string) => string)}} output
+ *   Kept and total source page sets, per-page annotations and `/Resources` text, an object-number allocator, and an optional dict sanitizer.
  * @returns {StructTreeReconciliation}
  */
 export function reconcileStructTree(objCache, catalogBody, output) {
-  const { keptPageObjNums, allPageObjNums, outputAnnotsByPage, resourcesByPage, allocObjNum, scrubDictText } = output;
+  const {
+    keptPageObjNums, allPageObjNums, outputAnnotsByPage, resourcesByPage, allocObjNum, sanitizeDictText,
+  } = output;
   const rootTok = dictEntries(catalogBody).find((e) => e.name === 'StructTreeRoot')?.tok;
   if (!rootTok) return { action: 'none' };
   if (rootTok.type === 'ref' && !objCache.getObjectText(rootTok.num ?? -1)) return { action: 'drop', reason: 'rootMissing' };
@@ -1400,7 +1402,7 @@ export function reconcileStructTree(objCache, catalogBody, output) {
   for (const [objNum, rec] of kept) {
     if (rec.text == null) continue;
     excludeObjNums.add(objNum);
-    objects.push({ objNum, content: `${objNum} 0 obj\n${scrubDictText ? scrubDictText(rec.text) : rec.text}\nendobj\n\n` });
+    objects.push({ objNum, content: `${objNum} 0 obj\n${sanitizeDictText ? sanitizeDictText(rec.text) : rec.text}\nendobj\n\n` });
   }
   let parentTreeRef = '';
   if (parentTreeTok) {
@@ -1443,6 +1445,6 @@ export function reconcileStructTree(objCache, catalogBody, output) {
     rootParts.push(e.raw ? `${e.key} ${e.raw}` : e.key);
   }
   const rootText = `<<${rootParts.join(' ')}>>`;
-  objects.push({ objNum: newRootObjNum, content: `${newRootObjNum} 0 obj\n${scrubDictText ? scrubDictText(rootText) : rootText}\nendobj\n\n` });
+  objects.push({ objNum: newRootObjNum, content: `${newRootObjNum} 0 obj\n${sanitizeDictText ? sanitizeDictText(rootText) : rootText}\nendobj\n\n` });
   return { action: 'rewrite', rootObjNum: newRootObjNum, objects, excludeObjNums };
 }

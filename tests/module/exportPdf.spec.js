@@ -1459,6 +1459,7 @@ describe('Check page labels follow their pages through rebuilt PDF exports.', ()
     out.repeated = new Uint8Array(/** @type {ArrayBuffer} */ (await labeledDoc.exportData('pdf', { pageArr: [1, 1] })));
     out.untouched = new Uint8Array(/** @type {ArrayBuffer} */ (await labeledDoc.exportData('pdf')));
     out.sanitized = new Uint8Array(await labeledDoc.stripMetadata());
+    out.exportedSanitizeNoLabels = new Uint8Array(/** @type {ArrayBuffer} */ (await labeledDoc.exportData('pdf', { sanitize: { stripPageLabels: true } })));
     out.merged = new Uint8Array(await mergePdfs([out.subset, out.untouched]));
     labeledDoc.deletePages([0]);
     out.sanitizedAfterDelete = new Uint8Array(await labeledDoc.stripMetadata());
@@ -1502,6 +1503,9 @@ describe('Check page labels follow their pages through rebuilt PDF exports.', ()
     expect(readPageLabels(out.sanitizedAfterDelete), 'a sanitized export after a page deletion relabels the kept pages').toEqual(['2', '3']);
     expect(readPageLabels(out.sanitizedNoLabels), 'stripPageLabels leaves no readable label tree').toBe(null);
     expect(getMetadata(out.sanitizedNoLabels).pageLabels, 'stripPageLabels removes the catalog key itself').toBe(false);
+    expect(getMetadata(out.exportedSanitizeNoLabels).info, 'passing an options object to sanitize strips document metadata').toBe(null);
+    expect(readPageLabels(out.exportedSanitizeNoLabels), 'exportData with sanitize.stripPageLabels leaves no readable label tree').toBe(null);
+    expect(getMetadata(out.exportedSanitizeNoLabels).pageLabels, 'exportData with sanitize.stripPageLabels removes the catalog key itself').toBe(false);
     expect(pagesAfterUndo, 'undoing the deletion restores the third page before the paste').toBe(3);
   });
 

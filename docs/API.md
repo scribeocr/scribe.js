@@ -352,6 +352,7 @@ Export this document's active OCR data to the specified format.
 | `options.maxPage` | `number` | `-1` | Last page (inclusive); `-1` means the last page. |
 | `options.pageArr` | `Array<number>` | `null` | Explicit 0-based page indices. Overrides `minPage`/`maxPage`. |
 | `options.layer` | `string` | active layer | Name of the text layer to export. `ocrName` is accepted as an alias. |
+| `options.sanitize` | `boolean \| Object` | `false` | For `'pdf'` overlays on an input PDF, strip identifying metadata (`/Info`, XMP, `/PieceInfo`, embedded files, image EXIF, actions, prior revisions, and signatures) while keeping visible pages unchanged. Pass `true` for the defaults, or an object with booleans `stripStructTree`, `stripPageLabels`, `stripViewerPrefs`, and `dropOCProperties` to also remove structures kept by default. |
 
 Returns `Promise<string \| ArrayBuffer>`. Text formats and uncompressed `.scribe` exports return a
 `string`. PDF, Word, Excel, and compressed `.scribe` exports return an `ArrayBuffer`. (Async)

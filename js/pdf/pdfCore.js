@@ -398,10 +398,12 @@ export class PdfCore {
    * @property {number} glyphsUnmatched - Removed glyphs the parser holds no glyph for, such as a control code that maps to no character.
    * @property {Array<{ marks: Array<number> }>} paths - Paths removed whole.
    * @property {Array<{ marks: Array<number> }>} shadings - Shadings removed whole.
-   * @property {Array<{ marks: Array<number>, objNum: number, whole: ?('mask'|'no-rect'|'degenerate'|'unreadable'|'decode') }>} images
-   *   Image objects a mark touches.
-   *   `whole` is null when pixel-scrubbed, or the reason the image is replaced whole.
-   * @property {Array<{ marks: Array<number> }>} inlineImages - Inline images removed whole.
+   * @property {Array<{ marks: Array<number>, objNum: number, whole: ?('no-rect'|'degenerate'|'unreadable'|'decode') }>} images
+   *   Image objects a mark touches, stencil masks included.
+   *   `whole` is null when redacted in place, or the reason the image is replaced whole.
+   * @property {Array<{ marks: Array<number>, whole: ?('no-rect'|'degenerate'|'decode') }>} inlineImages
+   *   Inline images a mark touches.
+   *   `whole` is null when redacted in place, or the reason the image is replaced whole.
    * @property {?string} error - The message of the error an export of the page throws, or null.
    */
 
@@ -494,7 +496,7 @@ export class PdfCore {
       } else if (r.kind === 'shading') {
         out.shadings.push({ marks: markIdx });
       } else if (r.kind === 'inlineImage') {
-        out.inlineImages.push({ marks: markIdx });
+        out.inlineImages.push({ marks: markIdx, whole: r.whole });
       } else if (r.kind === 'image') {
         out.images.push({ marks: markIdx, objNum: r.objNum, whole: r.whole });
       } else {

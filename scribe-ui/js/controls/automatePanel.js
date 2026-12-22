@@ -2720,8 +2720,7 @@ export function createAutomatePanel(app, rootClass, hooks) {
       });
     },
     /**
-     * Open the panel with a tool staged from a hand-off surface (selection menu, bookmarks panel).
-     * The form is only staged, so Run stays a deliberate click.
+     * Open the Automate panel to an automation without running it.
      * @param {string} id
      * @param {Object} [prefill]
      */

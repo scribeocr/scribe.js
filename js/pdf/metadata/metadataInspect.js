@@ -2,7 +2,7 @@
  * Read every category of identifying metadata in a PDF, for the metadata viewer and to validate removal.
  * Values are surfaced raw, so the user sees exactly what is embedded.
  *
- * Companion remover: `scrubMetadata.js`.
+ * Companion remover: `sanitizeMetadata.js`.
  */
 import {
   findXrefOffset, parseXref, findRootObjNum,

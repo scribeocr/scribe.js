@@ -2,8 +2,8 @@ import {
   getPageContentStreams, findFormXObjects, parseHiddenOCMCNames, isFormOCHidden, parseFormMatrix, parseFormBBox,
 } from '../../pdf/parsePdfUtils.js';
 import { parsePageImages, parseImageObject } from '../../pdf/parsePdfImages.js';
-import { _imageInfoToBitmap } from '../../pdf/renderPdfPage.js';
-import { imageDataToObjects } from './writePdfImages.js';
+import { _imageInfoToBitmap, _decodeInlineImageSamples, _parseResourcesColorSpaces } from '../../pdf/renderPdfPage.js';
+import { imageDataToObjects, imageObject } from './writePdfImages.js';
 import { ca } from '../../canvasAdapter.js';
 import {
   bytesToLatin1, extractDict,
@@ -17,7 +17,7 @@ import {
   glyphMarksHit, imageDrawMatchesDelete, pathDrawMatchesDelete,
 } from '../../pdf/pageGeometry.js';
 import { aglLookup } from '../../pdf/fonts/standardEncodings.js';
-import { encodeStreamObject } from './writePdfStreams.js';
+import { deflateBytes, encodeStreamObject } from './writePdfStreams.js';
 import { applyTextPatchRecords, textPatchesTarget } from '../../pdf/textPatch.js';
 import opentype from '../../font-parser/src/index.js';
 import { standardNames } from '../../font-parser/src/encoding.js';
@@ -69,6 +69,9 @@ async function preloadSymbolSubstituteFonts(fontInfos) {
 // Arriving inside a text object with converts pending, they force a bounce-flush so the glyphs keep their show-time paint state.
 // `w` is exempt: queued stroke widths are carried per entry.
 const PAINT_STATE_OPS = new Set(['g', 'G', 'rg', 'RG', 'k', 'K', 'sc', 'SC', 'scn', 'SCN', 'cs', 'CS', 'gs', 'd', 'M', 'j', 'J']);
+// Filters the stream reader decodes into packed stencil-mask rows.
+// Image codecs and unknown filter names remain compressed.
+const MASK_FILTERS = new Set(['FlateDecode', 'Fl', 'LZWDecode', 'LZW', 'ASCII85Decode', 'A85', 'ASCIIHexDecode', 'AHx', 'RunLengthDecode', 'RL', 'CCITTFaxDecode', 'CCF', 'JBIG2Decode']);
 
 // Path construction and paint ops, used by vector-path redaction to catch characters drawn directly as vector paths.
 const PATH_CONSTRUCTION_OPS = new Set(['m', 'l', 'c', 'v', 'y', 're', 'h']);
@@ -451,23 +454,29 @@ function codeToHex(code, numBytes) {
 
 /**
  * @typedef {{ name: string, alias: string | null, formObjNum: number, ctm: number[],
- *   lw: number | null, dashActive: boolean, ml: number | null, clip: ?Array<number>,
+ *   lw: number | null, dashActive: boolean, ml: number | null, clip: ?Array<number>, fillPattern: boolean,
  *   textState: {tc: number, tw: number, tz: number, tl: number, tr: number, ts: number} }} FormInvocation
  */
 
 /** @typedef {{ alias: string, name: string, objNum: number, ctm: number[], rects: Array<number> }} ImageInvocation */
 
 /**
+ * An inline image overlapped by a redaction rect.
+ * The rewritten stream emits `/<alias> Do` in its place for the caller to supply as a redacted XObject.
+ * @typedef {{ alias: string, dictText: string, imageData: string, ctm: number[], rects: Array<number> }} InlineImageInvocation
+ */
+
+/**
  * One piece of content removed from a stream by redaction rects.
  * `rects` lists the indices of the rects that hit it, and `stream` is the Form XObject path (`''` on the page stream).
  * `show` is an entire show operator in an unresolved font.
- * `image` sets `whole` to the fallback reason when replaced outright instead of pixel-scrubbed.
+ * `image` and `inlineImage` set `whole` to the fallback reason when replaced outright instead of redacted in place.
  * @typedef {{ kind: 'glyph', rects: Array<number>, fontNum: number, charCode: number, x: number, y: number, tok: number, elem: number, byte: number, stream?: string }
  *   | { kind: 'show', rects: Array<number>, tok: number, stream?: string }
  *   | { kind: 'path', rects: Array<number>, stream?: string }
  *   | { kind: 'shading', rects: Array<number>, stream?: string }
- *   | { kind: 'inlineImage', rects: Array<number>, stream?: string }
- *   | { kind: 'image', rects: Array<number>, objNum: number, whole: ?('mask'|'no-rect'|'degenerate'|'unreadable'|'decode'), stream?: string }} RedactRemoval
+ *   | { kind: 'inlineImage', rects: Array<number>, whole: ?('no-rect'|'degenerate'|'decode'), stream?: string }
+ *   | { kind: 'image', rects: Array<number>, objNum: number, whole: ?('no-rect'|'degenerate'|'unreadable'|'decode'), stream?: string }} RedactRemoval
  */
 
 /**
@@ -491,7 +500,8 @@ function codeToHex(code, numBytes) {
  *   initialLineWidth?: number | null, initialDashActive?: boolean, initialMiterLimit?: number | null,
  *   extGStates?: Map<string, {lw?: number, dash?: boolean, ml?: number}> | null,
  *   initialTextState?: {tc: number, tw: number, tz: number, tl: number, tr: number, ts: number} | null,
- *   hiddenOCMCNames?: Set<string> | null, humanReadable?: boolean, initialClip?: Array<number> | null }} [opts]
+ *   hiddenOCMCNames?: Set<string> | null, humanReadable?: boolean, initialClip?: Array<number> | null,
+ *   initialFillPattern?: boolean, patternColorSpaces?: Set<string> | null }} [opts]
  *   - `initialCtm`: starting CTM (defaults to identity).
  *     Used when recursing into a Form XObject so the form's content is hit-tested in page user space.
  *   - `parentXobjects`: in-scope Form XObject names -> objNum, used to identify Do calls that target a Form XObject for recursive conversion.
@@ -503,13 +513,15 @@ function codeToHex(code, numBytes) {
  *   - `extGStates`: in-scope /ExtGState name -> stroke-relevant params, applied by `gs` ops.
  *     An unknown name degrades the pen state to unknown.
  *   - `initialClip`: enclosing page-space bounding box of the clip active at stream start, or null when unknown.
+ *   - `initialFillPattern`: whether the nonstroking color space at stream start is a pattern.
+ *   - `patternColorSpaces`: names in the container's /ColorSpace resources that resolve to a pattern color space.
  * @returns {{ ok: true, text: string, changed: boolean,
  *   usedXobj: Map<string, {fontNum: number, glyphIndex: number,
  *     bbox: {xMin: number, yMin: number, xMax: number, yMax: number},
  *     formMatrix: number[], pathCommands: Array<any>,
  *     paintMode: string, evenOdd: boolean}>,
  *   skipped: Array<{fontNum: number, charCode: number, reason: string}>, removed: Array<RedactRemoval>,
- *   formInvocations: Array<FormInvocation>, imageInvocations: Array<ImageInvocation>,
+ *   formInvocations: Array<FormInvocation>, imageInvocations: Array<ImageInvocation>, inlineInvocations: Array<InlineImageInvocation>,
  *   verbatimImageNames: Set<string>, imageDeleteDroppedNames: Set<string>,
  *   imageDeleteKeptNames: Set<string>, imageDeleteDroppedObjNums: Set<number>, finalCtm: number[] }
  *   | { ok: false, reason: string }}
@@ -553,6 +565,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
       removed: [],
       formInvocations: [],
       imageInvocations: [],
+      inlineInvocations: [],
       verbatimImageNames: new Set(),
       imageDeleteDroppedNames: new Set(),
       imageDeleteKeptNames: new Set(),
@@ -604,10 +617,13 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
   let dashActive = !!opts.initialDashActive;
   /** @type {number | null} */
   let ml = opts.initialMiterLimit === undefined ? 10 : opts.initialMiterLimit;
+  let fillPattern = !!opts.initialFillPattern;
+  const patternColorSpaces = opts.patternColorSpaces || null;
 
   /**
    * @type {Array<{tc: number, tw: number, tz: number, tl: number, tr: number, ts: number,
-   *   fontTag: string|null, fontSize: number, ctm: number[], lw: number|null, dashActive: boolean, ml: number|null}>}
+   *   fontTag: string|null, fontSize: number, ctm: number[], lw: number|null, dashActive: boolean, ml: number|null,
+   *   clipBox: ?Array<number>, fillPattern: boolean}>}
    */
   const gsStack = [];
 
@@ -977,10 +993,12 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
 
   /** @type {Map<string, string>} */
   const redactFormAliases = new Map();
-  // Image invocations whose placed rect crosses a redact rect, aliased for the pixel scrub.
+  // Image invocations whose placed rect crosses a redact rect, aliased for in-place pixel redaction.
   /** @type {Array<ImageInvocation>} */
   const imageInvocations = [];
-  // A name that also paints outside every rect lands here, so its original /XObject entry survives the scrub.
+  /** @type {Array<InlineImageInvocation>} */
+  const inlineInvocations = [];
+  // A name that also paints outside every rect lands here, so its original /XObject entry survives redaction.
   /** @type {Set<string>} */
   const verbatimImageNames = new Set();
   // The same name can be dropped at one placement and kept at another, so the driver prunes a /XObject entry only when no kept placement remains.
@@ -1001,8 +1019,10 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
   // A deletePath site carries the parser's count as an identity signal, so this one must match it.
   let pathCmdCount = 0;
   let pbx0 = Infinity; let pby0 = Infinity; let pbx1 = -Infinity; let pby1 = -Infinity;
+  /** Operands of the buffered path when it consists of a single `re` operator. @type {?number[]} */
+  let singleRe = null;
   const resetPathBuf = () => {
-    pathBuf = []; pathIsClip = false; pathBboxKnown = true; pathWritten = false; pathCmdCount = 0;
+    pathBuf = []; pathIsClip = false; pathBboxKnown = true; pathWritten = false; pathCmdCount = 0; singleRe = null;
     pbx0 = Infinity; pby0 = Infinity; pbx1 = -Infinity; pby1 = -Infinity;
   };
   const flushPathBufVerbatim = () => {
@@ -1024,7 +1044,6 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
           continue;
         }
       }
-      // A partial scrub would have to decode arbitrary inline-image filters, so the whole token goes and over-redacts, which is the safe side.
       if (redactActive && tok.type === 'inlineImage') {
         let ix0 = Infinity; let iy0 = Infinity; let ix1 = -Infinity; let iy1 = -Infinity;
         for (const [u, v] of [[0, 0], [1, 0], [0, 1], [1, 1]]) {
@@ -1033,8 +1052,32 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
           ix0 = Math.min(ix0, gx); iy0 = Math.min(iy0, gy); ix1 = Math.max(ix1, gx); iy1 = Math.max(iy1, gy);
         }
         if (redactBboxes.some((b) => ix0 < b[2] && ix1 > b[0] && iy0 < b[3] && iy1 > b[1])) {
-          skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-dropped-inline-image' });
-          removed.push({ kind: 'inlineImage', rects: redactBboxes.flatMap((b, i) => (ix0 < b[2] && ix1 > b[0] && iy0 < b[3] && iy1 > b[1] ? [i] : [])) });
+          if (inBT && pendingConverts.length > 0) bounceFlushInBT();
+          flushHeldMoves();
+          flushHeldDisp();
+          flushPendingConverts();
+          if (pathBuf.length > 0) {
+            for (const s of pathBuf) out.push(s);
+            pathBuf = [];
+            pathWritten = true;
+          }
+          for (const o of operandBuf) out.push(`${serializeContentToken(o)}\n`);
+          operandBuf.length = 0;
+          const key = `II:${djb2(tok.value.dictText)}:${djb2(tok.value.imageData)} ${ctm.join(' ')}`;
+          let alias = redactFormAliases.get(key);
+          if (!alias) {
+            alias = `ScrRdII${redactFormAliases.size}`;
+            redactFormAliases.set(key, alias);
+            inlineInvocations.push({
+              alias,
+              dictText: tok.value.dictText,
+              imageData: tok.value.imageData,
+              ctm: ctm.slice(),
+              rects: redactBboxes.flatMap((b, i) => (ix0 < b[2] && ix1 > b[0] && iy0 < b[3] && iy1 > b[1] ? [i] : [])),
+            });
+          }
+          operandBuf.push({ type: 'name', value: alias });
+          emitPersistVerbatim('Do');
           changed = true;
           continue;
         }
@@ -1046,6 +1089,16 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
 
     // Bounce-flush before a paint-state change so the queued glyphs paint with their show-time state.
     if (inBT && pendingConverts.length > 0 && PAINT_STATE_OPS.has(op)) bounceFlushInBT();
+
+    if (op === 'cs') {
+      const csTok = operandBuf[operandBuf.length - 1];
+      fillPattern = !!(csTok && csTok.type === 'name' && (csTok.value === 'Pattern' || (patternColorSpaces !== null && patternColorSpaces.has(csTok.value))));
+    } else if (op === 'g' || op === 'rg' || op === 'k' || op === 'sc') {
+      fillPattern = false;
+    } else if (op === 'scn') {
+      const lastTok = operandBuf[operandBuf.length - 1];
+      if (lastTok && lastTok.type === 'name') fillPattern = true;
+    }
 
     // Path operators are invalid inside a text object, so mark any open path state touched in BT as unmeasured.
     if ((redactActive || pathDeletes) && inBT) {
@@ -1062,6 +1115,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         if (numsNeeded > 0) {
           if (operandBuf.length >= numsNeeded && operandBuf.slice(-numsNeeded).every((t) => t.type === 'number')) {
             const vals = operandBuf.slice(-numsNeeded).map((t) => t.value);
+            singleRe = op === 're' && pathBuf.length === 0 && !pathWritten ? vals : null;
             /** @type {Array<[number, number]>} */
             let pts;
             if (op === 're') {
@@ -1079,6 +1133,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
             pathCmdCount += op === 're' ? 5 : 1;
           } else {
             pathBboxKnown = false;
+            singleRe = null;
           }
         } else {
           pathCmdCount += 1;
@@ -1116,6 +1171,53 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         }
         if (!pathBboxKnown && pathPending) {
           skipped.push({ fontNum: -1, charCode: -1, reason: redactActive ? 'redact-unverifiable-path' : 'path-delete-unverifiable-path' });
+        }
+        // Drop pattern fills whole because any cut piece keeps the pattern stream in the output.
+        if (intersects && !deleteHit && singleRe && !pathIsClip && !pathWritten && pathBboxKnown && !fillPattern && (op === 'f' || op === 'F' || op === 'f*')
+            && ((Math.abs(ctm[1]) < 1e-9 && Math.abs(ctm[2]) < 1e-9) || (Math.abs(ctm[0]) < 1e-9 && Math.abs(ctm[3]) < 1e-9))
+            && Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]) > 1e-12) {
+          /** @type {Array<[number, number, number, number]>} */
+          let pieces = [[pbx0, pby0, pbx1, pby1]];
+          for (const b of redactBboxes) {
+            /** @type {Array<[number, number, number, number]>} */
+            const next = [];
+            for (const p of pieces) {
+              if (!(p[0] < b[2] && p[2] > b[0] && p[1] < b[3] && p[3] > b[1])) { next.push(p); continue; }
+              if (p[0] < b[0]) next.push([p[0], p[1], b[0], p[3]]);
+              if (p[2] > b[2]) next.push([b[2], p[1], p[2], p[3]]);
+              const mx0 = Math.max(p[0], b[0]);
+              const mx1 = Math.min(p[2], b[2]);
+              if (p[1] < b[1]) next.push([mx0, p[1], mx1, b[1]]);
+              if (p[3] > b[3]) next.push([mx0, b[3], mx1, p[3]]);
+            }
+            pieces = next.filter((p) => p[2] - p[0] > 1e-6 && p[3] - p[1] > 1e-6);
+          }
+          if (pieces.length > 0) {
+            const det = ctm[0] * ctm[3] - ctm[1] * ctm[2];
+            const ia = ctm[3] / det;
+            const ib = -ctm[1] / det;
+            const ic = -ctm[2] / det;
+            const id = ctm[0] / det;
+            const ie = (ctm[2] * ctm[5] - ctm[3] * ctm[4]) / det;
+            const iff = (ctm[1] * ctm[4] - ctm[0] * ctm[5]) / det;
+            for (const p of pieces) {
+              let ux0 = Infinity; let uy0 = Infinity; let ux1 = -Infinity; let uy1 = -Infinity;
+              for (const [x, y] of [[p[0], p[1]], [p[2], p[1]], [p[0], p[3]], [p[2], p[3]]]) {
+                const ux = ia * x + ic * y + ie;
+                const uy = ib * x + id * y + iff;
+                ux0 = Math.min(ux0, ux);
+                uy0 = Math.min(uy0, uy);
+                ux1 = Math.max(ux1, ux);
+                uy1 = Math.max(uy1, uy);
+              }
+              out.push(`${fmt(ux0)} ${fmt(uy0)} ${fmt(ux1 - ux0)} ${fmt(uy1 - uy0)} re\n`);
+            }
+            out.push(`${op}\n`);
+            resetPathBuf();
+            operandBuf.length = 0;
+            changed = true;
+            continue;
+          }
         }
         if (intersects && op !== 'n' && pathPending) {
           const rects = [];
@@ -1171,7 +1273,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
       flushHeldDisp();
       flushPendingConverts();
       gsStack.push({
-        tc, tw, tz, tl, tr, ts, fontTag: currentFontTag, fontSize: currentFontSize, ctm: ctm.slice(), lw, dashActive, ml, clipBox,
+        tc, tw, tz, tl, tr, ts, fontTag: currentFontTag, fontSize: currentFontSize, ctm: ctm.slice(), lw, dashActive, ml, clipBox, fillPattern,
       });
       emitPersistVerbatim(op);
       continue;
@@ -1194,6 +1296,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         dashActive = s.dashActive;
         ml = s.ml;
         clipBox = s.clipBox;
+        fillPattern = s.fillPattern;
       }
       emittedTl = tl;
       emitPersistVerbatim(op);
@@ -1416,7 +1519,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
       flushHeldMoves();
       flushHeldDisp();
       flushPendingConverts();
-      // Deletion is checked before the redaction alias below, so a draw that is both deleted and redacted is removed outright instead of replaced by a scrubbed copy.
+      // Deletion is checked before the redaction alias below, so a draw that is both deleted and redacted is removed outright instead of replaced by a redacted copy.
       if (imageDeletes && parentImages && operandBuf.length >= 1) {
         const nameTok = operandBuf[operandBuf.length - 1];
         if (nameTok && nameTok.type === 'name' && parentImages.has(nameTok.value)) {
@@ -1436,7 +1539,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
           imageDeleteKeptNames.add(nameTok.value);
         }
       }
-      // Image XObject under redaction: alias a placement that intersects a redact rect (the orchestrator swaps in a pixel-scrubbed copy); a non-intersecting placement keeps the original.
+      // Image XObject under redaction: alias a placement that intersects a redact rect (the orchestrator swaps in an in-place redacted copy); a non-intersecting placement keeps the original.
       if (redactActive && parentImages && operandBuf.length >= 1) {
         const nameTok = operandBuf[operandBuf.length - 1];
         if (nameTok && nameTok.type === 'name' && parentImages.has(nameTok.value)) {
@@ -1477,8 +1580,9 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
             // The same form placed at several CTMs may intersect a rect at only one placement, so recursing once per name would bake that placement's rewrite into all of them.
             let alias = null;
             if (textDropActive || imageDeletes || pathDeletes || formPatchActive) {
-              // Include `clipBox` because `sh` fills inside the form are kept or dropped based on the enclosing clip.
-              const key = `${nameTok.value}\u0000${ctm.join(' ')}${redactActive && clipBox ? `\u0000${clipBox.join(' ')}` : ''}`;
+              // Key on `clipBox` because `sh` fills inside the form depend on the enclosing clip.
+              // Key on `fillPattern` because it controls whether a rectangle fill inside the form is cut or dropped.
+              const key = `${nameTok.value}\u0000${ctm.join(' ')}${redactActive && clipBox ? `\u0000${clipBox.join(' ')}` : ''}${redactActive && fillPattern ? '\u0000P' : ''}`;
               alias = redactFormAliases.get(key);
               if (!alias) {
                 alias = `ScrRdF${redactFormAliases.size}`;
@@ -1496,6 +1600,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
               dashActive,
               ml,
               clip: clipBox,
+              fillPattern,
               // Text state inherited by the form's content (section 9.3.1): a form that sets none of its own relies on these.
               // Leading (tl) is the one that bites: content breaking lines with T*/'/" collapses to one baseline without it.
               // Tm/Tlm are excluded (they reset at BT).
@@ -1529,7 +1634,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         }
       }
       // Property lists can carry the wrapped text in readable form (/ActualText, /Alt, /E), so re-emitting them verbatim would leave struck text extractable.
-      // A span's true extent is only knowable from the shows it wraps, so the scrub is page-wide.
+      // A span's true extent is only knowable from the shows it wraps, so the strip is page-wide.
       let opOut = op;
       if (textDropActive && op === 'BDC' && operandBuf.length >= 2) {
         const tagTok = operandBuf[operandBuf.length - 2];
@@ -2015,6 +2120,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
     removed,
     formInvocations,
     imageInvocations,
+    inlineInvocations,
     verbatimImageNames,
     imageDeleteDroppedNames,
     imageDeleteKeptNames,
@@ -2149,7 +2255,7 @@ export function charCodeToGlyphIndex(fontInfo, charCode, loaded) {
  * @property {Map<string, number>} type3GlyphIndexByKey
  *   Stable ordinal per Type3 (fontNum, glyphName), so one Type3 glyph gets the same `TGP{font}g{gid}` outline name on every page.
  * @property {string[]} redactTraceTexts
- * @property {Map<string, number>} imageScrubCache
+ * @property {Map<string, {objNum: number, fallback: boolean}>} imageRedactCache
  * @property {Map<string, ?[number, number, number, number] | 'empty'>} glyphInkCache - Each glyph's ink box in text space, by `${fontNum}|${code}`.
  */
 
@@ -2166,8 +2272,7 @@ export function createConversionState() {
     type3GlyphIndexByKey: new Map(),
     // Dict texts the rebuild's reference walk must include for redaction.
     redactTraceTexts: [],
-    // Scrubbed-image copies, keyed by source objNum + the unit-space regions painted.
-    imageScrubCache: new Map(),
+    imageRedactCache: new Map(),
     glyphInkCache: new Map(),
   };
 }
@@ -2630,6 +2735,34 @@ function parseExtGStates(resourcesText, objCache) {
 }
 
 /**
+ * Collect the /ColorSpace names in a resources dictionary that resolve to a /Pattern color space.
+ *
+ * @param {string | null} resourcesText
+ * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
+ * @returns {Set<string>}
+ */
+function parsePatternColorSpaces(resourcesText, objCache) {
+  /** @type {Set<string>} */
+  const out = new Set();
+  const body = (resourcesText || '').trim();
+  if (!body.startsWith('<<')) return out;
+  const csEntry = parseDictEntries(body.slice(2, -2)).find((e) => e.name === 'ColorSpace');
+  if (!csEntry) return out;
+  let dictText = csEntry.valueText.trim();
+  const dictRef = /^(\d+)\s+\d+\s+R$/.exec(dictText);
+  if (dictRef) dictText = objCache.getObjectText(Number(dictRef[1])) || '';
+  const ds = dictText.indexOf('<<');
+  if (ds === -1) return out;
+  for (const entry of parseDictEntries(extractDict(dictText, ds).slice(2, -2))) {
+    let value = entry.valueText.trim();
+    const ref = /^(\d+)\s+\d+\s+R$/.exec(value);
+    if (ref) value = objCache.getObjectText(Number(ref[1])) || '';
+    if (/(?:^|\[|obj)\s*\/Pattern(?![A-Za-z])/.test(value)) out.add(entry.name);
+  }
+  return out;
+}
+
+/**
  * Build the dict-extras string (everything between `<<` and `/Length`) for a cloned Form XObject.
  * Preserves the original dict's keys verbatim except /Length and /Filter, which are re-emitted fresh, and /Resources, which is rebuilt to splice in per-glyph entries and nested-form redirects.
  *
@@ -2640,9 +2773,11 @@ function parseExtGStates(resourcesText, objCache) {
  * @param {string | null} inheritedResourcesText - The parent scope's /Resources dict text, used as the clone's /Resources base when the original form has none of its own.
  * @param {?Set<string>} [dropXObjectNames] - Original form names the clone's /XObject subdict drops.
  * @param {?Map<string, number>} [fontEntries] - `/Tag` to font object of the substitute faces a text patch of this form draws with.
+ * @param {?Set<string>} [invokedXObjectNames] - XObject names invoked with `Do` in the clone, used to filter an inherited /XObject subdict.
  * @returns {string}
  */
-function buildClonedFormDictExtras(originalFormObjText, objCache, perGlyphXobjEntries, nestedFormRedirects, inheritedResourcesText, dropXObjectNames = null, fontEntries = null) {
+function buildClonedFormDictExtras(originalFormObjText, objCache, perGlyphXobjEntries, nestedFormRedirects, inheritedResourcesText,
+  dropXObjectNames = null, fontEntries = null, invokedXObjectNames = null) {
   const dictStart = originalFormObjText.indexOf('<<');
   if (dictStart === -1) return '';
   const dictText = extractDict(originalFormObjText, dictStart);
@@ -2686,9 +2821,10 @@ function buildClonedFormDictExtras(originalFormObjText, objCache, perGlyphXobjEn
       }
     }
   }
-  // Under per-site aliasing, the aliased original form names must disappear from the clone's /XObject subdict.
-  // A surviving entry would keep the unredacted nested original referenced (and copied into the output) though no content invokes it.
-  if (dropXObjectNames && dropXObjectNames.size > 0 && resourcesDictText && resourcesDictText.startsWith('<<')) {
+  // Any surviving /XObject entry keeps its target object referenced and copied into the redacted output even when no Do invokes it.
+  // An inherited /Resources dict can include this form's own unredacted original and sibling XObjects, so seeded /XObject subdicts are filtered to invoked names.
+  const seededFromParent = resIdx === -1 && invokedXObjectNames !== null;
+  if (((dropXObjectNames && dropXObjectNames.size > 0) || seededFromParent) && resourcesDictText && resourcesDictText.startsWith('<<')) {
     const resBody = resourcesDictText.slice(2, -2);
     const xobjIdx = resBody.indexOf('/XObject');
     if (xobjIdx !== -1) {
@@ -2713,7 +2849,8 @@ function buildClonedFormDictExtras(originalFormObjText, objCache, perGlyphXobjEn
         }
       }
       if (subBody !== null) {
-        const kept = parseDictEntries(subBody).filter((e) => !dropXObjectNames.has(e.name));
+        const kept = parseDictEntries(subBody).filter((e) => !(dropXObjectNames && dropXObjectNames.has(e.name))
+          && !(seededFromParent && !(/** @type {Set<string>} */ (invokedXObjectNames)).has(e.name)));
         const inner = kept.map((e) => `/${e.name} ${e.valueText}`).join(' ');
         resourcesDictText = `<<${resBody.slice(0, xobjIdx)}/XObject<<${inner}>>${resBody.slice(endIdx)}>>`;
       }
@@ -2729,56 +2866,177 @@ function buildClonedFormDictExtras(originalFormObjText, objCache, perGlyphXobjEn
 }
 
 /**
- * Scrub redaction regions out of an image XObject: decode to a canvas, paint the regions black, re-encode as PNG-in-Flate, and push the copy as a new object.
- * Any failure falls back to a 1x1 black image; whatever the encoding, the redacted pixels must never survive.
+ * Project redaction boxes into an image's unit square (u right, v up) under `ctm`.
+ * Returns null when `ctm` is singular.
+ *
+ * @param {number[]} ctm
+ * @param {ReadonlyArray<ReadonlyArray<number>>} redactBboxes
+ * @returns {?Array<[number, number, number, number]>}
+ */
+function unitRectsOf(ctm, redactBboxes) {
+  const [a, b, c, d, e, f] = ctm;
+  const det = a * d - b * c;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+  const ia = d / det;
+  const ib = -b / det;
+  const ic = -c / det;
+  const id = a / det;
+  const ie = (c * f - d * e) / det;
+  const iff = (b * e - a * f) / det;
+  /** @type {Array<[number, number, number, number]>} */
+  const out = [];
+  for (const r of redactBboxes) {
+    let u0 = Infinity; let v0 = Infinity; let u1 = -Infinity; let v1 = -Infinity;
+    for (const [x, y] of [[r[0], r[1]], [r[2], r[1]], [r[0], r[3]], [r[2], r[3]]]) {
+      const u = ia * x + ic * y + ie;
+      const v = ib * x + id * y + iff;
+      u0 = Math.min(u0, u);
+      v0 = Math.min(v0, v);
+      u1 = Math.max(u1, u);
+      v1 = Math.max(v1, v);
+    }
+    u0 = Math.max(0, u0);
+    v0 = Math.max(0, v0);
+    u1 = Math.min(1, u1);
+    v1 = Math.min(1, v1);
+    if (u1 > u0 && v1 > v0) out.push([u0, v0, u1, v1]);
+  }
+  return out;
+}
+
+/**
+ * Compute the output pixel dimensions for redacting an image in place.
+ * When `mask` is true, each returned dimension is an integer multiple of the native size.
+ *
+ * @param {number} nativeW
+ * @param {number} nativeH
+ * @param {number} placedW - Placed image width in points.
+ * @param {number} placedH - Placed image height in points.
+ * @param {boolean} mask
+ * @returns {[number, number]}
+ */
+function redactRasterSize(nativeW, nativeH, placedW, placedH, mask) {
+  let outW = placedW > nativeW ? Math.max(nativeW, Math.min(4096, Math.ceil(placedW * 2))) : nativeW;
+  let outH = placedH > nativeH ? Math.max(nativeH, Math.min(4096, Math.ceil(placedH * 2))) : nativeH;
+  if (mask) {
+    outW = nativeW * Math.ceil(outW / nativeW);
+    outH = nativeH * Math.ceil(outH / nativeH);
+  }
+  return [outW, outH];
+}
+
+/**
+ * Convert unit-space redaction rectangles to pixel rectangles in top-down image coordinates.
+ * Each rectangle is expanded by one pixel on every side so anti-aliased edges do not survive redaction.
+ *
+ * @param {ReadonlyArray<[number, number, number, number]>} unitRects
+ * @param {[number, number]} outSize
+ * @returns {Array<[number, number, number, number]>} Half-open [x0, y0, x1, y1] in output pixels.
+ */
+function redactCells(unitRects, [w, h]) {
+  /** @type {Array<[number, number, number, number]>} */
+  const cells = [];
+  for (const [u0, v0, u1, v1] of unitRects) {
+    const x0 = Math.max(0, Math.floor(u0 * w) - 1);
+    const x1 = Math.min(w, Math.ceil(u1 * w) + 1);
+    const y0 = Math.max(0, Math.floor((1 - v1) * h) - 1);
+    const y1 = Math.min(h, Math.ceil((1 - v0) * h) + 1);
+    if (x1 > x0 && y1 > y0) cells.push([x0, y0, x1, y1]);
+  }
+  return cells;
+}
+
+/**
+ * Create a Flate-encoded `/ImageMask true` XObject with the marked pixel cells cleared.
+ * Returns null if `bits` is missing or shorter than the image rows, or if `cells` is empty.
  *
  * @param {object} params
- * @param {number} params.objNum - Source image XObject.
- * @param {?Array<[number, number, number, number]>} params.unitRects - Regions in the image's unit space (u right, v up, per the PDF image placement square); null forces the fallback.
- * @param {import('../../pdf/objectCache.js').ObjectCache} params.objCache
+ * @param {?Uint8Array} params.bits - Packed 1-bit mask rows (may have trailing bytes, as from CCITT decoding).
+ * @param {number} params.width
+ * @param {number} params.height
+ * @param {boolean} params.decodeInvert - True under `/Decode [1 0]`, where the painted sample is 1.
+ * @param {Array<[number, number, number, number]>} params.cells - Half-open [x0, y0, x1, y1] pixel cells to clear in `outSize` coordinates.
+ * @param {[number, number]} params.outSize - Output [width, height], each an integer multiple of the source dimension.
+ * @param {() => number} params.allocObjNum
+ * @param {(obj: import('./writePdfImages.js').ImageObject) => void} params.pushObj
+ * @param {boolean} params.humanReadable
+ * @returns {Promise<?number>} The new object's number, or null when the mask cannot be redacted in place.
+ */
+async function redactImageMask({
+  bits, width, height, decodeInvert, cells, outSize, allocObjNum, pushObj, humanReadable,
+}) {
+  const srcStride = Math.ceil(width / 8);
+  if (!bits || bits.length < srcStride * height || cells.length === 0) return null;
+  const [outW, outH] = outSize;
+  const fx = outW / width;
+  const fy = outH / height;
+  const outStride = Math.ceil(outW / 8);
+  let out;
+  if (fx === 1 && fy === 1) {
+    out = bits.slice(0, srcStride * height);
+  } else {
+    out = new Uint8Array(outStride * outH);
+    for (let y = 0; y < outH; y++) {
+      const srcRow = Math.floor(y / fy) * srcStride;
+      const dstRow = y * outStride;
+      for (let x = 0; x < outW; x++) {
+        const sx = Math.floor(x / fx);
+        if ((bits[srcRow + (sx >> 3)] >> (7 - (sx & 7))) & 1) out[dstRow + (x >> 3)] |= 0x80 >> (x & 7);
+      }
+    }
+  }
+  // The non-paint sample is 1 under the default /Decode [0 1] and 0 under [1 0].
+  for (const [x0, y0, x1, y1] of cells) {
+    for (let y = y0; y < y1; y++) {
+      const row = y * outStride;
+      for (let x = x0; x < x1; x++) {
+        if (decodeInvert) out[row + (x >> 3)] &= ~(0x80 >> (x & 7));
+        else out[row + (x >> 3)] |= 0x80 >> (x & 7);
+      }
+    }
+  }
+  const objNum = allocObjNum();
+  pushObj(imageObject(objNum, `/Width ${outW}\n/Height ${outH}\n/ImageMask true\n/BitsPerComponent 1\n${decodeInvert ? '/Decode [1 0]\n' : ''}`, await deflateBytes(out), 'FlateDecode', null, humanReadable));
+  return objNum;
+}
+
+/**
+ * Create a copy of a raster image XObject with the marked pixel cells painted black.
+ * Falls back to a 1x1 black image on any decode or encode failure so redacted pixels never survive.
+ *
+ * @param {object} params
+ * @param {?(() => Promise<?ImageBitmap>)} params.bitmapSource - Decodes the source image, or null to force the fallback.
+ * @param {Array<[number, number, number, number]>} params.cells - Half-open [x0, y0, x1, y1] pixel cells to paint black in `outSize` coordinates, or empty to force the fallback.
+ * @param {[number, number]} params.outSize
  * @param {() => number} params.allocObjNum
  * @param {(obj: {objNum: number, content: any}) => void} params.pushObj
  * @param {boolean} params.humanReadable
  * @returns {Promise<{objNum: number, fallback: boolean}>}
  */
-async function scrubImageXObject({
-  objNum, unitRects, objCache, allocObjNum, pushObj, humanReadable,
+async function redactImageXObject({
+  bitmapSource, cells, outSize, allocObjNum, pushObj, humanReadable,
 }) {
   let newObjNum = null;
   try {
     // Load the Node canvas module (also installs globalThis.ImageData, which the decode below needs); a no-op in the browser.
     // Must not depend on a prior render having run.
     await ca.getCanvasNode();
-    if (unitRects && unitRects.length > 0) {
-      const objText = objCache.getObjectText(objNum);
-      const info = objText ? parseImageObject(objText, objNum, objCache) : null;
-      // ImageMask pixels are fill-colour stencils; re-encoding as RGB would change semantics, so masks take the fail-closed fallback below.
-      const bitmap = (info && !info.imageMask)
-        ? await _imageInfoToBitmap(info, objCache)
-        : null;
-      if (bitmap && bitmap.width > 0 && bitmap.height > 0) {
-        const w = bitmap.width;
-        const h = bitmap.height;
-        const canvas = await ca.createCanvas(w, h);
-        const ctx = /** @type {OffscreenCanvasRenderingContext2D} */ (canvas.getContext('2d'));
-        ctx.drawImage(bitmap, 0, 0);
-        ctx.fillStyle = '#000000';
-        for (const [u0, v0, u1, v1] of unitRects) {
-          // Image rows run top-down while the placement square's v runs up.
-          const x0 = Math.max(0, Math.floor(u0 * w) - 1);
-          const x1 = Math.min(w, Math.ceil(u1 * w) + 1);
-          const y0 = Math.max(0, Math.floor((1 - v1) * h) - 1);
-          const y1 = Math.min(h, Math.ceil((1 - v0) * h) + 1);
-          if (x1 > x0 && y1 > y0) ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
-        }
-        const imageData = ctx.getImageData(0, 0, w, h);
-        // `_imageInfoToBitmap` bakes any source `/SMask` into the bitmap's alpha channel.
-        // The `#000000` fills above set alpha to 255, so `'smask'` preserves transparency elsewhere without leaking glyph-shaped alpha.
-        const made = await imageDataToObjects(imageData, allocObjNum, { alpha: 'smask', humanReadable });
-        for (const o of made.objects) pushObj(o);
-        newObjNum = made.objNum;
-        ca.closeDrawable(bitmap);
-      }
+    const bitmap = bitmapSource && cells.length > 0 ? await bitmapSource() : null;
+    if (bitmap && bitmap.width > 0 && bitmap.height > 0) {
+      const [w, h] = outSize;
+      const canvas = await ca.createCanvas(w, h);
+      const ctx = /** @type {OffscreenCanvasRenderingContext2D} */ (canvas.getContext('2d'));
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      ctx.fillStyle = '#000000';
+      for (const [x0, y0, x1, y1] of cells) ctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+      const imageData = ctx.getImageData(0, 0, w, h);
+      // `_imageInfoToBitmap` bakes any source `/SMask` into the bitmap's alpha channel.
+      // The `#000000` fills above set alpha to 255, so `'smask'` preserves transparency elsewhere without leaking glyph-shaped alpha.
+      const made = await imageDataToObjects(imageData, allocObjNum, { alpha: 'smask', humanReadable });
+      for (const o of made.objects) pushObj(o);
+      newObjNum = made.objNum;
+      ca.closeDrawable(bitmap);
     }
   } catch {
     newObjNum = null;
@@ -2794,11 +3052,12 @@ async function scrubImageXObject({
 }
 
 /**
- * Point every aliased image invocation at a scrubbed copy (see the Do handler in the walk), and mark fully-replaced original names for removal from the container's /XObject dict.
- * Shared by the page- and form-level orchestrators.
+ * Create replacement XObjects for redacted image and inline-image invocations.
+ * Populates `aliasEntries` with the replacement objects and adds fully replaced original names to `droppedNames`.
  *
  * @param {object} params
  * @param {Array<ImageInvocation>} params.imageInvocations
+ * @param {Array<InlineImageInvocation>} [params.inlineInvocations]
  * @param {Set<string>} params.verbatimImageNames
  * @param {ReadonlyArray<ReadonlyArray<number>>} params.redactBboxes
  * @param {ReturnType<typeof createConversionState>} params.state
@@ -2806,57 +3065,50 @@ async function scrubImageXObject({
  * @param {() => number} params.allocObjNum
  * @param {(obj: {objNum: number, content: any}) => void} params.pushObj
  * @param {boolean} params.humanReadable
- * @param {Map<string, number>} params.aliasEntries - alias -> objNum entries (rides the formClones channel).
- * @param {Set<string>} params.droppedNames - original names to remove from the /XObject dict.
+ * @param {Map<string, number>} params.aliasEntries - Receives alias-to-object-number mappings for the redacted copies.
+ * @param {Set<string>} params.droppedNames - Receives original names to remove from the container's /XObject dict.
  * @param {Array<{fontNum: number, charCode: number, reason: string}>} params.skipped
- * @param {Array<RedactRemoval>} params.removed - Receives one entry per image object touched.
+ * @param {Array<RedactRemoval>} params.removed - Receives one entry per redacted image object or inline image.
  * @param {string} params.stream - The path of the Form XObject that draws the images, or '' for the page stream.
- * @param {boolean} params.reportOnly - Lists each image without decoding or replacing it.
+ * @param {boolean} params.reportOnly - Record affected images without decoding or replacing them.
+ * @param {string | null} [params.resourcesText] - Container /Resources dict text used to resolve named color spaces in inline images.
  */
 async function applyImageRedactions({
-  imageInvocations, verbatimImageNames, redactBboxes, state, objCache, allocObjNum, pushObj, humanReadable,
-  aliasEntries, droppedNames, skipped, removed, stream, reportOnly,
+  imageInvocations, inlineInvocations = [], verbatimImageNames, redactBboxes, state, objCache, allocObjNum, pushObj, humanReadable,
+  aliasEntries, droppedNames, skipped, removed, stream, reportOnly, resourcesText = null,
 }) {
-  /** @type {Map<number, {unitRects: Array<[number, number, number, number]>, aliases: Set<string>, degenerate: boolean, rects: Set<number>}>} */
+  /** @type {Map<number, {unitRects: Array<[number, number, number, number]>, aliases: Set<string>, degenerate: boolean, rects: Set<number>, placedW: number, placedH: number}>} */
   const perObj = new Map();
   for (const inv of imageInvocations) {
     let rec = perObj.get(inv.objNum);
     if (!rec) {
       rec = {
-        unitRects: [], aliases: new Set(), degenerate: false, rects: new Set(),
+        unitRects: [], aliases: new Set(), degenerate: false, rects: new Set(), placedW: 0, placedH: 0,
       };
       perObj.set(inv.objNum, rec);
     }
     rec.aliases.add(inv.alias);
     for (const i of inv.rects) rec.rects.add(i);
-    const [a, b, c, d, e, f] = inv.ctm;
-    const det = a * d - b * c;
-    if (!Number.isFinite(det) || Math.abs(det) < 1e-12) {
-      rec.degenerate = true;
-      continue;
-    }
-    // Inverse placement: user space -> the image's unit square.
-    const ia = d / det; const ib = -b / det; const ic = -c / det; const id = a / det;
-    const ie = (c * f - d * e) / det; const iff = (b * e - a * f) / det;
-    for (const r of redactBboxes) {
-      let u0 = Infinity; let v0 = Infinity; let u1 = -Infinity; let v1 = -Infinity;
-      for (const [x, y] of [[r[0], r[1]], [r[2], r[1]], [r[0], r[3]], [r[2], r[3]]]) {
-        const u = ia * x + ic * y + ie;
-        const v = ib * x + id * y + iff;
-        u0 = Math.min(u0, u); v0 = Math.min(v0, v); u1 = Math.max(u1, u); v1 = Math.max(v1, v);
-      }
-      u0 = Math.max(0, u0); v0 = Math.max(0, v0); u1 = Math.min(1, u1); v1 = Math.min(1, v1);
-      if (u1 > u0 && v1 > v0) rec.unitRects.push([u0, v0, u1, v1]);
-    }
+    rec.placedW = Math.max(rec.placedW, Math.hypot(inv.ctm[0], inv.ctm[1]));
+    rec.placedH = Math.max(rec.placedH, Math.hypot(inv.ctm[2], inv.ctm[3]));
+    const unit = unitRectsOf(inv.ctm, redactBboxes);
+    if (unit === null) rec.degenerate = true;
+    else rec.unitRects.push(...unit);
   }
+  const fallback = (/** @type {[number, number]} */ outSize) => redactImageXObject({
+    bitmapSource: null, cells: [], outSize, allocObjNum, pushObj, humanReadable,
+  });
   for (const [imgObjNum, rec] of perObj) {
-    /** @type {?('mask'|'no-rect'|'degenerate'|'unreadable'|'decode')} */
+    /** @type {?('no-rect'|'degenerate'|'unreadable'|'decode')} */
     let whole = null;
+    /** @type {?string} */
+    let objText = null;
+    /** @type {?import('../../pdf/parsePdfImages.js').ImageInfo} */
+    let info = null;
     try {
-      const objText = objCache.getObjectText(imgObjNum);
-      const info = objText ? parseImageObject(objText, imgObjNum, objCache) : null;
+      objText = objCache.getObjectText(imgObjNum);
+      info = objText ? parseImageObject(objText, imgObjNum, objCache) : null;
       if (!info) whole = 'unreadable';
-      else if (info.imageMask) whole = 'mask';
       else if (rec.degenerate) whole = 'degenerate';
       else if (rec.unitRects.length === 0) whole = 'no-rect';
     } catch {
@@ -2865,23 +3117,91 @@ async function applyImageRedactions({
     if (reportOnly) {
       if (whole) skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-image-fallback-black' });
     } else {
-      const key = `${imgObjNum}|${rec.degenerate ? 'degenerate' : rec.unitRects.map((r) => r.map((v) => v.toFixed(4)).join(',')).sort().join(';')}`;
-      let scrubbed = state.imageScrubCache.get(key);
-      if (scrubbed == null) {
-        const res = await scrubImageXObject({
-          objNum: imgObjNum, unitRects: rec.degenerate ? null : rec.unitRects, objCache, allocObjNum, pushObj, humanReadable,
-        });
-        scrubbed = res.objNum;
-        if (res.fallback) {
-          skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-image-fallback-black' });
-          if (!whole) whole = 'decode';
+      const outSize = info && !whole ? redactRasterSize(info.width, info.height, rec.placedW, rec.placedH, info.imageMask) : /** @type {[number, number]} */ ([1, 1]);
+      const cells = whole ? [] : redactCells(rec.unitRects, outSize);
+      const key = `${imgObjNum}|${outSize.join('x')}|${cells.map((c) => c.join(',')).join(';')}`;
+      let redacted = state.imageRedactCache.get(key);
+      if (redacted == null) {
+        if (!info || whole || !objText) {
+          redacted = await fallback(outSize);
+        } else if (info.imageMask) {
+          // `objCache.getStreamBytes` returns compressed bytes for image codecs and unknown filters, so reject any stream whose `/Filter` names cannot be verified in `MASK_FILTERS`.
+          const filterNames = (((/\/Filter\s*(\[[^\]]*\]|\/[A-Za-z0-9]+)/.exec(objText)) || [])[1] || '').match(/\/[A-Za-z0-9]+/g) || [];
+          const decodable = !/\/Filter\s+\d+\s+\d+\s+R/.test(objText) && filterNames.every((n) => MASK_FILTERS.has(n.slice(1)));
+          const maskObjNum = await redactImageMask({
+            bits: decodable ? objCache.getStreamBytes(imgObjNum) : null, width: info.width, height: info.height, decodeInvert: info.decodeInvert, cells, outSize, allocObjNum, pushObj, humanReadable,
+          });
+          redacted = maskObjNum === null ? await fallback(outSize) : { objNum: maskObjNum, fallback: false };
+        } else {
+          const imageInfo = info;
+          redacted = await redactImageXObject({
+            bitmapSource: () => _imageInfoToBitmap(imageInfo, objCache), cells, outSize, allocObjNum, pushObj, humanReadable,
+          });
         }
-        state.imageScrubCache.set(key, scrubbed);
+        if (redacted.fallback) skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-image-fallback-black' });
+        state.imageRedactCache.set(key, redacted);
       }
-      for (const alias of rec.aliases) aliasEntries.set(alias, scrubbed);
+      if (redacted.fallback && !whole) whole = 'decode';
+      for (const alias of rec.aliases) aliasEntries.set(alias, redacted.objNum);
     }
     removed.push({
       kind: 'image', rects: [...rec.rects].sort((a, b) => a - b), objNum: imgObjNum, whole, stream,
+    });
+  }
+  /** @type {?ReturnType<typeof _parseResourcesColorSpaces>} */
+  let colorSpaces = null;
+  for (const inv of inlineInvocations) {
+    const dict = inv.dictText;
+    const width = Number((/\/(?:W|Width)(?![A-Za-z])\s+(\d+)/.exec(dict) || [])[1] || 0);
+    const height = Number((/\/(?:H|Height)(?![A-Za-z])\s+(\d+)/.exec(dict) || [])[1] || 0);
+    const unit = unitRectsOf(inv.ctm, redactBboxes);
+    /** @type {?('no-rect'|'degenerate'|'decode')} */
+    let whole = null;
+    if (unit === null) whole = 'degenerate';
+    else if (unit.length === 0) whole = 'no-rect';
+    else if (!width || !height) whole = 'decode';
+    if (!reportOnly) {
+      const isMask = /\/(?:IM|ImageMask)(?![A-Za-z])\s+true/.test(dict);
+      const outSize = whole ? /** @type {[number, number]} */ ([1, 1]) : redactRasterSize(width, height, Math.hypot(inv.ctm[0], inv.ctm[1]), Math.hypot(inv.ctm[2], inv.ctm[3]), isMask);
+      const cells = whole || unit === null ? [] : redactCells(unit, outSize);
+      const csName = ((/\/(?:CS|ColorSpace)(?![A-Za-z])\s*\/([^\s/<>[\]]+)/.exec(dict)) || [])[1];
+      const named = !!csName && !['G', 'RGB', 'CMYK', 'DeviceGray', 'DeviceRGB', 'DeviceCMYK', 'I', 'Indexed'].includes(csName);
+      const key = `inline:${djb2(dict)}:${djb2(inv.imageData)}${named ? `:${djb2(resourcesText || '')}` : ''}|${outSize.join('x')}|${cells.map((c) => c.join(',')).join(';')}`;
+      let redacted = state.imageRedactCache.get(key);
+      if (redacted == null) {
+        /** @type {?{objNum: number, fallback: boolean}} */
+        let made = null;
+        if (!whole) {
+          if (colorSpaces === null) colorSpaces = resourcesText ? _parseResourcesColorSpaces(resourcesText, objCache) : new Map();
+          let samples = null;
+          try {
+            samples = await _decodeInlineImageSamples({ dictText: dict, imageData: inv.imageData }, objCache, colorSpaces);
+          } catch {
+            samples = null;
+          }
+          if (samples && !samples.unknownFilter) {
+            if (samples.isImageMask) {
+              const maskObjNum = samples.imageInfo.filter ? null : await redactImageMask({
+                bits: samples.imageInfo.imageData, width, height, decodeInvert: samples.imageInfo.decodeInvert, cells, outSize, allocObjNum, pushObj, humanReadable,
+              });
+              if (maskObjNum !== null) made = { objNum: maskObjNum, fallback: false };
+            } else {
+              const { imageInfo } = samples;
+              made = await redactImageXObject({
+                bitmapSource: () => _imageInfoToBitmap(imageInfo, objCache), cells, outSize, allocObjNum, pushObj, humanReadable,
+              });
+            }
+          }
+        }
+        redacted = made || await fallback(outSize);
+        if (redacted.fallback) skipped.push({ fontNum: -1, charCode: -1, reason: 'redact-image-fallback-black' });
+        state.imageRedactCache.set(key, redacted);
+      }
+      if (redacted.fallback && !whole) whole = 'decode';
+      aliasEntries.set(inv.alias, redacted.objNum);
+    }
+    removed.push({
+      kind: 'inlineImage', rects: inv.rects, whole, stream,
     });
   }
   for (const inv of imageInvocations) {
@@ -2891,11 +3211,9 @@ async function applyImageRedactions({
 }
 
 /**
- * Recursively rewrite a Form XObject's content stream for path conversion.
- *
- * If the form has no convertible glyphs, returns the original objNum unchanged.
- * If the form has changes, allocates a clone (deduped via state.formCloneByKey)
- * and returns the clone's objNum.
+ * Recursively rewrite a Form XObject's content stream for path conversion, redaction, or edits.
+ * Returns the original objNum unchanged when nothing changes.
+ * Allocates a deduplicated clone and returns its objNum when the form changes.
  *
  * @param {object} params
  * @param {number} params.formObjNum
@@ -2910,18 +3228,15 @@ async function applyImageRedactions({
  * @param {() => number} params.allocObjNum
  * @param {(obj: {objNum: number, content: any}) => void} params.pushObj
  * @param {boolean} params.humanReadable
- * @param {string | null} [params.parentResourcesText] - The enclosing scope's /Resources dict text,
- *   which this form inherits when it has none of its own.
- * @param {number | null} [params.initialLineWidth] - Pen width at the recorded Do site
- *   (null = unknown; Tr 1/2 shows inside then stay verbatim).
+ * @param {string | null} [params.parentResourcesText] - The enclosing scope's /Resources dict text, inherited when this form has none of its own.
+ * @param {number | null} [params.initialLineWidth] - Pen width at the recorded Do site, or null when unknown so Tr 1 and Tr 2 shows stay verbatim.
  * @param {boolean} [params.initialDashActive]
  * @param {number | null} [params.initialMiterLimit]
- * @param {{tc: number, tw: number, tz: number, tl: number, tr: number, ts: number} | null} [params.initialTextState]
- *   - Text state (incl. leading) inherited from the Do site,
- *     so the form's line breaks and glyph advances match the original.
+ * @param {{tc: number, tw: number, tz: number, tl: number, tr: number, ts: number} | null} [params.initialTextState] - Text state inherited from the Do site.
+ * @param {boolean} [params.initialFillPattern] - Whether the nonstroking color space at the Do site is a pattern.
  * @param {?Array<[number, number, number, number]>} [params.redactBboxes] - User-space rects whose content is destructively removed.
  * @param {?import('../../pdf/pageGeometry.js').RedactFrame} [params.redactFrame]
- * @param {?((fontNum: number, code: number, advEm: number) => (?[number, number, number, number] | 'empty'))} [params.inkBox] - The glyph hit test's ink accessor.
+ * @param {?((fontNum: number, code: number, advEm: number) => (?[number, number, number, number] | 'empty'))} [params.inkBox] - Ink-box lookup used by the glyph hit test.
  * @param {?Array<{rect: [number, number, number, number], sites: Array<{objNum: ?number, rect: [number, number, number, number]}>, tol: number}>} [params.imageDeletes]
  * @param {?Array<{rect: [number, number, number, number], sites: Array<{rect: [number, number, number, number], paint: string, commands: number}>, tol: number}>} [params.pathDeletes]
  * @param {?Array<TextPatch>} [params.textPatches]
@@ -2935,7 +3250,7 @@ async function rewriteFormContentForRegions({
   formObjNum, ctm, parentFontsByTag, fontInfoByNum, resolver,
   bboxes, targetFontNums = null, state, objCache, allocObjNum, pushObj, humanReadable,
   parentResourcesText = null, initialLineWidth = null, initialDashActive = false, initialMiterLimit = null,
-  initialTextState = null, redactBboxes = null, redactFrame = null, inkBox = null, imageDeletes = null, pathDeletes = null,
+  initialTextState = null, initialFillPattern = false, redactBboxes = null, redactFrame = null, inkBox = null, imageDeletes = null, pathDeletes = null,
   textPatches = null, formPath = '', editFontRefs = null, reportOnly = false, clip = null,
 }) {
   const redactActive = !!(redactBboxes && redactBboxes.length > 0);
@@ -3050,6 +3365,8 @@ async function rewriteFormContentForRegions({
       extGStates: parseExtGStates(effectiveResources, objCache),
       markedContentProps: parseMarkedContentProps(effectiveResources, objCache),
       hiddenOCMCNames: offOCGs.size > 0 ? parseHiddenOCMCNames(formObjText, objCache, offOCGs) : null,
+      initialFillPattern,
+      patternColorSpaces: redactActive ? parsePatternColorSpaces(effectiveResources, objCache) : null,
       humanReadable,
     });
     if (!smResult.ok) {
@@ -3106,6 +3423,7 @@ async function rewriteFormContentForRegions({
           initialDashActive: inv.dashActive,
           initialMiterLimit: inv.ml,
           initialTextState: inv.textState,
+          initialFillPattern: inv.fillPattern,
         });
         if (r.skipped && r.skipped.length > 0) skipped.push(...r.skipped);
         for (const x of r.removed) removed.push(x);
@@ -3116,9 +3434,10 @@ async function rewriteFormContentForRegions({
         if (!(smResult.imageDeleteKeptNames && smResult.imageDeleteKeptNames.has(name))) nestedRedactedNames.add(name);
       }
       for (const o of smResult.imageDeleteDroppedObjNums || []) deletedImageObjNums.add(o);
-      if (smResult.imageInvocations && smResult.imageInvocations.length > 0) {
+      if ((smResult.imageInvocations && smResult.imageInvocations.length > 0) || (smResult.inlineInvocations && smResult.inlineInvocations.length > 0)) {
         await applyImageRedactions({
-          imageInvocations: smResult.imageInvocations,
+          imageInvocations: smResult.imageInvocations || [],
+          inlineInvocations: smResult.inlineInvocations || [],
           verbatimImageNames: smResult.verbatimImageNames || new Set(),
           redactBboxes,
           state,
@@ -3132,6 +3451,7 @@ async function rewriteFormContentForRegions({
           removed,
           stream: formPath,
           reportOnly,
+          resourcesText: effectiveResources,
         });
       }
     } else {
@@ -3196,7 +3516,10 @@ async function rewriteFormContentForRegions({
     }
     const cloneObjNum = allocObjNum();
     // A patched form's clone declares the faces its patch draws with, since a reader need not inherit the page's fonts into a form.
-    const dictExtras = buildClonedFormDictExtras(formObjText, objCache, perGlyphEntries, nestedFormClones, parentResourcesText, nestedRedactedNames, formPatched ? editFontRefs : null);
+    // Filter inherited /XObject entries to the names this clone invokes so it does not retain references to the unredacted original form or its siblings.
+    const invokedXObjectNames = new Set([...cloneText.matchAll(/\/([^\s/<>[\]()]+)\s+Do(?![^\s])/g)].map((m) => m[1]));
+    const dictExtras = buildClonedFormDictExtras(formObjText, objCache, perGlyphEntries, nestedFormClones, parentResourcesText, nestedRedactedNames,
+      formPatched ? editFontRefs : null, invokedXObjectNames);
     const cloneContent = await encodeStreamObject(cloneObjNum, cloneText, { humanReadable, dictExtras });
     pushObj({ objNum: cloneObjNum, content: cloneContent });
     state.formCloneByKey.set(dedupKey, cloneObjNum);
@@ -3338,6 +3661,7 @@ export async function convertSinglePageForRegions({
     extGStates: parseExtGStates(pageResourcesText, objCache),
     markedContentProps: parseMarkedContentProps(pageResourcesText, objCache),
     hiddenOCMCNames: offOCGs.size > 0 ? parseHiddenOCMCNames(pageObjText, objCache, offOCGs) : null,
+    patternColorSpaces: redactActive ? parsePatternColorSpaces(pageResourcesText, objCache) : null,
     humanReadable,
   });
   if (!smResult.ok) {
@@ -3395,6 +3719,7 @@ export async function convertSinglePageForRegions({
         initialDashActive: inv.dashActive,
         initialMiterLimit: inv.ml,
         initialTextState: inv.textState,
+        initialFillPattern: inv.fillPattern,
       });
       if (r.skipped && r.skipped.length > 0) skipped.push(...r.skipped);
       for (const x of r.removed) removed.push(x);
@@ -3408,9 +3733,10 @@ export async function convertSinglePageForRegions({
       }
     }
     for (const o of smResult.imageDeleteDroppedObjNums || []) deletedImageObjNums.add(o);
-    if (smResult.imageInvocations && smResult.imageInvocations.length > 0) {
+    if ((smResult.imageInvocations && smResult.imageInvocations.length > 0) || (smResult.inlineInvocations && smResult.inlineInvocations.length > 0)) {
       await applyImageRedactions({
-        imageInvocations: smResult.imageInvocations,
+        imageInvocations: smResult.imageInvocations || [],
+        inlineInvocations: smResult.inlineInvocations || [],
         verbatimImageNames: smResult.verbatimImageNames || new Set(),
         redactBboxes,
         state,
@@ -3424,6 +3750,7 @@ export async function convertSinglePageForRegions({
         removed,
         stream: '',
         reportOnly,
+        resourcesText: pageResourcesText,
       });
     }
   } else {

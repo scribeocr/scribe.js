@@ -23,8 +23,8 @@ import { buildFillItemOps } from './writeFillSignItems.js';
 import { pageStampEdits } from './writePdfStampEdits.js';
 import { pageRectToContentRect, exactPageDims } from '../../pdf/pageGeometry.js';
 import {
-  scrubPageDictText, scrubReferencedObject, catalogKeepEntries, defaultScrubOpts,
-} from '../../pdf/metadata/scrubMetadata.js';
+  sanitizePageDictText, sanitizeReferencedObject, catalogKeepEntries, defaultSanitizeOpts,
+} from '../../pdf/metadata/sanitizeMetadata.js';
 import { extractImages } from '../../pdf/parsePdfImages.js';
 import { extractPdfAnnotations } from '../../pdf/parsePdfAnnots.js';
 import {
@@ -249,8 +249,8 @@ export function replacePageResources(pageObjText, newResourcesDictText) {
 }
 
 /**
- * Metadata-scrub configuration; `opts` overrides the Balanced defaults (`defaultScrubOpts`).
- * @typedef {{ opts?: ReturnType<typeof import('../../pdf/metadata/scrubMetadata.js').defaultScrubOpts> }} ScrubConfig
+ * Metadata-sanitization configuration; `opts` overrides the balanced defaults (`defaultSanitizeOpts`).
+ * @typedef {{ opts?: ReturnType<typeof import('../../pdf/metadata/sanitizeMetadata.js').defaultSanitizeOpts> }} SanitizeConfig
  */
 
 /**
@@ -283,7 +283,7 @@ export function replacePageResources(pageObjText, newResourcesDictText) {
  * @param {DocFonts} [params.docFonts] - Per-document fonts for the OCR overlay text layer.
  * @param {(message: string) => void} [params.warningHandler]
  * @param {?Array<import('../../objects/outlineObjects.js').OutlineNode>} [params.outline=null] - Bookmark tree with destinations indexed into the output page order.
- * @param {?ScrubConfig} [params.scrub=null]
+ * @param {?SanitizeConfig} [params.sanitize=null]
  * @param {?Map<number, Array<[number, number, number, number]>>} [params.redactRegionsByPage=null] - Per-page rects whose content is destructively removed and covered with an opaque black box.
  *    Rects are in the source page's user space.
  * @param {?Map<number, import('../../pdf/pageGeometry.js').RedactFrame>} [params.redactFrameByPage=null]
@@ -315,7 +315,7 @@ export async function rebuildPdfSubset({
   docFonts,
   warningHandler,
   outline = null,
-  scrub = null,
+  sanitize = null,
   redactRegionsByPage = null,
   redactFrameByPage = null,
   textPatchesByPage = null,
@@ -350,12 +350,12 @@ export async function rebuildPdfSubset({
     throw new Error('Cannot flatten form fields: rebuild was invoked without page overlay data.');
   }
 
-  let scrubState = null;
+  let sanitizeState = null;
   let droppedSigCount = 0;
-  if (scrub) {
+  if (sanitize) {
     let imageMap = new Map();
     try { for (const [n, meta] of Object.entries(extractImages(pdfBytes) || {})) imageMap.set(Number(n), meta.filter || null); } catch { imageMap = new Map(); }
-    scrubState = { imageFilter: (n) => imageMap.get(n) || null, ocgCounter: { n: 0 } };
+    sanitizeState = { imageFilter: (n) => imageMap.get(n) || null, ocgCounter: { n: 0 } };
   }
 
   // The rebuilt catalog is written from scratch, so document-level keys survive only by being listed here.
@@ -367,8 +367,8 @@ export async function rebuildPdfSubset({
   const catBody0 = catStart0 !== -1 ? extractDict(catText0, catStart0).slice(2, -2) : '';
   const identityPages = pageIndices.length === pages.length && pageIndices.every((v, i) => v === i);
   if (catBody0) {
-    catalogKeep = catalogKeepEntries(catBody0, scrub?.opts || {});
-    if (!scrub) {
+    catalogKeep = catalogKeepEntries(catBody0, sanitize?.opts || {});
+    if (!sanitize) {
       const xmpEntry = parseDictEntries(catBody0).find((e) => e.name === 'Metadata');
       if (xmpEntry) catalogKeep.push({ name: 'Metadata', valueText: xmpEntry.valueText, tracing: xmpEntry.valueText });
     }
@@ -393,7 +393,7 @@ export async function rebuildPdfSubset({
     }
   }
 
-  const infoBody = scrub ? null : buildInfoDictBody(readSourceInfoBody(pdfBytes, objCache), docInfo);
+  const infoBody = sanitize ? null : buildInfoDictBody(readSourceInfoBody(pdfBytes, objCache), docInfo);
   const { id0Hex: sourceId0Hex } = parseTrailerInfo(pdfBytes, findXrefOffset(pdfBytes));
 
   // The structure tree can duplicate page text in /ActualText, so carrying it over would expose redacted or pre-edit text.
@@ -497,9 +497,15 @@ export async function rebuildPdfSubset({
         pageAnnotations, pixelDims: pixelDims || null, allocObjNum, pushObj: pushOutputObj, humanReadable, warningHandler,
       });
 
-      // The replacement bypasses the scrub of referenced objects below, so it strips the reviewer's identity itself.
+      // The replacement bypasses sanitization of referenced objects below, so it strips the reviewer's identity itself.
       const stampEdits = pixelDims ? pageStampEdits({
-        objCache, pageInfo, pageAnnotations, liftedStamps: stampSourcesPages[i] ?? null, toRect: (b) => pageRectToContentRect(b, pixelDims, overlayBox, pageRotate), scrub: !!scrub, warningHandler,
+        objCache,
+        pageInfo,
+        pageAnnotations,
+        liftedStamps: stampSourcesPages[i] ?? null,
+        toRect: (b) => pageRectToContentRect(b, pixelDims, overlayBox, pageRotate),
+        sanitize: !!sanitize,
+        warningHandler,
       }) : { replacements: [], dropObjNums: new Set() };
       for (const r of stampEdits.replacements) allOutputObjects.push(r);
       const hasStampDrops = stampEdits.dropObjNums.size > 0;
@@ -612,10 +618,10 @@ export async function rebuildPdfSubset({
       const hasWidgetBake = !!widgetBake;
 
       const hasText = textContentObjStr && textContentObjStr.length > 0;
-      // A scrub writes every markup from its row, because the source annotation holds its author's name and dates.
+      // Sanitization writes every markup from its row, because the source annotation holds its author's name and dates.
       // On a redacted page, `buildReplacementPageDict` drops source annotations under redaction rects by its own test, so surviving markups must be written from rows.
       /** @type {Map<Annotation, number>} */
-      const keptMarkup = scrub || redactByPage.has(i) ? new Map() : rowsLeftToSource(pageAnnotations, markupSourcesPages[i], pageInfo.objText, objCache);
+      const keptMarkup = sanitize || redactByPage.has(i) ? new Map() : rowsLeftToSource(pageAnnotations, markupSourcesPages[i], pageInfo.objText, objCache);
       const keptMarkupObjNums = new Set(keptMarkup.values());
       // Redact marks and fill & sign items reach the output as page content, and a stamp annotation row edits its source object in place, so none is an annotation to write.
       const hasAnnots = pageAnnotations.some((a) => a.type !== 'redact' && a.type !== 'ink' && a.type !== 'scribeFillSignImage' && a.type !== 'stamp'
@@ -796,19 +802,19 @@ export async function rebuildPdfSubset({
         const highlightAnns = pageAnnotations.filter((a) => (a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type)) && !keptMarkup.has(a));
         const transformed = upgradeTextMarkupRows(highlightAnns, annotationOcrArr?.[i] || pageObj, docFonts)
           .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
-        const { objectTexts, annotRefs } = buildHighlightAnnotObjects(transformed, nextObjNum, outputDims, warningHandler, !!scrub);
+        const { objectTexts, annotRefs } = buildHighlightAnnotObjects(transformed, nextObjNum, outputDims, warningHandler, !!sanitize);
         for (const t of objectTexts) allOutputObjects.push({ objNum: nextObjNum++, content: t });
         const shapeAnns = pageAnnotations.filter((a) => SHAPE_ANNOT_TYPES.has(a.type))
           .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
-        const shapes = buildShapeAnnotObjects(shapeAnns, nextObjNum, outputDims, warningHandler, !!scrub);
+        const shapes = buildShapeAnnotObjects(shapeAnns, nextObjNum, outputDims, warningHandler, !!sanitize);
         for (const t of shapes.objectTexts) allOutputObjects.push({ objNum: nextObjNum++, content: t });
         const freeTextAnns = pageAnnotations.filter((a) => a.type === 'freetext' && !isFillTextRow(a))
           .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
-        const ft = buildFreeTextAnnotObjects(freeTextAnns, nextObjNum, outputDims, warningHandler, !!scrub);
+        const ft = buildFreeTextAnnotObjects(freeTextAnns, nextObjNum, outputDims, warningHandler, !!sanitize);
         for (const t of ft.objectTexts) allOutputObjects.push({ objNum: nextObjNum++, content: t });
         const textAnns = pageAnnotations.filter((a) => a.type === 'text')
           .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale, pageMetricsArr[i].rotation || 0));
-        const textAnnots = buildTextAnnotObjects(textAnns, nextObjNum, outputDims, warningHandler, !!scrub);
+        const textAnnots = buildTextAnnotObjects(textAnns, nextObjNum, outputDims, warningHandler, !!sanitize);
         for (const t of textAnnots.objectTexts) allOutputObjects.push({ objNum: nextObjNum++, content: t });
         const linkAnns = pageAnnotations.filter((a) => a.type === 'link')
           .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
@@ -885,7 +891,7 @@ export async function rebuildPdfSubset({
     pageText = dropOrphanLinkAnnots(pageText, objCache, keptPageObjNums);
     if (pageMetricsArr?.[i]?.rotation) pageText = composePageRotation(pageText, pageMetricsArr[i].rotation, objCache);
 
-    if (scrub) pageText = scrubPageDictText(pageText);
+    if (sanitize) pageText = sanitizePageDictText(pageText);
     rewrittenPageTexts.set(pageInfo.objNum, pageText);
     allOutputObjects.push({ objNum: pageInfo.objNum, content: `${pageInfo.objNum} 0 obj\n${pageText}\nendobj\n\n` });
   }
@@ -933,7 +939,12 @@ export async function rebuildPdfSubset({
         outputAnnotsByPage.set(pg.objNum, annotsOf(rewrittenPageTexts.get(pg.objNum) || replacementPageTexts.get(pg.objNum) || pg.objText));
       }
       const res = reconcileStructTree(objCache, catBody0, {
-        keptPageObjNums, allPageObjNums: new Set(pages.map((p) => p.objNum)), outputAnnotsByPage, resourcesByPage: outputResourcesByPage, allocObjNum, scrubDictText: scrub ? scrubPageDictText : null,
+        keptPageObjNums,
+        allPageObjNums: new Set(pages.map((p) => p.objNum)),
+        outputAnnotsByPage,
+        resourcesByPage: outputResourcesByPage,
+        allocObjNum,
+        sanitizeDictText: sanitize ? sanitizePageDictText : null,
       });
       if (res.action === 'drop') {
         catalogKeep = catalogKeep.filter((k) => k.name !== 'StructTreeRoot' && k.name !== 'MarkInfo');
@@ -958,11 +969,11 @@ export async function rebuildPdfSubset({
   let ocPropertiesEntry = '';
   const rootObjNum = findRootObjNum(pdfBytes);
   const catText = rootObjNum != null ? objCache.getObjectText(rootObjNum) : null;
-  // Trace the keep-by-default catalog structure (accessibility, page labels, viewer prefs) so the scrub does not orphan and silently strip it.
+  // Follow the keep-by-default catalog structure (accessibility, page labels, viewer prefs) so sanitization does not orphan and silently strip it.
   for (const k of catalogKeep) if (k.tracing) tracingTexts.push(k.tracing);
-  // A preserved /Info value can itself be a reference to a string object, which the trace has to reach.
+  // A preserved /Info value can itself be a reference to a string object, which the reference walk has to reach.
   if (infoBody) tracingTexts.push(infoBody);
-  if (catText && !(scrub && scrub.opts && scrub.opts.dropOCProperties)) {
+  if (catText && !(sanitize && sanitize.opts && sanitize.opts.dropOCProperties)) {
     const ocIdx = catText.indexOf('/OCProperties');
     if (ocIdx >= 0) {
       const after = catText.slice(ocIdx + '/OCProperties'.length).replace(/^\s+/, '');
@@ -977,7 +988,7 @@ export async function rebuildPdfSubset({
   }
 
   let acroFormEntry = '';
-  if (catText && !scrub && !flattenFormFields) {
+  if (catText && !sanitize && !flattenFormFields) {
     const acroRefM = /\/AcroForm\s+(\d+)\s+(\d+)\s+R/.exec(catText);
     if (acroRefM) {
       acroFormEntry = `/AcroForm ${acroRefM[1]} ${acroRefM[2]} R`;
@@ -1000,11 +1011,11 @@ export async function rebuildPdfSubset({
     for (const o of formFieldUpdates.newObjects) if (bakedApObjNums.has(o.objNum)) allOutputObjects.push(o);
   }
 
-  // When scrubbing, scrubPageDictText strips the scrub's drop-keys from the text the BFS scans,
-  // so the trace skips refs under those keys (e.g. a StructElem's /Info to a document-properties dict)
+  // When sanitizing, sanitizePageDictText strips dropped metadata keys from the text the BFS scans,
+  // so the walk skips refs under those keys (e.g. a StructElem's /Info to a document-properties dict)
   // and their targets orphan instead of being copied verbatim.
   const referencedObjNums = traceReferencedObjects(
-    tracingTexts, objCache, traceExclude, scrub ? scrubPageDictText : null,
+    tracingTexts, objCache, traceExclude, sanitize ? sanitizePageDictText : null,
   );
 
   for (const i of pageIndices) {
@@ -1019,13 +1030,13 @@ export async function rebuildPdfSubset({
     const entry = xrefEntries[objNum];
     if (!entry) continue;
 
-    if (scrub) {
-      // Drop whole metadata-bearing objects outright (their host refs are scrubbed, so they orphan):
-      // XMP streams, embedded-file attachments, and digital signatures (a strip invalidates a signature).
-      const objTextForScrub = objCache.getObjectText(objNum);
-      if (objTextForScrub && /\/Type\s*\/(Metadata|Filespec|EmbeddedFile)\b/.test(objTextForScrub)) continue;
-      if (objTextForScrub && /\/Type\s*\/Sig\b/.test(objTextForScrub)) { droppedSigCount += 1; continue; }
-      const replacement = scrubReferencedObject(pdfBytes, objCache, entry, objNum, scrubState);
+    if (sanitize) {
+      // Drop whole metadata-bearing objects outright (their host refs are stripped, so they orphan):
+      // XMP streams, embedded-file attachments, and digital signatures (sanitization invalidates a signature).
+      const objTextForSanitize = objCache.getObjectText(objNum);
+      if (objTextForSanitize && /\/Type\s*\/(Metadata|Filespec|EmbeddedFile)\b/.test(objTextForSanitize)) continue;
+      if (objTextForSanitize && /\/Type\s*\/Sig\b/.test(objTextForSanitize)) { droppedSigCount += 1; continue; }
+      const replacement = sanitizeReferencedObject(pdfBytes, objCache, entry, objNum, sanitizeState);
       if (replacement != null) { allOutputObjects.push({ objNum, content: replacement }); continue; }
     }
 
@@ -1041,7 +1052,7 @@ export async function rebuildPdfSubset({
     }
   }
 
-  if (scrub && droppedSigCount > 0 && typeof warningHandler === 'function') {
+  if (sanitize && droppedSigCount > 0 && typeof warningHandler === 'function') {
     warningHandler(`Removing metadata invalidated and dropped ${droppedSigCount} digital signature(s).`);
   }
 
@@ -1104,7 +1115,7 @@ export async function rebuildPdfSubset({
     if (o.objNum + 1 > totalSize) totalSize = o.objNum + 1;
   }
   // The output is a derivative of the same source document, so it keeps the permanent element and recomputes the changing one.
-  const idHexPair = scrub ? null : /** @type {[string, string]} */ ([sourceId0Hex || FILE_ID_PLACEHOLDER, FILE_ID_PLACEHOLDER]);
+  const idHexPair = sanitize ? null : /** @type {[string, string]} */ ([sourceId0Hex || FILE_ID_PLACEHOLDER, FILE_ID_PLACEHOLDER]);
   const xrefStr = buildFullXrefAndTrailer(xrefEntryList, totalSize, `${catalogObjNum} 0 R`, newXrefOffset,
     { infoRef: infoBody ? `${infoObjNum} 0 R` : null, idHexPair });
   parts.push(xrefStr);
@@ -1134,10 +1145,10 @@ export async function rebuildPdfSubset({
  *
  * @param {ArrayBuffer | Uint8Array} basePdfData
  * @param {number[]} pageIndices
- * @param {{ outline?: Array<import('../../objects/outlineObjects.js').OutlineNode>, scrub?: ScrubConfig, warningHandler?: (message: string) => void }} [options]
+ * @param {{ outline?: Array<import('../../objects/outlineObjects.js').OutlineNode>, sanitize?: SanitizeConfig, warningHandler?: (message: string) => void }} [options]
  *   `outline`: a bookmark tree written as the output's `/Outlines`.
  *   Its destinations must be indices into the output page sequence (`pageIndices`), so callers remap page-index dests to output order first.
- *   `scrub`: when set, sanitizes identifying metadata (see `stripMetadataPdf`). `warningHandler`: reports dropped signatures.
+ *   `sanitize`: when set, sanitizes identifying metadata (see `stripMetadataPdf`). `warningHandler`: reports dropped signatures.
  */
 export async function subsetPdf(basePdfData, pageIndices, options = {}) {
   const pdfBytes = basePdfData instanceof Uint8Array ? basePdfData : new Uint8Array(basePdfData);
@@ -1171,18 +1182,18 @@ export async function subsetPdf(basePdfData, pageIndices, options = {}) {
     pageIndices,
     startingNextObjNum,
     outline: options.outline || null,
-    scrub: options.scrub || null,
+    sanitize: options.sanitize || null,
     warningHandler: options.warningHandler,
   });
 }
 
 /**
  * Produce a metadata-sanitized copy of a PDF: a full object-level rewrite (dropping prior revisions, orphans, /Info, catalog XMP, /Encrypt)
- * with per-object metadata scrubbed and embedded-image EXIF stripped.
+ * with per-object metadata sanitized and embedded-image EXIF stripped.
  * Keeps every page unchanged.
- * `opts` overrides the Balanced defaults (see `defaultScrubOpts`).
+ * `opts` overrides the balanced defaults (see `defaultSanitizeOpts`).
  * @param {Uint8Array|ArrayBuffer} basePdfData
- * @param {object} [opts]
+ * @param {import('../../pdf/metadata/sanitizeMetadata.js').SanitizeOptions} [opts]
  * @param {(message: string) => void} [warningHandler] - Called once with a summary if signatures were dropped.
  * @returns {Promise<Uint8Array>}
  */
@@ -1193,6 +1204,6 @@ export async function stripMetadataPdf(basePdfData, opts = {}, warningHandler = 
   objCache.ensureXrefRepaired();
   const pageCount = getPageObjects(objCache).length;
   const allPages = Array.from({ length: pageCount }, (_, i) => i);
-  const out = await subsetPdf(pdfBytes, allPages, { scrub: { opts: { ...defaultScrubOpts(), ...opts } }, warningHandler });
+  const out = await subsetPdf(pdfBytes, allPages, { sanitize: { opts: { ...defaultSanitizeOpts(), ...opts } }, warningHandler });
   return out instanceof Uint8Array ? out : new Uint8Array(out);
 }

@@ -24,7 +24,7 @@ import {
 import { renderPageStatic as renderPageStaticImpl } from '../debug.js';
 import { exportData as exportDataImpl, download as downloadImpl } from '../export/export.js';
 import { subsetPdf, stripMetadataPdf } from '../export/pdf/subsetPdf.js';
-import { defaultScrubOpts } from '../pdf/metadata/scrubMetadata.js';
+import { defaultSanitizeOpts } from '../pdf/metadata/sanitizeMetadata.js';
 import { getMetadataImpl } from '../pdf/metadata/metadataInspect.js';
 import { getResourceInventoryImpl } from '../pdf/resourceInventory.js';
 import { diffDocText } from '../textDiff.js';
@@ -2193,7 +2193,8 @@ export class ScribeDoc {
    * Removed: `/Info`, XMP, `/PieceInfo`, embedded files, image EXIF/GPS, actions/JavaScript, prior revisions, signatures, and filename-leaking layer names.
    * Accessibility tags, page labels, language, and viewer preferences are kept by default.
    * Emits `warningHandler` if a digital signature had to be dropped.
-   * @param {object} [options] - Overrides the Balanced scrub defaults (`stripStructTree`, `stripPageLabels`, `stripViewerPrefs`, `dropOCProperties`); see `defaultScrubOpts`.
+   * @param {import('../pdf/metadata/sanitizeMetadata.js').SanitizeOptions} [options]
+   *   Overrides the balanced sanitization defaults (`stripStructTree`, `stripPageLabels`, `stripViewerPrefs`, `dropOCProperties`); see `defaultSanitizeOpts`.
    * @returns {Promise<Uint8Array>}
    */
   async stripMetadata(options = {}) {
@@ -2223,9 +2224,9 @@ export class ScribeDoc {
     // stripMetadataPdf enumerates every source page, so an unedited document cleans in full even when its in-memory page metrics are incomplete.
     if (!edited) return stripMetadataPdf(images.pdfData, options, warningHandler);
 
-    // Page reorder/delete: subset the source to the current display order, scrubbing as it rebuilds.
-    const scrub = { opts: { ...defaultScrubOpts(), ...options } };
-    const out = await subsetPdf(images.pdfData, sourceArr, { scrub, warningHandler });
+    // Page reorder/delete: subset the source to the current display order, sanitizing as it rebuilds.
+    const sanitize = { opts: { ...defaultSanitizeOpts(), ...options } };
+    const out = await subsetPdf(images.pdfData, sourceArr, { sanitize, warningHandler });
     return out instanceof Uint8Array ? out : new Uint8Array(out);
   }
 }
