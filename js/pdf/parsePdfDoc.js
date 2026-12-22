@@ -3692,6 +3692,7 @@ export function groupCharsIntoPage(
         // Without this cut, the orphan-merge pass below re-attaches the next char through the bridging space.
         // The font-size gate is required because same-size y-jumps are routine in multi-column tables.
         if (ch.text === ' ') {
+          if (ch.orientation !== currentLine[0].orientation) continue;
           let lastNonSpace = null;
           for (let j = currentLine.length - 1; j >= 0; j--) {
             if (currentLine[j].text !== ' ') { lastNonSpace = currentLine[j]; break; }
@@ -3720,6 +3721,8 @@ export function groupCharsIntoPage(
         // For comparison, use the last non-space char (spaces have unreliable font metrics).
         let compPrev = dedupedChars[i - 1];
         if (compPrev.text === ' ') {
+          // The previous glyph may be a space the branch above dropped, so the fallback is the line's own last glyph.
+          compPrev = currentLine[currentLine.length - 1];
           for (let j = currentLine.length - 1; j >= 0; j--) {
             if (currentLine[j].text !== ' ') {
               compPrev = currentLine[j];
@@ -3782,7 +3785,7 @@ export function groupCharsIntoPage(
 
         let isCut = false;
 
-        if (ch.orientation !== compPrev.orientation && !inlineSymbolBoundary) isCut = true;
+        if (ch.orientation !== compPrev.orientation) isCut = true;
 
         // No-overlap invariant: a reduced-size glyph whose baseline lies clearly outside the line's body band is on a different visual line and must cut, whatever the superscript rules below say.
         // A true sub/superscript keeps a small offset that intersects the band.
@@ -3991,6 +3994,7 @@ export function groupCharsIntoPage(
           const slack = Math.max(orphan.fontSize, ext.maxFontSize) * 0.1;
           if (orphanRight < ext.minX - slack || orphan.x > ext.maxRight + slack) continue;
           for (const ch of target) {
+            if (orphan.orientation !== ch.orientation) continue;
             if (orphan.fontInfo.familyName !== ch.fontInfo.familyName) continue;
             const chRight = ch.x + ch.width;
             const maxFont = Math.max(orphan.fontSize, ch.fontSize);
@@ -4035,9 +4039,10 @@ export function groupCharsIntoPage(
       const lineAnchorOf = (lineChars) => {
         let maxSize = 0;
         let anchorFamily = null;
+        let anchorOrientation = 0;
         for (let chI = 0; chI < lineChars.length; chI++) {
           const ch = lineChars[chI];
-          if (ch.text !== ' ' && ch.fontSize > maxSize) { maxSize = ch.fontSize; anchorFamily = ch.fontInfo.familyName; }
+          if (ch.text !== ' ' && ch.fontSize > maxSize) { maxSize = ch.fontSize; anchorFamily = ch.fontInfo.familyName; anchorOrientation = ch.orientation; }
         }
         if (maxSize === 0) return null;
         let nBase = 0;
@@ -4059,6 +4064,7 @@ export function groupCharsIntoPage(
         return {
           anchorFontSize: maxSize,
           anchorFamily,
+          anchorOrientation,
           baselineY: ys[Math.floor(nBase / 2)],
           leftX,
           rightX,
@@ -4069,6 +4075,7 @@ export function groupCharsIntoPage(
         const a = anchors[li];
         const b = anchors[li + 1];
         if (!a || !b) continue;
+        if (a.anchorOrientation !== b.anchorOrientation) continue;
         const anchorSize = Math.max(a.anchorFontSize, b.anchorFontSize);
         const gap = b.leftX - a.rightX;
         if (gap < -anchorSize * 0.1 || gap > anchorSize) continue;
@@ -4128,6 +4135,7 @@ export function groupCharsIntoPage(
         let fragFamily = null;
         let fragLeft = Infinity;
         let fragBaseline = 0;
+        const fragOrientation = frag[0].orientation;
         for (const c of frag) {
           if (c.fontSize > fragSize) { fragSize = c.fontSize; fragFamily = c.fontInfo.familyName; }
           if (c.x < fragLeft) fragLeft = c.x;
@@ -4146,6 +4154,7 @@ export function groupCharsIntoPage(
           if (isFnMarker) {
             if (fragSize < host.anchorFontSize * 0.7 || fragSize > host.anchorFontSize * 1.15) continue;
           } else if (fragSize >= host.anchorFontSize * 0.85 || fragSize < host.anchorFontSize * 0.4) continue;
+          if (host.anchorOrientation !== fragOrientation) continue;
           if (host.anchorFamily !== fragFamily) continue;
           const drop = host.baselineY - fragBaseline;
           if (drop < -host.anchorFontSize * 0.1 || drop > host.anchorFontSize * 0.8) continue;
