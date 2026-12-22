@@ -267,6 +267,44 @@ export const winEncodingLookup = {
 };
 
 /**
+ * Maps Unicode code points to their WinAnsiEncoding byte codes.
+ * Because `win1252Chars` decodes five unused 0x80-0x9F codes to bullet per Annex D.2 note 3, only 0x95 is recorded for U+2022 so unassigned code 0x9D does not overwrite it.
+ * @type {Map<number, number>}
+ */
+export const unicodeToWinAnsi = new Map();
+for (let code = 0x20; code <= 0xFF; code++) {
+  if (code === 0x7F || (code >= 0x80 && code <= 0x9F)) continue;
+  unicodeToWinAnsi.set(code, code);
+}
+for (let code = 0x80; code <= 0x9F; code++) {
+  const ch = win1252Chars[code - 0x20];
+  if (ch !== '•' || code === 0x95) unicodeToWinAnsi.set(ch.charCodeAt(0), code);
+}
+
+/**
+ * Encodes `text` as the unparenthesized body of a WinAnsiEncoding PDF literal string.
+ * Writes bytes outside printable ASCII as three-digit octal escapes so the output stays pure ASCII.
+ * Accepts tab, CR, and LF so multiline values test as encodable before line splitting.
+ * @param {string} text
+ * @returns {?string} Encoded literal body, or null if a character cannot be encoded.
+ */
+export function encodeWinAnsiLiteral(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const cu = text.charCodeAt(i);
+    let code = unicodeToWinAnsi.get(cu);
+    if (code === undefined) {
+      if (cu !== 0x09 && cu !== 0x0A && cu !== 0x0D) return null;
+      code = cu;
+    }
+    if (code === 0x28 || code === 0x29 || code === 0x5C) out += `\\${text[i]}`;
+    else if (code >= 0x20 && code <= 0x7E) out += text[i];
+    else out += `\\${code.toString(8).padStart(3, '0')}`;
+  }
+  return out;
+}
+
+/**
  * Complete Adobe Glyph List: maps PostScript glyph names to Unicode code points.
  * Generated from https://github.com/adobe-type-tools/agl-aglfn glyphlist.txt (4,281 entries).
  * Single-codepoint entries are stored as numbers; multi-codepoint entries as pre-built strings.

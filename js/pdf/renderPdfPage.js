@@ -31,6 +31,7 @@ import {
 import { inflate as pakoInflate, inflatePartial as pakoInflatePartial } from '../../lib/pako-inflate.js';
 import { parsePageFonts, parseGlyphStreamPaths } from './fonts/parsePdfFonts.js';
 import { standardFontToCSS, applyStandardFontWidths } from './fonts/standardFontMetrics.js';
+import { encodeWinAnsiLiteral, unicodeToWinAnsi } from './fonts/standardEncodings.js';
 import {
   base14ToBuiltInFont, cssFamilyToBuiltInFont, genericToBuiltInFont, cssGenericForFontObj,
 } from './fonts/base14Substitution.js';
@@ -44,7 +45,6 @@ import { ca } from '../canvasAdapter.js';
 import { crc32 } from '../utils/byteStream.js';
 import { ensureSubstituteFacesForRecords, substituteFaceResourceEntries } from './substituteFaces.js';
 
-// Helvetica AFM advances (1000-em units) for centering synthesized comb-field characters in their cells, matching the exported appearance and the viewer cover.
 const combHelvWidths = new Map();
 const combHelvDefaultWidth = applyStandardFontWidths('Helvetica', combHelvWidths) ?? 500;
 
@@ -5419,7 +5419,7 @@ export async function renderPdfPageAsImage(
       // Pushbuttons (Ff bit 17) keep theirs, having no value to regenerate.
       if (needAppearances && apObjNum !== null && widget) {
         if (resolvedFieldType === 'Tx') {
-          const synthCanRender = fieldValue === null || !/[^\x00-\xff]/.test(fieldValue);
+          const synthCanRender = fieldValue === null || encodeWinAnsiLiteral(fieldValue) !== null;
           if (!(widget.ff & 0x1000) && synthCanRender) apObjNum = null;
         } else if (resolvedFieldType === 'Btn') {
           if (!(widget.ff & 0x10000)) apObjNum = null;
@@ -5442,14 +5442,16 @@ export async function renderPdfPageAsImage(
             // Comb (Ff bit 25) with /MaxLen draws one character per cell.
             const combMaxLen = resolvedFieldType === 'Tx' && !multiline && (widget.ff & 0x1000000) ? (widget.maxLen ?? 0) : 0;
             const pad = 2;
-            const esc = (s) => s.replace(/[\\()]/g, (ch) => `\\${ch}`);
+            // Use bullet as the fallback glyph for characters outside WinAnsiEncoding, matching PDF spec Annex D.2 note 3.
+            let synthValue = '';
+            for (const ch of fieldValue) synthValue += encodeWinAnsiLiteral(ch) === null ? '•' : ch;
             // Helvetica's average advance is ~0.5em, enough to place/justify single lines and to wrap a multiline note approximately (no per-glyph metrics needed here).
             const avgCharW = fontSize * 0.5;
             let textCommands = '';
             if (multiline) {
               const maxChars = Math.max(1, Math.floor((rectW - 2 * pad) / avgCharW));
               const lines = [];
-              for (const para of fieldValue.split(/\r\n|\r|\n/)) {
+              for (const para of synthValue.split(/\r\n|\r|\n/)) {
                 const words = para.split(/\s+/).filter((w) => w.length > 0);
                 if (words.length === 0) { lines.push(''); continue; }
                 let line = '';
@@ -5465,7 +5467,7 @@ export async function renderPdfPageAsImage(
               textCommands = `${pad} ${ty} Td`;
               for (let li = 0; li < lines.length; li++) {
                 if (li > 0) textCommands += ` 0 ${-leading} Td`;
-                textCommands += ` (${esc(lines[li])}) Tj`;
+                textCommands += ` (${encodeWinAnsiLiteral(lines[li])}) Tj`;
                 ty -= leading;
               }
             } else if (combMaxLen > 0) {
@@ -5474,19 +5476,19 @@ export async function renderPdfPageAsImage(
               const cellW = rectW / combMaxLen;
               const ty = Math.max(pad, (rectH - fontSize) / 2 + fontSize * 0.2);
               const ops = [];
-              for (const m of fieldValue.matchAll(/\S/g)) {
-                const chW = fontSize * ((combHelvWidths.get(m[0].charCodeAt(0)) ?? combHelvDefaultWidth) / 1000);
+              for (const m of synthValue.matchAll(/\S/g)) {
+                const chW = fontSize * ((combHelvWidths.get(unicodeToWinAnsi.get(m[0].charCodeAt(0))) ?? combHelvDefaultWidth) / 1000);
                 const x = m.index * cellW + (cellW - chW) / 2;
-                ops.push(`1 0 0 1 ${x.toFixed(2)} ${ty.toFixed(2)} Tm (${esc(m[0])}) Tj`);
+                ops.push(`1 0 0 1 ${x.toFixed(2)} ${ty.toFixed(2)} Tm (${encodeWinAnsiLiteral(m[0])}) Tj`);
               }
               textCommands = ops.join(' ');
             } else {
-              const textW = fieldValue.length * avgCharW;
+              const textW = synthValue.length * avgCharW;
               let tx = pad;
               if (quadding === 1) tx = Math.max(pad, (rectW - textW) / 2);
               else if (quadding === 2) tx = Math.max(pad, rectW - textW - pad);
               const ty = Math.max(pad, (rectH - fontSize) / 2 + fontSize * 0.2);
-              textCommands = `${tx} ${ty} Td (${esc(fieldValue)}) Tj`;
+              textCommands = `${tx} ${ty} Td (${encodeWinAnsiLiteral(synthValue)}) Tj`;
             }
             const synthDict = `<</Type/XObject/Subtype/Form/FormType 1/BBox[0 0 ${rectW} ${rectH}]`
               + '/Resources<</Font<</HsynthF<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>>>/ProcSet[/PDF/Text]>>>>';

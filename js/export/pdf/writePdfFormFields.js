@@ -1,11 +1,11 @@
 import { extractPdfAnnotations } from '../../pdf/parsePdfAnnots.js';
 import { layoutFieldValue } from '../../pdf/formFieldLayout.js';
+import { encodeWinAnsiLiteral, unicodeToWinAnsi } from '../../pdf/fonts/standardEncodings.js';
 import { applyStandardFontWidths } from '../../pdf/fonts/standardFontMetrics.js';
 import {
   findTopLevelKeyIndex, resolveDictValue, resolveNumArray, resolveStringValue,
 } from '../../pdf/pdfPrimitives.js';
 
-// Helvetica AFM advances (1000-em units) for centering comb characters in their cells, matching the viewer cover's per-cell text-align: center.
 const helvWidths = new Map();
 const helvDefaultWidth = applyStandardFontWidths('Helvetica', helvWidths) ?? 500;
 const zapfWidths = new Map();
@@ -109,13 +109,14 @@ export function stripTopLevelKey(dict, key) {
 }
 
 /**
- * Encodes a field value for /V.
- * Line breaks force the hex encoding because readers normalize any end-of-line inside a literal string to a single newline.
+ * Encodes a field value for /V, a PDF text string.
+ * A literal carries only the characters PDFDocEncoding shares with Unicode: printable ASCII and U+00A1-U+00FF less the soft hyphen (Annex D.3).
+ * Anything else goes as UTF-16BE, line breaks included, because readers normalize any end-of-line inside a literal string to a single newline.
  * @param {string} value
  * @returns {string}
  */
 function encodePdfTextString(value) {
-  if (!/[^\x20-\xff]/.test(value) && !/[\r\n]/.test(value)) {
+  if (!/[^\x20-\x7e\xa1-\xac\xae-\xff]/.test(value)) {
     return `(${value.replace(/[\\()]/g, (ch) => `\\${ch}`)})`;
   }
   let hex = 'FEFF';
@@ -256,7 +257,7 @@ export function buildFormFieldUpdates({
       // Write an explicit empty /V so the widget does not inherit a value from an ancestor field dictionary.
       vInsert = ' /V ()';
       insert = ` /AP <</N ${apObjNum} 0 R>>`;
-    } else if ([...rowValue].some((c) => c.charCodeAt(0) > 0xff)) {
+    } else if (encodeWinAnsiLiteral(rowValue) === null) {
       // The Helvetica/WinAnsi appearance synthesis cannot encode this value.
       vInsert = ` /V ${encodePdfTextString(rowValue)}`;
       needAppearances = true;
@@ -268,7 +269,6 @@ export function buildFormFieldUpdates({
       });
       const tfEnd = raw.da ? raw.da.lastIndexOf('Tf') : -1;
       const colorOps = tfEnd >= 0 ? raw.da.slice(tfEnd + 2).trim() : '0 g';
-      const esc = (s) => s.replace(/[\\()]/g, (ch) => `\\${ch}`);
       let textCommands = '';
       const combN = row.comb ? (row.maxLen ?? raw.maxLen) : null;
       for (const ll of layout.lines) {
@@ -278,13 +278,13 @@ export function buildFormFieldUpdates({
           for (const wd of ll.words) {
             const start = Math.round(wd.x0 / cellW);
             for (let i = 0; i < wd.text.length; i++) {
-              const chW = layout.fontSize * ((helvWidths.get(wd.text.charCodeAt(i)) ?? helvDefaultWidth) / 1000);
+              const chW = layout.fontSize * ((helvWidths.get(unicodeToWinAnsi.get(wd.text.charCodeAt(i))) ?? helvDefaultWidth) / 1000);
               const x = (start + i) * cellW + (cellW - chW) / 2;
-              textCommands += `1 0 0 1 ${x.toFixed(2)} ${ll.y.toFixed(2)} Tm (${esc(wd.text[i])}) Tj `;
+              textCommands += `1 0 0 1 ${x.toFixed(2)} ${ll.y.toFixed(2)} Tm (${encodeWinAnsiLiteral(wd.text[i])}) Tj `;
             }
           }
         } else {
-          textCommands += `1 0 0 1 ${ll.x.toFixed(2)} ${ll.y.toFixed(2)} Tm (${esc(ll.text)}) Tj `;
+          textCommands += `1 0 0 1 ${ll.x.toFixed(2)} ${ll.y.toFixed(2)} Tm (${encodeWinAnsiLiteral(ll.text)}) Tj `;
         }
       }
       const stream = `/Tx BMC q 0 0 ${rectW} ${rectH} re W n BT /HsF ${layout.fontSize} Tf ${colorOps} ${textCommands.trim()} ET Q EMC`;
