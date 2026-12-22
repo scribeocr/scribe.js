@@ -74,8 +74,9 @@ import { substituteFaceOutputObjects, recordFaceTag } from '../../pdf/substitute
  * @param {?{ opts?: ReturnType<typeof import('../../pdf/metadata/sanitizeMetadata.js').defaultSanitizeOpts> }} [params.sanitize=null]
  *   When set, sanitizes identifying metadata and forces a full rebuild.
  * @param {?Object<string, ?string>} [params.docInfo=null] - Document information entries overriding the source's; a null value drops that key.
- * @param {boolean} [params.flattenFormFields=false] - Paint each visible form widget's current appearance into the page content,
- *   then remove the widget annotations and the catalog's /AcroForm, so fields stop being interactive. Forces a full rebuild.
+ * @param {boolean} [params.flattenFormFields=false] - Paints each visible form widget into the page content and removes the widget annotations and /AcroForm.
+ *   Forces a full rebuild.
+ * @param {boolean} [params.stripSignatures=false] - Forces a full rebuild to strip invalidated digital signatures and bake their widget appearances into the pages.
  * @returns {Promise<ArrayBuffer>}
  */
 export async function overlayPdfText({
@@ -105,6 +106,7 @@ export async function overlayPdfText({
   sanitize = null,
   docInfo = null,
   flattenFormFields = false,
+  stripSignatures = false,
 }) {
   const pdfBytes = basePdfData instanceof Uint8Array ? basePdfData : new Uint8Array(basePdfData);
 
@@ -306,7 +308,7 @@ export async function overlayPdfText({
     flattenFormFields,
   });
   if (isSubset || sourceEncrypted || sourceXrefMalformed || sourceLinearized || hasUserRotation || sanitize || redactRegionsByPage.size > 0
-    || flattenFormFields) {
+    || flattenFormFields || stripSignatures) {
     return rebuild();
   }
 

@@ -10,6 +10,11 @@ import { textAnnotIconBox } from './pdf/writePdfAnnots.js';
 import { overlayPdfText } from './pdf/writePdfOverlay.js';
 import { subsetPdf } from './pdf/subsetPdf.js';
 import { mergePdfs } from './pdf/mergePdfs.js';
+import { readDigitalSignatures } from './pdf/writePdfFormFields.js';
+import {
+  findXrefOffset, parseXref, findRootObjNum, getPageObjects,
+} from '../pdf/parsePdfUtils.js';
+import { ObjectCache } from '../pdf/objectCache.js';
 import { fileIdHex } from './pdf/pdfObjectGraph.js';
 import { replaceType3FontsWithCorrected } from './pdf/replaceType3Fonts.js';
 import { defaultSanitizeOpts } from '../pdf/metadata/sanitizeMetadata.js';
@@ -413,7 +418,9 @@ export async function savedOriginsOf(doc) {
     const pdfOf = async (kept) => {
       const data = await src.bytes();
       if (!data) return null;
-      const held = kept.length === src.sourcePageCount ? data : await subsetPdf(data, kept);
+      // Preserve signatures so subsetting leaves page content streams intact for recorded edits after a reload.
+      // The PDF export that reads this stored copy handles stripping them.
+      const held = kept.length === src.sourcePageCount ? data : await subsetPdf(data, kept, { signatures: 'preserve' });
       let pdf = held instanceof Uint8Array ? held : new Uint8Array(held);
       // crypto.subtle.digest and Blob reject SharedArrayBuffer views, which src.bytes() can return when subsetPdf is skipped.
       if (typeof SharedArrayBuffer !== 'undefined' && pdf.buffer instanceof SharedArrayBuffer) pdf = pdf.slice();
@@ -894,7 +901,21 @@ async function* exportChunks(doc, format, options) {
           const composed = multiSource || sourceArr.some((s, k) => s !== k) || pageArr.length < sourcePageCount;
           // [] (not null) makes the writers strip a source's existing /Outlines, but null would preserve them.
           const outlineForOutput = remapOutline(doc.outline || [], pageArrIndexMap(pageArr));
+          let stripSignatures = false;
           if (composed) {
+            for (const id of new Set(sourceIdArr)) {
+              const src = id == null ? null : doc.images.sources.get(id);
+              const bytes = src ? await src.bytes() : doc.images.pdfData;
+              if (!bytes) continue;
+              const pdfBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+              const objCache = new ObjectCache(pdfBytes, parseXref(pdfBytes, findXrefOffset(pdfBytes)));
+              const rootNum = findRootObjNum(pdfBytes);
+              const catText = rootNum != null ? objCache.getObjectText(rootNum) : null;
+              if (catText && readDigitalSignatures(objCache, catText, getPageObjects(objCache)).dicts.length > 0) {
+                stripSignatures = true;
+                break;
+              }
+            }
             const fullStats = pageStats;
             const fullOcrApplied = ocrAppliedArr;
             if (multiSource) {
@@ -909,20 +930,20 @@ async function* exportChunks(doc, format, options) {
               for (const run of runs) {
                 const bytes = doc.images.sources.get(run.sourceId)?.pdfData;
                 if (!bytes) throw new Error(`Cannot export: missing PDF bytes for render source ${run.sourceId}.`);
-                runBuffers.push(await subsetPdf(bytes, run.pages));
+                runBuffers.push(await subsetPdf(bytes, run.pages, { signatures: 'preserve' }));
               }
               if (runBuffers.length === 1) {
                 basePdfData = runBuffers[0];
               } else {
                 /** @type {Array<Map<number, number>>} */
                 const objectMaps = [];
-                basePdfData = await mergePdfs(runBuffers, { outline: outlineForOutput, objectMaps });
+                basePdfData = await mergePdfs(runBuffers, { outline: outlineForOutput, objectMaps, signatures: 'preserve' });
                 let run = 0;
                 const runOfPage = sourceIdArr.map((id, k) => (k > 0 && id !== sourceIdArr[k - 1] ? ++run : run));
                 srcRefRemap = (srcRef, k) => objectMaps[runOfPage[k]]?.get(srcRef) ?? -1;
               }
             } else {
-              basePdfData = await subsetPdf(basePdfData, sourceArr, { outline: outlineForOutput });
+              basePdfData = await subsetPdf(basePdfData, sourceArr, { outline: outlineForOutput, signatures: 'preserve' });
             }
             overlayOcrArr = lazyArray(pageArr.length, () => true, (k) => ocrDownload[pageArr[k]]);
             overlayPageMetricsArr = pageArr.map((i) => doc.pageMetrics[i]);
@@ -1012,6 +1033,7 @@ async function* exportChunks(doc, format, options) {
             sanitize,
             docInfo,
             flattenFormFields: options.flattenFormFields ?? false,
+            stripSignatures,
           });
         } catch (error) {
           // Never fall back to rasterizing PDF input: it bakes vector/text pages into images and destroys searchable text.

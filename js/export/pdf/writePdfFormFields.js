@@ -4,6 +4,7 @@ import { encodeWinAnsiLiteral, unicodeToWinAnsi } from '../../pdf/fonts/standard
 import { applyStandardFontWidths } from '../../pdf/fonts/standardFontMetrics.js';
 import {
   findTopLevelKeyIndex, resolveDictValue, resolveNumArray, resolveStringValue,
+  resolveArrayValue, resolveNameValue, resolveIntValue, scopeDictKeys, parseDictEntries, extractDict,
 } from '../../pdf/pdfPrimitives.js';
 
 const helvWidths = new Map();
@@ -351,5 +352,154 @@ export function buildFormFieldUpdates({
 
   return {
     replacements, newObjects, catalogInsertRef, nextObjNum,
+  };
+}
+
+/**
+ * Rewrite a field dictionary's /Kids without the given object numbers, inlining an indirect /Kids array.
+ * @param {string} objText - The field object's text, with or without its `N 0 obj` wrapper.
+ * @param {Set<number>} dropObjNums
+ * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
+ * @returns {string}
+ */
+export function removeKids(objText, dropObjNums, objCache) {
+  const m = /\/Kids\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(objText);
+  if (!m) return objText;
+  const arrText = m[1].startsWith('[') ? m[1] : (objCache.getObjectText(parseInt(m[1], 10)) || '');
+  const kept = (arrText.match(/\d+\s+\d+\s+R/g) || []).filter((ref) => !dropObjNums.has(parseInt(ref, 10)));
+  return `${objText.slice(0, m.index)}/Kids [${kept.join(' ')}]${objText.slice(m.index + m[0].length)}`;
+}
+
+/**
+ * Read digital signature dictionaries, signed fields, and related form metadata from a PDF.
+ * Matches signature dictionaries by /ByteRange or /Contents because /Type is optional (ISO 32000-2 Table 255).
+ * Deduplicates signature dictionaries referenced from multiple places.
+ * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
+ * @param {string} catText - The catalog object's text.
+ * @param {Array<{objNum: number, objText: string}>} pages
+ * @returns {{
+ *   dicts: Array<{ key: string, objNum: ?number }>,
+ *   signedFields: Array<{ fieldObjNum: number, parents: number[], widgetObjNums: number[] }>,
+ *   sigFieldObjNums: Set<number>,
+ *   acroForm: ?{ objNum: ?number, text: string, sigFlags: number },
+ *   perms: ?{ objNum: ?number },
+ * }}
+ */
+export function readDigitalSignatures(objCache, catText, pages) {
+  /** @type {Map<string, { key: string, objNum: ?number }>} */
+  const dicts = new Map();
+  /** @type {Map<number, { fieldObjNum: number, parents: number[], widgetObjNums: number[] }>} */
+  const signedFields = new Map();
+  /** @type {Set<number>} */
+  const sigFieldObjNums = new Set();
+  /** @param {?string} arrText */
+  const refsIn = (arrText) => (arrText ? arrText.match(/\d+\s+\d+\s+R/g) || [] : []).map((ref) => parseInt(ref, 10));
+  /** @param {string} text */
+  const isWidgetDict = (text) => /\/Widget\b/.test(scopeDictKeys(text).keyText('Subtype'));
+  /**
+   * Add the value of `key` to `dicts` if it resolves to a signature dictionary.
+   * @param {string} pairText - Dictionary slice containing the `key` entry.
+   * @param {string} key
+   * @param {string} inlineKey - Fallback key when the signature dictionary is inline.
+   */
+  const registerSig = (pairText, key, inlineKey) => {
+    const text = resolveDictValue(pairText, key, objCache);
+    if (!text) return false;
+    const sigKeys = scopeDictKeys(text);
+    if (!sigKeys.has('ByteRange') && !sigKeys.has('Contents')) return false;
+    const refM = new RegExp(`/${key}\\s+(\\d+)\\s+\\d+\\s+R`).exec(pairText);
+    const objNum = refM ? Number(refM[1]) : null;
+    const registryKey = objNum != null ? `obj:${objNum}` : inlineKey;
+    if (!dicts.has(registryKey)) dicts.set(registryKey, { key: registryKey, objNum });
+    return true;
+  };
+  /** @type {Set<number>} */
+  const visited = new Set();
+  /**
+   * Walk a field and its kids, registering each signed terminal signature field.
+   * @param {number} objNum
+   * @param {number[]} parents - Nearest first.
+   * @param {{ ft: ?string, vPair: ?string }} inherited
+   */
+  const visitField = (objNum, parents, inherited) => {
+    if (visited.has(objNum)) return;
+    visited.add(objNum);
+    const text = objCache.getObjectText(objNum);
+    if (!text) return;
+    const keys = scopeDictKeys(text);
+    const ft = keys.has('FT') ? resolveNameValue(keys.keyText('FT'), 'FT', objCache) : inherited.ft;
+    const vPair = keys.has('V') ? keys.keyText('V') : inherited.vPair;
+    const kids = refsIn(resolveArrayValue(keys.keyText('Kids'), 'Kids', objCache));
+    const terminal = kids.length === 0 || kids.every((k) => { const t = objCache.getObjectText(k) || ''; return isWidgetDict(t) && !scopeDictKeys(t).has('T'); });
+    if (!terminal) {
+      for (const k of kids) visitField(k, [objNum, ...parents], { ft, vPair });
+      return;
+    }
+    if (ft !== 'Sig') return;
+    sigFieldObjNums.add(objNum);
+    if (!vPair || !registerSig(vPair, 'V', `field:${objNum}`)) return;
+    signedFields.set(objNum, { fieldObjNum: objNum, parents, widgetObjNums: isWidgetDict(text) ? [objNum] : kids });
+  };
+
+  const catKeys = scopeDictKeys(catText);
+  /** @type {?{ objNum: ?number, text: string, sigFlags: number }} */
+  let acroForm = null;
+  if (catKeys.has('AcroForm')) {
+    const pair = catKeys.keyText('AcroForm');
+    const text = resolveDictValue(pair, 'AcroForm', objCache);
+    if (text) {
+      const refM = /\/AcroForm\s+(\d+)\s+\d+\s+R/.exec(pair);
+      acroForm = { objNum: refM ? Number(refM[1]) : null, text, sigFlags: resolveIntValue(text, 'SigFlags', objCache, 0) };
+      for (const root of refsIn(resolveArrayValue(text, 'Fields', objCache))) visitField(root, [], { ft: null, vPair: null });
+    }
+  }
+  /** @type {?{ objNum: ?number }} */
+  let perms = null;
+  if (catKeys.has('Perms')) {
+    const pair = catKeys.keyText('Perms');
+    const text = resolveDictValue(pair, 'Perms', objCache);
+    if (text) {
+      const refM = /\/Perms\s+(\d+)\s+\d+\s+R/.exec(pair);
+      perms = { objNum: refM ? Number(refM[1]) : null };
+      for (const e of parseDictEntries(extractDict(text, text.indexOf('<<')).slice(2, -2))) registerSig(`<</${e.name} ${e.valueText}>>`, e.name, `perms:${e.name}`);
+    }
+  }
+  // Scan page widgets directly because merged PDFs can contain signature fields omitted from /AcroForm/Fields.
+  for (const page of pages) {
+    for (const annotNum of refsIn(resolveArrayValue(page.objText, 'Annots', objCache))) {
+      const text = objCache.getObjectText(annotNum);
+      if (!text || !isWidgetDict(text)) continue;
+      let keys = scopeDictKeys(text);
+      let ft = keys.has('FT') ? resolveNameValue(keys.keyText('FT'), 'FT', objCache) : null;
+      let vPair = keys.has('V') ? keys.keyText('V') : null;
+      let holder = keys.has('V') ? annotNum : null;
+      /** @type {number[]} */
+      const chain = [];
+      const seen = new Set([annotNum]);
+      for (let depth = 0; depth < 16; depth++) {
+        const pm = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(keys.keyText('Parent'));
+        if (!pm || seen.has(Number(pm[1]))) break;
+        const parentNum = Number(pm[1]);
+        seen.add(parentNum);
+        const parentText = objCache.getObjectText(parentNum);
+        if (!parentText) break;
+        keys = scopeDictKeys(parentText);
+        chain.push(parentNum);
+        if (ft == null && keys.has('FT')) ft = resolveNameValue(keys.keyText('FT'), 'FT', objCache);
+        if (vPair == null && keys.has('V')) { vPair = keys.keyText('V'); holder = parentNum; }
+      }
+      if (ft !== 'Sig' || vPair == null || holder == null) continue;
+      const known = signedFields.get(holder);
+      if (known) {
+        if (!known.widgetObjNums.includes(annotNum)) known.widgetObjNums.push(annotNum);
+        continue;
+      }
+      if (!registerSig(vPair, 'V', `field:${holder}`)) continue;
+      sigFieldObjNums.add(holder);
+      signedFields.set(holder, { fieldObjNum: holder, parents: chain.slice(chain.indexOf(holder) + 1), widgetObjNums: [annotNum] });
+    }
+  }
+  return {
+    dicts: [...dicts.values()], signedFields: [...signedFields.values()], sigFieldObjNums, acroForm, perms,
   };
 }

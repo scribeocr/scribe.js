@@ -2192,7 +2192,6 @@ export class ScribeDoc {
    * The visible pages stay byte-faithful to the source, honoring page reorder/delete.
    * Removed: `/Info`, XMP, `/PieceInfo`, embedded files, image EXIF/GPS, actions/JavaScript, prior revisions, signatures, and filename-leaking layer names.
    * Accessibility tags, page labels, language, and viewer preferences are kept by default.
-   * Emits `warningHandler` if a digital signature had to be dropped.
    * @param {import('../pdf/metadata/sanitizeMetadata.js').SanitizeOptions} [options]
    *   Overrides the balanced sanitization defaults (`stripStructTree`, `stripPageLabels`, `stripViewerPrefs`, `dropOCProperties`); see `defaultSanitizeOpts`.
    * @returns {Promise<Uint8Array>}

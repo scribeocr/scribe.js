@@ -45,8 +45,11 @@ import {
   composePageRotation,
   overlayAnnotationBbox,
   rowsLeftToSource,
-  annotLinkTargetsDroppedPage, writeInheritedPageAttrs, pageHasSourceAnnotsToDrop,
+  annotLinkTargetsDroppedPage, writeInheritedPageAttrs, pageHasSourceAnnotsToDrop, appearanceBakeOp,
 } from './pdfPageRewrite.js';
+import {
+  readDigitalSignatures, removeKids, stripTopLevelKey,
+} from './writePdfFormFields.js';
 import { createConversionState } from './convertTextRegionsToPaths.js';
 import { buildNameDests } from '../../pdf/parseOutline.js';
 
@@ -56,13 +59,14 @@ export const STRUCT_TREE_REMOVED_WARNING = 'Redaction removed the document struc
 /** @typedef {import('../../containers/fontContainer.js').DocFonts} DocFonts */
 
 /**
- * Rewrite a page dict's /Annots entry to drop link annotations whose destination resolves to a dropped page.
+ * Rewrite a page dict's /Annots entry without the link annotations whose destination resolves to a dropped page and without `dropObjNums`.
  * An indirect /Annots array is always inlined, even when no annotation is dropped.
  * @param {string} pageText
  * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
- * @param {Set<number>} keptPageObjNums
+ * @param {?Set<number>} keptPageObjNums - Null skips the dropped-page test.
+ * @param {?Set<number>} [dropObjNums=null]
  */
-function dropOrphanLinkAnnots(pageText, objCache, keptPageObjNums) {
+export function filterPageAnnots(pageText, objCache, keptPageObjNums, dropObjNums = null) {
   const arrayMatch = /\/Annots\s*\[([\s\S]*?)\]/.exec(pageText);
   const indirectMatch = arrayMatch ? null : /\/Annots\s+(\d+)\s+\d+\s+R/.exec(pageText);
 
@@ -81,7 +85,8 @@ function dropOrphanLinkAnnots(pageText, objCache, keptPageObjNums) {
   const filtered = refs.filter((ref) => {
     const m = /^(\d+)\s+\d+\s+R$/.exec(ref);
     if (!m) return true;
-    return !annotLinkTargetsDroppedPage(Number(m[1]), objCache, keptPageObjNums);
+    if (dropObjNums && dropObjNums.has(Number(m[1]))) return false;
+    return !keptPageObjNums || !annotLinkTargetsDroppedPage(Number(m[1]), objCache, keptPageObjNums);
   });
   if (filtered.length === refs.length && arrayMatch) return pageText;
 
@@ -249,6 +254,30 @@ export function replacePageResources(pageObjText, newResourcesDictText) {
 }
 
 /**
+ * Append a content stream drawing `ops` after a page's existing streams and replace its /Resources inline with `resourcesDictText`.
+ * A leading `q` stream and a `Q q` prefix on the new stream clear any graphics state left by the page without popping an empty stack, keeping `ops` in page space.
+ * @param {string} pageText
+ * @param {string[]} contentsRefs - The page's existing content stream references in order.
+ * @param {string} ops
+ * @param {string} resourcesDictText
+ * @param {() => number} allocObjNum
+ * @param {(obj: {objNum: number, content: string | Uint8Array | import('./writePdfStreams.js').PdfBinaryObject}) => void} pushObj
+ */
+export async function appendPageBake(pageText, contentsRefs, ops, resourcesDictText, allocObjNum, pushObj) {
+  const qSaveObjNum = allocObjNum();
+  pushObj({ objNum: qSaveObjNum, content: `${qSaveObjNum} 0 obj\n<</Length 2>>\nstream\nq\nendstream\nendobj\n\n` });
+  const bakeObjNum = allocObjNum();
+  pushObj({ objNum: bakeObjNum, content: await encodeStreamObject(bakeObjNum, `Q\nq\n${ops}Q\n`, { humanReadable: false }) });
+  const contents = `/Contents [${[`${qSaveObjNum} 0 R`, ...contentsRefs, `${bakeObjNum} 0 R`].join(' ')}]`;
+  const m = /\/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(pageText);
+  const closeIdx = pageText.lastIndexOf('>>');
+  const withContents = m
+    ? `${pageText.slice(0, m.index)}${contents}${pageText.slice(m.index + m[0].length)}`
+    : `${pageText.slice(0, closeIdx)}${contents}${pageText.slice(closeIdx)}`;
+  return replacePageResources(withContents, resourcesDictText);
+}
+
+/**
  * Metadata-sanitization configuration; `opts` overrides the balanced defaults (`defaultSanitizeOpts`).
  * @typedef {{ opts?: ReturnType<typeof import('../../pdf/metadata/sanitizeMetadata.js').defaultSanitizeOpts> }} SanitizeConfig
  */
@@ -298,6 +327,9 @@ export function replacePageResources(pageObjText, newResourcesDictText) {
  * @param {?ReturnType<typeof import('./writePdfFormFields.js').buildFormFieldUpdates>} [params.formFieldUpdates=null]
  *    Replacement widget objects carrying edited form-field values, plus the catalog /AcroForm entry to synthesize when the source has none.
  * @param {boolean} [params.flattenFormFields=false] - Paint each visible widget's current appearance into page content, drop the widget annotations, and omit /AcroForm from the rebuilt catalog.
+ * @param {'strip'|'preserve'} [params.signatures='strip'] - How to handle digital signatures on rebuild.
+ *    'strip' removes signature dictionaries, signed fields, and /Perms, bakes signed widget appearances into page content unless sanitizing, and updates /SigFlags.
+ *    'preserve' leaves signature objects, widgets, and page content unchanged for a later stage.
  */
 export async function rebuildPdfSubset({
   pdfBytes, objCache, xrefEntries, pages,
@@ -326,6 +358,7 @@ export async function rebuildPdfSubset({
   docInfo = null,
   formFieldUpdates = null,
   flattenFormFields = false,
+  signatures = 'strip',
 }) {
   const overlayEnabled = !!(ocrArr && pageMetricsArr && pdfFonts);
   let nextObjNum = startingNextObjNum;
@@ -351,7 +384,6 @@ export async function rebuildPdfSubset({
   }
 
   let sanitizeState = null;
-  let droppedSigCount = 0;
   if (sanitize) {
     let imageMap = new Map();
     try { for (const [n, meta] of Object.entries(extractImages(pdfBytes) || {})) imageMap.set(Number(n), meta.filter || null); } catch { imageMap = new Map(); }
@@ -366,6 +398,18 @@ export async function rebuildPdfSubset({
   const catStart0 = catText0 ? catText0.indexOf('<<') : -1;
   const catBody0 = catStart0 !== -1 ? extractDict(catText0, catStart0).slice(2, -2) : '';
   const identityPages = pageIndices.length === pages.length && pageIndices.every((v, i) => v === i);
+  const sigs = signatures === 'strip' && catText0 ? readDigitalSignatures(objCache, catText0, pages) : null;
+  const signedWidgetObjNums = new Set(sigs ? sigs.signedFields.flatMap((f) => f.widgetObjNums) : []);
+  /** Object numbers the signature removal keeps out of the output and out of the reference walk. */
+  const sigExclude = new Set();
+  if (sigs) {
+    for (const d of sigs.dicts) if (d.objNum != null) sigExclude.add(d.objNum);
+    if (sigs.perms?.objNum != null) sigExclude.add(sigs.perms.objNum);
+    for (const f of sigs.signedFields) {
+      sigExclude.add(f.fieldObjNum);
+      for (const w of f.widgetObjNums) sigExclude.add(w);
+    }
+  }
   if (catBody0) {
     catalogKeep = catalogKeepEntries(catBody0, sanitize?.opts || {});
     if (!sanitize) {
@@ -544,6 +588,11 @@ export async function rebuildPdfSubset({
         }
       }
 
+      /** @type {?Array<[number, number, number, number]>} */
+      const redactRects = redactByPage.get(i) || null;
+      /** @param {[number, number, number, number]} rect */
+      const underRedaction = (rect) => !!redactRects && redactRects.some((r) => Math.min(rect[0], rect[2]) < r[2] && Math.max(rect[0], rect[2]) > r[0]
+        && Math.min(rect[1], rect[3]) < r[3] && Math.max(rect[1], rect[3]) > r[1]);
       // Flattening bakes each visible widget's current normal appearance into page content at its /Rect, so the printed look survives while the interactive field is removed below.
       /** @type {?{ops: string, xobjRefs: Map<string, number>, dropObjNums: Set<number>}} */
       let widgetBake = null;
@@ -552,13 +601,13 @@ export async function rebuildPdfSubset({
         if (widgets.length > 0) {
           const xobjRefs = new Map();
           const dropObjNums = new Set();
-          const redactRects = redactByPage.get(i) || null;
-          const fmtN = (v) => String(Math.round(v * 10000) / 10000);
           let ops = '';
           for (const w of widgets) {
             dropObjNums.add(w.objNum);
             // Hidden / NoView widgets are removed without painting, matching how they display.
             if (w.flags & 2 || w.flags & 32) continue;
+            // A signed widget's appearance can carry the signer's identity, which a sanitized copy must not keep.
+            if (sanitize && signedWidgetObjNums.has(w.objNum)) continue;
             let apNum = w.apRef;
             const repl = formFieldUpdates?.replacements.get(w.objNum);
             if (repl) {
@@ -581,36 +630,38 @@ export async function rebuildPdfSubset({
               }
             }
             if (apNum == null) continue;
-            const rx0 = Math.min(w.rect[0], w.rect[2]);
-            const ry0 = Math.min(w.rect[1], w.rect[3]);
-            const rx1 = Math.max(w.rect[0], w.rect[2]);
-            const ry1 = Math.max(w.rect[1], w.rect[3]);
             // A widget under a redaction rect is removed without baking, since its appearance can carry redacted content.
-            if (redactRects && redactRects.some((r) => rx0 < r[2] && rx1 > r[0] && ry0 < r[3] && ry1 > r[1])) continue;
+            if (underRedaction(w.rect)) continue;
             let apText = objCache.getObjectText(apNum);
             // A synthesized appearance lives in formFieldUpdates.newObjects rather than the source file.
             if (!apText) apText = formFieldUpdates?.newObjects.find((o) => o.objNum === apNum && typeof o.content === 'string')?.content ?? null;
             if (!apText) continue;
-            const bboxM = /\/BBox\s*\[([^\]]*)\]/.exec(apText);
-            const bbox = bboxM ? bboxM[1].trim().split(/\s+/).map(Number) : null;
-            if (!bbox || bbox.length < 4 || bbox.some(Number.isNaN)) continue;
-            const matrixM = /\/Matrix\s*\[([^\]]*)\]/.exec(apText);
-            const mtx = matrixM ? matrixM[1].trim().split(/\s+/).map(Number) : [1, 0, 0, 1, 0, 0];
-            // PDF 32000-1:2008 12.5.5: the appearance's /BBox transformed by its /Matrix is fitted to the widget's /Rect.
-            let tbx0 = Infinity; let tby0 = Infinity; let tbx1 = -Infinity; let tby1 = -Infinity;
-            for (const [x, y] of [[bbox[0], bbox[1]], [bbox[2], bbox[1]], [bbox[0], bbox[3]], [bbox[2], bbox[3]]]) {
-              const txp = mtx[0] * x + mtx[2] * y + mtx[4];
-              const typ = mtx[1] * x + mtx[3] * y + mtx[5];
-              tbx0 = Math.min(tbx0, txp); tby0 = Math.min(tby0, typ);
-              tbx1 = Math.max(tbx1, txp); tby1 = Math.max(tby1, typ);
-            }
-            const sx = tbx1 - tbx0 > 1e-6 ? (rx1 - rx0) / (tbx1 - tbx0) : 1;
-            const sy = tby1 - tby0 > 1e-6 ? (ry1 - ry0) / (tby1 - tby0) : 1;
-            const tag = `WgtAP${apNum}`;
-            xobjRefs.set(tag, apNum);
+            const op = appearanceBakeOp(apText, w.rect, `WgtAP${apNum}`);
+            if (!op) continue;
+            xobjRefs.set(`WgtAP${apNum}`, apNum);
             bakedApObjNums.add(apNum);
             if (!/\/Subtype\s*\/Form\b/.test(apText)) patchSubtypeApObjNums.add(apNum);
-            ops += `q ${fmtN(sx)} 0 0 ${fmtN(sy)} ${fmtN(rx0 - tbx0 * sx)} ${fmtN(ry0 - tby0 * sy)} cm /${tag} Do Q\n`;
+            ops += op;
+          }
+          widgetBake = { ops, xobjRefs, dropObjNums };
+        }
+      } else if (signedWidgetObjNums.size > 0) {
+        const signedHere = extractPdfAnnotations(objCache, pageInfo.objText).widgets.filter((w) => signedWidgetObjNums.has(w.objNum));
+        if (signedHere.length > 0) {
+          const xobjRefs = new Map();
+          const dropObjNums = new Set();
+          let ops = '';
+          for (const w of signedHere) {
+            dropObjNums.add(w.objNum);
+            if (sanitize || w.flags & 2 || w.flags & 32 || w.apRef == null || underRedaction(w.rect)) continue;
+            const apText = objCache.getObjectText(w.apRef);
+            if (!apText) continue;
+            const op = appearanceBakeOp(apText, w.rect, `SigAP${w.apRef}`);
+            if (!op) continue;
+            xobjRefs.set(`SigAP${w.apRef}`, w.apRef);
+            bakedApObjNums.add(w.apRef);
+            if (!/\/Subtype\s*\/Form\b/.test(apText)) patchSubtypeApObjNums.add(w.apRef);
+            ops += op;
           }
           widgetBake = { ops, xobjRefs, dropObjNums };
         }
@@ -664,8 +715,8 @@ export async function rebuildPdfSubset({
           pathDeletes: pathDeletes.get(i) || null,
           textPatches: textPatches.get(i) || null,
           editFontRefs: editFontRefsByPage?.get(i) || null,
-          // Preserve existing invisible OCR text on marked pages with no replacement overlay so redaction drops only the marked glyphs.
-          stripInvisibleText: !!hasText || !hasRedact,
+          // Keep any existing invisible OCR layer on redacted pages without a replacement text layer and on pages rewritten only for widget baking or fill items.
+          stripInvisibleText: !!hasText || (!hasRedact && (fullPageSet.has(i) || regionsByPage.has(i) || hasTextEdits || hasImageDeletes || hasPathDeletes)),
         });
 
         // When broken-Type3 conversion is the only reason this page is here and nothing changed,
@@ -854,23 +905,6 @@ export async function rebuildPdfSubset({
     if (editFontObjects) for (const o of editFontObjects) allOutputObjects.push(o);
   }
 
-  // An appearance stream may omit /Subtype, which readers tolerate for an annotation appearance but not for a page-content XObject.
-  // Such streams ship as patched copies under their original numbers.
-  for (const apNum of patchSubtypeApObjNums) {
-    const entry = xrefEntries[apNum];
-    if (!entry || entry.type !== 1) continue;
-    const raw = copyRawObjectBytes(pdfBytes, objCache, entry, apNum);
-    if (!raw) continue;
-    const dictStart = bytesToLatin1(raw).indexOf('<<');
-    if (dictStart === -1) continue;
-    const insert = '/Subtype/Form';
-    const patched = new Uint8Array(raw.length + insert.length);
-    patched.set(raw.subarray(0, dictStart + 2), 0);
-    for (let ci = 0; ci < insert.length; ci++) patched[dictStart + 2 + ci] = insert.charCodeAt(ci);
-    patched.set(raw.subarray(dictStart + 2), dictStart + 2 + insert.length);
-    allOutputObjects.push({ objNum: apNum, content: patched });
-  }
-
   /** @type {Map<number, string>} */
   const rewrittenPageTexts = new Map();
   for (const i of pageIndices) {
@@ -886,14 +920,51 @@ export async function rebuildPdfSubset({
     }
 
     const prunedRes = prunePageResources(pageInfo.objText, objCache);
-    outputResourcesByPage.set(pageInfo.objNum, prunedRes);
     pageText = replacePageResources(pageText, prunedRes);
-    pageText = dropOrphanLinkAnnots(pageText, objCache, keptPageObjNums);
+    let pageResources = prunedRes;
+    const signedHere = signedWidgetObjNums.size > 0 ? extractPdfAnnotations(objCache, pageInfo.objText).widgets.filter((w) => signedWidgetObjNums.has(w.objNum)) : [];
+    pageText = filterPageAnnots(pageText, objCache, keptPageObjNums, signedHere.length > 0 ? new Set(signedHere.map((w) => w.objNum)) : null);
+    if (signedHere.length > 0 && !sanitize) {
+      let ops = '';
+      let xobjectEntries = '';
+      for (const w of signedHere) {
+        if (w.flags & 2 || w.flags & 32 || w.apRef == null) continue;
+        const apText = objCache.getObjectText(w.apRef);
+        if (!apText) continue;
+        const op = appearanceBakeOp(apText, w.rect, `SigAP${w.apRef}`);
+        if (!op) continue;
+        ops += op;
+        xobjectEntries += `/SigAP${w.apRef} ${w.apRef} 0 R\n`;
+        bakedApObjNums.add(w.apRef);
+        if (!/\/Subtype\s*\/Form\b/.test(apText)) patchSubtypeApObjNums.add(w.apRef);
+      }
+      if (ops) {
+        pageResources = mergeResources(prunedRes, '', '', objCache, xobjectEntries);
+        pageText = await appendPageBake(pageText, parseExistingContents(pageInfo.objText, objCache), ops, pageResources, allocObjNum, pushOutputObj);
+      }
+    }
+    outputResourcesByPage.set(pageInfo.objNum, pageResources);
     if (pageMetricsArr?.[i]?.rotation) pageText = composePageRotation(pageText, pageMetricsArr[i].rotation, objCache);
 
     if (sanitize) pageText = sanitizePageDictText(pageText);
     rewrittenPageTexts.set(pageInfo.objNum, pageText);
     allOutputObjects.push({ objNum: pageInfo.objNum, content: `${pageInfo.objNum} 0 obj\n${pageText}\nendobj\n\n` });
+  }
+
+  // An appearance stream may omit /Subtype, which readers tolerate for an annotation appearance but not for a page-content XObject.
+  for (const apNum of patchSubtypeApObjNums) {
+    const entry = xrefEntries[apNum];
+    if (!entry || entry.type !== 1) continue;
+    const raw = copyRawObjectBytes(pdfBytes, objCache, entry, apNum);
+    if (!raw) continue;
+    const dictStart = bytesToLatin1(raw).indexOf('<<');
+    if (dictStart === -1) continue;
+    const insert = '/Subtype/Form';
+    const patched = new Uint8Array(raw.length + insert.length);
+    patched.set(raw.subarray(0, dictStart + 2), 0);
+    for (let ci = 0; ci < insert.length; ci++) patched[dictStart + 2 + ci] = insert.charCodeAt(ci);
+    patched.set(raw.subarray(dictStart + 2), dictStart + 2 + insert.length);
+    allOutputObjects.push({ objNum: apNum, content: patched });
   }
 
   const tracingTexts = [];
@@ -962,7 +1033,7 @@ export async function rebuildPdfSubset({
       }
     }
   }
-  const traceExclude = structTreeExclude ? new Set([...pageTreeObjNums, ...structTreeExclude]) : pageTreeObjNums;
+  const traceExclude = structTreeExclude || sigExclude.size > 0 ? new Set([...pageTreeObjNums, ...(structTreeExclude || []), ...sigExclude]) : pageTreeObjNums;
 
   // Preserve the catalog's /OCProperties (optional-content configuration) on the rebuilt catalog.
   // Without this, ObjectCache.getOffOCGs() finds no OFF groups and every OFF layer (e.g. alternate values or registration/crop marks) paints.
@@ -990,15 +1061,74 @@ export async function rebuildPdfSubset({
   let acroFormEntry = '';
   if (catText && !sanitize && !flattenFormFields) {
     const acroRefM = /\/AcroForm\s+(\d+)\s+(\d+)\s+R/.exec(catText);
-    if (acroRefM) {
-      acroFormEntry = `/AcroForm ${acroRefM[1]} ${acroRefM[2]} R`;
-      tracingTexts.push(`${acroRefM[1]} ${acroRefM[2]} R`);
-    } else {
-      const acroIdx = catText.indexOf('/AcroForm');
-      if (acroIdx >= 0) {
-        const acroDict = extractDict(catText, catText.indexOf('<<', acroIdx));
-        if (acroDict) { acroFormEntry = `/AcroForm ${acroDict}`; tracingTexts.push(acroDict); }
+    const acroIdx = catText.indexOf('/AcroForm');
+    /** @type {?number} */
+    const acroObjNum = acroRefM ? Number(acroRefM[1]) : null;
+    /** Inline /AcroForm dictionary text, or the rewritten dictionary text when stripping signatures modifies an indirect /AcroForm object. */
+    let formText = acroObjNum == null && acroIdx >= 0 ? extractDict(catText, catText.indexOf('<<', acroIdx)) || '' : '';
+    let formGone = acroObjNum == null && !formText;
+    let formRewritten = false;
+    if (sigs?.acroForm && !formGone && (sigs.signedFields.length > 0 || sigs.acroForm.sigFlags !== 0)) {
+      // Recompute /SigFlags to SignaturesExist (1) only if unsigned signature fields remain, always clearing AppendOnly (2) since no signature survives a rebuild.
+      /** @type {Map<number, Set<number>>} */
+      const kidsToRemove = new Map();
+      const rootsToRemove = new Set();
+      for (const f of sigs.signedFields) {
+        let child = f.fieldObjNum;
+        let emptied = true;
+        for (const parent of f.parents) {
+          const set = kidsToRemove.get(parent) || new Set();
+          set.add(child);
+          kidsToRemove.set(parent, set);
+          const kids = (resolveArrayValue(objCache.getObjectText(parent) || '', 'Kids', objCache) || '').match(/\d+\s+\d+\s+R/g) || [];
+          if (kids.some((ref) => !set.has(parseInt(ref, 10)))) { emptied = false; break; }
+          sigExclude.add(parent);
+          child = parent;
+        }
+        if (emptied) rootsToRemove.add(child);
       }
+      for (const [parent, set] of kidsToRemove) {
+        if (sigExclude.has(parent)) continue;
+        const replaced = formFieldUpdates?.replacements.get(parent);
+        if (replaced && formFieldUpdates) formFieldUpdates.replacements.set(parent, removeKids(replaced, set, objCache));
+        else allOutputObjects.push({ objNum: parent, content: `${parent} 0 obj\n${removeKids(objCache.getObjectText(parent) || '', set, objCache)}\nendobj\n\n` });
+      }
+      const replacedForm = acroObjNum != null ? formFieldUpdates?.replacements.get(acroObjNum) : undefined;
+      let text = replacedForm ?? sigs.acroForm.text;
+      const fieldsM = /\/Fields\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(text);
+      const roots = fieldsM
+        ? ((fieldsM[1].startsWith('[') ? fieldsM[1] : objCache.getObjectText(parseInt(fieldsM[1], 10)) || '').match(/\d+\s+\d+\s+R/g) || []).filter((ref) => !rootsToRemove.has(parseInt(ref, 10)))
+        : [];
+      if (fieldsM) text = `${text.slice(0, fieldsM.index)}/Fields [${roots.join(' ')}]${text.slice(fieldsM.index + fieldsM[0].length)}`;
+      text = stripTopLevelKey(text, 'SigFlags');
+      const removedFields = new Set(sigs.signedFields.map((f) => f.fieldObjNum));
+      if ([...sigs.sigFieldObjNums].some((n) => !removedFields.has(n))) {
+        const close = text.lastIndexOf('>>');
+        text = `${text.slice(0, close)} /SigFlags 1${text.slice(close)}`;
+      }
+      if (roots.length === 0) {
+        formGone = true;
+        if (acroObjNum != null) sigExclude.add(acroObjNum);
+      } else if (acroObjNum == null) {
+        formText = text;
+      } else if (replacedForm && formFieldUpdates) {
+        formFieldUpdates.replacements.set(acroObjNum, text);
+        formText = text;
+        formRewritten = true;
+      } else {
+        allOutputObjects.push({ objNum: acroObjNum, content: `${acroObjNum} 0 obj\n${text}\nendobj\n\n` });
+        formText = text;
+        formRewritten = true;
+      }
+    }
+    if (formGone) {
+      acroFormEntry = '';
+    } else if (acroRefM) {
+      acroFormEntry = `/AcroForm ${acroRefM[1]} ${acroRefM[2]} R`;
+      tracingTexts.push(formRewritten ? formText : `${acroRefM[1]} ${acroRefM[2]} R`);
+    } else {
+      acroFormEntry = `/AcroForm ${formText}`;
+      tracingTexts.push(formText);
     }
   }
   if (!acroFormEntry && !flattenFormFields && formFieldUpdates?.catalogInsertRef) acroFormEntry = formFieldUpdates.catalogInsertRef.trim();
@@ -1030,12 +1160,11 @@ export async function rebuildPdfSubset({
     const entry = xrefEntries[objNum];
     if (!entry) continue;
 
+    // Drop any /Sig or /DocTimeStamp object still reached outside signature fields or /Perms.
+    if (sigs && sigs.dicts.length > 0 && objNum !== rootNum0 && /\/Type\s*\/(Sig|DocTimeStamp)\b/.test(objCache.getObjectText(objNum) || '')) continue;
     if (sanitize) {
-      // Drop whole metadata-bearing objects outright (their host refs are stripped, so they orphan):
-      // XMP streams, embedded-file attachments, and digital signatures (sanitization invalidates a signature).
       const objTextForSanitize = objCache.getObjectText(objNum);
       if (objTextForSanitize && /\/Type\s*\/(Metadata|Filespec|EmbeddedFile)\b/.test(objTextForSanitize)) continue;
-      if (objTextForSanitize && /\/Type\s*\/Sig\b/.test(objTextForSanitize)) { droppedSigCount += 1; continue; }
       const replacement = sanitizeReferencedObject(pdfBytes, objCache, entry, objNum, sanitizeState);
       if (replacement != null) { allOutputObjects.push({ objNum, content: replacement }); continue; }
     }
@@ -1050,10 +1179,6 @@ export async function rebuildPdfSubset({
       if (!objText) continue;
       allOutputObjects.push({ objNum, content: `${objNum} 0 obj\n${objText}\nendobj\n\n` });
     }
-  }
-
-  if (sanitize && droppedSigCount > 0 && typeof warningHandler === 'function') {
-    warningHandler(`Removing metadata invalidated and dropped ${droppedSigCount} digital signature(s).`);
   }
 
   const keptPageRefs = [];
@@ -1145,10 +1270,13 @@ export async function rebuildPdfSubset({
  *
  * @param {ArrayBuffer | Uint8Array} basePdfData
  * @param {number[]} pageIndices
- * @param {{ outline?: Array<import('../../objects/outlineObjects.js').OutlineNode>, sanitize?: SanitizeConfig, warningHandler?: (message: string) => void }} [options]
- *   `outline`: a bookmark tree written as the output's `/Outlines`.
- *   Its destinations must be indices into the output page sequence (`pageIndices`), so callers remap page-index dests to output order first.
- *   `sanitize`: when set, sanitizes identifying metadata (see `stripMetadataPdf`). `warningHandler`: reports dropped signatures.
+ * @param {{ outline?: Array<import('../../objects/outlineObjects.js').OutlineNode>, sanitize?: SanitizeConfig,
+ *   warningHandler?: (message: string) => void, signatures?: 'strip'|'preserve' }} [options]
+ *   `outline`: bookmark tree written as `/Outlines`.
+ *   Outline destinations must be indices into `pageIndices`.
+ *   `sanitize`: sanitizes identifying metadata when set.
+ *   `signatures`: `'strip'` (the default) removes digital signatures and bakes their widget appearances into the pages.
+ *   Pass `'preserve'` to leave signatures intact for a later stage.
  */
 export async function subsetPdf(basePdfData, pageIndices, options = {}) {
   const pdfBytes = basePdfData instanceof Uint8Array ? basePdfData : new Uint8Array(basePdfData);
@@ -1184,17 +1312,17 @@ export async function subsetPdf(basePdfData, pageIndices, options = {}) {
     outline: options.outline || null,
     sanitize: options.sanitize || null,
     warningHandler: options.warningHandler,
+    signatures: options.signatures || 'strip',
   });
 }
 
 /**
- * Produce a metadata-sanitized copy of a PDF: a full object-level rewrite (dropping prior revisions, orphans, /Info, catalog XMP, /Encrypt)
- * with per-object metadata sanitized and embedded-image EXIF stripped.
- * Keeps every page unchanged.
- * `opts` overrides the balanced defaults (see `defaultSanitizeOpts`).
+ * Produce a metadata-sanitized copy of a PDF while keeping all pages.
+ * Performs a full object-level rewrite that drops prior revisions, orphans, /Info, catalog XMP, and /Encrypt.
+ * Sanitizes per-object metadata and strips embedded-image EXIF.
  * @param {Uint8Array|ArrayBuffer} basePdfData
- * @param {import('../../pdf/metadata/sanitizeMetadata.js').SanitizeOptions} [opts]
- * @param {(message: string) => void} [warningHandler] - Called once with a summary if signatures were dropped.
+ * @param {import('../../pdf/metadata/sanitizeMetadata.js').SanitizeOptions} [opts] - Overrides for the default sanitize options.
+ * @param {(message: string) => void} [warningHandler]
  * @returns {Promise<Uint8Array>}
  */
 export async function stripMetadataPdf(basePdfData, opts = {}, warningHandler = undefined) {

@@ -3,8 +3,9 @@ import {
   getPageObjects, collectPageTreeObjNums,
 } from '../../pdf/parsePdfUtils.js';
 import {
-  bytesToLatin1, byteIndexOf, extractDict, matchesStreamEnd, resolveIntValue,
+  bytesToLatin1, byteIndexOf, extractDict, matchesStreamEnd, resolveIntValue, mergeResources,
 } from '../../pdf/pdfPrimitives.js';
+import { extractPdfAnnotations } from '../../pdf/parsePdfAnnots.js';
 import { ObjectCache } from '../../pdf/objectCache.js';
 import { readPageLabelRanges, pageLabelAt, pageLabelsTree } from '../../pdf/structTree.js';
 import {
@@ -18,7 +19,11 @@ import {
   FILE_ID_PLACEHOLDER,
 } from './pdfObjectGraph.js';
 import { buildOutlineObjects } from './writeOutline.js';
-import { writeInheritedPageAttrs } from './pdfPageRewrite.js';
+import {
+  writeInheritedPageAttrs, appearanceBakeOp, resolvePageResources, parseExistingContents,
+} from './pdfPageRewrite.js';
+import { readDigitalSignatures, removeKids } from './writePdfFormFields.js';
+import { filterPageAnnots, appendPageBake } from './subsetPdf.js';
 
 /**
  * Extract the value of a dict key from PDF dict text.
@@ -86,10 +91,11 @@ function decryptObjectSliceToText(sliceBytes, oldObjNum, objCache, streamLength 
 }
 
 /**
- * Parse one input PDF to collect its pages, reachable objects, and page-label ranges.
+ * Parse one input PDF to collect its pages, reachable objects, page-label ranges, and the digital signatures a strip-mode merge removes.
  * @param {ArrayBuffer | Uint8Array} input
+ * @param {'strip'|'preserve'} signatures
  */
-function parseMergeSource(input) {
+function parseMergeSource(input, signatures) {
   const pdfBytes = input instanceof Uint8Array ? input : new Uint8Array(input);
 
   const xrefOffset = findXrefOffset(pdfBytes);
@@ -99,17 +105,58 @@ function parseMergeSource(input) {
   if (pages.length === 0) throw new Error('mergePdfs: an input PDF has zero pages');
 
   const { pageTreeObjNums } = collectPageTreeObjNums(objCache);
-  const pageTexts = pages.map((p) => p.objText);
-  const copySet = traceReferencedObjects(pageTexts, objCache, pageTreeObjNums);
-  for (const page of pages) copySet.add(page.objNum);
-
   const rootNum = findRootObjNum(pdfBytes);
   const catText = rootNum != null ? objCache.getObjectText(rootNum) : null;
+  const sigs = signatures === 'strip' && catText ? readDigitalSignatures(objCache, catText, pages) : null;
+  const exclude = new Set(pageTreeObjNums);
+  /** @type {Set<number>} */
+  const removedObjNums = new Set();
+  /** @type {Map<number, Set<number>>} */
+  const kidsToRemove = new Map();
+  /** @type {Map<number, Array<import('../../pdf/parsePdfAnnots.js').PdfWidgetRaw>>} */
+  const bakeByPage = new Map();
+  if (sigs) {
+    for (const d of sigs.dicts) if (d.objNum != null) removedObjNums.add(d.objNum);
+    if (sigs.perms?.objNum != null) removedObjNums.add(sigs.perms.objNum);
+    const signedWidgets = new Set();
+    for (const f of sigs.signedFields) {
+      removedObjNums.add(f.fieldObjNum);
+      for (const w of f.widgetObjNums) {
+        removedObjNums.add(w);
+        signedWidgets.add(w);
+      }
+      if (f.parents.length > 0) {
+        const set = kidsToRemove.get(f.parents[0]) || new Set();
+        set.add(f.fieldObjNum);
+        kidsToRemove.set(f.parents[0], set);
+      }
+    }
+    for (const n of removedObjNums) exclude.add(n);
+    for (const page of pages) {
+      const here = extractPdfAnnotations(objCache, page.objText).widgets.filter((w) => signedWidgets.has(w.objNum));
+      if (here.length > 0) bakeByPage.set(page.objNum, here);
+    }
+  }
+  const pageTexts = pages.map((p) => p.objText);
+  const copySet = traceReferencedObjects(pageTexts, objCache, exclude);
+  for (const widgets of bakeByPage.values()) {
+    for (const w of widgets) {
+      if (w.apRef == null || w.flags & 2 || w.flags & 32) continue;
+      const apText = objCache.getObjectText(w.apRef);
+      if (!apText) continue;
+      copySet.add(w.apRef);
+      for (const n of traceReferencedObjects([apText], objCache, exclude)) copySet.add(n);
+    }
+  }
+  for (const page of pages) copySet.add(page.objNum);
+
   const catStart = catText ? catText.indexOf('<<') : -1;
   const labelRanges = catText && catStart !== -1 ? readPageLabelRanges(objCache, extractDict(catText, catStart).slice(2, -2)) : null;
 
+  /** Baked appearance streams that omit /Subtype, which a page-content XObject needs. @type {Set<number>} */
+  const patchSubtype = new Set();
   return {
-    pdfBytes, xrefEntries, objCache, pages, copySet, labelRanges,
+    pdfBytes, xrefEntries, objCache, pages, copySet, labelRanges, removedObjNums, kidsToRemove, bakeByPage, patchSubtype,
   };
 }
 
@@ -118,10 +165,13 @@ function parseMergeSource(input) {
  * Page content is never re-rendered.
  * If any input has page labels, each input's labels are remapped to its output pages and unlabeled inputs are numbered from 1.
  * @param {Array<ArrayBuffer | Uint8Array>} pdfInputs - PDFs in merge order
- * @param {{ outline?: Array<import('../../objects/outlineObjects.js').OutlineNode>, objectMaps?: Array<Map<number, number>> }} [options]
+ * @param {{ outline?: Array<import('../../objects/outlineObjects.js').OutlineNode>, objectMaps?: Array<Map<number, number>>,
+ *   signatures?: 'strip'|'preserve' }} [options]
  *   `outline`: a bookmark tree written as the output's `/Outlines`.
  *   Its destinations are indices into the merged page sequence (0-based over all input pages in order).
  *   `objectMaps`: an array the merge fills with one map per input, from input object numbers to output object numbers.
+ *   `signatures`: `'strip'` (the default) removes the inputs' digital signatures and bakes their widget appearances into the pages.
+ *   Pass `'preserve'` to leave signatures intact for a later stage.
  */
 export async function mergePdfs(pdfInputs, options = {}) {
   if (!Array.isArray(pdfInputs) || pdfInputs.length === 0) {
@@ -129,7 +179,8 @@ export async function mergePdfs(pdfInputs, options = {}) {
   }
 
   // Phase 1: parse every source and collect its copy set.
-  const sources = pdfInputs.map(parseMergeSource);
+  const signatures = options.signatures || 'strip';
+  const sources = pdfInputs.map((input) => parseMergeSource(input, signatures));
 
   // Phase 2: allocate new object numbers.
   const catalogObjNum = 1;
@@ -154,6 +205,10 @@ export async function mergePdfs(pdfInputs, options = {}) {
     for (const oldNum of otherNums) {
       map.set(oldNum, nextObjNum++);
     }
+    // Assign each removed object its own output number (backfilled as null below) so any remaining reference resolves to null instead of colliding with another object.
+    for (const oldNum of [...src.removedObjNums].sort((a, b) => a - b)) {
+      if (!map.has(oldNum)) map.set(oldNum, nextObjNum++);
+    }
     sourceMaps.push(map);
   }
   if (Array.isArray(options.objectMaps)) options.objectMaps.push(...sourceMaps);
@@ -166,6 +221,9 @@ export async function mergePdfs(pdfInputs, options = {}) {
   // Phase 3: emit all copied objects with rewritten references.
   /** @type {Array<{objNum: number, content: string | Uint8Array | import('./writePdfStreams.js').PdfBinaryObject}>} */
   const allOutputObjects = [];
+  const allocObjNum = () => nextObjNum++;
+  /** @param {{objNum: number, content: string | Uint8Array | import('./writePdfStreams.js').PdfBinaryObject}} obj */
+  const pushOutputObj = (obj) => allOutputObjects.push(obj);
   /** @type {string[]} */
   const keptPageRefs = [];
   /** @type {number[]} Merged page index → output page object number, for the /Outlines writer. */
@@ -193,6 +251,11 @@ export async function mergePdfs(pdfInputs, options = {}) {
       } else {
         pageText = page.objText;
       }
+      // Filter /Annots and resolve source /Contents and /Resources before rewriteIndirectRefs because src.objCache and signedHere use source object numbers.
+      const signedHere = src.bakeByPage.get(page.objNum) || [];
+      if (signedHere.length > 0) pageText = filterPageAnnots(pageText, src.objCache, null, new Set(signedHere.map((w) => w.objNum)));
+      const contentsRefs = signedHere.length > 0 ? parseExistingContents(page.objText, src.objCache) : null;
+      const resourcesDict = signedHere.length > 0 ? resolvePageResources(page.objText, src.objCache) : null;
       pageText = rewriteIndirectRefs(pageText, map);
       pageText = writeInheritedPageAttrs(pageText, page);
       if (/\/Parent\s+\d+\s+\d+\s+R/.test(pageText)) {
@@ -200,6 +263,24 @@ export async function mergePdfs(pdfInputs, options = {}) {
       } else {
         // No /Parent — inject one at the start of the dict.
         pageText = pageText.replace(/<<\s*/, `<</Parent ${pagesRootObjNum} 0 R `);
+      }
+      if (contentsRefs && resourcesDict) {
+        let ops = '';
+        let xobjectEntries = '';
+        for (const w of signedHere) {
+          if (w.flags & 2 || w.flags & 32 || w.apRef == null) continue;
+          const apText = src.objCache.getObjectText(w.apRef);
+          if (!apText) continue;
+          const op = appearanceBakeOp(apText, w.rect, `SigAP${w.apRef}`);
+          if (!op) continue;
+          ops += op;
+          xobjectEntries += `/SigAP${w.apRef} ${w.apRef} 0 R\n`;
+          if (!/\/Subtype\s*\/Form\b/.test(apText)) src.patchSubtype.add(w.apRef);
+        }
+        if (ops) {
+          const resources = rewriteIndirectRefs(mergeResources(resourcesDict, '', '', src.objCache, xobjectEntries), map);
+          pageText = await appendPageBake(pageText, contentsRefs.map((ref) => rewriteIndirectRefs(ref, map)), ops, resources, allocObjNum, pushOutputObj);
+        }
       }
       allOutputObjects.push({
         objNum: newObjNum,
@@ -230,6 +311,8 @@ export async function mergePdfs(pdfInputs, options = {}) {
           } else {
             objText = bytesToLatin1(src.pdfBytes, range.start, range.end);
           }
+          const dropKids = src.kidsToRemove.get(oldObjNum);
+          if (dropKids) objText = removeKids(objText, dropKids, src.objCache);
           const rewritten = rewriteIndirectRefs(objText, map)
             .replace(/^\d+\s+\d+\s+obj/, `${newObjNum} 0 obj`);
           allOutputObjects.push({ objNum: newObjNum, content: `${rewritten}\n\n` });
@@ -266,6 +349,7 @@ export async function mergePdfs(pdfInputs, options = {}) {
             streamBytes = src.pdfBytes.subarray(range.streamStart, range.streamStart + actualLength);
             trailerText = '\nendstream\nendobj';
           }
+          if (src.patchSubtype.has(oldObjNum)) headerText = headerText.replace('<<', '<</Subtype/Form');
           const rewrittenHeader = rewriteIndirectRefs(headerText, map)
             .replace(/^\d+\s+\d+\s+obj/, `${newObjNum} 0 obj`);
           const rewrittenTrailer = `${rewriteIndirectRefs(trailerText, map)}\n\n`;
@@ -280,8 +364,10 @@ export async function mergePdfs(pdfInputs, options = {}) {
         }
       } else if (entry.type === 2) {
         // Compressed-stream objects come from object streams, which the parser already decrypts, so getObjectText is plaintext here.
-        const objText = src.objCache.getObjectText(oldObjNum);
+        let objText = src.objCache.getObjectText(oldObjNum);
         if (!objText) continue;
+        const dropKids = src.kidsToRemove.get(oldObjNum);
+        if (dropKids) objText = removeKids(objText, dropKids, src.objCache);
         const rewritten = rewriteIndirectRefs(objText, map);
         allOutputObjects.push({
           objNum: newObjNum,

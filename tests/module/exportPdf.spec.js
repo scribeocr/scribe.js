@@ -6,7 +6,12 @@ import { selectOcrPages } from '../../js/pdf/ocrPageSelection.js';
 import { subsetPdf } from '../../js/export/pdf/subsetPdf.js';
 import { mergePdfs } from '../../js/export/pdf/mergePdfs.js';
 import { readPageLabels } from '../../js/pdf/structTree.js';
-import { extractDict, parseDictEntries } from '../../js/pdf/pdfPrimitives.js';
+import { extractDict, parseDictEntries, resolveArrayValue } from '../../js/pdf/pdfPrimitives.js';
+import {
+  findXrefOffset, parseXref, findRootObjNum, getPageObjects, getPageContentStream, getPageContentStreams,
+} from '../../js/pdf/parsePdfUtils.js';
+import { ObjectCache } from '../../js/pdf/objectCache.js';
+import { resolvePageResources } from '../../js/export/pdf/pdfPageRewrite.js';
 import { resolveRegionImage } from '../../js/export/export.js';
 import { writePdf } from '../../js/export/pdf/writePdf.js';
 import { imageUtils } from '../../js/objects/imageObjects.js';
@@ -221,6 +226,12 @@ describe('Check export for .pdf files.', () => {
 
       scribe.ScribeDoc.defaults.displayMode = mode;
       const exportedPdf = await doc.exportData('pdf');
+      /** @type {?ArrayBuffer} */
+      let inkedPdf = null;
+      if (mode === 'invis') {
+        doc.addInk(0, { strokes: [[[100, 100], [200, 130], [300, 100]]], width: 3 });
+        inkedPdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf'));
+      }
 
       await doc.clear();
       scribe.ScribeDoc.defaults.usePDFText.ocr.main = true;
@@ -257,6 +268,14 @@ describe('Check export for .pdf files.', () => {
         // (#00ff80) at proofOpacity 0.8 since no recognise pass was run.
         expect([...colors]).toEqual(['#00ff80']);
         expect([...opacities]).toEqual([0.8]);
+      }
+
+      if (inkedPdf) {
+        const inked = await scribe.openDocument({ pdfFiles: [inkedPdf] });
+        const inkedPages = docPages(inked).length ? docPages(inked) : docPages(inked, 'pdf');
+        expect(inkedPages[0].lines.reduce((n, line) => n + line.words.length, 0),
+          'a page rewritten for a fill item with no replacement text layer keeps its existing invisible OCR layer').toBe(187);
+        await inked.close();
       }
 
       scribe.ScribeDoc.defaults.displayMode = 'invis';
@@ -1175,8 +1194,6 @@ describe('Check export for .pdf files.', () => {
     // Use Node's inflateSync (strict) since scribe's own inflate path is tolerant of truncated streams and would mask the bug.
     // Node-only: the bug under test is in the writer (platform-independent), so checking in Node is sufficient.
     if (isNode) {
-      const { findXrefOffset, parseXref } = await import('../../js/pdf/parsePdfUtils.js');
-      const { ObjectCache } = await import('../../js/pdf/objectCache.js');
       const { inflateSync } = await import('node:zlib');
       const exportBytes = new Uint8Array(exportedPdf);
       const xrefOffset = findXrefOffset(exportBytes);
@@ -1440,8 +1457,6 @@ describe('Check page labels follow their pages through rebuilt PDF exports.', ()
    * @param {string} key
    */
   const catalogValue = async (bytes, key) => {
-    const { findXrefOffset, parseXref, findRootObjNum } = await import('../../js/pdf/parsePdfUtils.js');
-    const { ObjectCache } = await import('../../js/pdf/objectCache.js');
     const objCache = new ObjectCache(bytes, parseXref(bytes, findXrefOffset(bytes)));
     const catText = objCache.getObjectText(/** @type {number} */ (findRootObjNum(bytes))) || '';
     const value = parseDictEntries(extractDict(catText, catText.indexOf('<<')).slice(2, -2)).find((e) => e.name === key)?.valueText.trim() ?? null;
@@ -1519,6 +1534,183 @@ describe('Check page labels follow their pages through rebuilt PDF exports.', ()
     scribe.ScribeDoc.defaults.keepPDFTextAlways = false;
     await labeledDoc.close();
     await scribe.terminate();
+  });
+});
+
+describe('Check digital signatures are removed cleanly from rebuilt PDF exports.', () => {
+  /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
+  let signedDoc;
+  /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
+  let formDoc;
+  /** @type {Record<string, Uint8Array>} */
+  const out = {};
+  /** @type {Array<string>} */
+  let sourceLines = [];
+  const EDITED_LINE = 'To express the sense of Parliament regarding the conflict in Darfur, Sudan, to provide';
+
+  /**
+   * Parse signature-related structures and counts from a PDF.
+   * @param {Uint8Array} bytes
+   */
+  const inspect = (bytes) => {
+    const xref = parseXref(bytes, findXrefOffset(bytes));
+    const oc = new ObjectCache(bytes, xref);
+    const pages = getPageObjects(oc);
+    const catText = oc.getObjectText(/** @type {number} */ (findRootObjNum(bytes))) || '';
+    let byteRangeHolders = 0;
+    let sigObjs = 0;
+    for (const k of Object.keys(xref)) {
+      const t = oc.getObjectText(Number(k)) || '';
+      if (/\/ByteRange\s*\[/.test(t)) byteRangeHolders += 1;
+      if (/\/Type\s*\/(Sig|DocTimeStamp)\b/.test(t) && !/\/Type\s*\/Catalog\b/.test(t)) sigObjs += 1;
+    }
+    const acroRefM = /\/AcroForm\s+(\d+)\s+\d+\s+R/.exec(catText);
+    const acroIdx = catText.indexOf('/AcroForm');
+    const acroText = acroRefM ? oc.getObjectText(Number(acroRefM[1])) || '' : (acroIdx >= 0 ? extractDict(catText, catText.indexOf('<<', acroIdx)) : '');
+    const sigFlagsM = /\/SigFlags\s+(\d+)/.exec(acroText);
+    /** @param {number} n */
+    const page = (n) => {
+      const text = pages[n].objText;
+      const list = resolveArrayValue(extractDict(text, text.indexOf('<<')), 'Annots', oc);
+      const annots = (list ? list.match(/\d+\s+\d+\s+R/g) || [] : []).map((ref) => parseInt(ref, 10));
+      const resources = resolvePageResources(text, oc);
+      const bakeTags = (resources.match(/\/(?:SigAP|WgtAP)\d+/g) || []).length;
+      const content = getPageContentStreams(text, oc).join('\n');
+      const bakeDraws = (content.match(/\/(?:SigAP|WgtAP)\d+\s+Do\b/g) || []).length;
+      return { annots, bakeTags, bakeDraws };
+    };
+    return {
+      byteRangeHolders,
+      sigObjs,
+      hasPerms: /\/Perms\b/.test(catText),
+      hasAcroForm: acroIdx >= 0,
+      sigFlags: sigFlagsM ? Number(sigFlagsM[1]) : null,
+      pageCount: pages.length,
+      page,
+    };
+  };
+
+  /** @param {Uint8Array} bytes */
+  const reimport = (bytes) => scribe.openDocument({ pdfFiles: [bytes.slice().buffer] });
+
+  beforeAll(async () => {
+    scribe.ScribeDoc.defaults.usePDFText.native.main = true;
+    scribe.ScribeDoc.defaults.keepPDFTextAlways = true;
+    scribe.ScribeDoc.defaults.displayMode = 'invis';
+    scribe.ScribeDoc.defaults.addOverlay = true;
+    signedDoc = await scribe.openDocument([`${ASSETS_PATH}/STATUTE-118-Pg4012.pdf`]);
+    await signedDoc.textReady;
+    sourceLines = signedDoc.getPage(0, { layer: 'pdf' }).lines.map((l) => l.words.map((w) => w.text).join(' '));
+    /**
+     * @param {string} key
+     * @param {() => Promise<string|ArrayBuffer|Uint8Array>} fn
+     */
+    const run = async (key, fn) => {
+      out[key] = new Uint8Array(/** @type {ArrayBuffer|Uint8Array} */ (await fn()));
+    };
+    await run('subset', () => signedDoc.exportData('pdf', { pageArr: [1, 2, 3, 4, 5, 6, 7] }));
+    signedDoc.rotatePages([0], 90);
+    await run('rotated', () => signedDoc.exportData('pdf'));
+    signedDoc.rotatePages([0], -90);
+    await run('flattened', () => signedDoc.exportData('pdf', { flattenFormFields: true }));
+    await run('sanitized', () => signedDoc.stripMetadata());
+    const editedLine = signedDoc.getPage(0, { layer: 'pdf' }).lines.find((l) => l.words.map((w) => w.text).join(' ') === sourceLines[5]);
+    await signedDoc.replaceTextLine(editedLine, EDITED_LINE);
+    await run('editedSubset', () => signedDoc.exportData('pdf', { pageArr: [0, 1] }));
+    const wiki = await scribe.openDocument([`${ASSETS_PATH}/Iris (plant) - Wikipedia_123.pdf`]);
+    signedDoc.insertPages(wiki.copyPages([0]), 1);
+    await wiki.close();
+    await run('mixed', () => signedDoc.exportData('pdf'));
+
+    formDoc = await scribe.openDocument([`${ASSETS_PATH}/DA FORM 4604.pdf`]);
+    await formDoc.textReady;
+    await run('formPlain', () => formDoc.exportData('pdf'));
+
+    const statuteBytes = await readAssetBytes(`${ASSETS_PATH}/STATUTE-118-Pg4012.pdf`);
+    const formBytes = await readAssetBytes(`${ASSETS_PATH}/DA FORM 4604.pdf`);
+    out.mergedRaw = new Uint8Array(/** @type {ArrayBuffer} */ (await mergePdfs([statuteBytes.buffer, formBytes.buffer])));
+  });
+
+  afterAll(async () => {
+    await signedDoc.close();
+    await formDoc.close();
+  });
+
+  test('A page-subset export carries no signature', () => {
+    const f = inspect(out.subset);
+    expect(f.byteRangeHolders, 'a page-subset export carried a signature byte range').toBe(0);
+    expect(f.sigObjs, 'a page-subset export carried a signature dictionary').toBe(0);
+    expect(f.hasPerms, 'a page-subset export kept /Perms after its signature was removed').toBe(false);
+    expect(f.hasAcroForm, 'a page-subset export kept a form whose only field was the removed signature').toBe(false);
+  });
+
+  test('A rotation export bakes the seal into page 0, removes the widget, and re-imports unsigned', async () => {
+    const f = inspect(out.rotated);
+    expect(f.page(0).annots, 'page 0 of a rotation export still lists the signed widget').toEqual([]);
+    expect(f.page(0).bakeTags, 'page 0 of a rotation export names the baked seal in its resources').toBe(1);
+    expect(f.page(0).bakeDraws, 'page 0 of a rotation export draws the baked seal once').toBe(1);
+    expect(f.byteRangeHolders, 'a rotation export carried a signature byte range').toBe(0);
+    expect(f.hasAcroForm, 'a rotation export kept a form whose only field was the removed signature').toBe(false);
+    expect(getMetadata(out.rotated).signatures.length, 'the metadata inspector lists a signature on a rotation export').toBe(0);
+    const re = await reimport(out.rotated);
+    expect((re.annotations.pages[0] || []).filter((a) => a.type === 'field').length, 'a rotation export re-imports with a signature field row on page 0').toBe(0);
+    expect(re.getPage(0, { layer: 'pdf' }).lines.reduce((n, line) => n + line.words.length, 0), 'a rotation export changed the word count of page 0').toBe(364);
+    await re.close();
+  });
+
+  test('A flattened export paints the seal once', () => {
+    const f = inspect(out.flattened);
+    expect(f.page(0).bakeDraws, 'a flattened export painted the signature appearance other than once').toBe(1);
+    expect(f.page(0).annots, 'a flattened export still lists the signed widget').toEqual([]);
+    expect(f.hasAcroForm, 'a flattened export kept the form').toBe(false);
+    expect(f.byteRangeHolders, 'a flattened export carried a signature byte range').toBe(0);
+  });
+
+  test('A sanitized copy removes the signed widget without painting it', () => {
+    const f = inspect(out.sanitized);
+    expect(f.page(0).annots, 'a sanitized copy still lists the signed widget').toEqual([]);
+    expect(f.page(0).bakeDraws, 'a sanitized copy painted the signature appearance').toBe(0);
+    expect(f.sigObjs, 'a sanitized copy carried a signature dictionary').toBe(0);
+    expect(f.byteRangeHolders, 'a sanitized copy carried a signature byte range').toBe(0);
+  });
+
+  test('A composed export applies a native text edit at its word beside the baked seal', async () => {
+    const f = inspect(out.editedSubset);
+    expect(f.pageCount, 'the composed export keeps the two requested pages').toBe(2);
+    expect(f.page(0).bakeDraws, 'page 0 of the composed export draws the baked seal once').toBe(1);
+    const re = await reimport(out.editedSubset);
+    const lines = re.getPage(0, { layer: 'pdf' }).lines.map((l) => l.words.map((w) => w.text).join(' '));
+    await re.close();
+    expect(lines, 'the text edit landed at its line and every other line of page 0 survived the bake intact').toEqual(sourceLines.map((t, i) => (i === 5 ? EDITED_LINE : t)));
+  });
+
+  test('An export spanning two runs of the signed source bakes the seal once and carries no signature', () => {
+    const f = inspect(out.mixed);
+    expect(f.pageCount, 'the mixed export keeps the nine pages').toBe(9);
+    expect(f.byteRangeHolders, 'a mixed export carried a signature byte range').toBe(0);
+    expect(f.page(0).bakeDraws, 'page 0 of a mixed export draws the baked seal once').toBe(1);
+  });
+
+  test('A direct merge of two raw signed PDFs removes both signatures', () => {
+    const f = inspect(out.mergedRaw);
+    expect(f.pageCount, 'the merge keeps the nine pages').toBe(9);
+    expect(f.byteRangeHolders, 'a merge carried a signature byte range').toBe(0);
+    expect(f.sigObjs, 'a merge carried a signature dictionary').toBe(0);
+    expect(f.page(0).bakeDraws, 'page 0 of a merge draws the baked seal once').toBe(1);
+    expect(f.page(8).annots.length, 'the form\'s page lost an annotation in the merge; its 13 widgets, the unsigned signature field among them, all stay').toBe(13);
+  });
+
+  test('A rebuilt usage-rights form keeps its unsigned signature field and clears AppendOnly', async () => {
+    const f = inspect(out.formPlain);
+    expect(f.hasPerms, 'a rebuilt usage-rights form kept /Perms').toBe(false);
+    expect(f.hasAcroForm, 'a rebuilt usage-rights form lost its form').toBe(true);
+    expect(f.sigFlags, 'a rebuilt usage-rights form keeps SignaturesExist for its unsigned field and clears AppendOnly').toBe(1);
+    expect(f.page(0).annots, 'the unsigned signature widget (object 143) left page 0').toContain(143);
+    expect(f.page(0).annots.length, 'page 0 lost an annotation; its 13 widgets all stay').toBe(13);
+    const re = await reimport(out.formPlain);
+    const fields = (re.annotations.pages[0] || []).filter((a) => a.type === 'field' && a.fieldType === 'signature').map((a) => [a.name, a.signed ?? null]);
+    await re.close();
+    expect(fields, 'the unsigned signature field re-imports as an unsigned signature field').toEqual([['form1[0].Page1[0].signature_BUTTON1[0]', null]]);
   });
 });
 
@@ -2059,10 +2251,6 @@ describe('Check native text line deletion and replacement survive .scribe persis
   test('Deleted lines leave no residual space glyphs at their positions in the exported PDF', async () => {
     // Struck words leave the line's inter-word space glyphs behind, and other PDF viewers select and extract them.
     // Scribe's own parser never turns a space glyph into a word, so this must assert on the exported page stream rather than on a re-import.
-    const {
-      findXrefOffset, parseXref, getPageObjects, getPageContentStream,
-    } = await import('../../js/pdf/parsePdfUtils.js');
-    const { ObjectCache } = await import('../../js/pdf/objectCache.js');
     const bytes = new Uint8Array(noCharsPdf);
     const objCache = new ObjectCache(bytes, parseXref(bytes, findXrefOffset(bytes)));
     const stream = getPageContentStream(getPageObjects(objCache)[0].objText, objCache) || '';

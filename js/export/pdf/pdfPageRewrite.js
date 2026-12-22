@@ -707,3 +707,35 @@ export function overlayAnnotationBbox(annot, scaleX, scaleY, tx, ty, rotate = 0,
   if (typeof annot.borderWidth === 'number') out.borderWidth = annot.borderWidth * fontScale;
   return out;
 }
+
+/**
+ * Build a content-stream operation that draws an annotation appearance stream into `rect`.
+ * Fits the appearance /BBox transformed by its /Matrix to `rect` (ISO 32000-1 12.5.5).
+ * @param {string} apText - The appearance stream object's text.
+ * @param {[number, number, number, number]} rect
+ * @param {string} tag - The /XObject resource name the stream is drawn under, without the slash.
+ * @returns {?string} The `q ... cm /tag Do Q` line, or null when the appearance has no usable /BBox.
+ */
+export function appearanceBakeOp(apText, rect, tag) {
+  const bboxM = /\/BBox\s*\[([^\]]*)\]/.exec(apText);
+  const bbox = bboxM ? bboxM[1].trim().split(/\s+/).map(Number) : null;
+  if (!bbox || bbox.length < 4 || bbox.some(Number.isNaN)) return null;
+  const matrixM = /\/Matrix\s*\[([^\]]*)\]/.exec(apText);
+  const mtx = matrixM ? matrixM[1].trim().split(/\s+/).map(Number) : [1, 0, 0, 1, 0, 0];
+  const rx0 = Math.min(rect[0], rect[2]);
+  const ry0 = Math.min(rect[1], rect[3]);
+  const rx1 = Math.max(rect[0], rect[2]);
+  const ry1 = Math.max(rect[1], rect[3]);
+  let tbx0 = Infinity; let tby0 = Infinity; let tbx1 = -Infinity; let tby1 = -Infinity;
+  for (const [x, y] of [[bbox[0], bbox[1]], [bbox[2], bbox[1]], [bbox[0], bbox[3]], [bbox[2], bbox[3]]]) {
+    const txp = mtx[0] * x + mtx[2] * y + mtx[4];
+    const typ = mtx[1] * x + mtx[3] * y + mtx[5];
+    tbx0 = Math.min(tbx0, txp); tby0 = Math.min(tby0, typ);
+    tbx1 = Math.max(tbx1, txp); tby1 = Math.max(tby1, typ);
+  }
+  const sx = tbx1 - tbx0 > 1e-6 ? (rx1 - rx0) / (tbx1 - tbx0) : 1;
+  const sy = tby1 - tby0 > 1e-6 ? (ry1 - ry0) / (tby1 - tby0) : 1;
+  /** @param {number} v */
+  const fmtN = (v) => String(Math.round(v * 10000) / 10000);
+  return `q ${fmtN(sx)} 0 0 ${fmtN(sy)} ${fmtN(rx0 - tbx0 * sx)} ${fmtN(ry0 - tby0 * sy)} cm /${tag} Do Q\n`;
+}
