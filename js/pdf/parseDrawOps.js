@@ -467,8 +467,7 @@ export function parseDrawOps(
       const unicode = currentFont.toUnicode.get(charCode)
         || String.fromCharCode(charCode);
       const drawText = currentFont.encodingUnicode?.get(charCode) || unicode;
-      // Skip zero-width characters
-      if (registeredName && textRenderMode !== 3 && glyphWidth !== 0 && drawText && drawText.trim().length > 0) {
+      if (registeredName && textRenderMode !== 3 && drawText && drawText.trim().length > 0) {
         const trm = matMul([fontSize * tz / 100, 0, 0, fontSize, 0, trise], matMul(tm, ctm));
         const sc = applySmallCaps(drawText, trm, !!currentFont.smallCaps);
         /** @type {Type0TextOp} */
@@ -632,6 +631,23 @@ export function parseDrawOps(
   }
 
   /**
+   * Check whether the current embedded font face has a glyph for every code point in `text`.
+   * Returns false when the font uses a substitute face.
+   * Used on zero-advance glyphs so unmapped code points do not fall back to a system font, Noto, or a Firefox hex box.
+   * @param {string} text
+   */
+  function faceKeys(text) {
+    const set = currentFont.drawnKeys;
+    if (!set) return false;
+    for (let k = 0; k < text.length; k++) {
+      const cp = /** @type {number} */ (text.codePointAt(k));
+      if (cp > 0xFFFF) k++;
+      if (!set.has(cp)) return false;
+    }
+    return true;
+  }
+
+  /**
    * Emit Type0 text ops for a literal string (single-byte encoding).
    * @param {string} str
    */
@@ -711,7 +727,7 @@ export function parseDrawOps(
             overprint: false,
             groupId: undefined,
           };
-          ops.push(opObj);
+          if (rawWidth !== 0 || isNonEmbedded || faceKeys(sc.text)) ops.push(opObj);
         }
       }
       const isWordSpace = numBytes === 1 && charCode === 0x20;
@@ -776,10 +792,8 @@ export function parseDrawOps(
           && !currentFont.toUnicode.has(charCode)
           && !currentFont.encodingUnicode?.has(charCode))
       );
-      // Skip drawing for a metrics-only subset (allGlyphsEmpty), for invisible text (render mode 3), and for zero-width glyphs.
-      // A zero-width glyph has no advance in the Widths array, common in TeX fonts for unused charCodes.
-      // Otherwise draw when the charCode is a symbol or a PUA reroute (either can trim to empty, which the whitespace test alone would reject), or when its default text is non-whitespace.
-      if (!currentFont.allGlyphsEmpty && textRenderMode !== 3 && glyphWidth !== 0 && (isSymbol || usesPUA || (drawDefault && drawDefault.trim().length > 0))) {
+      // Skip Adobe PDFMaker's ZWAdobeF font, which encodes hidden Word bookmark and footnote IDs as tiny 0.06 em dots.
+      if (!currentFont.allGlyphsEmpty && textRenderMode !== 3 && currentFont.baseName !== 'ZWAdobeF' && (isSymbol || usesPUA || (drawDefault && drawDefault.trim().length > 0))) {
         const baseTrm = matMul([fontSize * tz / 100, 0, 0, fontSize, 0, trise], matMul(tm, ctm));
         // Apply non-standard FontMatrix (shear/flip) from embedded Type1 font program
         const fm = currentFont.type1.fontMatrix;
@@ -856,7 +870,7 @@ export function parseDrawOps(
           overprint: false,
           groupId: undefined,
         };
-        ops.push(opObj);
+        if (rawWidth !== 0 || isNonEmbedded || faceKeys(sc.text)) ops.push(opObj);
       }
       const advance = (glyphWidth + tc + (charCode === 0x20 ? tw : 0)) * tz / 100;
       tm[4] += advance * tm[0];

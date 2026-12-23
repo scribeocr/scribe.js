@@ -2,7 +2,7 @@ import { ca } from '../canvasAdapter.js';
 import { unregisterFontFacesMatching } from '../containers/fontContainer.js';
 import { ObjectCache } from './objectCache.js';
 import {
-  buildType3OpentypeFont, enumerateType3Fonts, familiesCompatible, normalizeFamilyForMatch, parsePageFonts,
+  buildType3OpentypeFont, enumerateType3Fonts, familiesCompatible, normalizeFamilyForMatch, parsePageFonts, zeroAdvanceGlyphSpan,
 } from './fonts/parsePdfFonts.js';
 import { parseAttachments } from './parseAttachments.js';
 import { parseOutline } from './parseOutline.js';
@@ -199,7 +199,10 @@ export class PdfCore {
         const text = drawText(code, nBytes);
         return !!text && [...text].every((ch) => resolveReplacementChar(ch, program, {}).kind === 'orig');
       } : null;
-      const table = fontCodeTable(fontObj, entry.glyphOpMap, drawable);
+      const table = fontCodeTable(fontObj, entry.glyphOpMap, drawable, (/** @type {number} */ code) => {
+        const span = zeroAdvanceGlyphSpan(fontObj, code);
+        return span && span.adv > 0 ? span.adv / 1000 : 0;
+      });
       /** @type {?SubstituteFace} */
       let substitute = null;
       const face = substituteFaceFor(program, { bold: !!program?.bold, italic: !!program?.italic });
@@ -308,7 +311,9 @@ export class PdfCore {
       text: c.text,
       penX: c.x,
       penY: c.y,
-      widthPx: c.width,
+      // For zero-advance glyphs, use inkRight when the font has an advance outside the dictionary or the glyph is an inked letter without one.
+      // Zero-advance marks keep widthPx at 0 so the line editor caret does not step past them.
+      widthPx: c.zeroAdv ? (c._src && (c._src.ext > c._src.adv || c._src.noAdv) && c.inkRight > 0 ? c.inkRight : 0) : c.width,
       sizePx: c.fontSize,
       fontObjNum: Number.isFinite(c._font?.fontObjNum) ? c._font.fontObjNum : null,
       fillColor: fill ? rgbToHex(fill) : '#000000',
@@ -758,6 +763,31 @@ export class PdfCore {
     if (actual.size > 0) {
       const [list] = actual.values();
       return { refused: `The patched page draws a glyph the source did not: ${describe(list[0].c)}.` };
+    }
+
+    // The surrounding checks verify extracted text and initial pen positions, which glyphs stacked at the same spot still pass.
+    if (req.kind === 'replace') {
+      /** @type {(map: GlyphOpMap, inLine: (d: PositionedChar) => boolean) => Array<string>} */
+      const stackedPairs = (map, inLine) => {
+        /** @type {Array<string>} */
+        const pairs = [];
+        /** @type {?PositionedChar} */
+        let prev = null;
+        for (const d of map.glyphs) {
+          if (!d._src || d.invisible || d.text.trim() === '' || !inLine(d)) continue;
+          if (prev && prev._src.op === d._src.op && prev._src.ext > prev._src.adv) {
+            const op = map.ops[d._src.op];
+            const den = op.tm[0] * op.tm[0] + op.tm[1] * op.tm[1];
+            const step = den > 0 ? ((d._src.tx - prev._src.tx) * op.tm[0] + (d._src.ty - prev._src.ty) * op.tm[1]) / den : 0;
+            if (Math.abs(step) < 0.5 * prev._src.ext) pairs.push(`${prev.text}\u0000${d.text}`);
+          }
+          prev = d;
+        }
+        return pairs;
+      };
+      const sourcePairs = new Set(stackedPairs(glyphOpMap, (d) => lineOrigins.has(originOf(glyphOpMap, d._src.op))));
+      const stacked = stackedPairs(after.glyphOpMap, (d) => kept.has(d)).find((pair) => !sourcePairs.has(pair));
+      if (stacked) return { refused: `"${stacked.split('\u0000').join('" and "')}" would be drawn on top of each other.` };
     }
 
     if (req.kind === 'delete') {

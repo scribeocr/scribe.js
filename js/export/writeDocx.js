@@ -1,5 +1,5 @@
 import {
-  documentEnd, documentStart, docxStrings, fontTableEnd, fontTableStart, footnotesStart, footnotesEnd,
+  DOCX_LANG_DEFAULTS, documentEnd, documentStart, docxStrings, fontTableEnd, fontTableStart, footnotesStart, footnotesEnd, settingsXml, stylesXml,
 } from './resources/docxFiles.js';
 
 import { assignParagraphs, lineEndEvidence, lineJoin } from '../utils/reflowPars.js';
@@ -8,7 +8,7 @@ import { calcTableBbox } from '../objects/layoutObjects.js';
 import ocr, {
   clonePage, isNoteLeader, parIsFurniture, parMarkerInText, splitNoteReference,
 } from '../objects/ocrObjects.js';
-import { calcBoxOverlap, collectBytes } from '../utils/miscUtils.js';
+import { calcBoxOverlap, collectBytes, langToBcp47 } from '../utils/miscUtils.js';
 import { writeZipChunks } from './writeZip.js';
 import { cssGenericForFontObj } from '../pdf/fonts/base14Substitution.js';
 
@@ -34,7 +34,7 @@ export function docxFontEntry(font, docFonts) {
 /**
  * Convert an array of ocrPage objects to XML for a Word document.
  * @param {Parameters<typeof docxContentChunks>[0]} params
- * @returns {{body: string, footnotesXml: string, fontsXml: string}}
+ * @returns {{body: string, footnotesXml: string, fontsXml: string, docLang: {val: string, eastAsia: string, bidi: string}}}
  */
 export function writeDocxContent(params) {
   const chunks = docxContentChunks(params);
@@ -57,7 +57,7 @@ export function writeDocxContent(params) {
  * @param {?Array<PageMetrics>} [params.pageMetrics=null] - Required when reflowText is true.
  * @param {boolean} [params.dropPageHeadersFooters=false] - Omit page headers, footers, page numbers, and margin line numbers when reflowText is true.
  * @param {?import('../containers/scribeDoc.js').ScribeDoc} [params.doc=null] - Owning document, used for progress reporting and font-table entries.
- * @returns {Generator<string, {footnotesXml: string, fontsXml: string}>} Per-page body XML, with footnote and font-table XML as the generator return value.
+ * @returns {Generator<string, {footnotesXml: string, fontsXml: string, docLang: {val: string, eastAsia: string, bidi: string}}>} Per-page body XML, returning footnote, font, and language data.
  */
 export function* docxContentChunks({
   ocrCurrent, layoutPageArr = null, pageArr = null, minpage = 0, maxpage = -1, reflowText = false, wordIds = null,
@@ -76,6 +76,14 @@ export function* docxContentChunks({
   const notePages = new Map();
   /** @type {Array<{parId: string, label: string}>} In-text note references in reading order, with target paragraph ID and marker text. */
   const refs = [];
+  /**
+   * Map a language tag to the `w:lang` attribute Word uses for its script.
+   * @param {string} tag
+   * @returns {'val'|'eastAsia'|'bidi'}
+   */
+  const slotOf = (tag) => (/^(zh|ja|ko)-/.test(tag) ? 'eastAsia' : /^(ar|he)-/.test(tag) ? 'bidi' : 'val');
+  /** @type {{val: Object<string, number>, eastAsia: Object<string, number>, bidi: Object<string, number>}} Exported words per language tag, by slot. */
+  const tagCounts = { val: {}, eastAsia: {}, bidi: {} };
   for (const g of pageArr) {
     const pageObj = ocrCurrent[g];
     if (!pageObj) continue;
@@ -85,7 +93,21 @@ export function* docxContentChunks({
     }
     for (const lineObj of pageObj.lines) {
       for (const wordObj of lineObj.words) {
-        if (included(wordObj) && wordObj.footnoteParId) refs.push({ parId: wordObj.footnoteParId, label: splitNoteReference(wordObj).label });
+        if (!included(wordObj)) continue;
+        if (wordObj.footnoteParId) refs.push({ parId: wordObj.footnoteParId, label: splitNoteReference(wordObj).label });
+        const tag = langToBcp47(wordObj.lang || 'eng');
+        if (tag) tagCounts[slotOf(tag)][tag] = (tagCounts[slotOf(tag)][tag] || 0) + 1;
+      }
+    }
+  }
+  /** Document language tag for each `w:lang` script slot. */
+  const docLang = { ...DOCX_LANG_DEFAULTS };
+  for (const slot of /** @type {Array<'val'|'eastAsia'|'bidi'>} */ (['val', 'eastAsia', 'bidi'])) {
+    let best = 0;
+    for (const [tag, n] of Object.entries(tagCounts[slot])) {
+      if (n > best) {
+        best = n;
+        docLang[slot] = tag;
       }
     }
   }
@@ -123,9 +145,11 @@ export function* docxContentChunks({
   // A word with style runs becomes one <w:r> per segment (e.g. an italic word's non-italic comma).
   const textRun = (wordObj, lead, text = wordObj.text) => {
     const segments = ocr.getWordStyleSegments(wordObj) || [{ start: 0, end: text.length, style: wordObj.style }];
+    const tag = langToBcp47(wordObj.lang || 'eng');
+    const langXml = tag && tag !== docLang[slotOf(tag)] ? `<w:lang w:${slotOf(tag)}="${tag}"/>` : '';
     let runsXml = '';
     segments.forEach((segment, index) => {
-      const sx = styleXml(segment.style);
+      const sx = styleXml(segment.style) + langXml;
       const rPr = sx ? `<w:rPr>${sx}</w:rPr>` : '';
       const leadSeg = index === 0 ? lead : '';
       runsXml += `<w:r>${rPr}<w:t xml:space="preserve">${leadSeg}${ocr.escapeXml(text.slice(segment.start, segment.end))}</w:t></w:r>`;
@@ -292,7 +316,7 @@ export function* docxContentChunks({
     }
   }
 
-  return { footnotesXml, fontsXml };
+  return { footnotesXml, fontsXml, docLang };
 }
 
 /**
@@ -336,9 +360,9 @@ export function writeDocxChunks({
     pageMetrics,
     doc,
   });
-  // The zip writer reads one entry at a time, so the notes and fonts the body's writer returns are known when their entries are asked for.
+  // writeZipChunks drains each entry's text generator before advancing docxEntries, so notesAndFonts is set before the remaining entries are yielded.
   return writeZipChunks((function* docxEntries() {
-    /** @type {{footnotesXml: string, fontsXml: string}|undefined} */
+    /** @type {{footnotesXml: string, fontsXml: string, docLang: {val: string, eastAsia: string, bidi: string}}|undefined} */
     let notesAndFonts;
     yield {
       path: 'word/document.xml',
@@ -348,9 +372,11 @@ export function writeDocxChunks({
         yield documentEnd;
       }()),
     };
-    const { footnotesXml, fontsXml } = /** @type {{footnotesXml: string, fontsXml: string}} */ (notesAndFonts);
+    const { footnotesXml, fontsXml, docLang } = /** @type {NonNullable<typeof notesAndFonts>} */ (notesAndFonts);
     yield { path: 'word/footnotes.xml', text: footnotesStart + footnotesXml + footnotesEnd };
     yield { path: 'word/fontTable.xml', text: fontTableStart + fontsXml + fontTableEnd };
+    yield { path: 'word/settings.xml', text: settingsXml(docLang) };
+    yield { path: 'word/styles.xml', text: stylesXml(docLang) };
     for (const file of docxStrings) yield { path: file.path, text: file.content };
   }()));
 }

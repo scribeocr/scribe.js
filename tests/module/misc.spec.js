@@ -3,6 +3,7 @@ import {
 } from 'vitest';
 import scribe from '../../scribe.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
+import { docxPart } from './_docx.js';
 
 /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
 let doc;
@@ -18,6 +19,13 @@ describe('Check cleanup functions allow for resetting module.', () => {
     await scribe.terminate();
     await scribe.init();
     doc = await scribe.openDocument([`${ASSETS_PATH}/chi_eng_mixed_sample.pdf`]);
+  });
+
+  test('A Chinese and English PDF exports a .docx declaring both languages in its document default', async () => {
+    const docxData = /** @type {ArrayBuffer} */ (await doc.exportData('docx'));
+    expect(await docxPart(docxData, 'word/styles.xml'), 'the document default does not name English for Latin text and Chinese for East Asian text').toContain('<w:lang w:val="en-US" w:eastAsia="zh-CN" w:bidi="ar-SA"/>');
+    expect(await docxPart(docxData, 'word/settings.xml'), 'the theme font language does not name Chinese for East Asian text').toContain('<w:themeFontLang w:val="en-US" w:eastAsia="zh-CN"/>');
+    expect(await docxPart(docxData, 'word/document.xml'), 'words that fill different script slots carry run-level language tags').not.toContain('<w:lang');
   });
 
   afterAll(async () => {

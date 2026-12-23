@@ -249,6 +249,68 @@ export function calcLang(str) {
   return 'eng';
 }
 
+/** The BCP-47 tag of each language code the engine and the import formats use. */
+const LANG_BCP47 = new Map(Object.entries({
+  eng: 'en-US',
+  fra: 'fr-FR',
+  deu: 'de-DE',
+  spa: 'es-ES',
+  ita: 'it-IT',
+  por: 'pt-PT',
+  nld: 'nl-NL',
+  rus: 'ru-RU',
+  pol: 'pl-PL',
+  ces: 'cs-CZ',
+  slk: 'sk-SK',
+  ukr: 'uk-UA',
+  hun: 'hu-HU',
+  ron: 'ro-RO',
+  hrv: 'hr-HR',
+  srp: 'sr-RS',
+  bul: 'bg-BG',
+  slv: 'sl-SI',
+  cat: 'ca-ES',
+  dan: 'da-DK',
+  fin: 'fi-FI',
+  nor: 'no-NO',
+  swe: 'sv-SE',
+  tur: 'tr-TR',
+  ell: 'el-GR',
+  ara: 'ar-SA',
+  heb: 'he-IL',
+  hin: 'hi-IN',
+  jpn: 'ja-JP',
+  kor: 'ko-KR',
+  chi_sim: 'zh-CN',
+  chi_tra: 'zh-TW',
+  tha: 'th-TH',
+  vie: 'vi-VN',
+}));
+
+/** Default BCP-47 tag for each primary language subtag. */
+const BCP47_BY_PRIMARY = new Map();
+for (const tag of LANG_BCP47.values()) {
+  const primary = tag.slice(0, tag.indexOf('-'));
+  if (!BCP47_BY_PRIMARY.has(primary)) BCP47_BY_PRIMARY.set(primary, tag);
+}
+
+/**
+ * Convert an OCR language code or language tag to a BCP-47 tag.
+ * Accepts OCR codes (`deu`), bare primary subtags (`de`), and language-region tags (`de-AT`), preserving a valid two-letter region.
+ * @param {?string} lang
+ * @returns {?string} Null when the language is empty or unrecognized.
+ */
+export function langToBcp47(lang) {
+  if (!lang) return null;
+  const lower = lang.toLowerCase();
+  const direct = LANG_BCP47.get(lower);
+  if (direct) return direct;
+  const [primary, region, ...rest] = lower.split(/[-_]/);
+  const canonical = BCP47_BY_PRIMARY.get(primary);
+  if (!canonical) return null;
+  return region && rest.length === 0 && /^[a-z]{2}$/.test(region) ? `${primary}-${region.toUpperCase()}` : canonical;
+}
+
 /**
  * @param {Uint8Array} bytes
  * @returns {Promise<Uint8Array>}

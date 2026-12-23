@@ -4,7 +4,7 @@ import { pagesWithRedactionsApplied, paintRedactionsOntoImage } from '../../../j
 import { docxFontEntry } from '../../../js/export/writeDocx.js';
 import { parIsFurniture } from '../../../js/objects/ocrObjects.js';
 import { bboxToPageSpace } from '../../../js/addHighlights.js';
-import { docxStrings } from '../../../js/export/resources/docxFiles.js';
+import { DOCX_LANG_DEFAULTS, docxStrings, stylesXml } from '../../../js/export/resources/docxFiles.js';
 import { scribeDocDefaults } from '../../../js/containers/scribeDocDefaults.js';
 import { makeIconButton } from './toolbar.js';
 import { knownPageCounts } from './tools.js';
@@ -177,10 +177,10 @@ const wordStyles = () => {
   if (wordStylesCache) return wordStylesCache;
   const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
   const A = 'http://schemas.openxmlformats.org/drawingml/2006/main';
-  /** @param {string} path */
-  const part = (path) => new DOMParser().parseFromString(docxStrings.find((f) => f.path === path)?.content || '<x/>', 'application/xml');
-  const styles = part('word/styles.xml');
-  const theme = part('word/theme/theme1.xml');
+  /** @param {string} xml */
+  const parse = (xml) => new DOMParser().parseFromString(xml, 'application/xml');
+  const styles = parse(stylesXml(DOCX_LANG_DEFAULTS));
+  const theme = parse(docxStrings.find((f) => f.path === 'word/theme/theme1.xml')?.content || '<x/>');
   /** @param {?Element} el @param {string} name */
   const child = (el, name) => (el ? el.getElementsByTagNameNS(W, name)[0] || null : null);
   /** @param {?Element} el @param {string} [attr] */

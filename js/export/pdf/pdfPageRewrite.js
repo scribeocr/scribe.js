@@ -98,6 +98,7 @@ export async function rewriteContentsStrippingInvisibleText(existingContentsRefs
  * @param {?Array<TextPatch>} [params.textPatches]
  * @param {?Map<string, number>} [params.editFontRefs] - `/Tag` to font object of each substitute face the page's patches draw with.
  * @param {boolean} params.stripInvisibleText - Whether to strip invisible (`Tr 3`) text before rewriting.
+ *   Callers set it only for a page that gets a replacement text layer.
  * @param {boolean} [params.reportOnly] - Return `skipped`, `removed`, and `walkedText` without writing stream objects.
  * @returns {Promise<{
  *   refs: string[],

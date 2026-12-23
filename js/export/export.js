@@ -613,13 +613,8 @@ export async function pagesWithRedactionsApplied(doc, {
           .find((c) => !pens || (pens.length === c.penX.length && pens.every((x, i) => Math.abs(x - c.penX[i]) <= 0.0015)));
         if (!rw) {
           const b = bboxToPageSpace(word.bbox, line.orientation, clone.dims);
-          // Grow each mark by a page pixel the same way the PDF export's glyph hit test does.
-          const along = line.orientation % 2 === 0;
-          if (rects.some((r) => {
-            const gx = along ? (r.right > r.left ? 0 : 1) : 1;
-            const gy = along ? 1 : (r.bottom > r.top ? 0 : 1);
-            return b.left < r.right + gx && b.right > r.left - gx && b.top < r.bottom + gy && b.bottom > r.top - gy;
-          })) dropIds.push(word.id);
+          // `getRedactionReport` only lists unremoved PDF words that strictly overlap a mark, so loosening this fallback check would drop untouched PDF words.
+          if (rects.some((r) => b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top)) dropIds.push(word.id);
           continue;
         }
         if (rw.removed.length === 0) continue;
@@ -973,8 +968,7 @@ async function* exportChunks(doc, format, options) {
 
           /** @type {?number[]} */
           let convertFullPages = null;
-          // Broken-Type3-to-paths conversion rewrites page content and strips a scanned page's invisible OCR text.
-          // The annot overlay writes no replacement text layer, so leaving conversion on would silently delete searchable text.
+          // Annot exports write no replacement text layer, so they do not convert source text to paths.
           let convertBrokenType3 = displayMode !== 'annot';
           // convertDupSourceTextToPaths converts ALL text to paths by explicit request,
           // so it skips the category routing below entirely.

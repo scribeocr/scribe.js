@@ -28,7 +28,8 @@ const MAX_WORD_TC_RATIO = 0.05;
  */
 export async function ocrPageToPDFStream(pageObj, outputDims, pdfFonts, textMode, angle, docFonts,
   rotateText = false, rotateBackground = false, confThreshHigh = 85, confThreshMed = 75) {
-  if (!pageObj || pageObj.lines.length === 0) {
+  // Callers treat a non-empty stream as a written text layer, so return an empty string when no words have text.
+  if (!pageObj || !pageObj.lines.some((line) => line.words.some((w) => w.text))) {
     return { textContentObjStr: '', pdfFontsUsed: new Set() };
   }
 

@@ -121,6 +121,8 @@ const round3 = (v) => Math.round(v * 1000) / 1000;
 export const FAUX_BOLD_STROKE_EM = 0.025;
 /** The shear an italic toggle gives a word that its font draws upright. */
 export const FAUX_OBLIQUE_SKEW = 0.25;
+/** Refusal message returned when a line contains, or an edit would type, an inked non-mark glyph with no advance width from the font dictionary, font program, or standard metrics. */
+export const NO_ADVANCE_REFUSAL = 'This font sets no width for its letters, so the text cannot be retyped.';
 /** The built-in families a word can be redrawn in. */
 export const EDIT_FACE_FAMILIES = ['Carlito', 'Century', 'Garamond', 'NimbusMono', 'NimbusRoman', 'NimbusSans', 'Palatino', 'Gothic'];
 /** The family name the parser reads back for a word drawn in each built-in family, from the program's PostScript name. */
@@ -376,9 +378,12 @@ export function rewriteShowOperator(op, tokens, actions, pens) {
  */
 
 /**
- * A code the page's font draws a text with.
+ * A character code a page font uses to draw text.
  * `canon`, when set, is the text a word records for the code in place of its table key.
- * @typedef {{ code: number, nBytes: number, advEm: number, used: boolean, canon?: string }} FontCode
+ * `advEm` is the advance width from the PDF font dictionary, which moves the content-stream pen.
+ * `extEm` is the glyph's effective advance width, which differs from `advEm` when the dictionary reports 0 and the font program or standard metrics supply a nonzero advance.
+ * `noAdv` flags an inked non-mark glyph with no advance width from any source.
+ * @typedef {{ code: number, nBytes: number, advEm: number, extEm?: number, noAdv?: boolean, used: boolean, canon?: string }} FontCode
  */
 
 /**
@@ -414,14 +419,14 @@ export function drawnPen(op, tx, ty) {
 /**
  * Whether a glyph lies inside the region its operator paints.
  * @param {ShowOp} op
- * @param {{ tx: number, ty: number, adv: number }} src - A glyph's source, or a pen and advance in the op's text space.
+ * @param {{ tx: number, ty: number, adv: number, ext?: number }} src - A glyph's source, or a pen and advance in the op's text space.
  */
 export function glyphVisible(op, src) {
   const box = op.visible;
   if (!box) return true;
   const tol = 0.5;
   // An edit moves glyphs only along the line, so the span from pen to advance end is all it can push out of view.
-  for (const u of [0, src.adv]) {
+  for (const u of [0, src.ext ?? src.adv]) {
     const [px, py] = drawnPen(op, src.tx + u * op.tm[0], src.ty + u * op.tm[1]);
     if (px < box[0] - tol || px > box[2] + tol || py < box[1] - tol || py > box[3] + tol) return false;
   }
@@ -510,14 +515,17 @@ export const glyphCopies = (glyphOpMap, c) => {
 };
 
 /**
- * The codes a font draws each text with.
- * Codes the page itself uses take precedence over the inverse of the font's ToUnicode and encoding maps.
+ * Map text strings to the character codes a font uses to draw them.
+ * Codes already used on the page take precedence over the inverse of the font's ToUnicode and encoding maps.
  * @param {PageFont} fontObj
- * @param {GlyphOpMap} glyphOpMap - The page's glyph-op map, whose glyphs say which codes the page uses.
- * @param {?(code: number, nBytes: number) => boolean} drawable - Whether the font's program draws ink for a code the page has not used; null trusts the maps.
+ * @param {GlyphOpMap} glyphOpMap - The page's glyph-op map, whose glyphs record which codes the page uses.
+ * @param {?(code: number, nBytes: number) => boolean} drawable - Returns whether rendering a code from the font program draws ink.
+ *   Pass null to skip the drawability check and trust the page and font maps.
+ * @param {?(code: number) => number} [extEmOf] - Returns the fallback advance width per em from the font program or standard metrics for a code whose dictionary advance is 0.
+ *   Returns 0 when no fallback advance is available.
  * @returns {Map<string, FontCode>}
  */
-export function fontCodeTable(fontObj, glyphOpMap, drawable) {
+export function fontCodeTable(fontObj, glyphOpMap, drawable, extEmOf = null) {
   const isCID = !!(fontObj.type0 || fontObj.isCIDFont);
   const advEmOf = (/** @type {number} */ code) => {
     const key = isCID && fontObj.charCodeToCID ? (fontObj.charCodeToCID.get(code) ?? code) : code;
@@ -529,8 +537,11 @@ export function fontCodeTable(fontObj, glyphOpMap, drawable) {
   const table = new Map();
   /** @type {Map<string, Map<number, number>>} */
   const counts = new Map();
+  /** @type {Set<number>} */
+  const noAdvCodes = new Set();
   for (const g of glyphOpMap.glyphs) {
     if (g._font !== fontObj || !g._src || !g.text || g.invisible) continue;
+    if (g._src.noAdv) noAdvCodes.add(g._charCode);
     let byCode = counts.get(g.text);
     if (!byCode) { byCode = new Map(); counts.set(g.text, byCode); }
     byCode.set(g._charCode, (byCode.get(g._charCode) || 0) + 1);
@@ -541,23 +552,28 @@ export function fontCodeTable(fontObj, glyphOpMap, drawable) {
       if (best >= n) continue;
       const advEm = advEmOf(code);
       if (!(advEm >= 0)) continue;
+      const nBytes = codeBytes(fontObj, code);
+      // A used code with 0 dictionary advance may have no glyph in the font, so verify it draws ink before reusing it.
+      // Leave other used codes unchecked because page usage is more reliable than probing a code in isolation.
+      if (advEm === 0 && drawable && text.trim() !== '' && !drawable(code, nBytes)) continue;
       best = n;
       table.set(text, {
-        code, nBytes: codeBytes(fontObj, code), advEm, used: true,
+        code, nBytes, advEm, extEm: advEm > 0 || !extEmOf ? advEm : extEmOf(code), noAdv: noAdvCodes.has(code), used: true,
       });
     }
   }
-  // A zero declared width on a non-blank map-derived code means the subset never drew its glyph, so that text gets no code.
   const addMap = (/** @type {?Map<number, string>} */ map) => {
     if (!map) return;
     for (const [code, str] of map) {
       if (!str || table.has(str)) continue;
       const advEm = advEmOf(code);
-      if (!(advEm >= 0) || (advEm === 0 && str.trim() !== '')) continue;
+      if (!(advEm >= 0)) continue;
+      const extEm = advEm > 0 || !extEmOf ? advEm : extEmOf(code);
+      if (extEm === 0 && str.trim() !== '') continue;
       const nBytes = codeBytes(fontObj, code);
       if (drawable && str.trim() !== '' && !drawable(code, nBytes)) continue;
       table.set(str, {
-        code, nBytes, advEm, used: false,
+        code, nBytes, advEm, extEm, used: false,
       });
     }
   };
@@ -946,14 +962,14 @@ export function planTextEdit(glyphOpMap, req) {
   };
   const glyphEnd = (/** @type {PositionedChar} */ c) => {
     const op = glyphOpMap.ops[c._src.op];
-    const p = drawnPen(op, c._src.tx + c._src.adv * op.tm[0], c._src.ty + c._src.adv * op.tm[1]);
+    const p = drawnPen(op, c._src.tx + c._src.ext * op.tm[0], c._src.ty + c._src.ext * op.tm[1]);
     return alongPen(p[0], p[1]);
   };
   const wordStart = (/** @type {number} */ j) => glyphStart(words[j].chars[0]);
   // Stops at the glyph's drawn width, before the operator's character and word spacing, since some producers draw no space glyphs and set a word's gap as the character spacing of its last glyph.
   const glyphWidthEnd = (/** @type {PositionedChar} */ c) => {
     const cop = glyphOpMap.ops[c._src.op];
-    const widthTs = c._src.adv - (cop.tc + (c._src.space ? cop.tw : 0)) * (cop.tz / 100);
+    const widthTs = c._src.ext - (cop.tc + (c._src.space ? cop.tw : 0)) * (cop.tz / 100);
     const p = drawnPen(cop, c._src.tx + widthTs * cop.tm[0], c._src.ty + widthTs * cop.tm[1]);
     return alongPen(p[0], p[1]);
   };
@@ -1064,6 +1080,7 @@ export function planTextEdit(glyphOpMap, req) {
   for (let j = i0 + pairs; j < olen - k; j++) deleted.push(j);
   const suffixItem = items.find((it) => it.kind === 'keep' && it.old >= olen - k);
   if (deleted.length > 0) (suffixItem || items[items.length - 1]).deletedBefore = deleted;
+  if ((deleted.length > 0 || items.some((it) => it.kind !== 'keep')) && words.some((w) => w.chars.some((c) => c._src && c._src.noAdv))) return { ...none, refused: NO_ADVANCE_REFUSAL };
   const gaps = [];
   for (let j = 1; j < olen; j++) gaps.push(wordStart(j) - wordEnd(j - 1));
   gaps.sort((x, y) => x - y);
@@ -1114,6 +1131,7 @@ export function planTextEdit(glyphOpMap, req) {
     const chosenTable = chosenFont && req.codeTable ? req.codeTable(chosenFont.fontObj) : null;
     if (chosenFont && !chosenTable) return { error: `${chosenFont.fontObj.baseName || 'The chosen font'} cannot be typed in.` };
     const whole = chosen || !table ? null : codesForText(table, text);
+    if (whole && whole.some((c) => c.noAdv)) return { error: NO_ADVANCE_REFUSAL };
     if (whole) {
       const hex = whole.map((c) => c.code.toString(16).padStart(c.nBytes * 2, '0')).join('');
       return { hex, adv: typedAdvance(whole, state), codes: whole };
@@ -1196,6 +1214,7 @@ export function planTextEdit(glyphOpMap, req) {
       }
       if (!placed) return { error: chosenFace ? `Neither ${chosenFace.family} nor the page's fonts have a glyph for "${ch}".` : `The font has no glyph for "${ch}".` };
     }
+    if (runs.some((run) => run.codes.some((c) => c.noAdv))) return { error: NO_ADVANCE_REFUSAL };
     /** @type {Array<CodeSegment>} */
     const segments = [];
     /** @type {Array<FontCode & { text: string, canon?: string }>} */
@@ -1230,19 +1249,23 @@ export function planTextEdit(glyphOpMap, req) {
     };
   };
   /**
-   * The codes of a text as an insert whose glyphs are spaced by at most `ls`.
+   * Build a CodeInsert for encoded text with glyph spacing capped at `ls`.
+   * When a glyph's extent exceeds its stream advance, a TJ adjustment makes up the difference so the next glyph starts past its ink in every PDF reader.
    * @param {{ hex: string, adv: number, codes: Array<FontCode & { text: string }>, segments?: Array<CodeSegment> }} r
    * @param {ShowOp} dop
    * @param {number} ls - In user space along the line.
    * @param {boolean} firstToo - Cap the spacing before the first glyph at `ls` too.
-   * @returns {{ ins: CodeInsert, adv: number, trailing: number }} `trailing` is the last glyph's spacing beyond `ls`.
-   *   `adv` and `trailing` are in the operator's text space.
+   * @param {number} [leadDeficit] - With `firstToo`, how far the preceding kept glyph's extent exceeds its stream advance, in the operator's text space.
+   * @returns {{ ins: CodeInsert, adv: number, trailing: number }} `adv` spans from the end of the preceding glyph's extent to the end of the last inserted glyph's extent.
+   *   `trailing` is the last glyph's spacing beyond `ls`.
+   *   Both are in the operator's text space.
    */
-  const spacedInsert = (r, dop, ls, firstToo) => {
+  const spacedInsert = (r, dop, ls, firstToo, leadDeficit = 0) => {
     const runs = r.segments || [{
       hex: r.hex, adv: r.adv, codes: r.codes, size: dop.fontSize, tz: dop.tz,
     }];
     let trailing = firstToo ? excessOf(dop, ls) : 0;
+    let deficit = firstToo ? leadDeficit : 0;
     let adv = 0;
     /** @type {Array<CodeInsert>} */
     const out = [];
@@ -1252,22 +1275,28 @@ export function planTextEdit(glyphOpMap, req) {
       if (seg.wrap) ins.wrap = seg.wrap;
       if (seg.size !== dop.fontSize || seg.tz !== dop.tz) { ins.size = seg.size; ins.tz = seg.tz; }
       if (seg.codes.length > 0) {
-        if (trailing > 1e-9) { ins.gap = -trailing; adv -= trailing; }
+        if (Math.abs(deficit - trailing) > 1e-9) ins.gap = deficit - trailing;
+        adv -= trailing;
         const excess = excessOf(dop, ls, seg.tz);
-        if (excess > 1e-9) {
-          const state = {
-            size: seg.size ?? dop.fontSize, tc: dop.tc, tw: dop.tw, tz: seg.tz ?? dop.tz,
-          };
-          ins.glyphs = seg.codes.map((fc, i) => ({ hex: fc.code.toString(16).padStart(fc.nBytes * 2, '0'), adv: typedAdvance([fc], state), gap: i > 0 ? -excess : 0 }));
-          ins.adv = seg.adv - (seg.codes.length - 1) * excess;
+        const state = {
+          size: seg.size ?? dop.fontSize, tc: dop.tc, tw: dop.tw, tz: seg.tz ?? dop.tz,
+        };
+        const deficits = seg.codes.map((fc) => ((fc.extEm ?? fc.advEm) - fc.advEm) * state.size * (state.tz / 100));
+        if (excess > 1e-9 || deficits.some((d) => d > 1e-9)) {
+          ins.glyphs = seg.codes.map((fc, i) => ({
+            hex: fc.code.toString(16).padStart(fc.nBytes * 2, '0'), adv: typedAdvance([fc], state), gap: i > 0 ? deficits[i - 1] - excess : 0,
+          }));
         }
+        for (const d of deficits) adv += d;
+        adv += seg.adv - (seg.codes.length - 1) * excess;
         trailing = excess;
-      }
-      adv += ins.adv;
+        deficit = deficits[deficits.length - 1];
+      } else adv += seg.adv;
       out.push(ins);
     }
     const ins = out.length === 1 ? out[0] : { hex: '', adv, segments: out };
-    ins.trailing = trailing;
+    // Whatever the stream emits next starts at the content-stream pen, which falls short of the last glyph's extent by deficit.
+    ins.trailing = trailing - deficit;
     return { ins, adv, trailing };
   };
   /**
@@ -1307,9 +1336,10 @@ export function planTextEdit(glyphOpMap, req) {
           }
         }
       }
-      const prevEnd = j > 0 ? alongPx(words[j - 1].chars[words[j - 1].chars.length - 1]) + words[j - 1].chars[words[j - 1].chars.length - 1].width : -Infinity;
+      const prevC = j > 0 ? words[j - 1].chars[words[j - 1].chars.length - 1] : null;
+      const prevEnd = prevC ? alongPx(prevC) + Math.max(prevC.width, prevC.inkRight) : -Infinity;
       const lastC = words[j].chars[words[j].chars.length - 1];
-      for (const c of whitespaceOnBand(glyphOpMap, visible, alongPx, perpPx, prevEnd, alongPx(lastC) + lastC.width + 0.5, goneSet)) {
+      for (const c of whitespaceOnBand(glyphOpMap, visible, alongPx, perpPx, prevEnd, alongPx(lastC) + Math.max(lastC.width, lastC.inkRight) + 0.5, goneSet)) {
         const act = actionOf(c);
         if (act) { act.drop = true; goneSet.add(c); }
       }
@@ -1376,7 +1406,7 @@ export function planTextEdit(glyphOpMap, req) {
         const spd = d === anchorChar ? sp : spacedInsert(rd, dop, lineLetterSpacing, false);
         const before = how === 'insertAfter' ? (act.insertAfter || act.replace) : act.insertBefore;
         let lead = before ? before.trailing || 0 : null;
-        if (lead === null && how === 'insertAfter') lead = excessOf(dop, lsOf(prevOld));
+        if (lead === null && how === 'insertAfter') lead = excessOf(dop, lsOf(prevOld)) - (d._src.ext - d._src.adv);
         /** @type {CodeInsert} */
         const ins = { ...spd.ins, gap: lead === null ? 0 : insertGap / kOf(dop) - lead };
         if (how === 'insertBefore') ins.shift = shiftOf(dop, s);
@@ -1435,7 +1465,7 @@ export function planTextEdit(glyphOpMap, req) {
     const appendAfter = dropped.length === 0 && suf === 0 && pre > 0 ? chars[pre - 1] : null;
     const lsU = lsOf(j);
     // New codes are spaced by the word's letter spacing in every edit, since on some producers the operator's spacing is the word gap.
-    const sp = spacedInsert(r, op, lsU, !!appendAfter);
+    const sp = spacedInsert(r, op, lsU, !!appendAfter, appendAfter ? appendAfter._src.ext - appendAfter._src.adv : 0);
     const spanStart = dropped.length > 0 ? glyphStart(dropped[0]) : (appendAfter ? glyphEnd(appendAfter) : glyphStart(chars[pre]));
     const oldSpanEnd = suf > 0 ? glyphStart(chars[chars.length - suf]) : wordEnd(j);
     const delta = spanStart + (sp.adv - sp.trailing) * kU - oldSpanEnd;
@@ -1460,7 +1490,7 @@ export function planTextEdit(glyphOpMap, req) {
         const rd = d === c ? r : (middle.length > 0 ? codesIn(dop, middle, chosenOf(it.style, dop, it.text)) : { hex: '', adv: 0, codes: [] });
         if ('error' in rd) return rd.error;
         if ('faces' in rd && rd.faces) for (const f of rd.faces) facesUsed.set(f.tag, f);
-        const spd = d === c ? sp : spacedInsert(rd, dop, lsU, how === 'insertAfter');
+        const spd = d === c ? sp : spacedInsert(rd, dop, lsU, how === 'insertAfter', d._src.ext - d._src.adv);
         if (how === 'replace') {
           act.replace = spd.ins;
           act.shift = shiftOf(dop, shiftAt);

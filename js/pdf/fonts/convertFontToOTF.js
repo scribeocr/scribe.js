@@ -56,7 +56,7 @@ export function cffCharsetNamesToUnicode(charsetNames) {
  * @param {Uint8Array} cffData - raw CFF font program bytes
  * @param {PdfFontObj} fontObj - parsed PDF font object
  * @param {Record<string, string>} [encoding] - PDF Differences encoding (charCode → glyphName)
- * @returns {{ otfData: ArrayBuffer, usesPUA: boolean, cidCollisions: Set<number>|null }|null}
+ * @returns {{ otfData: ArrayBuffer, usesPUA: boolean, cidCollisions: Set<number>|null, keys: Set<number> }|null} `keys` holds the code points the font's cmap gives a glyph.
  */
 export function buildFontFromCFF(cffData, fontObj, encoding) {
   try {
@@ -309,7 +309,7 @@ export function buildFontFromCFF(cffData, fontObj, encoding) {
       glyphs.push(new opentype.Glyph({
         name: (fontShell.tables.cff.charset && fontShell.tables.cff.charset[gid]) || `glyph_${gid}`,
         unicode,
-        advanceWidth: g.advanceWidth || 500,
+        advanceWidth: g.advanceWidth ?? 500,
         path,
       }));
     }
@@ -329,7 +329,11 @@ export function buildFontFromCFF(cffData, fontObj, encoding) {
       glyphs,
     });
 
-    return { otfData: font.toArrayBuffer(), usesPUA, cidCollisions };
+    // Code point 0 only reserves the .notdef slot and does not map a drawable glyph.
+    usedUnicodes.delete(0);
+    return {
+      otfData: font.toArrayBuffer(), usesPUA, cidCollisions, keys: usedUnicodes,
+    };
   } catch (e) {
     console.warn(`[buildFontFromCFF] Could not build "${fontObj.baseName}": ${e?.message || e}`);
     return null;
@@ -521,7 +525,7 @@ export function addRoundTripCodepoints(fontObj, codeToGid, addEntry, skipCodes) 
  * Convert a Type1 PFA/PFB font to OTF.
  * @param {Uint8Array} pfaBytes - raw PFA font program bytes
  * @param {PdfFontObj} fontObj - parsed PDF font object
- * @returns {{ otfData: ArrayBuffer, fontMatrix: number[]|null, usesPUA: boolean }|null}
+ * @returns {{ otfData: ArrayBuffer, fontMatrix: number[]|null, usesPUA: boolean, keys: Set<number> }|null} `keys` holds the code points the font's cmap gives a glyph.
  */
 export function convertType1ToOTFNew(pfaBytes, fontObj) {
   try {
@@ -663,7 +667,7 @@ export function convertType1ToOTFNew(pfaBytes, fontObj) {
         name: glyphName,
         unicode: unicodes[0],
         unicodes,
-        advanceWidth: advanceWidth || 500,
+        advanceWidth: advanceWidth ?? 500,
         path: glyphPath,
       }));
     }
@@ -692,7 +696,10 @@ export function convertType1ToOTFNew(pfaBytes, fontObj) {
       fontMatrix = [fm[0] * 1000, fm[1] * 1000, fm[2] * 1000, fm[3] * 1000, 0, 0];
     }
 
-    return { otfData, fontMatrix, usesPUA: usedPUA };
+    usedUnicodes.delete(0);
+    return {
+      otfData, fontMatrix, usesPUA: usedPUA, keys: usedUnicodes,
+    };
   } catch (_e) {
     return null;
   }
@@ -705,7 +712,7 @@ export function convertType1ToOTFNew(pfaBytes, fontObj) {
  * @param {ArrayBuffer} arrayBuffer - The original embedded TrueType font data
  * @param {PdfFontObj} fontObj - PDF font object
  * @param {Uint8Array} [cidToGidMap] - Optional CIDToGIDMap stream (2 bytes per CID, big-endian GID)
- * @returns {{ otfData: ArrayBuffer, usesPUA: boolean, cmapType: string|null, cidCollisions: Set<number>|null }|null}
+ * @returns {{ otfData: ArrayBuffer, usesPUA: boolean, cmapType: string|null, cidCollisions: Set<number>|null, keys: Set<number> }|null} `keys` holds the code points the font's cmap gives a glyph.
  */
 export function rebuildFontFromGlyphs(arrayBuffer, fontObj, cidToGidMap) {
   try {
@@ -1017,7 +1024,7 @@ export function rebuildFontFromGlyphs(arrayBuffer, fontObj, cidToGidMap) {
         }
       }
       origGidToNewIdx.set(gi, glyphs.length);
-      let advanceWidth = g.advanceWidth || head.unitsPerEm;
+      let advanceWidth = g.advanceWidth ?? head.unitsPerEm;
       const maxSafeAdvanceWidth = Math.min(32767, head.unitsPerEm * 4);
       if (advanceWidth > maxSafeAdvanceWidth) {
         // Corrupt hmtx entries can overflow signed bbox fields in the generated head table.
@@ -1071,7 +1078,7 @@ export function rebuildFontFromGlyphs(arrayBuffer, fontObj, cidToGidMap) {
         origGidToNewIdx.set(cgid, glyphs.length);
         const compGlyph = new opentype.Glyph({
           name: `glyph_${cgid}`,
-          advanceWidth: cg.advanceWidth || head.unitsPerEm,
+          advanceWidth: cg.advanceWidth ?? head.unitsPerEm,
           path: cg.path,
         });
         if (cg.points) {
@@ -1182,8 +1189,9 @@ export function rebuildFontFromGlyphs(arrayBuffer, fontObj, cidToGidMap) {
       };
     }
 
+    usedUnicodes.delete(0);
     return {
-      otfData: newFont.toArrayBuffer(), usesPUA, cmapType, cidCollisions,
+      otfData: newFont.toArrayBuffer(), usesPUA, cmapType, cidCollisions, keys: usedUnicodes,
     };
   } catch (_e) {
     return null;

@@ -254,10 +254,37 @@ export function glyphMarksHit(trm, advEm, vertical, rects, frame, glyph) {
   const xl = Math.hypot(trm[0], trm[1]);
   const size = xl > 0 ? Math.abs(trm[0] * trm[3] - trm[1] * trm[2]) / xl : Math.hypot(trm[2], trm[3]);
   const axisAligned = xl > 1e-3 && Math.min(Math.abs(trm[0]), Math.abs(trm[1])) < 0.1 * xl;
+  /** @type {[number, number, number, number] | 'empty' | null | undefined} */
+  let inkBounds;
+  const inkBoundsOf = () => {
+    if (inkBounds === undefined) {
+      const ink = glyph.inkBox();
+      if (ink && ink !== 'empty') {
+        let ix0 = Infinity; let iy0 = Infinity; let ix1 = -Infinity; let iy1 = -Infinity;
+        for (const [u, v] of [[ink[0], ink[1]], [ink[2], ink[1]], [ink[0], ink[3]], [ink[2], ink[3]]]) {
+          const x = u * trm[0] + v * trm[2] + trm[4];
+          const y = u * trm[1] + v * trm[3] + trm[5];
+          ix0 = Math.min(ix0, x); iy0 = Math.min(iy0, y); ix1 = Math.max(ix1, x); iy1 = Math.max(iy1, y);
+        }
+        inkBounds = [ix0, iy0, ix1, iy1];
+      } else {
+        inkBounds = ink;
+      }
+    }
+    return inkBounds;
+  };
   if (vertical || !axisAligned || !(size <= frame.extent)) {
     for (let i = 0; i < rects.length; i++) {
       const b = rects[i];
-      if (b[2] > b[0] && b[3] > b[1] && glyphEmBoxOverlaps(trm, advEm, vertical, b)) hit.push(i);
+      if (!(b[2] > b[0] && b[3] > b[1])) continue;
+      if (glyphEmBoxOverlaps(trm, advEm, vertical, b)) {
+        hit.push(i);
+        continue;
+      }
+      // When advEm is 0, the em box collapses to the pen and can miss rotated glyphs whose ink sits past the pen.
+      if (vertical || axisAligned) continue;
+      const ib = inkBoundsOf();
+      if (ib && ib !== 'empty' && ib[0] < b[2] && ib[2] > b[0] && ib[1] < b[3] && ib[3] > b[1]) hit.push(i);
     }
     return hit;
   }
@@ -307,18 +334,10 @@ export function glyphMarksHit(trm, advEm, vertical, rects, frame, glyph) {
       continue;
     }
     if (inkSeg === undefined) {
-      const ink = glyph.inkBox();
-      if (ink && ink !== 'empty') {
-        let ix0 = Infinity; let iy0 = Infinity; let ix1 = -Infinity; let iy1 = -Infinity;
-        for (const [u, v] of [[ink[0], ink[1]], [ink[2], ink[1]], [ink[0], ink[3]], [ink[2], ink[3]]]) {
-          const x = u * trm[0] + v * trm[2] + trm[4];
-          const y = u * trm[1] + v * trm[3] + trm[5];
-          ix0 = Math.min(ix0, x); iy0 = Math.min(iy0, y); ix1 = Math.max(ix1, x); iy1 = Math.max(iy1, y);
-        }
-        inkSeg = along ? [ix0, (iy0 + iy1) / 2, ix1, (iy0 + iy1) / 2] : [(ix0 + ix1) / 2, iy0, (ix0 + ix1) / 2, iy1];
-      } else {
-        inkSeg = ink;
-      }
+      const ib = inkBoundsOf();
+      inkSeg = ib && ib !== 'empty'
+        ? (along ? [ib[0], (ib[1] + ib[3]) / 2, ib[2], (ib[1] + ib[3]) / 2] : [(ib[0] + ib[2]) / 2, ib[1], (ib[0] + ib[2]) / 2, ib[3]])
+        : ib;
     }
     if (inkSeg === 'empty') continue;
     if (inkSeg === null) {

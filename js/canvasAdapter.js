@@ -158,6 +158,8 @@ export class ca {
         style: fontObj.fontFaceStyle,
         weight,
       });
+      // GlobalFonts.register returns null on invalid bytes, so throw to match browser FontFace.load() rejection.
+      if (fontKey === null) throw new Error(`Font "${fontObj.fontFaceName}" could not be registered.`);
       ca._registeredFonts.set(dedupKey, { fontKey, fontFaceName: fontObj.fontFaceName, hash });
     }
   };

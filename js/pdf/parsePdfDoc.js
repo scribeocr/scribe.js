@@ -16,7 +16,9 @@ import { isFullPageImage, FULL_PAGE_IMAGE_MIN } from './ocrPageSelection.js';
 import { layoutFieldValue } from './formFieldLayout.js';
 import { ObjectCache } from './objectCache.js';
 
-import { parsePageFonts, glyphInkBox, glyphOutlineEmpty } from './fonts/parsePdfFonts.js';
+import {
+  parsePageFonts, glyphInkBox, glyphOutlineEmpty, zeroAdvanceGlyphSpan,
+} from './fonts/parsePdfFonts.js';
 import { parsePagePaths } from './parsePdfPaths.js';
 import { detectTableRegions } from './detectPdfTables.js';
 import {
@@ -736,8 +738,8 @@ function hideCharsUnderFullPageImage(chars, dos, tokens, initialCtm, extGStates,
       const mag = Math.hypot(ch.dirX, ch.dirY) || 1;
       const ux = ch.dirX / mag;
       const uy = ch.dirY / mag;
-      const px = (ch.x + ux * ch.width / 2 + uy * ch.fontSize * 0.3) / scale;
-      const py = pageBox[3] - (ch.y + uy * ch.width / 2 - ux * ch.fontSize * 0.3) / scale;
+      const px = (ch.x + ux * (ch.inkLeft + ch.inkRight) / 2 + uy * ch.fontSize * 0.3) / scale;
+      const py = pageBox[3] - (ch.y + uy * (ch.inkLeft + ch.inkRight) / 2 - ux * ch.fontSize * 0.3) / scale;
       if (px >= image.area[0] && px <= image.area[2] && py >= image.area[1] && py <= image.area[3]) ch.invisible = true;
     }
   }
@@ -1671,14 +1673,14 @@ export function parseSinglePage(page, objCache, n, dpi, type3GlyphMappings, dest
     let coveredWidth = 0;
     for (let chI = 0; chI < chars.length; chI++) {
       const ch = chars[chI];
-      const cx = ch.x + ch.width / 2;
+      const cx = ch.x + (ch.inkLeft + ch.inkRight) / 2;
       if (cx < pxLeft || cx > pxRight) continue;
       // Approximate glyph box from the baseline: ascent above, ~20% below.
       const chTop = ch.y - ch.fontSize * 0.8;
       const chBottom = ch.y + ch.fontSize * 0.2;
       const overlap = Math.min(chBottom, pxBottom) - Math.max(chTop, pxTop);
       if (overlap < (chBottom - chTop) * 0.5) continue;
-      coveredWidth += ch.width;
+      coveredWidth += ch.inkRight - ch.inkLeft;
     }
     if (coveredWidth >= (pxRight - pxLeft) * 0.3) continue;
     imageTextCandidates++;
@@ -2515,6 +2517,7 @@ export function detectPdfType(pdfBytes) {
 /**
  * @typedef {{
  *   text: string, x: number, y: number, width: number, fontSize: number,
+ *   zeroAdv: boolean, inkLeft: number, inkRight: number,
  *   fontInfo: { baseName: string, bold: boolean, italic: boolean, smallCaps: boolean,
  *     familyName: string, ascent: number, descent: number },
  *   _font?: any,
@@ -2534,7 +2537,7 @@ export function detectPdfType(pdfBytes) {
  *   mcid?: (number|null),
  *   _perpDist?: number,
  *   sharedStream?: boolean,
- *   _src?: ?{ op: number, elem: number, byte: number, nBytes: number, advPx: number, space: boolean, tx: number, ty: number, adv: number }
+ *   _src?: ?{ op: number, elem: number, byte: number, nBytes: number, advPx: number, space: boolean, tx: number, ty: number, adv: number, ext: number, noAdv: boolean }
  * }} PositionedChar
  */
 
@@ -2543,10 +2546,13 @@ export function detectPdfType(pdfBytes) {
 // The dummy glyph is rooted on `globalThis`, since a minifier drops an unused module constant.
 Reflect.set(globalThis, Symbol.for('scribe.js tagged glyph'), {
   superior: false,
+  zeroAdv: false,
   text: '',
   x: 0,
   y: 0,
   width: 0,
+  inkLeft: 0,
+  inkRight: 0,
   fontSize: 0,
   fontInfo: null,
   skew: null,
@@ -3202,6 +3208,9 @@ function executeTextOperators(tokens, fonts, scale, pageHeightPts, initialCtm, e
   return chars;
 }
 
+// Combining and spacing-modifier marks are positioned with gaps that are accent placement, not word spacing, so a boundary touching one never splits under the per-font thresholds.
+const WORDGAP_MARK_RE = /[\u0060\u00A8\u00B4\u02BB\u02BC\u02C6-\u02DF\u0300-\u036F]/;
+
 /**
  * Decode a hex string operand and show its characters.
  * @param {string} hex
@@ -3338,10 +3347,19 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
     // For placeholder-d1 Type3 fonts, font.widths reports 1 em for every glyph.
     // visualGlyphWidth is the path-derived right edge, used for the emitted rectangle only.
     // Tm advance keeps glyphWidth so cursor positioning across glyphs is unchanged.
-    const visualWidthRaw = font.glyphVisualWidths?.get(charCode);
-    const visualGlyphWidth = visualWidthRaw !== undefined
-      ? visualWidthRaw / 1000 * fontSize
-      : glyphWidth;
+    let visualSpan = font.glyphVisualWidths?.get(charCode);
+    // A code with no dictionary advance gets its ink span from the font program on first use, so its box covers the ink the raster paints.
+    if (visualSpan === undefined && glyphWidth === 0 && !font.type3) visualSpan = zeroAdvanceGlyphSpan(font, charCode);
+    // A Type 3 placeholder width draws the box from the glyph's own right edge; every other font keeps the dictionary advance as its box width and carries the ink span beside it.
+    const visualGlyphWidth = font.type3 && visualSpan ? visualSpan.right / 1000 * fontSize : glyphWidth;
+    const boxWidth = Math.abs(visualGlyphWidth * tz / 100) * hScale * scale;
+    const zeroAdvanceSpan = !!visualSpan && glyphWidth === 0 && !font.type3;
+    // Keep pxPerUnit signed so negative fontSize or Tz mirrors the ink span across the pen, then order the two endpoints.
+    const pxPerUnit = fontSize * (tz / 100) * hScale * scale / 1000;
+    const inkA = zeroAdvanceSpan ? visualSpan.left * pxPerUnit : 0;
+    const inkB = zeroAdvanceSpan ? visualSpan.right * pxPerUnit : boxWidth;
+    const inkLeft = Math.min(inkA, inkB, 0);
+    const inkRight = Math.max(inkA, inkB);
 
     // Drop fallback emissions of unmapped control-byte glyph codes.
     const dropFallbackControl = fallbackUsed && !isCID && unicode.length === 1
@@ -3357,7 +3375,8 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
     const advance = (glyphWidth + tc + (isWordSpace ? tw : 0)) * tz / 100;
 
     // A damaged stream can run a transform out to infinity, and a glyph that gets no position from it is not placed.
-    if (!dropFallbackControl && !dropNoTextMapping && Number.isFinite(pageX) && Number.isFinite(pageY) && Number.isFinite(hScale) && Number.isFinite(vScale)) {
+    // Adobe PDFMaker's ZWAdobeF carries Word's hidden bookmark and footnote ids, which are not text; the codes keep their advance below.
+    if (!dropFallbackControl && !dropNoTextMapping && font.baseName !== 'ZWAdobeF' && Number.isFinite(pageX) && Number.isFinite(pageY) && Number.isFinite(hScale) && Number.isFinite(vScale)) {
       const shearDen = tm[0] * tm[0] + tm[1] * tm[1];
       const shearRaw = shearDen > 0 ? (tm[0] * tm[2] + tm[1] * tm[3]) / shearDen : 0;
       const matrixShear = Math.abs(shearRaw) > 0.05 ? Math.round(shearRaw * 1e4) / 1e4 : 0;
@@ -3368,10 +3387,15 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
       const glyphName = font.charCodeToGlyphName ? font.charCodeToGlyphName.get(charCode) : undefined;
       chars.push({
         superior: glyphName !== undefined && /\.(superior|sups)$/.test(glyphName),
+        // A glyph with no advance (a back-kerned accent, a TeX accent, a combining mark) leaves the pen where it was, so the gap after it is measured from the word's running right extent.
+        zeroAdv: glyphWidth === 0,
         text: unicode,
         x: pageX * scale,
         y: (pageHeightPts - pageY) * scale,
-        width: Math.abs(visualGlyphWidth * tz / 100) * hScale * scale,
+        width: boxWidth,
+        // The ink's horizontal span from the pen, which for a mark drawn over the preceding glyph lies entirely left of it.
+        inkLeft,
+        inkRight,
         fontSize: Math.abs(fontSize * vScale * scale),
         fontInfo: fontInfoFor(font, tr === 1 || tr === 2, matrixShear !== 0),
         skew: matrixShear,
@@ -3384,7 +3408,23 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
         dirY,
         // Every field a glyph gets later is listed here, so all glyphs share one shape.
         _src: opIdx >= 0 ? {
-          op: opIdx, elem: elemIdx, byte: codeByte, nBytes: numBytes, advPx: advance * hScale * scale, space: isWordSpace, tx: tm[4], ty: tm[5], adv: advance,
+          op: opIdx,
+          elem: elemIdx,
+          byte: codeByte,
+          nBytes: numBytes,
+          advPx: advance * hScale * scale,
+          space: isWordSpace,
+          tx: tm[4],
+          ty: tm[5],
+          adv: advance,
+          // The glyph's extent along the line, built as `adv` is with the font's stated advance standing in for a dictionary advance of 0.
+          // It carries the operator's spacing as `adv` does, since the edit planner subtracts that spacing from whichever of the two it is given.
+          ext: zeroAdvanceSpan && visualSpan.adv > 0 ? advance + visualSpan.adv / 1000 * fontSize * tz / 100 : advance,
+          // When visualSpan is null, an embedded font has no painted outline, whereas a non-embedded font has unknown metrics so edits must refuse it.
+          // WORDGAP_MARK_RE also excludes spacing accents outside \p{M}, while \p{M} covers combining marks across all scripts.
+          noAdv: glyphWidth === 0 && !font.type3 && unicode.trim() !== ''
+            && (visualSpan ? visualSpan.adv === 0 : !(font.type0?.fontFile || font.type1?.fontFile))
+            && !WORDGAP_MARK_RE.test(unicode) && !/\p{M}/u.test(unicode),
         } : null,
         textColor: null,
         alpha: undefined,
@@ -3601,6 +3641,9 @@ export function groupCharsIntoPage(
           prev.x = ch.x;
           prev.y = ch.y;
           prev.width = ch.width;
+          prev.inkLeft = ch.inkLeft;
+          prev.inkRight = ch.inkRight;
+          prev.zeroAdv = ch.zeroAdv;
           prev.fontSize = ch.fontSize;
           ringLeft[dupeIdx & 7] = ch.x;
           ringRight[dupeIdx & 7] = ch.x + ch.width;
@@ -4303,8 +4346,6 @@ export function groupCharsIntoPage(
     return { lines: clusteredLines, wordGapThresholds, keyOf };
   };
   const { lines, wordGapThresholds, keyOf } = groupLines();
-  // Combining and spacing-modifier marks are positioned with gaps that are accent placement, not word spacing, so a boundary touching one never splits under the per-font thresholds.
-  const WORDGAP_MARK_RE = /[\u0060\u00A8\u00B4\u02BB\u02BC\u02C6-\u02DF\u0300-\u036F]/;
 
   const buildPageLine = (/** @type {Array<PositionedChar>} */ groupedChars) => {
     const splitLineWords = (/** @type {Array<PositionedChar>} */ lineChars) => {
@@ -4314,6 +4355,8 @@ export function groupCharsIntoPage(
 
       const wordsInitial = [];
       let currentWord = [];
+      // The right edge of the current word so far, kept as a scalar so the per-character loop allocates nothing.
+      let runningRight = -Infinity;
       const adaptiveSplitAfter = new Set();
       for (let i = 0; i < lineChars.length; i++) {
         const ch = lineChars[i];
@@ -4346,7 +4389,11 @@ export function groupCharsIntoPage(
         }
         if (currentWord.length > 0) {
           const prevCh = currentWord[currentWord.length - 1];
-          const gap = ch.x - (prevCh.x + prevCh.width);
+          // A glyph arrives at its ink's left edge when that lies left of its pen, as a mark drawn back over the preceding glyph does.
+          const gapBack = ch.x + ch.inkLeft - (prevCh.x + prevCh.width);
+          // Only measure forward gaps from runningRight after zero-advance glyphs or marks, because doing so for positive-advance glyphs changes word splitting on ordinary text.
+          // Keep gapBack separate so backward-jump checks below still measure from prevCh's right edge.
+          const gap = prevCh.zeroAdv || markRe.test(prevCh.text) ? Math.min(gapBack, ch.x - runningRight) : gapBack;
           const fontSizeMin = Math.min(ch.fontSize, prevCh.fontSize);
           // Sentence-terminal plus em-dash is a definitional break ("COMMITTEES.—The…"), not a closed compound ("respond—this").
           if (ch.text === '—' && /[.!?]/.test(prevCh.text)) {
@@ -4361,6 +4408,7 @@ export function groupCharsIntoPage(
             && /[A-Za-z0-9]/.test(ch.text)) {
             wordsInitial.push(currentWord);
             currentWord = [];
+            runningRight = ch.x + ch.inkRight;
             currentWord.push(ch);
             continue;
           }
@@ -4390,11 +4438,11 @@ export function groupCharsIntoPage(
             wordsInitial.push(currentWord);
             currentWord = [];
           // ch.x < prevCh.x is required because an oversized advance width (e.g., a wide curly apostrophe U+2019) can put the next char's x inside the previous glyph's bbox with no real jump.
-          } else if (gap < -ch.fontSize * 0.5 && ch.x < prevCh.x) {
+          } else if (gapBack < -ch.fontSize * 0.5 && ch.x < prevCh.x) {
             wordsInitial.push(currentWord);
             currentWord = [];
           // A backward x with a size increase starts a new small-caps title-case word.
-          } else if (gap < -fontSizeMin * 0.1 && fontSizeMin > 0 && ch.fontSize > prevCh.fontSize * 1.1) {
+          } else if (gapBack < -fontSizeMin * 0.1 && fontSizeMin > 0 && ch.fontSize > prevCh.fontSize * 1.1) {
             wordsInitial.push(currentWord);
             currentWord = [];
           // An oversized ornamental glyph beside body text shares its neighbors' baseline and font family, and its wide bbox swallows the gap, so the size mismatch is the only break signal.
@@ -4422,6 +4470,7 @@ export function groupCharsIntoPage(
             }
           }
         }
+        runningRight = currentWord.length === 0 ? ch.x + ch.inkRight : Math.max(runningRight, ch.x + ch.inkRight);
         currentWord.push(ch);
       }
       if (currentWord.length > 0) wordsInitial.push(currentWord);
@@ -4782,8 +4831,8 @@ export function groupCharsIntoPage(
         if (w.sup && !supOnly) continue;
         for (let cI = 0; cI < w.chars.length; cI++) {
           const c = w.chars[cI];
-          const l = Math.round(c.x);
-          const r = Math.round(c.x + c.width);
+          const l = Math.round(c.x + c.inkLeft);
+          const r = Math.round(c.x + c.inkRight);
           const t = Math.round(c.y - (c.fontInfo.ascent / 1000) * c.fontSize);
           const b = Math.round(c.y - (c.fontInfo.descent / 1000) * c.fontSize);
           if (l < lineLeft) lineLeft = l;
@@ -4866,15 +4915,22 @@ export function groupCharsIntoPage(
             charBottom -= Math.round(supBaselineOffset);
           }
           return new ocr.OcrChar(c.text, {
-            left: Math.round(c.x), top: charTop, right: Math.round(c.x + c.width), bottom: charBottom,
+            left: Math.round(c.x + c.inkLeft), top: charTop, right: Math.round(c.x + c.inkRight), bottom: charBottom,
           });
         });
 
         const wordLang = calcLang(wordText);
         langSet.add(wordLang);
 
-        const wordLeft = Math.round(wordChars[0].x);
-        const wordRight = Math.round(wordChars[wordChars.length - 1].x + wordChars[wordChars.length - 1].width);
+        // The word spans its leftmost and rightmost glyph boxes, which the first and last glyph are not for a right-to-left word or one that ends in a back-kerned mark.
+        let wordLeft = Infinity;
+        let wordRight = -Infinity;
+        for (const c of wordChars) {
+          if (c.x + c.inkLeft < wordLeft) wordLeft = c.x + c.inkLeft;
+          if (c.x + c.inkRight > wordRight) wordRight = c.x + c.inkRight;
+        }
+        wordLeft = Math.round(wordLeft);
+        wordRight = Math.round(wordRight);
 
         const wordBbox = {
           left: wordLeft, top: wordTop, right: wordRight, bottom: wordBottom,

@@ -1,4 +1,4 @@
-import { round6 } from '../utils/miscUtils.js';
+import { langToBcp47, round6 } from '../utils/miscUtils.js';
 import { hocrLineFingerprint } from '../import/convertPageHocr.js';
 
 /**
@@ -384,10 +384,12 @@ export function* writeHocrChunks({
   if (!hasMeta('ocr-capabilities')) metas += `\n  <meta name='ocr-capabilities' content='ocr_page ocr_carea ocr_par ocr_line ocrx_word ocrp_wconf ocrp_lang${usesFont ? ' ocrp_font' : ''}'/>`;
   metas += `\n  <meta name='ocr-number-of-pages' content='${pageArr.length}'/>`;
 
+  const htmlLang = (langToBcp47(dominantLang(pageArr.flatMap((i) => ocrData[i]?.lines ?? []))) ?? 'en-US').split('-')[0];
+
   yield `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"
     "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
-<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="${htmlLang}" lang="${htmlLang}">
  <head>
   <title></title>
   <meta http-equiv="Content-Type" content="text/html;charset=utf-8"/>${metas}

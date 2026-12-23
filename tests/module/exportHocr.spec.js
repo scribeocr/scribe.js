@@ -4,6 +4,7 @@ import {
 import scribe from '../../scribe.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
 import { docPages } from './_pages.js';
+import { docxPart } from './_docx.js';
 
 scribe.opt.workerN = 1;
 scribe.opt.langPath = LANG_PATH;
@@ -173,6 +174,12 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
   let lineOnlyAfterReflow;
   /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
   let lineOnlyLangEdited;
+  /** @type {string} */
+  let lineOnlyAllGerman;
+  /** @type {ArrayBuffer} */
+  let lineOnlyAllGermanDocx;
+  /** @type {string} */
+  let lineOnlyRedacted;
 
   beforeAll(async () => {
     input = await readFileContent(`${ASSETS_PATH}/bill.hocr`);
@@ -268,6 +275,20 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
     lineOnlyFirst.words[0].text = 'EDITED';
     const lineOnlyEdited = /** @type {string} */ (await lineOnlyDoc.exportData('hocr'));
     lineOnlyLangEdited = await scribe.openDocument({ ocrFiles: [new TextEncoder().encode(lineOnlyEdited).buffer] });
+    for (const line of lineOnlyDoc.getPage(0).lines) {
+      for (const word of line.words) {
+        word.lang = 'deu';
+      }
+    }
+    lineOnlyAllGerman = /** @type {string} */ (await lineOnlyDoc.exportData('hocr'));
+    lineOnlyAllGermanDocx = /** @type {ArrayBuffer} */ (await lineOnlyDoc.exportData('docx', { reflow: false }));
+    lineOnlyDoc.addRedactions([{
+      page: 0,
+      bbox: {
+        left: 1118, top: 2913, right: 1461, bottom: 2977,
+      },
+    }]);
+    lineOnlyRedacted = /** @type {string} */ (await lineOnlyDoc.exportData('txt', { reflow: false }));
   });
 
   test('An unedited export returns the uploaded markup', async () => {
@@ -360,6 +381,23 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
     const first = lineOnlyLangEdited.getPage(0).lines[0];
     expect(first.words[0].text, 'the edit did not survive re-import').toBe('EDITED');
     expect([...new Set(first.words.map((word) => word.lang))], 'the words of a rebuilt paragraph-less line lost their language').toEqual(['deu']);
+  });
+
+  test('The root tag of an export declares the dominant language of its words', async () => {
+    expect(unedited, 'an English export does not declare English on its root tag').toContain('<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="en" lang="en">');
+    expect(lineOnlyAllGerman, 'a German document does not declare German on its root tag').toContain('<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="de" lang="de">');
+    expect((lineOnlyAllGerman.match(/class='ocr_par'/g) || []).length, 'a page whose file holds no paragraphs gained one').toBe(0);
+  });
+
+  test('A single-language German document exports a .docx with German defaults and no run-level language', async () => {
+    expect(await docxPart(lineOnlyAllGermanDocx, 'word/styles.xml'), 'the document default of a German document is not de-DE').toContain('<w:lang w:val="de-DE" w:eastAsia="en-US" w:bidi="ar-SA"/>');
+    expect(await docxPart(lineOnlyAllGermanDocx, 'word/settings.xml'), 'the theme font language of a German document is not de-DE').toContain('<w:themeFontLang w:val="de-DE"/>');
+    expect(await docxPart(lineOnlyAllGermanDocx, 'word/document.xml'), 'a single-language document carries run-level language tags').not.toContain('<w:lang');
+  });
+
+  test('A redaction mark removes the word it covers and keeps a word of the line above that its box only touches', () => {
+    expect(lineOnlyRedacted.split('\n').slice(24, 26), 'a mark made from the box of "Company’s" must remove that word alone: "Hh" in the line above shares an edge with the mark and no area')
+      .toEqual(['2 i Hh ak', 'Proposed Address of the Registered Office in Hong Kong']);
   });
 
   test('Lines and paragraphs of an upload carry their own ids in memory, apart from the ids the file gives them', async () => {

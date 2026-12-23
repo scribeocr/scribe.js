@@ -228,9 +228,13 @@ describe('Check export for .pdf files.', () => {
       const exportedPdf = await doc.exportData('pdf');
       /** @type {?ArrayBuffer} */
       let inkedPdf = null;
+      /** @type {?ArrayBuffer} */
+      let inkedPage0Pdf = null;
       if (mode === 'invis') {
         doc.addInk(0, { strokes: [[[100, 100], [200, 130], [300, 100]]], width: 3 });
         inkedPdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf'));
+        // This source is linearized, so its whole-document export rebuilds and only a page subset reaches the incremental writer.
+        inkedPage0Pdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { pageArr: [0] }));
       }
 
       await doc.clear();
@@ -276,6 +280,13 @@ describe('Check export for .pdf files.', () => {
         expect(inkedPages[0].lines.reduce((n, line) => n + line.words.length, 0),
           'a page rewritten for a fill item with no replacement text layer keeps its existing invisible OCR layer').toBe(187);
         await inked.close();
+      }
+      if (inkedPage0Pdf) {
+        const inkedPage0 = await scribe.openDocument({ pdfFiles: [inkedPage0Pdf] });
+        const page0 = docPages(inkedPage0).length ? docPages(inkedPage0) : docPages(inkedPage0, 'pdf');
+        expect((page0[0]?.lines ?? []).reduce((n, line) => n + line.words.length, 0),
+          'a page the incremental writer rewrites for a fill item with no replacement text layer keeps its existing invisible OCR layer').toBe(187);
+        await inkedPage0.close();
       }
 
       scribe.ScribeDoc.defaults.displayMode = 'invis';
@@ -848,6 +859,27 @@ describe('Check export for .pdf files.', () => {
     expect(subsetId !== null, 'a rebuild export must write a file identifier').toBe(true);
     expect(subsetId.map((element) => element.length), 'each file identifier element must be 16 bytes of hex').toEqual([32, 32]);
     expect(subsetId[1] === subsetId[0], 'the changing /ID element must differ from the permanent one after the overlay update').toBe(false);
+
+    doc.addRedactions([{
+      page: 0,
+      bbox: {
+        left: 455, top: 3039, right: 612, bottom: 3095,
+      },
+    }]);
+    const markedText = /** @type {string} */ (await doc.exportData('txt', { minPage: 0, maxPage: 0, reflow: false }));
+    expect(markedText.split('\n').slice(42, 44), 'a mark made from the box of "species" must remove that word alone: "[6]" in the line below shares an edge with the mark and no area')
+      .toEqual(['The bulbous also have 2–10 narrow leaves growing', 'from the bulb. [6]']);
+    doc.removeRedactions();
+    doc.addRedactions([{
+      page: 0,
+      bbox: {
+        left: 455, top: 3095, right: 612, bottom: 3095,
+      },
+    }]);
+    const edgeText = /** @type {string} */ (await doc.exportData('txt', { minPage: 0, maxPage: 0, reflow: false }));
+    expect(edgeText.split('\n').slice(42, 44), 'a mark with no height on the edge two lines share must remove nothing from the text export')
+      .toEqual(['The bulbous species also have 2–10 narrow leaves growing', 'from the bulb. [6]']);
+    doc.removeRedactions();
 
     await doc.clear();
     scribe.ScribeDoc.defaults.usePDFText.native.main = true;
@@ -2328,10 +2360,14 @@ describe('Check deleting one of two visually-overlapping text layers removes onl
   let reDoc;
   /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
   let editDoc;
+  /** @type {Array<[number, number]>} */
+  let applBoxes;
 
   beforeAll(async () => {
     scribe.ScribeDoc.defaults.usePDFText.native.main = true;
     editDoc = await scribe.openDocument([`${ASSETS_PATH}/online-articles-text-overlap.pdf`]);
+    // The page draws this word's glyphs again as halo copies at offset pens, and the copy drawn last does not reach furthest right.
+    applBoxes = editDoc.getPage(8).lines.flatMap((l) => l.words).filter((w) => w.text === 'Appl').map((w) => [w.bbox.left, w.bbox.right]);
     const find = (n, prefix) => {
       const line = editDoc.getPage(n).lines.find((l) => lineText(l).startsWith(prefix));
       if (!line) throw new Error(`fixture line not found on page ${n}: ${prefix}`);
@@ -2381,6 +2417,10 @@ describe('Check deleting one of two visually-overlapping text layers removes onl
   test('Pages whose only sizeable image sits wholly above the page are not autoDeep OCR candidates', () => {
     const selected = selectOcrPages(editDoc.inputData.pageStats, editDoc.inputData.pdfType, 'autoDeep');
     expect(selected.map((v, i) => (v ? i : -1)).filter((i) => i >= 0), 'an image placed entirely off the page selected its page for autoDeep OCR').toEqual([3, 11, 12, 13]);
+  });
+
+  test('A word drawn as overlapping glyph copies has a box that spans every copy', () => {
+    expect(applBoxes, 'the box of a word drawn as overlapping glyph copies ends short of its widest copy').toEqual([[1449, 1531]]);
   });
 
   test('The HTML article keeps bold around a link whose neighbors are bold', async () => {

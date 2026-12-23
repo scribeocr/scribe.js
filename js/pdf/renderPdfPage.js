@@ -42,6 +42,7 @@ import {
   rebuildFontFromGlyphs, buildFontFromCFF, convertType1ToOTFNew,
 } from './fonts/convertFontToOTF.js';
 import { ca } from '../canvasAdapter.js';
+import opentype from '../font-parser/src/index.js';
 import { crc32 } from '../utils/byteStream.js';
 import { ensureSubstituteFacesForRecords, substituteFaceResourceEntries } from './substituteFaces.js';
 
@@ -239,6 +240,7 @@ async function convertAndRegisterFont(
       if (cached.fontMatrix && fontObj.type1) fontObj.type1.fontMatrix = cached.fontMatrix;
       // All glyph outlines are empty (a metrics-only subset), so flag the fresh fontObj to make the draw path suppress its glyphs.
       if (cached.allGlyphsEmpty) fontObj.allGlyphsEmpty = true;
+      fontObj.drawnKeys = cached.drawnKeys;
       return;
     }
   }
@@ -281,15 +283,31 @@ async function convertAndRegisterFont(
   let cidCollisions = null;
   let fontMatrix = null;
   let registered = false;
+  /** @type {Set<number>|undefined} Code points mapped to drawable glyphs by the registered font face. */
+  let keys;
 
   // OTTO (OpenType/CFF) — try direct load, fall back to CFF extraction
   const isOTTO = fontBytes.length >= 4 && fontBytes[0] === 0x4F && fontBytes[1] === 0x54
     && fontBytes[2] === 0x54 && fontBytes[3] === 0x4F;
   if (isOTTO) {
+    // Parse the cmap in its own try/catch so a cmap parse error does not trigger the CFF fallback.
+    /** @type {Set<number>} */
+    const ottoKeys = new Set();
+    try {
+      const view = new DataView(ab);
+      const dir = opentype.readSfntTableDirectory(view);
+      if (dir.cmap) {
+        const map = opentype.parseCmapTable(view, dir.cmap.offset).glyphIndexMap;
+        for (const code of Object.keys(map)) {
+          if (map[code] > 0 && Number(code) > 0) ottoKeys.add(Number(code));
+        }
+      }
+    } catch { /* ignore */ }
     try {
       const face = loadFontFace(familyName, 'normal', 'normal', ab);
       await face.loaded;
       registered = true;
+      keys = ottoKeys;
       if (cacheKey != null) objCache.fontBytesCache.set(cacheKey, { bytes: ab, kind: 'original' });
     } catch (_e) {
       const numT = (fontBytes[4] << 8) | fontBytes[5];
@@ -309,6 +327,7 @@ async function convertAndRegisterFont(
                 usesPUA = result.usesPUA;
                 cidCollisions = result.cidCollisions;
                 registered = true;
+                keys = result.keys;
                 if (cacheKey != null) objCache.fontBytesCache.set(cacheKey, { bytes: result.otfData, kind: 'rebuilt' });
               } catch (_e2) { /* */ }
             }
@@ -329,6 +348,7 @@ async function convertAndRegisterFont(
         usesPUA = result.usesPUA;
         cidCollisions = result.cidCollisions;
         registered = true;
+        keys = result.keys;
         if (cacheKey != null) objCache.fontBytesCache.set(cacheKey, { bytes: result.otfData, kind: 'rebuilt' });
       } catch (cffErr) {
         console.warn(`[renderPdfPage] CFF OTF load failed for "${fontObj.baseName}":`, cffErr);
@@ -347,6 +367,7 @@ async function convertAndRegisterFont(
         if (fontMatrix && fontObj.type1) fontObj.type1.fontMatrix = fontMatrix;
         usesPUA = type1Result.usesPUA;
         registered = true;
+        keys = type1Result.keys;
         if (cacheKey != null) objCache.fontBytesCache.set(cacheKey, { bytes: type1Result.otfData, kind: 'rebuilt' });
       } catch (_e) { /* OTF load failed */ }
     }
@@ -387,6 +408,7 @@ async function convertAndRegisterFont(
         cmapType = rebuilt.cmapType || null;
         cidCollisions = rebuilt.cidCollisions;
         registered = true;
+        keys = rebuilt.keys;
         if (cacheKey != null) objCache.fontBytesCache.set(cacheKey, { bytes: rebuilt.otfData, kind: 'rebuilt' });
       } catch (_e) {
         console.warn(`[renderPdfPage] Rebuilt TrueType font FAILED for "${fontObj.baseName}" (${rebuilt.otfData.byteLength} bytes):`, _e?.message || _e);
@@ -394,6 +416,7 @@ async function convertAndRegisterFont(
     }
   }
 
+  fontObj.drawnKeys = registered ? keys : undefined;
   if (registered) {
     registeredFontNames.set(fontTag, familyName);
     if (usesPUA) cidPUATags.add(fontTag);
@@ -413,6 +436,7 @@ async function convertAndRegisterFont(
       cidCollisions,
       fontMatrix,
       allGlyphsEmpty: fontObj.allGlyphsEmpty,
+      drawnKeys: fontObj.drawnKeys,
     });
   }
 }
@@ -4890,7 +4914,7 @@ async function renderSMaskToCanvas(smaskInfo, objCache, canvasWidth, canvasHeigh
         : `${style} ${weight} 1px "${op.fontFamily}"`;
       maskCtx.textBaseline = 'alphabetic';
       let hScale = 1;
-      if (op.pdfGlyphWidth !== undefined) {
+      if (op.pdfGlyphWidth !== undefined && op.pdfGlyphWidth > 0) {
         const mw = maskCtx.measureText(op.text).width;
         if (mw > 0) {
           hScale = op.pdfGlyphWidth / (1000 * mw);
@@ -6351,7 +6375,7 @@ export async function renderPdfPageAsImage(
         mctx.font = /[",]/.test(op.fontFamily) ? `1px ${op.fontFamily}` : `1px "${op.fontFamily}"`;
         const mw = mctx.measureText(op.text).width || 0;
         let hScale = 1;
-        if (op.pdfGlyphWidth !== undefined && mw > 0) {
+        if (op.pdfGlyphWidth !== undefined && op.pdfGlyphWidth > 0 && mw > 0) {
           hScale = op.pdfGlyphWidth / (1000 * mw);
           if (!/^"?_pdf_/.test(op.fontFamily) && hScale > 2.0) hScale = 1;
         }
@@ -6362,7 +6386,10 @@ export async function renderPdfPageAsImage(
         const d = op.d * scale;
         const e = (op.x - boxOriginX) * scale;
         const f = (pageHeightPts + boxOriginY - op.y) * scale;
-        for (const corner of [[-0.2, -1.3], [mw + 0.2, -1.3], [-0.2, 0.5], [mw + 0.2, 0.5]]) {
+        // Pad zero-advance glyphs by an extra em on each side so combining marks drawn left or right of the origin are not clipped by groups or soft masks.
+        const lx0 = mw > 0 ? -0.2 : -1.2;
+        const lx1 = mw > 0 ? mw + 0.2 : 1.2;
+        for (const corner of [[lx0, -1.3], [lx1, -1.3], [lx0, 0.5], [lx1, 0.5]]) {
           const px = a * corner[0] + c * corner[1] + e;
           const py = b * corner[0] + d * corner[1] + f;
           if (px < minX) minX = px;
@@ -6430,9 +6457,10 @@ export async function renderPdfPageAsImage(
       for (const ch of chars) {
         mctx.font = /[",]/.test(ch.fontFamily) ? `1px ${ch.fontFamily}` : `1px "${ch.fontFamily}"`;
         const w = mctx.measureText(ch.text).width || 0;
-        // 1px font. Glyphs can reach past the advance width and ~1.3 em above /
-        // ~0.5 em below the baseline. Over-enclose so no glyph is ever clipped.
-        const corners = [[-0.2, -1.3], [w + 0.2, -1.3], [-0.2, 0.5], [w + 0.2, 0.5]];
+        // Pad zero-advance glyphs by an extra em on each side so combining marks drawn left or right of the origin are not clipped.
+        const lx0 = w > 0 ? -0.2 : -1.2;
+        const lx1 = w > 0 ? w + 0.2 : 1.2;
+        const corners = [[lx0, -1.3], [lx1, -1.3], [lx0, 0.5], [lx1, 0.5]];
         for (let ci = 0; ci < 4; ci++) {
           const lx = corners[ci][0];
           const ly = corners[ci][1];
@@ -6738,7 +6766,7 @@ export async function renderPdfPageAsImage(
             : `${style} ${weight} 1px "${pop.fontFamily}"`;
           tileCtx.textBaseline = 'alphabetic';
           let tileHScale = 1;
-          if (pop.pdfGlyphWidth !== undefined) {
+          if (pop.pdfGlyphWidth !== undefined && pop.pdfGlyphWidth > 0) {
             const mw = tileCtx.measureText(pop.text).width;
             if (mw > 0) {
               tileHScale = pop.pdfGlyphWidth / (1000 * mw);
@@ -7482,7 +7510,7 @@ export async function renderPdfPageAsImage(
       // Scale glyph width to match PDF-specified width when using a substitute font.
       // Cap at 2.0× to reject CJK-on-Latin mismatches and TJ-compensated wide Widths.
       let hScale = 1;
-      if (op.pdfGlyphWidth !== undefined) {
+      if (op.pdfGlyphWidth !== undefined && op.pdfGlyphWidth > 0) {
         const measuredWidth = rCtx.measureText(op.text).width;
         if (measuredWidth > 0) {
           hScale = op.pdfGlyphWidth / (1000 * measuredWidth);

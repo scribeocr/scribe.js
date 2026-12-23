@@ -573,6 +573,8 @@ function glyphOutlineReader(fontInfo) {
             unitsPerEm,
             codeToGid,
             symbolCmap,
+            hmtxOffset: dir.hmtx ? dir.hmtx.offset : -1,
+            numHMetrics: dir.hhea && dir.hhea.offset + 36 <= data.byteLength ? data.getUint16(dir.hhea.offset + 34) : 0,
           };
         }
       }
@@ -608,17 +610,12 @@ function glyphOutlineIndex(reader, fontInfo, charCode) {
 }
 
 /**
- * Read a glyph's outline bounding box from the embedded TrueType `glyf` table.
- * Coordinates are in em units, with `x` from the pen origin and `y` upward from the baseline.
- * @param {Object} fontInfo
- * @param {number} charCode
- * @returns {?{left: number, right: number, yMin: number, yMax: number}} `null` when no non-empty TrueType outline is available.
+ * A glyph's outline bounding box from the `glyf` table, in em units from the pen and the baseline.
+ * @param {NonNullable<ReturnType<typeof glyphOutlineReader>>} reader
+ * @param {number} gid
+ * @returns {?{left: number, right: number, yMin: number, yMax: number}} null for an empty or unreadable entry.
  */
-export function glyphInkBox(fontInfo, charCode) {
-  const reader = glyphOutlineReader(fontInfo);
-  if (!reader) return null;
-  const gid = glyphOutlineIndex(reader, fontInfo, charCode);
-  if (gid < 0) return null;
+function glyfInkBox(reader, gid) {
   const { data } = reader;
   const start = reader.longLoca
     ? data.getUint32(reader.locaOffset + gid * 4)
@@ -635,6 +632,20 @@ export function glyphInkBox(fontInfo, charCode) {
     right: data.getInt16(entry + 6) / upem,
     yMax: data.getInt16(entry + 8) / upem,
   };
+}
+
+/**
+ * Read a glyph's outline bounding box from the embedded TrueType `glyf` table.
+ * Coordinates are in em units, with `x` from the pen origin and `y` upward from the baseline.
+ * @param {Object} fontInfo
+ * @param {number} charCode
+ * @returns {?{left: number, right: number, yMin: number, yMax: number}} `null` when no non-empty TrueType outline is available.
+ */
+export function glyphInkBox(fontInfo, charCode) {
+  const reader = glyphOutlineReader(fontInfo);
+  if (!reader) return null;
+  const gid = glyphOutlineIndex(reader, fontInfo, charCode);
+  return gid < 0 ? null : glyfInkBox(reader, gid);
 }
 
 /**
@@ -658,6 +669,154 @@ export function glyphOutlineEmpty(fontInfo, charCode) {
   if (end === start) return true;
   if (end - start < 10 || reader.glyfOffset + end > data.byteLength) return null;
   return data.getInt16(reader.glyfOffset + start) === 0;
+}
+
+/** Per-font program readers for zero-advance glyph spans, built on first use. */
+const zeroAdvanceReaders = new WeakMap();
+
+/**
+ * Return the horizontal ink span and font-program advance for a zero-advance character code.
+ * Values are in thousandths of text space relative to the pen origin.
+ * `adv` is the embedded font's glyph advance or standard font width, or 0 if unavailable.
+ * `left` is the outline's left edge when it overhangs left of the pen, or 0 otherwise.
+ * `right` is `adv` when positive, or the outline's right edge otherwise.
+ * @param {Object} fontInfo
+ * @param {number} charCode
+ * @returns {?{left: number, right: number, adv: number}} `null` when no glyph outline or standard width is available.
+ */
+export function zeroAdvanceGlyphSpan(fontInfo, charCode) {
+  const cached = fontInfo.glyphVisualWidths?.get(charCode);
+  if (cached !== undefined) return cached;
+  let span = null;
+  const program = fontInfo.type0?.fontFile || fontInfo.type1?.fontFile;
+  const drawn = fontInfo.encodingUnicode?.get(charCode) ?? fontInfo.toUnicode?.get(charCode);
+  const inDifferences = !!(fontInfo.differences && fontInfo.differences[charCode] !== undefined);
+  try {
+    if (!program) {
+      let widths = zeroAdvanceReaders.get(fontInfo);
+      if (widths === undefined) {
+        widths = new Map();
+        if (applyStandardFontWidths(fontInfo.baseName, widths) === null) widths = null;
+        zeroAdvanceReaders.set(fontInfo, widths);
+      }
+      const ch = drawn ?? String.fromCharCode(charCode);
+      const w = widths ? widths.get(win1252Chars.indexOf(ch) + 32) : undefined;
+      if (w > 0) span = { left: 0, right: w, adv: w };
+    } else if ((program[0] === 0 && program[1] === 1) || (program[0] === 0x74 && program[1] === 0x72)) {
+      const reader = glyphOutlineReader(fontInfo);
+      if (reader) {
+        // `glyphOutlineIndex` indexes `codeToGid` by raw `charCode`, which can miss or pick the wrong glyph in a Unicode cmap, so try `drawn` first.
+        let gid = -1;
+        if (!fontInfo.type0 && reader.codeToGid && !reader.symbolCmap && drawn) gid = reader.codeToGid[/** @type {number} */ (drawn.codePointAt(0))] ?? -1;
+        if (!(gid > 0 && gid < reader.numGlyphs)) gid = glyphOutlineIndex(reader, fontInfo, charCode);
+        if (gid >= 0) {
+          const ink = glyfInkBox(reader, gid);
+          let adv = 0;
+          if (reader.hmtxOffset >= 0 && reader.numHMetrics > 0) {
+            const at = reader.hmtxOffset + Math.min(gid, reader.numHMetrics - 1) * 4;
+            if (at + 2 <= reader.data.byteLength) adv = Math.round(reader.data.getUint16(at) / reader.unitsPerEm * 1000);
+          }
+          if (ink || adv > 0) {
+            span = {
+              left: ink && ink.left < 0 ? Math.round(ink.left * 1000) : 0,
+              right: adv > 0 ? adv : Math.round((ink ? ink.right : 0) * 1000),
+              adv,
+            };
+          }
+        }
+      }
+    } else if ((program[0] === 1 && program[1] === 0) || (program[0] === 0x4F && program[1] === 0x54)) {
+      let reader = zeroAdvanceReaders.get(fontInfo);
+      if (reader === undefined) {
+        reader = null;
+        let cff = program;
+        let cmap = null;
+        if (program[0] === 0x4F) {
+          const view = new DataView(program.buffer, program.byteOffset, program.byteLength);
+          const dir = opentype.readSfntTableDirectory(view);
+          cff = dir['CFF '] ? program.subarray(dir['CFF '].offset, dir['CFF '].offset + dir['CFF '].length) : null;
+          if (!fontInfo.type0 && dir.cmap) cmap = opentype.parseCmapTable(view, dir.cmap.offset);
+        }
+        const summary = cff ? parseCFFSummary(cff) : null;
+        if (summary && summary.ok) {
+          const shell = {
+            tables: {}, encoding: null, isCIDFont: false, unitsPerEm: 1000,
+          };
+          opentype.parseCFFTable(new DataView(cff.buffer, cff.byteOffset, cff.byteLength), 0, shell);
+          // CIDFontType0C fonts can store their real FontMatrix in `_fdArray` while `topDict` keeps the default, so check `_fdArray` first.
+          const top = shell.tables.cff.topDict;
+          const fdFm = shell.isCIDFont && top._fdArray && top._fdArray.length > 0 ? top._fdArray[0].fontMatrix?.[0] : undefined;
+          const fm = fdFm > 0 && fdFm < 1 ? fdFm : top.fontMatrix?.[0];
+          const gidByName = new Map();
+          if (summary.charsetNames) for (let gi = summary.charsetNames.length - 1; gi > 0; gi--) gidByName.set(summary.charsetNames[gi], gi);
+          reader = {
+            glyphs: shell.glyphs,
+            upm: fm > 0 && fm < 1 ? Math.round(1 / fm) : 1000,
+            nGlyphs: summary.nGlyphs,
+            isCID: summary.isCID,
+            cidToGID: summary.cidToGID || null,
+            builtinEnc: summary.cffEncoding?.encoding || null,
+            gidByName,
+            cmap,
+          };
+        }
+        zeroAdvanceReaders.set(fontInfo, reader);
+      }
+      if (reader) {
+        let gid;
+        if (fontInfo.type0) {
+          const cid = fontInfo.charCodeToCID?.get(charCode) ?? charCode;
+          const cidToGid = fontInfo.type0.cidToGidMap;
+          if (cidToGid instanceof Uint8Array) gid = cid * 2 + 1 < cidToGid.length ? (cidToGid[cid * 2] << 8) | cidToGid[cid * 2 + 1] : undefined;
+          else gid = reader.isCID && reader.cidToGID ? reader.cidToGID.get(cid) : cid;
+        } else {
+          // Custom CFF encodings from `parseCFFSummary` store zero-based glyph indices, so add 1 to numeric `builtin` entries to get the GID.
+          gid = reader.gidByName.get(fontInfo.charCodeToGlyphName?.get(charCode));
+          const builtin = reader.builtinEnc && !inDifferences ? reader.builtinEnc[charCode] : undefined;
+          if (gid === undefined && typeof builtin === 'string') gid = reader.gidByName.get(builtin);
+          if (gid === undefined && typeof builtin === 'number') gid = builtin + 1;
+          if (gid === undefined && reader.cmap) {
+            const map = reader.cmap.glyphIndexMap;
+            if (reader.cmap.platformID === 3 && reader.cmap.encodingID === 0) gid = map[0xF000 | charCode] ?? map[charCode];
+            else if (drawn) gid = map[/** @type {number} */ (drawn.codePointAt(0))];
+          }
+        }
+        if (gid > 0 && gid < reader.nGlyphs) {
+          const glyph = reader.glyphs.get(gid);
+          // Reading the lazy path getter parses the charstring, which populates advanceWidth.
+          if (glyph.path.commands.length) {
+            const box = glyph.getBoundingBox();
+            const adv = Math.max(0, Math.round((glyph.advanceWidth || 0) / reader.upm * 1000));
+            const x1 = Math.round((box.x1 || 0) / reader.upm * 1000);
+            span = { left: x1 < 0 ? x1 : 0, right: adv > 0 ? adv : Math.round((box.x2 || 0) / reader.upm * 1000), adv };
+          }
+        }
+      }
+    } else if (program[0] === 0x25 || program[0] === 0x80) {
+      let reader = zeroAdvanceReaders.get(fontInfo);
+      if (reader === undefined) {
+        const parsed = opentype.parseType1Font(program);
+        const fm = parsed ? parsed.fontMatrix?.[0] : undefined;
+        reader = parsed ? { glyphs: parsed.glyphs, encoding: parsed.encoding, upm: fm > 0 && fm < 1 ? Math.round(1 / fm) : 1000 } : null;
+        zeroAdvanceReaders.set(fontInfo, reader);
+      }
+      if (reader) {
+        // Match convertType1ToOTFNew by falling back to the font's encoding outside /Differences when the program lacks that glyph, not only when the lookup misses.
+        let name = fontInfo.charCodeToGlyphName?.get(charCode);
+        if (!reader.glyphs.has(name) && !inDifferences) name = reader.encoding.get(charCode);
+        const glyph = reader.glyphs.get(name);
+        if (glyph && glyph.path && glyph.path.commands && glyph.path.commands.length) {
+          const box = glyph.path.getBoundingBox();
+          const adv = Math.max(0, Math.round((glyph.advanceWidth || 0) / reader.upm * 1000));
+          const x1 = Math.round((box.x1 || 0) / reader.upm * 1000);
+          span = { left: x1 < 0 ? x1 : 0, right: adv > 0 ? adv : Math.round((box.x2 || 0) / reader.upm * 1000), adv };
+        }
+      }
+    }
+  } catch { /* ignore unreadable font program */ }
+  if (!fontInfo.glyphVisualWidths) fontInfo.glyphVisualWidths = new Map();
+  fontInfo.glyphVisualWidths.set(charCode, span);
+  return span;
 }
 
 /**
@@ -2406,52 +2565,6 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
             const fontFile = objCache.getStreamBytes(Number(ffMatch[1]));
             if (fontFile) type1Info = { fontFile };
 
-            // Some subsetters emit zero or missing /Widths for drawn CFF glyphs, which parseDrawOps skips unless backfilled from the charstrings.
-            if (fontFile && fontFile[0] === 1 && fontFile[1] === 0
-              && ([...widths.values()].some((w) => !w)
-                || (differences && Object.keys(differences).some((k) => widths.get(Number(k)) === undefined)))) {
-              cffSummary = parseCFFSummary(fontFile);
-              const charset = cffSummary.charsetNames;
-              if (cffSummary.ok && !cffSummary.isCID && charset) {
-                try {
-                  const shell = {
-                    tables: {}, encoding: null, isCIDFont: false, unitsPerEm: 1000,
-                  };
-                  let upm = 0;
-                  const builtinEnc = cffSummary.cffEncoding?.encoding;
-                  const codes = new Set(widths.keys());
-                  if (differences) for (const k of Object.keys(differences)) codes.add(Number(k));
-                  if (builtinEnc) for (const k of Object.keys(builtinEnc)) codes.add(Number(k));
-                  for (const code of codes) {
-                    if (widths.get(code)) continue;
-                    let gid;
-                    const diffName = differences && differences[code];
-                    if (diffName) {
-                      const i = charset.indexOf(diffName);
-                      if (i > 0) gid = i;
-                    } else if (builtinEnc && builtinEnc[code] !== undefined) {
-                      gid = builtinEnc[code] + 1;
-                    }
-                    if (!gid || gid <= 0 || gid >= cffSummary.nGlyphs) continue;
-                    // Predefined CFF encodings store glyph names and `""` in `builtinEnc`, so `builtinEnc[code] + 1` yields strings like `"space1"` or `"1"`.
-                    // `GlyphSet.get` coerces `"1"` to glyph 1 and returns `undefined` on other strings, which would throw at `glyph.path` and exit the `try` block.
-                    if (Number.isNaN(Number(gid))) break;
-                    if (upm === 0) {
-                      opentype.parseCFFTable(new DataView(fontFile.buffer, fontFile.byteOffset, fontFile.byteLength), 0, shell);
-                      const fmScale = shell.tables.cff.topDict.fontMatrix?.[0];
-                      upm = fmScale > 0 && fmScale < 1 ? Math.round(1 / fmScale) : 1000;
-                    }
-                    const glyph = shell.glyphs.get(gid);
-                    // Reading the lazy `path` getter parses the charstring, which populates advanceWidth.
-                    const { commands } = glyph.path;
-                    if (!commands.length) continue;
-                    let adv = Math.round((glyph.advanceWidth || 0) / upm * 1000);
-                    if (adv <= 0) adv = Math.round((glyph.getBoundingBox().x2 || 0) / upm * 1000);
-                    if (adv > 0) widths.set(code, adv);
-                  }
-                } catch { /* on any parse or glyph error, leave widths as-is */ }
-              }
-            }
           }
 
           if (ff2Match && type1Info?.fontFile && toUnicode.size === 0 && encodingUnicode.size === 0) {
@@ -2595,7 +2708,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
               widths.set(charCode, glyph.advanceWidth * type3Info.fontMatrix[0] * 1000);
               if (glyph.placeholderD1 && glyph.bbox && glyph.bbox.x1 > 0) {
                 if (!glyphVisualWidths) glyphVisualWidths = new Map();
-                glyphVisualWidths.set(charCode, glyph.bbox.x1 * type3Info.fontMatrix[0] * 1000);
+                glyphVisualWidths.set(charCode, { left: 0, right: glyph.bbox.x1 * type3Info.fontMatrix[0] * 1000 });
               }
               if (!toUnicode.has(charCode)) {
                 if (glyph.bbox === null) {

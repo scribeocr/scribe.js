@@ -1,48 +1,5 @@
 import ocr from '../objects/ocrObjects.js';
-
-/**
- * Converts Tesseract language codes to ISO 639-2 codes for ALTO XML
- * @param {string} tesseractLang
- */
-function tesseractToISO6392(tesseractLang) {
-  const langMap = {
-    eng: 'en-US',
-    fra: 'fr-FR',
-    deu: 'de-DE',
-    spa: 'es-ES',
-    ita: 'it-IT',
-    por: 'pt-PT',
-    nld: 'nl-NL',
-    rus: 'ru-RU',
-    pol: 'pl-PL',
-    ces: 'cs-CZ',
-    slk: 'sk-SK',
-    ukr: 'uk-UA',
-    hun: 'hu-HU',
-    ron: 'ro-RO',
-    hrv: 'hr-HR',
-    srp: 'sr-RS',
-    bul: 'bg-BG',
-    slv: 'sl-SI',
-    cat: 'ca-ES',
-    dan: 'da-DK',
-    fin: 'fi-FI',
-    nor: 'no-NO',
-    swe: 'sv-SE',
-    tur: 'tr-TR',
-    ell: 'el-GR',
-    ara: 'ar-SA',
-    heb: 'he-IL',
-    hin: 'hi-IN',
-    jpn: 'ja-JP',
-    kor: 'ko-KR',
-    chi_sim: 'zh-CN',
-    chi_tra: 'zh-TW',
-    tha: 'th-TH',
-    vie: 'vi-VN',
-  };
-  return langMap[tesseractLang] || tesseractLang;
-}
+import { langToBcp47 } from '../utils/miscUtils.js';
 
 /**
  * Export OCR data to ALTO XML (v2.0).
@@ -230,7 +187,7 @@ export function* writeAltoChunks({
         altoOut += `HEIGHT="${blockHeight}" WIDTH="${blockWidth}" `;
         altoOut += `VPOS="${blockTop}" HPOS="${blockLeft}"`;
         if (blockLang) {
-          altoOut += ` language="${tesseractToISO6392(blockLang)}"`;
+          altoOut += ` language="${langToBcp47(blockLang) || blockLang}"`;
         }
         if (blockStyleRef) {
           altoOut += ` STYLEREFS="${blockStyleRef}"`;
@@ -285,7 +242,7 @@ export function* writeAltoChunks({
         if (wordObj.lang) {
           // Only add language if it differs from the block-level language
           if (wordObj.lang !== blockLang) {
-            langAttr = ` language="${tesseractToISO6392(wordObj.lang)}"`;
+            langAttr = ` language="${langToBcp47(wordObj.lang) || wordObj.lang}"`;
           }
         }
 

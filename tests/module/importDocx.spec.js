@@ -5,6 +5,7 @@ import scribe from '../../scribe.js';
 import { parseParagraphs } from '../../js/import/convertDocDocx.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
 import { docPages } from './_pages.js';
+import { docxPart } from './_docx.js';
 
 /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
 let doc;
@@ -52,7 +53,10 @@ describe('Check export -> import round-trip for docx files.', () => {
 
     const originalText = docPages(doc).map((page) => page.lines.map((line) => line.words.map((word) => word.text).join(' ')).join('\n')).join('\n\n');
 
-    const docxData = await doc.exportData('docx');
+    const docxData = /** @type {ArrayBuffer} */ (await doc.exportData('docx'));
+    expect(await docxPart(docxData, 'word/styles.xml'), 'an English export does not declare en-US as the document language').toContain('<w:lang w:val="en-US" w:eastAsia="en-US" w:bidi="ar-SA"/>');
+    expect(await docxPart(docxData, 'word/settings.xml'), 'an English export does not declare en-US as the theme font language').toContain('<w:themeFontLang w:val="en-US"/>');
+    expect(await docxPart(docxData, 'word/document.xml'), 'an English export carries run-level language tags').not.toContain('<w:lang');
     const docxFile = new File([docxData], 'test.docx', { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
 
     await scribe.terminate();
@@ -326,6 +330,28 @@ describe('Check iris.docx import extracts footnotes and paragraph types.', () =>
     const entry = (await zipReader.getEntries()).find((e) => e.filename === 'word/document.xml');
     const documentXml = await entry?.getData?.(new zipModule.TextWriter());
     expect(documentXml, 'a heading numbered by its Word style keeps its number, in the font of its text, in the Word export')
+      .toContain('<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+        + '<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr><w:t xml:space="preserve">1 </w:t></w:r>'
+        + '<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr><w:t xml:space="preserve">Overview</w:t></w:r></w:p>');
+  });
+
+  test('Should tag the runs of a German heading and a French word with their languages in the Word export of iris.docx', async () => {
+    const titleWords = doc.getPage(0).pars[0].lines.flatMap((line) => line.words);
+    const flowering = /** @type {import('../../js/objects/ocrObjects.js').OcrWord} */ (doc.getPage(0).lines.flatMap((line) => line.words).find((word) => word.text === 'flowering'));
+    for (const word of titleWords) word.lang = 'deu';
+    flowering.lang = 'fr-FR';
+    const docxData = /** @type {ArrayBuffer} */ (await doc.exportData('docx'));
+    for (const word of [...titleWords, flowering]) word.lang = 'eng';
+    const stylesXml = await docxPart(docxData, 'word/styles.xml');
+    const documentXml = /** @type {string} */ (await docxPart(docxData, 'word/document.xml'));
+    expect(stylesXml, 'a German heading in an English document moved the document default off en-US').toContain('<w:lang w:val="en-US" w:eastAsia="en-US" w:bidi="ar-SA"/>');
+    expect(stylesXml, 'a paragraph in another language produced a custom style').not.toContain('w:customStyle');
+    const titleXml = documentXml.split('</w:p>').find((par) => par.includes('>Iris</w:t>'));
+    expect(titleXml, 'the German title lost its Heading1 style').toContain('<w:pStyle w:val="Heading1"/>');
+    expect((titleXml?.match(/<w:r>/g) || []).length, 'the title paragraph does not hold its two words as two runs').toBe(2);
+    expect((titleXml?.match(/<w:lang w:val="de-DE"\/>/g) || []).length, 'the runs of a German heading do not carry de-DE').toBe(2);
+    expect(documentXml, 'a word tagged with a BCP-47 language does not carry it on its run').toContain('<w:lang w:val="fr-FR"/></w:rPr><w:t xml:space="preserve"> flowering</w:t>');
+    expect(documentXml, 'the English heading gained a language tag')
       .toContain('<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
         + '<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr><w:t xml:space="preserve">1 </w:t></w:r>'
         + '<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr><w:t xml:space="preserve">Overview</w:t></w:r></w:p>');

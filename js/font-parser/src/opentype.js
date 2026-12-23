@@ -249,20 +249,12 @@ function writeUint32(d, pos, v) {
 export function makeCmapTable(glyphs) {
   let needFormat12 = false;
   let i;
-
-  for (i = glyphs.length - 1; i > 0; i -= 1) {
-    const g = glyphs.get(i);
-    if (g.unicode > 65535) {
-      needFormat12 = true;
-      break;
-    }
-  }
-
   const rawEntries = [];
   for (i = 0; i < glyphs.length; i += 1) {
     const glyph = glyphs.get(i);
     for (let j = 0; j < glyph.unicodes.length; j += 1) {
       rawEntries.push({ unicode: glyph.unicodes[j], glyphIndex: i });
+      if (glyph.unicodes[j] > 65535) needFormat12 = true;
     }
   }
   rawEntries.sort((a, b) => a.unicode - b.unicode);

@@ -307,7 +307,8 @@ export async function appendPageBake(pageText, contentsRefs, ops, resourcesDictT
  * @param {Array<?Array<{srcRef: number, bbox: bbox}>>} [params.stampSourcesPages=[]] - Per page, the stamp annotations lifted at import with their original boxes, used to detect deletions.
  * @param {Array<?Array<{srcRef: number, row: AnnotationHighlight}>>} [params.markupSourcesPages=[]] - Per page, the text markup lifted at import with the rows as read.
  * @param {?Array<{ page: number, bbox: [number, number, number, number] }>} [params.convertRegionsToPaths=null]
- * @param {?number[]} [params.convertFullPages=null] - Page indices to flatten (whole-page conversion that also runs without overlay text).
+ * @param {?number[]} [params.convertFullPages=null] - Page indices to flatten (whole-page conversion of visible source text that also runs without overlay text).
+ *   Hidden (`Tr 3`) source text stays as text, and is removed only from a page that gets a replacement text layer.
  * @param {boolean} [params.convertBrokenType3ToPaths=false] - Convert glyphs drawn by broken-ToUnicode Type3 fonts to paths on every page.
  * @param {DocFonts} [params.docFonts] - Per-document fonts for the OCR overlay text layer.
  * @param {(message: string) => void} [params.warningHandler]
@@ -715,8 +716,7 @@ export async function rebuildPdfSubset({
           pathDeletes: pathDeletes.get(i) || null,
           textPatches: textPatches.get(i) || null,
           editFontRefs: editFontRefsByPage?.get(i) || null,
-          // Keep any existing invisible OCR layer on redacted pages without a replacement text layer and on pages rewritten only for widget baking or fill items.
-          stripInvisibleText: !!hasText || (!hasRedact && (fullPageSet.has(i) || regionsByPage.has(i) || hasTextEdits || hasImageDeletes || hasPathDeletes)),
+          stripInvisibleText: !!hasText,
         });
 
         // When broken-Type3 conversion is the only reason this page is here and nothing changed,

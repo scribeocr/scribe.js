@@ -64,8 +64,10 @@ import { substituteFaceOutputObjects, recordFaceTag } from '../../pdf/substitute
  * @param {?Array<{ page: number, bbox: [number, number, number, number] }>} [params.convertRegionsToPaths=null]
  *   Source-PDF text whose glyph origin falls inside any of these user-space bboxes is converted to paths.
  *   Glyphs from non-embedded or unsupported fonts are left as text.
- * @param {boolean} [params.convertTextToPaths=false] - When true and `convertRegionsToPaths` is not supplied, all source text on every page is converted to paths.
- * @param {?number[]} [params.convertFullPages=null] - Page indices whose source text is converted to paths in full, including pages with no overlay text.
+ * @param {boolean} [params.convertTextToPaths=false] - When true and `convertRegionsToPaths` is not supplied, all visible source text on every page is converted to paths.
+ *   Hidden (`Tr 3`) source text stays as text, and is removed only from a page that gets a replacement text layer.
+ * @param {?number[]} [params.convertFullPages=null] - Page indices whose visible source text is converted to paths in full, including pages with no overlay text.
+ *   Hidden (`Tr 3`) source text is treated as under `convertTextToPaths`.
  * @param {boolean} [params.convertBrokenType3ToPaths=false] - Converts glyphs drawn by broken-ToUnicode Type3 fonts to paths on every page, so their gibberish text stops being selectable.
  * @param {import('../../containers/fontContainer.js').DocFonts} [params.docFonts]
  * @param {(message: string) => void} [params.warningHandler]
@@ -461,7 +463,7 @@ export async function overlayPdfText({
         pathDeletes: pathDeleteByPage.get(i) || null,
         textPatches: textPatchesByPage.get(i) || null,
         editFontRefs: editFontRefsByPage.get(i) || null,
-        stripInvisibleText: true,
+        stripInvisibleText: !!hasText,
       });
       if (hasTextEdits || hasImageDeletes || hasPathDeletes) {
         for (const o of stripConvertResult.supersededContentObjNums || []) blankObjNums.add(o);
