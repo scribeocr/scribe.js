@@ -46,21 +46,24 @@ export const extract = async (inputFile, output, options) => {
   // In all cases, users are better off running the CLI in parallel at the document level (e.g. using GNU Parallel).
   scribe.opt.inProcess = true;
 
-  // TODO: Fonts do not need to be loaded for .txt output, but are needed for .pdf output.
-  // so a more robust implementation would consider the arguments and only load fonts if necessary.
-  const doc = await scribe.openDocument([inputFile]);
+  try {
+    // TODO: Fonts do not need to be loaded for .txt output, but are needed for .pdf output.
+    // so a more robust implementation would consider the arguments and only load fonts if necessary.
+    const doc = await scribe.openDocument([inputFile]);
 
-  if (outputDir) fs.mkdirSync(outputDir, { recursive: true });
+    if (outputDir) fs.mkdirSync(outputDir, { recursive: true });
 
-  if (options?.lineNumbers) scribe.ScribeDoc.defaults.lineNumbers = true;
+    if (options?.lineNumbers) scribe.ScribeDoc.defaults.lineNumbers = true;
 
-  const includeCharBoxesScribe = !!options?.charBoxes;
+    const includeCharBoxesScribe = !!options?.charBoxes;
 
-  for (let i = 0; i < formats.length; i++) {
-    // download() streams to disk, so a large export never meets JavaScript's string limit.
-    const session = formats[i] === 'scribe' || formats[i] === 'json';
-    await doc.download(session ? 'scribe' : formats[i], outputPaths[i], { includeCharBoxesScribe, ...(session ? { compressScribe: formats[i] === 'scribe' } : {}) });
+    for (let i = 0; i < formats.length; i++) {
+      // download() streams to disk, so a large export never meets JavaScript's string limit.
+      const session = formats[i] === 'scribe' || formats[i] === 'json';
+      await doc.download(session ? 'scribe' : formats[i], outputPaths[i], { includeCharBoxesScribe, ...(session ? { compressScribe: formats[i] === 'scribe' } : {}) });
+    }
+  } finally {
+    // Opening a text or OCR file starts workers, and a failed command never exits while they run.
+    await scribe.terminate();
   }
-
-  await scribe.terminate();
 };

@@ -1027,6 +1027,7 @@ export async function importFiles(doc, files, options = {}) {
       const sourceMetrics = doc.pageMetrics.slice();
       const sourceDims = doc.images.pdfDims300.slice();
       const sourceImages = doc.images.nativeSrc.slice();
+      const sourceNames = doc.inputData.imageMode ? doc.inputData.inputFileNames.slice() : [];
       const origins = restoredOrigins ?? [];
       const loadOrigin = options.saved?.origin;
       // When no PDF or image source is open, `doc.pageMetrics` is already indexed by restored page `i`.
@@ -1040,6 +1041,7 @@ export async function importFiles(doc, files, options = {}) {
         doc.pageMetrics.length = 0;
         if (sourceDims.length) doc.images.pdfDims300.length = 0;
         if (sourceImages.length) doc.images.nativeSrc.length = 0;
+        if (sourceNames.length) doc.inputData.inputFileNames.length = 0;
         /** @type {Array<import('../containers/imageContainer.js').RenderSource>} Render source for each referenced entry in `origins`, indexed by origin index. */
         const originSources = [];
         savedOrder.forEach((s, i) => {
@@ -1065,6 +1067,7 @@ export async function importFiles(doc, files, options = {}) {
           doc.pageMetrics[i].sourcePageN = s;
           if (sourceDims.length) doc.images.pdfDims300[i] = sourceDims[s];
           if (sourceImages.length) doc.images.nativeSrc[i] = sourceImages[s];
+          if (sourceNames.length) doc.inputData.inputFileNames[i] = sourceNames[s];
         });
         doc.inputData.pageCount = savedOrder.length;
         doc.images.pageCount = savedOrder.length;

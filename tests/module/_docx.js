@@ -1,7 +1,7 @@
 import { BlobReader, TextWriter, ZipReader } from '../../lib/zip.js/index.js';
 
 /**
- * Read one part of an exported `.docx` as text.
+ * Read one part of an exported `.docx` or `.xlsx` as text.
  * @param {ArrayBuffer} docxData
  * @param {string} path - The part's path in the package, such as `word/styles.xml`.
  * @returns {Promise<?string>} Null when the package has no such part.

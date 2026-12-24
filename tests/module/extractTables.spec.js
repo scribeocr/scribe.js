@@ -161,8 +161,11 @@ describe('Check createTablesFromText and extractTextFromTables.', () => {
     const legacyBytes = legacy instanceof Uint8Array ? legacy : new Uint8Array(legacy);
     const sheet1 = await readXlsxPart(legacyBytes, 'xl/worksheets/sheet1.xml');
     // Without run coalescing each word opens a run of its own, splitting a multi-word bold header into one run per word.
-    expect(sheet1.includes('<r><rPr><b/></rPr><t xml:space="preserve">Other Apprehensions Than Mexican</t></r>'),
+    expect(sheet1.includes('<r><rPr><b/></rPr><t xml:space="preserve">Other Than Mexican Apprehensions</t></r>'),
       'adjacent bold header words coalesce into one rich run').toBe(true);
+    // Check F1 specifically because another table on the sheet has the same header on one line.
+    expect(sheet1.match(/<c r="F1"[^>]*>(.*?)<\/c>/)[1].replace(/<[^>]+>/g, ''), 'a two-line header cell is out of reading order in the xlsx export')
+      .toBe('Other Than Mexican Apprehensions');
     expect(sheet1.includes('<smallCaps/>'), 'the WordprocessingML smallCaps element never reaches xlsx output').toBe(false);
   });
 

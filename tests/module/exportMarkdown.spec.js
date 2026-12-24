@@ -33,6 +33,8 @@ describe('Check markdown formatting export.', () => {
 
     // "Econometrica" is italic in the source document
     expect(exportedMd).toContain('*Econometrica*');
+
+    expect(exportedMd, 'a comma read as its own word leaves its place in the number').toContain('| Other judicial districts | 46 , 946 | 89.2 |');
   });
 
   test('Bold text should be wrapped with double asterisks', async () => {

@@ -4,6 +4,7 @@ import {
 import scribe from '../../scribe.js';
 import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
+import { docxPart } from './_docx.js';
 import {
   LAYOUTS, saveRestoreSave, emptyStores, scribeText, diffValues,
 } from './_scribeRoundTrip.js';
@@ -573,6 +574,13 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
 
     const sizes = (/** @type {typeof filing} */ shown) => shown.pageMetrics.map((pm) => `${pm.dims.width}x${pm.dims.height}`);
     const firstWords = (/** @type {typeof filing} */ shown) => shown.pageMetrics.map((_, n) => shown.getPage(n)?.lines[0]?.words[0]?.text ?? null);
+    /** Export the document to Excel and return each row's cell text by column letter, or the error message on failure. */
+    const sheetRows = (/** @type {typeof filing} */ shown) => shown.exportData('xlsx').then(async (workbook) => {
+      const sheet = /** @type {string} */ (await docxPart(/** @type {ArrayBuffer} */ (workbook), 'xl/worksheets/sheet1.xml'));
+      return [...sheet.matchAll(/<row .*?<\/row>/gs)].map(([row]) => Object.fromEntries(
+        [...row.matchAll(/<c r="([A-Z]+).*?<\/c>/gs)].map(([cell, column]) => [column, cell.replace(/<[^>]+>/g, '')]),
+      ));
+    }, (err) => err.message);
     /** @type {Map<string, Blob>} The origin files a store would hold, by key. */
     const originFiles = new Map();
     const keep = async (/** @type {Awaited<ReturnType<typeof writeSavedDoc>>} */ saved) => {
@@ -642,12 +650,14 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     await besideSingle.close();
     const sessionAlone = await scribe.openDocument({ scribeFiles: [new TextEncoder().encode(single).buffer] });
     outside.sessionAlone = sizes(sessionAlone);
+    outside.sessionAloneSheet = await sheetRows(sessionAlone);
     await sessionAlone.close();
 
     outside.drawnAtOpen = await drawing(first, 4) === asDrawn.article;
     const exportedPdf = /** @type {ArrayBuffer} */ (await first.exportData('pdf', overlay));
     const exported = await scribe.openDocument({ pdfFiles: [exportedPdf] });
     outside.exportedSizes = sizes(exported);
+    outside.exportedSheet = await sheetRows(exported);
     await exported.close();
     first.deletePages([1, 2, 3, 4]);
     const ownAgain = await writeSavedDoc(first);
@@ -689,6 +699,35 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
 
     pages.pageMetrics[0].dims = { width: '"><i>', height: '"><i>' };
     outside.textlessMarkup = [await pages.exportData('hocr'), await pages.exportData('alto')].map((text) => String(text).includes('"><i>'));
+
+    await pages.recognize({ model: MockHocrModel });
+    ['one', 'two', 'three'].forEach((text, n) => { pages.getPage(n).lines[0].words[0].text = text; });
+    for (const shown of [pages, image]) {
+      for (let n = 0; n < shown.pageCount; n++) {
+        const page = shown.getPage(n);
+        shown.layoutDataTables.pages[n] = scribe.createTablesFromText(n, [{ rows: [[page.lines[0].words[0].text]] }], page);
+      }
+    }
+    const imageNames = async (/** @type {typeof filing} */ shown) => {
+      const rows = await sheetRows(shown);
+      return typeof rows === 'string' ? rows : rows.map((row) => `${row.C}: ${row.A}`);
+    };
+    /** @type {Record<string, unknown>} */
+    const named = {};
+    pages.deletePages([0]);
+    named.afterDelete = await imageNames(pages);
+    pages.undo();
+    named.afterUndo = await imageNames(pages);
+    pages.movePages([2], 0);
+    named.afterMove = await imageNames(pages);
+    const movedSession = /** @type {ArrayBuffer} */ (await pages.exportData('scribe', sessionOptions));
+    const besideImages = await scribe.openDocument({ imageFiles: pagePaths, scribeFiles: [movedSession] });
+    named.inReopenedSession = await imageNames(besideImages);
+    await besideImages.close();
+    pages.duplicatePages([0], 3);
+    pages.insertPages(image.copyPages([0]), 0);
+    named.afterDuplicateAndPaste = await imageNames(pages);
+    outside.imageNames = named;
 
     await filing.close();
     await image.close();
@@ -791,6 +830,27 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     expect(outside.sessionAlone, 'a session file opened with no PDF beside it gave a page the size of another page')
       .toEqual(['612x792', '3300x2550', '3300x2550', '2025x3000', '2550x3300', '2550x3300', '2550x3300', '2550x3300', '2025x3000']);
     expect(outside.defaultFileHasSession, 'a default .scribe export must hold no session block, with or without pages of other files').toBe(false);
+  });
+
+  test('A document opened without a file name exports its tables to Excel with every other column in place', () => {
+    expect(outside.sessionAloneSheet, 'a session file opened alone does not export its tables to Excel with the file-name cell empty and the page number and table still in columns B and C on')
+      .toContainEqual({
+        B: '2', C: 'Miami', D: '220', E: '1,671', F: '1,891',
+      });
+    expect(outside.exportedSheet, 'a PDF opened from bytes does not export its tables to Excel with the file-name cell empty and the page number and table still in columns B and C on')
+      .toContainEqual({
+        B: '2', C: 'Miami', D: '10', E: '23', F: '33', G: '1,858', H: '1,891',
+      });
+  });
+
+  test('The Excel export of a document made of images names the image each row came from', () => {
+    expect(outside.imageNames, 'a page edit or a reopened session leaves rows of the Excel export without the name of the image their page shows').toEqual({
+      afterDelete: ['two: ascenders_descenders_test.png', 'three: italics_1.png'],
+      afterUndo: ['one: simple.png', 'two: ascenders_descenders_test.png', 'three: italics_1.png'],
+      afterMove: ['three: italics_1.png', 'one: simple.png', 'two: ascenders_descenders_test.png'],
+      inReopenedSession: ['three: italics_1.png', 'one: simple.png', 'two: ascenders_descenders_test.png'],
+      afterDuplicateAndPaste: ['This: testocr.png', 'three: italics_1.png', 'one: simple.png', 'two: ascenders_descenders_test.png', 'three: italics_1.png'],
+    });
   });
 
   test('The size of a page with no text is written as a number', () => {

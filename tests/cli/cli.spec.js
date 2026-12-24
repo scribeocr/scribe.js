@@ -1,9 +1,11 @@
 import {
   describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi,
 } from 'vitest';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import scribe from '../../scribe.js';
 import {
   checkCLI, confCLI, detectPDFTypeCLI, evalInternalCLI, extractCLI, overlayCLI, recognizeCLI, renderCLI, subsetCLI,
@@ -367,6 +369,28 @@ describe('Extract CLI command.', () => {
     expect(words.length, 'the extract command must surface all 407 words of the invisible OCR layer; an empty file means cli/extract.js no longer enables usePDFText.ocr.main').toBe(407);
     expect(words.slice(0, 3), 'the text opens with the running head and page number of page 1').toEqual(['henry’s', 'grave.', '115']);
   }, 15000);
+
+  // Spawn the CLI in a child process because calling extractCLI in-process cannot catch leaked workers that prevent Node from exiting.
+  it('Should exit with an error when the input cannot be opened or the output cannot be written.', async () => {
+    const tmpDir = tmpUnique.get();
+    const unreadable = `${tmpDir}/unreadable.docx`;
+    fs.writeFileSync(unreadable, 'not a Word file');
+    const run = (/** @type {string} */ input, /** @type {string} */ output) => new Promise((resolve) => {
+      execFile(process.execPath, [fileURLToPath(new URL('../../cli/scribe.js', import.meta.url)), 'extract', input, output], { timeout: 20000 }, (err, stdout, stderr) => {
+        resolve({ code: err ? err.code : 0, stderr });
+      });
+    });
+
+    const [unopened, unwritten] = await Promise.all([
+      run(unreadable, `${tmpDir}/unreadable.txt`),
+      run(`${ASSETS_PATH}/ascenders_descenders_test.abbyy.xml`, `${unreadable}/text.txt`),
+    ]);
+
+    expect(unopened, 'extracting a damaged Word file must report it and exit with code 1, not keep running')
+      .toEqual({ code: 1, stderr: expect.stringContaining('File format is not recognized') });
+    expect(unwritten, 'an OCR file whose output folder cannot be created must report it and exit with code 1, not keep running')
+      .toEqual({ code: 1, stderr: expect.stringContaining('EEXIST') });
+  }, 30000);
 
   it('Should extract a directory recursively, mirroring the tree and skipping unreadable files.', async () => {
     const baseDir = tmpUnique.get();

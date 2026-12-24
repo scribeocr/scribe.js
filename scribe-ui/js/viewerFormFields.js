@@ -133,16 +133,16 @@ function renderCombCover(cover, row, value) {
  * @param {number} n
  */
 export function renderPageFormFields(viewer, n) {
-  const group = viewer.getFieldsGroup(n);
-  if (!group) return;
+  const held = viewer._fieldGroups[n];
   // Displaying a page re-renders its neighbors, so a render can arrive while the user is typing.
-  if (group.querySelector('.scribe-field-input') && group.contains(document.activeElement)) return;
-  group.replaceChildren();
-  if (viewer.elem) viewer.elem.classList.toggle('scribe-fields-off', !highlightFieldsOn);
+  if (held?.querySelector('.scribe-field-input') && held.contains(document.activeElement)) return;
+  const live = viewer.opt.enableForms;
+  if (viewer.elem) viewer.elem.classList.toggle('scribe-fields-off', !highlightFieldsOn || !live);
+  const drawn = document.createDocumentFragment();
   const dirty = dirtyNames(viewer.doc);
   const pageRows = viewer.doc.annotations.pages[n] || [];
   const rows = /** @type {AnnotationField[]} */ (pageRows
-    .filter((a) => a.type === 'field' && !a.hidden && a.fieldType !== 'button'
+    .filter((a) => a.type === 'field' && !a.hidden && a.fieldType !== 'button' && (live || dirty.has(a.name))
       && (a.fieldType !== 'signature' || (!a.signed && !!viewer.onSignatureFieldClick))))
     .sort((a, b) => (a.bbox.top - b.bbox.top) || (a.bbox.left - b.bbox.left));
   for (const row of rows) {
@@ -174,7 +174,7 @@ export function renderPageFormFields(viewer, n) {
           viewer.onSignatureFieldClick?.(n, row);
         }
       });
-      group.appendChild(el);
+      drawn.appendChild(el);
       continue;
     }
     const el = document.createElement('div');
@@ -230,8 +230,9 @@ export function renderPageFormFields(viewer, n) {
       el.appendChild(cover);
     }
 
-    group.appendChild(el);
-    if (row.readOnly) continue;
+    drawn.appendChild(el);
+    if (!live) el.style.pointerEvents = 'none';
+    if (row.readOnly || !live) continue;
     el.tabIndex = 0;
     const isToggle = row.fieldType === 'checkbox' || row.fieldType === 'radio';
 
@@ -437,4 +438,6 @@ export function renderPageFormFields(viewer, n) {
       }
     });
   }
+
+  if (drawn.hasChildNodes() || held) viewer.getFieldsGroup(n)?.replaceChildren(drawn);
 }

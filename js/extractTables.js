@@ -24,8 +24,6 @@ export function extractTableContent(pageObj, layoutObj) {
 
 /**
  * Group words into the visual lines they sit on, top to bottom, with each line's words left to right.
- * Two words share a line when their vertical extents overlap by more than half the shorter one.
- * That keeps the two lines of a wrapped cell apart, and keeps the words of one line together even when they came from different OCR lines.
  * @param {Array<OcrWord>} words
  * @returns {Array<Array<OcrWord>>}
  */
@@ -37,7 +35,8 @@ export function clusterWordsByLine(words) {
     const line = lines[lines.length - 1];
     if (line) {
       const overlap = Math.min(line.bottom, word.bbox.bottom) - Math.max(line.top, word.bbox.top);
-      if (overlap > 0.5 * Math.min(word.bbox.bottom - word.bbox.top, line.bottom - line.top)) {
+      if (overlap > 0.5 * Math.min(word.bbox.bottom - word.bbox.top, line.bottom - line.top)
+        || (overlap > 0 && word.line && line.words.some((w) => w.line === word.line))) {
         line.words.push(word);
         line.top = Math.min(line.top, word.bbox.top);
         line.bottom = Math.max(line.bottom, word.bbox.bottom);

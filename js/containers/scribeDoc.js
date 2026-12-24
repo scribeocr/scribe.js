@@ -130,6 +130,8 @@ function densePageArrays(doc) {
   if (Array.isArray(doc.inputData.xmlMode)) arrs.push(doc.inputData.xmlMode);
   if (Array.isArray(doc.inputData.pageStats)) arrs.push(doc.inputData.pageStats);
   if (Array.isArray(doc.inputData.ocrApplied)) arrs.push(doc.inputData.ocrApplied);
+  // A PDF has one name for all its pages, while each image page has its own.
+  if (doc.inputData.imageMode) arrs.push(doc.inputData.inputFileNames);
   return [...new Set(arrs)];
 }
 
@@ -303,6 +305,7 @@ function snapshotPage(doc, i) {
     pageStats: cloneAt(doc.inputData.pageStats),
     xmlMode: refAt(doc.inputData.xmlMode),
     ocrApplied: refAt(doc.inputData.ocrApplied),
+    fileName: doc.inputData.imageMode ? doc.inputData.inputFileNames[i] : undefined,
     nativeSrc: refAt(doc.images.nativeSrc),
     pdfDims300: refAt(doc.images.pdfDims300),
     // The origin's render pool (shared by reference), so a page pasted into another document rasters from its true source.
@@ -1373,6 +1376,7 @@ export class ScribeDoc {
         if (Array.isArray(this.inputData.xmlMode)) values.set(this.inputData.xmlMode, b.xmlMode);
         if (Array.isArray(this.inputData.pageStats)) values.set(this.inputData.pageStats, b.pageStats);
         if (Array.isArray(this.inputData.ocrApplied)) values.set(this.inputData.ocrApplied, b.ocrApplied);
+        if (this.inputData.imageMode) values.set(this.inputData.inputFileNames, b.fileName);
         arriving.set(at + k, { slots, values });
       });
       for (const arr of densePageArrays(this)) {

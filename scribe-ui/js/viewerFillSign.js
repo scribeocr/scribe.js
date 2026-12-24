@@ -565,9 +565,14 @@ export function openFillTextEditor(viewer, n, row, added = null) {
  * @param {number} n
  */
 export function renderPageFillItems(viewer, n) {
-  const group = viewer.getItemsGroup(n);
-  if (!group) return;
-  group.replaceChildren();
+  const live = viewer.opt.enableForms;
+  const drawn = document.createDocumentFragment();
+  // Shapes and text boxes use as-scanned page coordinates, so rotate this container by the same deskew angle as the page raster.
+  const marks = document.createElement('div');
+  marks.style.cssText = 'position:absolute;inset:0';
+  const skew = viewer.imageCache._displayRotation(n) - (viewer.doc.pageMetrics[n].rotation || 0);
+  // Firefox shifts text by part of a pixel under any transform, `rotate(0deg)` included.
+  if (skew) marks.style.transform = `rotate(${skew}deg)`;
   const rows = viewer.doc.annotations.pages[n] || [];
   const sel = selectionByViewer.get(viewer);
   const svgNS = 'http://www.w3.org/2000/svg';
@@ -576,6 +581,8 @@ export function renderPageFillItems(viewer, n) {
   for (const row of rows) {
     // A typed-text row whose editor is open is represented by the editor, not the item.
     if (editing && editing.row === row) continue;
+    // A PDF stamp annotation is already rendered in the page image, so it only needs an overlay element when interactive.
+    if (row.type === 'stamp' && !live) continue;
     const isFillText = row.type === 'freetext' && isFillTextRow(row);
     if (row.type === 'ink' || row.type === 'scribeFillSignImage' || row.type === 'stamp' || isFillText) {
       const el = document.createElement('div');
@@ -629,6 +636,11 @@ export function renderPageFillItems(viewer, n) {
           el.appendChild(img);
         }
       }
+      if (!live) {
+        el.style.pointerEvents = 'none';
+        drawn.appendChild(el);
+        continue;
+      }
       const pad = document.createElement('div');
       pad.className = 'scribe-item-pad';
       el.appendChild(pad);
@@ -646,7 +658,7 @@ export function renderPageFillItems(viewer, n) {
       }
       wireItemPointer(viewer, n, row, el);
       itemElems.set(el, { n, row });
-      group.appendChild(el);
+      drawn.appendChild(el);
       continue;
     }
 
@@ -662,7 +674,7 @@ export function renderPageFillItems(viewer, n) {
       if (row.fillColor) el.style.background = row.fillColor;
       el.style.opacity = String(row.opacity ?? 1);
       el.textContent = row.contents || '';
-      group.appendChild(el);
+      marks.appendChild(el);
     } else if (row.type === 'square' || row.type === 'circle') {
       const svg = document.createElementNS(svgNS, 'svg');
       svg.setAttribute('class', 'scribe-item-shape');
@@ -693,7 +705,7 @@ export function renderPageFillItems(viewer, n) {
       shape.setAttribute('fill', row.fillColor || 'none');
       shape.setAttribute('opacity', String(row.opacity ?? 1));
       svg.appendChild(shape);
-      group.appendChild(svg);
+      marks.appendChild(svg);
     } else if (row.type === 'line' && Array.isArray(row.points)) {
       const [x1, y1, x2, y2] = row.points;
       const left = Math.min(x1, x2);
@@ -716,7 +728,7 @@ export function renderPageFillItems(viewer, n) {
       line.setAttribute('stroke-width', String(row.borderWidth ?? 1));
       line.setAttribute('opacity', String(row.opacity ?? 1));
       svg.appendChild(line);
-      group.appendChild(svg);
+      marks.appendChild(svg);
     } else if ((row.type === 'polygon' || row.type === 'polyline') && Array.isArray(row.vertices)) {
       const xs = row.vertices.filter((_, i) => i % 2 === 0);
       const ys = row.vertices.filter((_, i) => i % 2 === 1);
@@ -738,14 +750,16 @@ export function renderPageFillItems(viewer, n) {
       poly.setAttribute('fill', row.type === 'polygon' ? (row.fillColor || 'none') : 'none');
       poly.setAttribute('opacity', String(row.opacity ?? 1));
       svg.appendChild(poly);
-      group.appendChild(svg);
+      marks.appendChild(svg);
     }
   }
 
+  if (marks.hasChildNodes()) drawn.prepend(marks);
   const ghost = ghostByViewer.get(viewer);
-  if (ghost && ghost.n === n) group.appendChild(ghost.el);
+  if (ghost && ghost.n === n) drawn.appendChild(ghost.el);
   const fdOv = fdOverlayByViewer.get(viewer);
-  if (fdOv && fdOv.n === n) group.appendChild(fdOv.el);
+  if (fdOv && fdOv.n === n) drawn.appendChild(fdOv.el);
+  if (drawn.hasChildNodes() || viewer._itemGroups[n]) viewer.getItemsGroup(n)?.replaceChildren(drawn);
 }
 
 /**

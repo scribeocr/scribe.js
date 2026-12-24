@@ -110,8 +110,8 @@ export class ScribeViewerOpts {
      */
     this.enableComments = false;
     /**
-     * Whether this viewer draws the form-field overlay.
-     * When off, fields still import into the document's annotations and round-trip on export.
+     * Whether form fields and placed items are interactive in this viewer.
+     * When off, placed items and edited form values are still rendered read-only.
      */
     this.enableForms = false;
   }

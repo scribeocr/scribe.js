@@ -71,6 +71,7 @@ function createCellsSingle({
     }
 
     for (let j = 0; j < extraCols.length; j++) {
+      if (xlsxMode && !extraCols[j]) continue;
       // Escape special characters for XML
       let colTxt = ocr.escapeXml(extraCols[j]);
       if (xlsxMode) {
@@ -94,9 +95,6 @@ function createCellsSingle({
         }
         continue;
       }
-
-      // Sort left to right so words are printed in the correct order
-      words.sort((a, b) => a.bbox.left - b.bbox.left);
 
       if (xlsxMode) {
         textStr += `<c r="${colIndexToRef(j + extraCols.length)}${String(startRow + i + 1)}" t="inlineStr"><is>`;
@@ -214,13 +212,7 @@ export async function* writeXlsxChunks({
     for (const i of pageArr) {
       /** @type {Array<string>} */
       const extraCols = [];
-      if (xlsxFilenameColumn) {
-        if (inputData.pdfMode) {
-          extraCols.push(inputData.inputFileNames[0]);
-        } else {
-          extraCols.push(inputData.inputFileNames[i]);
-        }
-      }
+      if (xlsxFilenameColumn) extraCols.push(inputData.inputFileNames[inputData.pdfMode ? 0 : i] ?? '');
       if (xlsxPageNumberColumn) extraCols.push(String(i + 1));
 
       const tableWordObj = extractTableContent(ocrPageArr[i], layoutPageArr[i]);

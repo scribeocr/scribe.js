@@ -2741,6 +2741,8 @@ export class ScribeViewer {
     if (this.textOverlayDisabledDebug) return;
 
     if (noInfo || noInput || xmlMissing || imageMissing || pdfMissing || pageStopsMissing) {
+      // The viewer's page raster omits text markup, so draw highlights, underlines, and strikeouts even on pages without text.
+      if (!pageStopsMissing) this.renderHighlights(n);
       return;
     }
 
@@ -3601,7 +3603,6 @@ export class ScribeViewer {
 
   /** @param {number} n */
   renderFormFields(n) {
-    if (!this.opt.enableForms) return;
     renderPageFormFields(this, n);
   }
 
@@ -3613,6 +3614,9 @@ export class ScribeViewer {
   getItemsGroup(n) {
     if (!this._itemGroups[n]) {
       const group = this.createGroup(n);
+      // Placed items are stored as the viewer displays the page, so keep only page rotation and drop the skew angle createGroup adds when autoRotate is off.
+      const { rotation } = this.doc.pageMetrics[n];
+      group.style.transform = rotation ? `rotate(${rotation}deg)` : 'none';
       group.style.zIndex = '2';
       group.style.pointerEvents = 'none';
       group.classList.add('scribe-layer-items');
@@ -3628,7 +3632,6 @@ export class ScribeViewer {
    * @param {number} n
    */
   renderFillItems(n) {
-    if (!this.opt.enableForms) return;
     renderPageFillItems(this, n);
   }
 
