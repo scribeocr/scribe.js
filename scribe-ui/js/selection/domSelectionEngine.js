@@ -21,21 +21,27 @@ let documentHandlersInstalled = false;
  */
 function getElementIdsInRange(range) {
   const elementIds = [];
-  // Non-word elements return FILTER_SKIP, not FILTER_REJECT, so the walker descends into the `.scribe-line` wrappers to reach the nested word spans.
-  const selRects = [...range.getClientRects()];
-  // Test each word's centre, not mere overlap, so the copied set matches the highlight and excludes words the selection only grazes at an edge.
-  const selected = (r) => {
+  const part = document.createRange();
+  const selected = (elem) => {
+    if (!range.intersectsNode(elem)) return false;
+    part.selectNodeContents(elem);
+    if (elem.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset);
+    else if (elem.contains(range.endContainer)) part.setEnd(range.endContainer, range.endOffset);
+    else return true;
+    const r = elem.getBoundingClientRect();
+    const s = part.getBoundingClientRect();
     const cx = (r.left + r.right) / 2;
     const cy = (r.top + r.bottom) / 2;
-    return selRects.some((s) => cx >= s.left && cx <= s.right && cy >= s.top && cy <= s.bottom);
+    return cx >= s.left && cx <= s.right && cy >= s.top && cy <= s.bottom;
   };
+  // Non-word elements return FILTER_SKIP, not FILTER_REJECT, so the walker descends into the `.scribe-line` wrappers to reach the nested word spans.
   const treeWalker = document.createTreeWalker(
     range.commonAncestorContainer,
     NodeFilter.SHOW_ELEMENT,
     {
       acceptNode(node) {
         if (node instanceof HTMLElement && node.classList && node.classList.contains('scribe-word')) {
-          return selected(node.getBoundingClientRect()) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+          return selected(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
         }
         return NodeFilter.FILTER_SKIP;
       },
