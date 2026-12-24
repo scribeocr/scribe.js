@@ -12,7 +12,7 @@ import {
 import {
   tokenizeContentStream, serializeContentToken,
 } from '../../pdf/contentStream.js';
-import { parsePageFonts } from '../../pdf/fonts/parsePdfFonts.js';
+import { parsePageFonts, verticalGlyphMetrics } from '../../pdf/fonts/parsePdfFonts.js';
 import {
   glyphMarksHit, imageDrawMatchesDelete, pathDrawMatchesDelete,
 } from '../../pdf/pageGeometry.js';
@@ -527,7 +527,7 @@ function codeToHex(code, numBytes) {
  *   | { ok: false, reason: string }}
  *
  * @typedef {{ fontNum: number, widths: Map<number, number>, defaultWidth: number, ascent: number, descent: number,
- *   verticalMode: boolean, codespaceRanges: ReadonlyArray<{bytes: number, low: number, high: number}> | null,
+ *   verticalMode: boolean, vertical: ?import('../../pdf/fonts/parsePdfFonts.js').VerticalMetrics, codespaceRanges: ReadonlyArray<{bytes: number, low: number, high: number}> | null,
  *   charCodeToCID: Map<number, number> | null, isType0: boolean, isType3?: boolean }} FontBinding
  *
  * @typedef {(arg: { fontNum: number, charCode: number }) => { glyphIndex: number, formMatrix: number[],
@@ -775,13 +775,13 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
     const deltaUy = targetTm[5] - tlm[5];
     if (Math.abs(deltaUx) > 1e-6 || Math.abs(deltaUy) > 1e-6) {
       const det = tlm[0] * tlm[3] - tlm[1] * tlm[2];
-      const fontScale = currentFontSize * tz / 100;
+      const vertical = !!(currentFontTag && fontsByTag.get(currentFontTag)?.verticalMode);
+      const fontScale = vertical ? currentFontSize : currentFontSize * tz / 100;
       if (Math.abs(det) > 1e-9 && fontScale > 0) {
         const textDx = (deltaUx * tlm[3] - deltaUy * tlm[2]) / det;
         const textDy = (-deltaUx * tlm[1] + deltaUy * tlm[0]) / det;
-        const binding = currentFontTag ? fontsByTag.get(currentFontTag) : null;
-        const leadAxis = binding && binding.verticalMode ? textDy : textDx;
-        const offAxis = binding && binding.verticalMode ? textDx : textDy;
+        const leadAxis = vertical ? textDy : textDx;
+        const offAxis = vertical ? textDx : textDy;
         if (Math.abs(offAxis) < 1e-6 && Math.abs(leadAxis) > 1e-6) {
           out.push(`[${fmt(-leadAxis * 1000 / fontScale)}] TJ\n`);
         }
@@ -815,20 +815,21 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
     syncLeading();
   }
 
-  // Match applySpacerToMatrix, including its vertical tz scaling, so emitted spacers stay in sync with tm.
   /**
    * Convert a TJ spacer number into text-space displacement.
    * @param {number} n
+   * @param {boolean} vertical
    */
-  function spacerToDisp(n) {
-    return -n / 1000 * currentFontSize * tz / 100;
+  function spacerToDisp(n, vertical) {
+    return vertical ? -n / 1000 * currentFontSize : -n / 1000 * currentFontSize * tz / 100;
   }
   /**
    * Convert a text-space displacement into a TJ spacer number, or null at zero scale.
    * @param {number} d
+   * @param {boolean} vertical
    */
-  function dispToSpacer(d) {
-    const k = currentFontSize * tz / 100;
+  function dispToSpacer(d, vertical) {
+    const k = vertical ? currentFontSize : currentFontSize * tz / 100;
     return Math.abs(k) > 1e-12 ? -d * 1000 / k : null;
   }
 
@@ -862,7 +863,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
       for (const o of h.ops) writeOp(o.tokens, o.op);
       return;
     }
-    const s = dispToSpacer(h.d);
+    const s = dispToSpacer(h.d, h.vertical);
     if (s !== null) out.push(`[${fmt(s)}] TJ\n`);
   }
 
@@ -943,7 +944,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
     const glyphWidth = rawWidth / 1000 * currentFontSize;
     const isWordSpace = numBytes === 1 && code === 0x20;
     if (binding.verticalMode) {
-      const vAdvance = (-currentFontSize + tc + (isWordSpace ? tw : 0)) * tz / 100;
+      const vAdvance = verticalGlyphMetrics(binding, widthSrc).w1 * currentFontSize + tc + (isWordSpace ? tw : 0);
       mat[4] += vAdvance * mat[2];
       mat[5] += vAdvance * mat[3];
     } else {
@@ -958,7 +959,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
    * @param {number} value
    */
   function applySpacerToMatrix(mat, binding, value) {
-    const adj = value / 1000 * currentFontSize * tz / 100;
+    const adj = binding.verticalMode ? value / 1000 * currentFontSize : value / 1000 * currentFontSize * tz / 100;
     if (binding.verticalMode) {
       mat[4] -= adj * mat[2];
       mat[5] -= adj * mat[3];
@@ -980,12 +981,12 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
     // Equating the glyph advance `(W/1000 * fontSize + tc + tw_if_space) * tz/100` with the spacer advance `-s/1000 * fontSize * tz/100` cancels tz, so it is absent below.
     if (currentFontSize === 0) return 0;
     const isWordSpace = numBytes === 1 && code === 0x20;
-    if (binding.verticalMode) {
-      return (currentFontSize - tc - (isWordSpace ? tw : 0)) * 1000 / currentFontSize;
-    }
     const widthSrc = binding.isType0 && binding.charCodeToCID
       ? (binding.charCodeToCID.get(code) ?? code)
       : code;
+    if (binding.verticalMode) {
+      return -1000 * (verticalGlyphMetrics(binding, widthSrc).w1 + (tc + (isWordSpace ? tw : 0)) / currentFontSize);
+    }
     const W = binding.widths.get(widthSrc) ?? binding.defaultWidth;
     const tcTwAdd = tc + (isWordSpace ? tw : 0);
     return -W - 1000 * tcTwAdd / currentFontSize;
@@ -1847,18 +1848,20 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
       }
       const code = elem.value;
       const numBytes = elem.numBytes;
-      const trm = matMul(trmPrefix, matMul(tm, ctm));
+      const widthSrc = binding.isType0 && binding.charCodeToCID
+        ? (binding.charCodeToCID.get(code) ?? code)
+        : code;
+      const vert = binding.verticalMode ? verticalGlyphMetrics(binding, widthSrc) : null;
+      let trm = matMul(trmPrefix, matMul(tm, ctm));
+      if (vert) trm = matMul([1, 0, 0, 1, -vert.vx, -vert.vy], trm);
       const userX = trm[4];
       const userY = trm[5];
 
       let didConvert = false;
 
       if (textDropActive) {
-        const widthSrc = binding.isType0 && binding.charCodeToCID
-          ? (binding.charCodeToCID.get(code) ?? code)
-          : code;
         const advEm = (binding.widths.get(widthSrc) ?? binding.defaultWidth) / 1000;
-        const hitMarks = redactActive ? glyphMarksHit(trm, advEm, !!binding.verticalMode, redactBboxes, redactFrame, {
+        const hitMarks = redactActive ? glyphMarksHit(trm, advEm, vert, redactBboxes, redactFrame, {
           textSign: Math.sign(currentFontSize * tz) || 1,
           ascent: binding.ascent,
           descent: binding.descent,
@@ -1965,6 +1968,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
               });
             }
             let M = matMul(trmPrefix, tm);
+            if (vert) M = matMul([1, 0, 0, 1, -vert.vx, -vert.vy], M);
             // Substitute fonts: squeeze the glyph horizontally to the PDF /Widths advance, mirroring the renderer's hScale.
             // The substitute's formMatrix is uniform-diagonal, so it commutes with an x-scale and the correction folds into M's first column (no extra cm, shape dedup preserved).
             // Above 2x the ratio is not trusted and the correction is dropped, as the renderer does for non-embedded fonts.
@@ -2011,7 +2015,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
           if (outputElems.length > 0) {
             // Hold numbers-only TJ arrays too so a standalone spacer next to a removed run merges into one number.
             let d = 0;
-            for (const e of outputElems) if (e.kind === 'spacer') d += spacerToDisp(e.value);
+            for (const e of outputElems) if (e.kind === 'spacer') d += spacerToDisp(e.value, !!binding.verticalMode);
             holdDisplacement(d, false, !!binding.verticalMode, /** @type {Array<PDFToken>} */ (operandBuf.slice()), op);
             operandBuf.length = 0;
             continue;
@@ -2073,7 +2077,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
       while (end > 0 && outputElems[end - 1].kind === 'spacer') end--;
       elems = [];
       if (end > 0 && heldDisp) {
-        const s = dispToSpacer(heldDisp.d);
+        const s = dispToSpacer(heldDisp.d, heldDisp.vertical);
         heldDisp = null;
         if (s !== null) elems.push({ kind: 'spacer', value: s });
       }
@@ -2084,7 +2088,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
         else elems.push(e.kind === 'spacer' ? { kind: 'spacer', value: e.value } : e);
       }
       let tail = 0;
-      for (let i = end; i < outputElems.length; i++) tail += spacerToDisp(/** @type {{kind: 'spacer', value: number}} */ (outputElems[i]).value);
+      for (let i = end; i < outputElems.length; i++) tail += spacerToDisp(/** @type {{kind: 'spacer', value: number}} */ (outputElems[i]).value, !!binding.verticalMode);
       if (end < outputElems.length) holdDisplacement(tail, true, !!binding.verticalMode, null, null);
     }
 
@@ -2542,6 +2546,7 @@ function mergeContainerFonts(pdfFontInfos, fontsByTag, fontInfoByNum, state) {
       ascent: Number.isFinite(fi.ascent) ? fi.ascent : 800,
       descent: Number.isFinite(fi.descent) ? fi.descent : -200,
       verticalMode: !!fi.verticalMode,
+      vertical: fi.vertical,
       codespaceRanges: fi.codespaceRanges,
       charCodeToCID: fi.charCodeToCID,
       isType0: !!fi.isCIDFont || !!fi.type0,

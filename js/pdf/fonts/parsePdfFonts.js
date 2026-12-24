@@ -5,6 +5,7 @@ import {
 } from '../parsePdfUtils.js';
 import {
   extractDict, readLiteralToken, resolveIntValue, resolveNumValue, resolveArrayValue, resolveDictValue, decodePdfName, scopeDictKeys,
+  resolveNumArray,
 } from '../pdfPrimitives.js';
 import { ObjectCache } from '../objectCache.js';
 import {
@@ -1465,12 +1466,14 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     let charCodeToCID = null;
     /** @type {Array<{bytes: number, low: number, high: number}>|null} */
     let codespaceRanges = null;
+    let cmapIsVertical = false;
     const encCMapRefMatch = /\/Encoding\s+(\d+)\s+\d+\s+R/.exec(fontObj);
     const hasDescendantFonts = /\/DescendantFonts/.test(fontObj);
     if (encCMapRefMatch && hasDescendantFonts) {
       const cmapBytes = objCache.getStreamBytes(Number(encCMapRefMatch[1]));
       if (cmapBytes) {
         const cmapText = cmapLatin1Decoder.decode(cmapBytes);
+        cmapIsVertical = /\/WMode\s+1\b/.test(objCache.getObjectText(Number(encCMapRefMatch[1])) || '') || /\/WMode\s+1\s+def\b/.test(cmapText);
         if (/begincidrange|begincidchar|beginbfchar|beginbfrange/.test(cmapText)) {
           charCodeToCID = new Map();
           parseCIDEncodingCMap(cmapText, charCodeToCID);
@@ -1566,10 +1569,12 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
             }
           }
         } catch (_e) { /* encoding unavailable */ }
-        // ETen-B5-H maps single-byte ASCII 0x20-0x7E to the Adobe-CNS1 half-width Latin block starting at CID 13648.
+        // B5-H and ETen-B5-H map single-byte ASCII 0x20-0x7E to the Adobe-CNS1 half-width Latin block starting at CID 13648.
+        // The other Big Five CMaps map it to the proportional block starting at CID 1.
+        const asciiCid = /^(?:ETen-)?B5-/.test(b5Match[1]) ? 13648 : 1;
         if (!charCodeToCID) charCodeToCID = new Map();
         for (let code = 0x20; code <= 0x7E; code++) {
-          if (!charCodeToCID.has(code)) charCodeToCID.set(code, 13616 + code);
+          if (!charCodeToCID.has(code)) charCodeToCID.set(code, asciiCid + code - 0x20);
           if (code > 0x20 && !toUnicode.has(code)) toUnicode.set(code, String.fromCharCode(code));
         }
       }
@@ -2158,7 +2163,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
           wArrayContent = (ob !== -1 && cb !== -1 && cb > ob) ? wArrayText.substring(ob + 1, cb) : wArrayText;
         }
       } else {
-        const wPos = cidFontText.indexOf('/W');
+        const wPos = cidFontText.search(/\/W(?=[\s[])/);
         if (wPos !== -1) {
           const bracketPos = cidFontText.indexOf('[', wPos);
           if (bracketPos !== -1) {
@@ -2175,17 +2180,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
         }
       }
       if (wArrayContent !== null) {
-        const refPattern = /(\d+)\s+\d+\s+R/g;
-        let spliced = '';
-        let copiedTo = 0;
-        for (let refMatch = refPattern.exec(wArrayContent); refMatch !== null; refMatch = refPattern.exec(wArrayContent)) {
-          const refText = objCache.getObjectText(Number(refMatch[1]));
-          if (refText) {
-            spliced += wArrayContent.substring(copiedTo, refMatch.index) + refText.trim();
-            copiedTo = refMatch.index + refMatch[0].length;
-          }
-        }
-        if (copiedTo > 0) wArrayContent = spliced + wArrayContent.substring(copiedTo);
+        wArrayContent = spliceArrayRefs(wArrayContent, objCache);
         parseCIDWidths(`/W [${wArrayContent}]`, widths);
       }
 
@@ -2283,7 +2278,8 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
     // Predefined CJK CMaps omit half-width ASCII from /W, which would otherwise fall back to the full-width /DW (1000).
     if (predefinedCJKCMap) {
       for (let cc = 0x20; cc <= 0x7E; cc++) {
-        if (!widths.has(cc)) widths.set(cc, 500);
+        const cid = charCodeToCID?.get(cc) ?? cc;
+        if (!widths.has(cid)) widths.set(cid, 500);
       }
     }
 
@@ -2761,7 +2757,34 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       }
     }
 
-    const verticalMode = /\/Encoding\s*\/[\w-]+-V\b/.test(fontObjEnc);
+    const verticalMode = hasDescendantFonts && (/\/Encoding\s*\/(?:[\w-]+-)?V(?![\w-])/.test(fontObjEnc) || cmapIsVertical);
+    /** @type {?VerticalMetrics} */
+    let vertical = null;
+    if (verticalMode) {
+      const dw2 = resolveNumArray(cidFontText || '', 'DW2', objCache);
+      const [vy, w1] = dw2 && dw2.length >= 2 ? dw2 : [880, -1000];
+      /** @type {VerticalMetrics['byCid']} */
+      const byCid = new Map();
+      /** @type {Array<string>} */
+      const tokens = spliceArrayRefs(resolveArrayValue(cidFontText || '', 'W2', objCache) || '', objCache).match(/\[|\]|[-+]?(?:\d+\.?\d*|\.\d+)/g) || [];
+      const setMetrics = (/** @type {number} */ cid, /** @type {number} */ at) => {
+        const entry = /** @type {[number, number, number]} */ ([Number(tokens[at]), Number(tokens[at + 1]), Number(tokens[at + 2])]);
+        if (!byCid.has(cid) && !entry.some(Number.isNaN)) byCid.set(cid, entry);
+      };
+      for (let i = 0; i < tokens.length;) {
+        let cid = Number(tokens[i]);
+        if (tokens[i + 1] === '[') {
+          const close = tokens.indexOf(']', i);
+          const end = close === -1 ? tokens.length : close;
+          for (let at = i + 2; at < end; at += 3, cid++) setMetrics(cid, at);
+          i = end + 1;
+        } else {
+          for (const last = Math.min(Number(tokens[i + 1]), 0xFFFF); cid <= last; cid++) setMetrics(cid, i + 2);
+          i += 5;
+        }
+      }
+      vertical = { vy, w1, byCid };
+    }
 
     let preferEncodingCase = false;
     if (!cidFontText && !type3Info && toUnicode.size > 0 && encodingUnicode.size > 0) {
@@ -2959,6 +2982,7 @@ export function parsePageFonts(pageObjText, objCache, type3GlyphMappings) {
       xHeightPdf,
       stemV,
       verticalMode,
+      vertical,
       preferEncodingCase,
       fontObjNum,
       inlineDictText: fontObjNum === null ? fontObj : null,
@@ -3275,6 +3299,46 @@ function readNumberList(text, start, end) {
   // Match the `split(/\s+/)` fallback above on empty or whitespace-only slices, where `Number('')` yields 0.
   if (values.length === 0) values.push(0);
   return values;
+}
+
+/**
+ * Replace the references inside a metrics array with the objects they name.
+ * @param {string} content
+ * @param {ObjectCache} objCache
+ */
+function spliceArrayRefs(content, objCache) {
+  return content.replace(/(\d+)\s+\d+\s+R/g, (ref, objNum) => {
+    const text = objCache.getObjectText(Number(objNum));
+    return text ? text.trim() : ref;
+  });
+}
+
+/**
+ * Vertical metrics of a CIDFont, from `/DW2` and `/W2`, per 1000 em.
+ * `vy` and `w1` are the defaults; `byCid` maps a CID to its `[w1, vx, vy]`.
+ * @typedef {{ vy: number, w1: number, byCid: Map<number, [number, number, number]> }} VerticalMetrics
+ */
+
+/**
+ * Compute vertical placement metrics for a glyph in em units per ISO 32000-2 9.7.4.3.
+ * @param {{ vertical: ?VerticalMetrics, widths: Map<number, number>, defaultWidth: number }} font - A font in vertical writing mode.
+ * @param {number} widthKey - Key used to look up the glyph in `font.widths` and `font.vertical.byCid`.
+ * @returns {{ w1: number, vx: number, vy: number, cellTop: number }}
+ *   `w1` is the vertical displacement down the column (negative), and `vx` and `vy` are the vertical origin relative to the horizontal origin.
+ *   `cellTop` is how far above the glyph's baseline its cell in the column starts.
+ */
+export function verticalGlyphMetrics(font, widthKey) {
+  const defaults = /** @type {VerticalMetrics} */ (font.vertical);
+  const own = defaults.byCid.get(widthKey);
+  const w1 = (own ? own[0] : defaults.w1) / 1000;
+  const vx = own ? own[1] / 1000 : (font.widths.get(widthKey) ?? font.defaultWidth) / 2000;
+  const vy = (own ? own[2] : defaults.vy) / 1000;
+  // Small /W2 shifts in vy recenter a glyph inside its column cell (top 0.88 em above the baseline), keeping the cell aligned with the default origin.
+  // Shifts beyond 0.44 em indicate a baseline-origin convention instead, so the cell moves with the glyph's own vy.
+  const nudge = vy - defaults.vy / 1000;
+  return {
+    w1, vx, vy, cellTop: Math.abs(nudge) <= 0.44 ? 0.88 + nudge : 0.88,
+  };
 }
 
 /**

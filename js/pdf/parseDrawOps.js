@@ -4,6 +4,7 @@ import { cmykToRgb, tintComponentsToRGB, xyzToSRGB } from './pdfColorFunctions.j
 import {
   cidCodepoint, isCombiningOrIndicMark, isDefaultIgnorable, isComplexShapingScript, drawnGlyphNeedsPUA,
 } from './fonts/convertFontToOTF.js';
+import { verticalGlyphMetrics } from './fonts/parsePdfFonts.js';
 
 /**
  * Decode a PDF hex-string token (raw hex digits, no delimiters) to a latin1 byte string.
@@ -451,6 +452,26 @@ export function parseDrawOps(
   }
 
   /**
+   * Compute the text rendering matrix at a glyph's horizontal origin.
+   * @param {?{ vx: number, vy: number }} vert - Vertical origin offset in em, or null in horizontal writing.
+   */
+  function glyphMatrix(vert) {
+    const trm = matMul([fontSize * tz / 100, 0, 0, fontSize, 0, trise], matMul(tm, ctm));
+    return vert ? matMul([1, 0, 0, 1, -vert.vx, -vert.vy], trm) : trm;
+  }
+
+  /**
+   * Advance the text position past a glyph in vertical writing mode.
+   * @param {{ w1: number }} vert
+   * @param {boolean} isWordSpace
+   */
+  function advanceVertical(vert, isWordSpace) {
+    const ty = vert.w1 * fontSize + tc + (isWordSpace ? tw : 0);
+    tm[4] += ty * tm[2];
+    tm[5] += ty * tm[3];
+  }
+
+  /**
    * Advance text position for standard fonts (with optional CSS text rendering).
    * @param {string} str
    */
@@ -461,14 +482,16 @@ export function parseDrawOps(
     // a non-embedded Type0 CID font with a mixed 1-byte/2-byte predefined CMap
     // (e.g. /83pv-RKSJ-H) must decode 1-byte ASCII codes as 1 byte, not 2.
     const csRanges = currentFont.codespaceRanges;
-    for (const { charCode, numBytes } of decodeTextCodes(str, csRanges, 1)) {
-      const rawWidth = currentFont.widths.get(charCode) ?? currentFont.defaultWidth;
+    for (const { charCode, numBytes } of decodeTextCodes(str, csRanges, currentFont.isCIDFont ? 2 : 1)) {
+      const cid = currentFont.charCodeToCID?.get(charCode) ?? charCode;
+      const rawWidth = currentFont.widths.get(cid) ?? currentFont.defaultWidth;
       const glyphWidth = rawWidth / 1000 * fontSize;
+      const vert = currentFont.verticalMode ? verticalGlyphMetrics(currentFont, cid) : null;
       const unicode = currentFont.toUnicode.get(charCode)
         || String.fromCharCode(charCode);
       const drawText = currentFont.encodingUnicode?.get(charCode) || unicode;
       if (registeredName && textRenderMode !== 3 && drawText && drawText.trim().length > 0) {
-        const trm = matMul([fontSize * tz / 100, 0, 0, fontSize, 0, trise], matMul(tm, ctm));
+        const trm = glyphMatrix(vert);
         const sc = applySmallCaps(drawText, trm, !!currentFont.smallCaps);
         /** @type {Type0TextOp} */
         const textOp = {
@@ -509,10 +532,8 @@ export function parseDrawOps(
         ops.push(textOp);
       }
       const isWordSpace = numBytes === 1 && charCode === 0x20;
-      if (currentFont.verticalMode) {
-        const vAdvance = (-fontSize + tc + (isWordSpace ? tw : 0)) * tz / 100;
-        tm[4] += vAdvance * tm[2];
-        tm[5] += vAdvance * tm[3];
+      if (vert) {
+        advanceVertical(vert, isWordSpace);
       } else {
         const advance = (glyphWidth + tc + (isWordSpace ? tw : 0)) * tz / 100;
         tm[4] += advance * tm[0];
@@ -547,9 +568,11 @@ export function parseDrawOps(
     // Dedup: if the exact same hex string was just drawn by a different font (sibling),
     // skip drawing entirely — just advance the text position.
     const isDup = hex === lastDrawnHex && lastDrawnFontTag !== currentFontTag && lastDrawnHex.length > 0;
-    for (const { charCode, numBytes } of decodeTextCodes(hexToLatin1(hex), csRanges, 2)) {
-      const rawWidth = currentFont.widths.get(charCode) ?? currentFont.defaultWidth;
+    for (const { charCode, numBytes } of decodeTextCodes(hexToLatin1(hex), csRanges, currentFont.isCIDFont ? 2 : 1)) {
+      const cid = currentFont.charCodeToCID?.get(charCode) ?? charCode;
+      const rawWidth = currentFont.widths.get(cid) ?? currentFont.defaultWidth;
       const glyphWidth = rawWidth / 1000 * fontSize;
+      const vert = currentFont.verticalMode ? verticalGlyphMetrics(currentFont, cid) : null;
       if (!isDup) {
         const tuStr = currentFont.toUnicode.get(charCode);
         const encStr = currentFont.encodingUnicode?.get(charCode);
@@ -561,7 +584,7 @@ export function parseDrawOps(
           ? String.fromCodePoint(cidCodepoint(collided ? undefined : tuStr, charCode, currentFont.widths.get(charCode)).codepoint)
           : (embeddedGlyphUnavailable ? '' : (encStr || tuStr || String.fromCharCode(charCode)));
         if (registeredName && textRenderMode !== 3 && drawText && drawText.trim().length > 0) {
-          const trm = matMul([fontSize * tz / 100, 0, 0, fontSize, 0, trise], matMul(tm, ctm));
+          const trm = glyphMatrix(vert);
           const sc = applySmallCaps(drawText, trm, !!currentFont.smallCaps);
           /** @type {Type0TextOp} */
           const textOp = {
@@ -603,10 +626,8 @@ export function parseDrawOps(
         }
       }
       const isWordSpace = numBytes === 1 && charCode === 0x20;
-      if (currentFont.verticalMode) {
-        const vAdv = (-fontSize + tc + (isWordSpace ? tw : 0)) * tz / 100;
-        tm[4] += vAdv * tm[2];
-        tm[5] += vAdv * tm[3];
+      if (vert) {
+        advanceVertical(vert, isWordSpace);
       } else {
         const advance = (glyphWidth + tc + (isWordSpace ? tw : 0)) * tz / 100;
         tm[4] += advance * tm[0];
@@ -664,9 +685,10 @@ export function parseDrawOps(
       const cid = cmapLookup ? (cmapLookup.get(charCode) ?? charCode) : charCode;
       const rawWidth = currentFont.widths.get(cid) ?? currentFont.defaultWidth;
       const glyphWidth = rawWidth / 1000 * fontSize;
+      const vert = currentFont.verticalMode ? verticalGlyphMetrics(currentFont, cid) : null;
       // allGlyphsEmpty: a metrics-only embedded CID subset advances but paints nothing.
       if (textRenderMode !== 3 && !currentFont.allGlyphsEmpty) {
-        const trm = matMul([fontSize * tz / 100, 0, 0, fontSize, 0, trise], matMul(tm, ctm));
+        const trm = glyphMatrix(vert);
         // Use cidCodepoint() to select real Unicode or PUA — must match the font builder.
         // ToUnicode CMap maps charCodes (not CIDs) to Unicode, so use charCode for lookup.
         const collided = cidCollisionMap.get(currentFontTag)?.has(cid);
@@ -731,11 +753,8 @@ export function parseDrawOps(
         }
       }
       const isWordSpace = numBytes === 1 && charCode === 0x20;
-      if (currentFont.verticalMode) {
-        // Vertical writing: advance downward (w1 default = -1000 units)
-        const vAdvance = (-fontSize + tc + (isWordSpace ? tw : 0)) * tz / 100;
-        tm[4] += vAdvance * tm[2];
-        tm[5] += vAdvance * tm[3];
+      if (vert) {
+        advanceVertical(vert, isWordSpace);
       } else {
         const advance = (glyphWidth + tc + (isWordSpace ? tw : 0)) * tz / 100;
         tm[4] += advance * tm[0];
@@ -1281,9 +1300,15 @@ export function parseDrawOps(
               if (elem.type === 'hexstring' || elem.type === 'string') {
                 showString(elem);
               } else if (elem.type === 'number') {
-                const adjustment = elem.value / 1000 * fontSize * tz / 100;
-                tm[4] -= adjustment * tm[0];
-                tm[5] -= adjustment * tm[1];
+                if (currentFont.verticalMode) {
+                  const adjustment = elem.value / 1000 * fontSize;
+                  tm[4] -= adjustment * tm[2];
+                  tm[5] -= adjustment * tm[3];
+                } else {
+                  const adjustment = elem.value / 1000 * fontSize * tz / 100;
+                  tm[4] -= adjustment * tm[0];
+                  tm[5] -= adjustment * tm[1];
+                }
               }
             }
           }

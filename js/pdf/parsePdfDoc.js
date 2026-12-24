@@ -17,7 +17,7 @@ import { layoutFieldValue } from './formFieldLayout.js';
 import { ObjectCache } from './objectCache.js';
 
 import {
-  parsePageFonts, glyphInkBox, glyphOutlineEmpty, zeroAdvanceGlyphSpan,
+  parsePageFonts, glyphInkBox, glyphOutlineEmpty, zeroAdvanceGlyphSpan, verticalGlyphMetrics,
 } from './fonts/parsePdfFonts.js';
 import { parsePagePaths } from './parsePdfPaths.js';
 import { detectTableRegions, NUM_TOKEN_RE } from './detectPdfTables.js';
@@ -2521,6 +2521,7 @@ export function detectPdfType(pdfBytes) {
  *   fontInfo: { baseName: string, bold: boolean, italic: boolean, smallCaps: boolean,
  *     familyName: string, ascent: number, descent: number },
  *   _font?: any,
+ *   _charCode?: number,
  *   superior?: boolean,
  *   skew?: number,
  *   stretch?: number,
@@ -2767,6 +2768,14 @@ function executeTextOperators(tokens, fonts, scale, pageHeightPts, initialCtm, e
   /** @type {Array<{tag: string, mcid: (number|null), art: boolean}>} */
   const mcStack = [];
   let artifactDepth = (inheritedTextState && inheritedTextState.artifact) ? 1 : 0;
+
+  /**
+   * Vertical-writing glyphs in draw order with their cell geometry in page pixels.
+   * `op` is the drawing operator's token index, and `(ux, uy)` is the unit vector down the column.
+   * `(x, y)` is the point half an em down the cell on the column centerline, and `length` is the vertical advance capped at one em.
+   * @type {Array<{ char: PositionedChar, op: number, x: number, y: number, em: number, length: number, ux: number, uy: number }>}
+   */
+  const verticalCells = [];
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
@@ -3032,9 +3041,15 @@ function executeTextOperators(tokens, fonts, scale, pageHeightPts, initialCtm, e
             } else if (elem.type === 'string') {
               showLiteralString(elem.value, currentFont, fontSize, tm, ctm, tc, tw, tz, tr, trise, chars, scale, pageHeightPts, opIdx, ei);
             } else if (elem.type === 'number') {
-              const adjustment = elem.value / 1000 * fontSize * tz / 100;
-              tm[4] -= adjustment * tm[0];
-              tm[5] -= adjustment * tm[1];
+              if (currentFont.verticalMode) {
+                const adjustment = elem.value / 1000 * fontSize;
+                tm[4] -= adjustment * tm[2];
+                tm[5] -= adjustment * tm[3];
+              } else {
+                const adjustment = elem.value / 1000 * fontSize * tz / 100;
+                tm[4] -= adjustment * tm[0];
+                tm[5] -= adjustment * tm[1];
+              }
             }
           }
         }
@@ -3202,6 +3217,104 @@ function executeTextOperators(tokens, fonts, scale, pageHeightPts, initialCtm, e
         if (structTag) { chars[ci].structTag = structTag; chars[ci].mcid = mcid; }
         if (glyphOpMap) glyphOpMap.glyphs.push(chars[ci]);
       }
+      if (currentFont?.verticalMode) {
+        const m = matMul(tm, ctm);
+        const yLen = Math.hypot(m[2], m[3]) || 1;
+        const sign = fontSize < 0 ? -1 : 1;
+        const em = Math.abs(fontSize) * yLen * scale;
+        for (let ci = charsBeforeOp; ci < chars.length; ci++) {
+          const char = chars[ci];
+          const code = /** @type {number} */ (char._charCode);
+          const cid = currentFont.charCodeToCID?.get(code) ?? code;
+          const { w1, cellTop } = verticalGlyphMetrics(currentFont, cid);
+          const dx = (currentFont.widths.get(cid) ?? currentFont.defaultWidth) / 2000 * fontSize * tz / 100;
+          const dy = (cellTop - 0.5) * fontSize;
+          verticalCells.push({
+            char,
+            op: i,
+            x: char.x + (dx * m[0] + dy * m[2]) * scale,
+            y: char.y - (dx * m[1] + dy * m[3]) * scale,
+            em,
+            length: em * Math.min(Math.abs(w1), 1),
+            ux: (-m[2] * sign) / yLen,
+            uy: (m[3] * sign) / yLen,
+          });
+        }
+      }
+    }
+  }
+
+  // Represent each vertical-writing column as a line rotated 90 degrees clockwise so downstream line grouping handles it.
+  // Detect columns from the step between consecutive glyphs because PDF producers can place each column glyph separately or set a horizontal line in a vertical-writing font.
+  if (verticalCells.length > 0) {
+    /** @type {Map<PositionedChar['fontInfo'], PositionedChar['fontInfo']>} */
+    const turnedInfo = new Map();
+    /** @type {typeof verticalCells} */
+    let run = [];
+    let isColumn = false;
+    /** @type {Set<(typeof verticalCells)[number]>} */
+    const inColumn = new Set();
+    const settle = () => {
+      if (isColumn) for (const cell of run) inColumn.add(cell);
+      for (const {
+        char, x, y, em, length, ux, uy,
+      } of isColumn ? run : []) {
+        // Override ascent and descent to 500 and -500 so rotated word boxes span one em centered on the column centerline.
+        let info = turnedInfo.get(char.fontInfo);
+        if (!info) { info = { ...char.fontInfo, ascent: 500, descent: -500 }; turnedInfo.set(char.fontInfo, info); }
+        char.fontInfo = info;
+        char.x = x - (em / 2) * ux;
+        char.y = y - (em / 2) * uy;
+        char.width = length;
+        char.inkLeft = 0;
+        char.inkRight = length;
+        char.dirX = ux;
+        char.dirY = uy;
+        char.orientation = (char.orientation + 1) % 4;
+      }
+      run = [];
+      isColumn = false;
+    };
+    /** @type {?(typeof verticalCells)[number]} */
+    let prev = null;
+    for (const cell of verticalCells) {
+      if (cell.char.text.trim() === '') {
+        if (run.length > 0) run.push(cell);
+        continue;
+      }
+      if (prev) {
+        const dx = cell.x - prev.x;
+        const dy = cell.y - prev.y;
+        const down = (dx * prev.ux + dy * prev.uy) / prev.em;
+        const aligned = Math.abs(dx * prev.uy - dy * prev.ux) <= 0.3 * prev.em && prev.char.orientation === cell.char.orientation;
+        if (aligned && down >= 0.3 && down <= 3.5) isColumn = true;
+        else if (!aligned || Math.abs(down) >= 0.3) settle();
+      }
+      run.push(cell);
+      prev = cell;
+    }
+    settle();
+
+    // Downstream duplicate filters miss vertical redraws offset beyond about 0.05 em, so snap a slightly offset redraw onto the first glyph's position.
+    // Require a different operator because a single operator can set repeated characters tightly, whereas a redraw comes from a separate operator.
+    /** @type {Map<string, typeof verticalCells>} */
+    const firstPasses = new Map();
+    for (const cell of [...inColumn, ...verticalCells.filter((c) => !inColumn.has(c))]) {
+      const { char, em } = cell;
+      const sameText = firstPasses.get(char.text) || [];
+      const first = sameText.find((c) => c.op !== cell.op && c.char.fontInfo.baseName === char.fontInfo.baseName
+        && Math.abs(c.em - em) < 0.05 * em && Math.abs(c.x - cell.x) < 0.2 * em && Math.abs(c.y - cell.y) < 0.2 * em);
+      if (!first) {
+        sameText.push(cell);
+        firstPasses.set(char.text, sameText);
+      } else if (inColumn.has(first) && !inColumn.has(cell)) {
+        // The duplicate filter ignores orientation and keeps whichever glyph was drawn first, so snapping an earlier redraw would keep the unrotated copy.
+        // Move it off the page so the page filter drops it instead.
+        char.x = -Infinity;
+      } else {
+        char.x = first.char.x;
+        char.y = first.char.y;
+      }
     }
   }
 
@@ -3366,13 +3479,22 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
       && (unicode.charCodeAt(0) < 0x20 || unicode.charCodeAt(0) === 0x7F);
 
     // Transform text position through CTM to get page-space coordinates.
-    const ox = tm[2] * trise + tm[4];
-    const oy = tm[3] * trise + tm[5];
+    let ox = tm[2] * trise + tm[4];
+    let oy = tm[3] * trise + tm[5];
+    const vert = font.verticalMode ? verticalGlyphMetrics(font, widthKey) : null;
+    if (vert) {
+      const vx = vert.vx * fontSize * tz / 100;
+      const vy = vert.vy * fontSize;
+      ox -= vx * tm[0] + vy * tm[2];
+      oy -= vx * tm[1] + vy * tm[3];
+    }
     const pageX = ctm[0] * ox + ctm[2] * oy + ctm[4];
     const pageY = ctm[1] * ox + ctm[3] * oy + ctm[5];
 
     const isWordSpace = numBytes === 1 && charCode === 0x20;
-    const advance = (glyphWidth + tc + (isWordSpace ? tw : 0)) * tz / 100;
+    const advance = vert
+      ? vert.w1 * fontSize + tc + (isWordSpace ? tw : 0)
+      : (glyphWidth + tc + (isWordSpace ? tw : 0)) * tz / 100;
 
     // A damaged stream can run a transform out to infinity, and a glyph that gets no position from it is not placed.
     // Adobe PDFMaker's ZWAdobeF carries Word's hidden bookmark and footnote ids, which are not text; the codes keep their advance below.
@@ -3439,8 +3561,8 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
       });
     }
 
-    tm[4] += advance * tm[0];
-    tm[5] += advance * tm[1];
+    tm[4] += advance * tm[vert ? 2 : 0];
+    tm[5] += advance * tm[vert ? 3 : 1];
   }
 }
 
@@ -3618,7 +3740,9 @@ export function groupCharsIntoPage(
           const prev = result[j];
           if (prev.text !== ch.text
               || prev.fontInfo.baseName !== ch.fontInfo.baseName
-              || prev.orientation !== ch.orientation) continue;
+              || prev.orientation !== ch.orientation
+              // The box of a vertical glyph is its cell, which reaches past the next character in a tightly set column.
+              || ch._font?.verticalMode) continue;
           if (Math.abs(prev.fontSize - ch.fontSize) < ch.fontSize * 0.05
               && Math.abs(prev.y - ch.y) < ch.fontSize * 0.2) {
             const xOverlap = Math.min(prev.x + prev.width, ch.x + ch.width)

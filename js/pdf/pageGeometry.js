@@ -202,19 +202,12 @@ export function redactMarksToContent(marks, dims, box, rotate) {
 }
 
 /**
- * Whether a glyph's em box overlaps a rect.
+ * Whether a box in a glyph's em frame overlaps a rect.
  * @param {number[]} trm - Full render matrix (size/Tz/rise prefix * Tm * CTM), 6 elements.
- * @param {number} advEm - Glyph advance in em units (PDF /Widths value / 1000).
- * @param {boolean} vertical
+ * @param {[number, number, number, number]} box - `[x0, y0, x1, y1]` in em from the glyph's origin.
  * @param {[number, number, number, number]} rect - `[x0, y0, x1, y1]` in user space.
  */
-function glyphEmBoxOverlaps(trm, advEm, vertical, rect) {
-  let u0; let u1; let v0; let v1;
-  if (vertical) {
-    u0 = -0.6; u1 = 0.6; v0 = -1.1; v1 = 0.35;
-  } else {
-    u0 = -0.1; u1 = advEm + 0.05; v0 = -0.3; v1 = 0.95;
-  }
+function glyphEmBoxOverlaps(trm, [u0, v0, u1, v1], rect) {
   let gx0 = Infinity; let gy0 = Infinity; let gx1 = -Infinity; let gy1 = -Infinity;
   for (const [u, v] of [[u0, v0], [u1, v0], [u0, v1], [u1, v1]]) {
     const gx = u * trm[0] + v * trm[2] + trm[4];
@@ -235,17 +228,17 @@ const segmentCrosses = (seg, rect, along) => (along
   : seg[1] < rect[3] && seg[3] > rect[1] && seg[0] <= rect[2] && seg[2] >= rect[0]);
 
 /**
- * The marks that remove a glyph.
- * @param {number[]} trm - Full render matrix (size/Tz/rise prefix * Tm * CTM), 6 elements.
+ * Return the indices of redaction marks that hit a glyph.
+ * @param {number[]} trm - Full render matrix (size/Tz/rise prefix * Tm * CTM), 6 elements, at the glyph's horizontal origin.
  * @param {number} advEm - Glyph advance in em units (PDF /Widths value / 1000).
- * @param {boolean} vertical
- * @param {Array<[number, number, number, number]>} rects - The marks, `[x0, y0, x1, y1]` in user space.
+ * @param {?{ w1: number, cellTop: number }} vertical - Vertical glyph metrics in em, or null in horizontal writing.
+ * @param {Array<[number, number, number, number]>} rects - Redaction marks as `[x0, y0, x1, y1]` in user space.
  * @param {RedactFrame} frame
  * @param {{ textSign: number, ascent: number, descent: number, inkBox: () => (?[number, number, number, number] | 'empty') }} glyph
  *   `textSign` is the sign of the font size times the horizontal scaling.
- *   `ascent` and `descent` are the font's, per 1000 em.
- *   `inkBox` gives the glyph's ink box in text space, `'empty'` for a glyph that draws nothing and null when the ink is not known.
- *   It is called only when the box test misses.
+ *   `ascent` and `descent` are the font metrics in 1/1000 em units.
+ *   `inkBox` returns the glyph's ink box in text space, `'empty'` for a blank glyph, or null when ink bounds are unavailable.
+ *   `inkBox` is called only when the box test misses.
  * @returns {number[]} Indices into `rects`.
  */
 export function glyphMarksHit(trm, advEm, vertical, rects, frame, glyph) {
@@ -273,16 +266,39 @@ export function glyphMarksHit(trm, advEm, vertical, rects, frame, glyph) {
     }
     return inkBounds;
   };
-  if (vertical || !axisAligned || !(size <= frame.extent)) {
+  if (vertical) {
+    const len = Math.min(Math.max(Math.abs(vertical.w1), 0.5), 1);
+    /** @type {[number, number, number, number]} */
+    const cell = [0.12 * advEm, vertical.cellTop - 0.88 * len, 0.88 * advEm, vertical.cellTop - 0.12 * len];
+    for (let i = 0; i < rects.length; i++) {
+      const [x0, y0, x1, y1] = rects[i];
+      const [gx, gy] = x1 > x0 && y1 > y0 ? [0, 0] : frame.pixel;
+      /** @type {[number, number, number, number]} */
+      const grown = [x0 - gx, y0 - gy, x1 + gx, y1 + gy];
+      if (glyphEmBoxOverlaps(trm, cell, grown)) {
+        hit.push(i);
+        continue;
+      }
+      const ib = inkBoundsOf();
+      if (!ib || ib === 'empty') continue;
+      const inX = 0.12 * (ib[2] - ib[0]);
+      const inY = 0.12 * (ib[3] - ib[1]);
+      if (ib[0] + inX < grown[2] && ib[2] - inX > grown[0] && ib[1] + inY < grown[3] && ib[3] - inY > grown[1]) hit.push(i);
+    }
+    return hit;
+  }
+  /** @type {[number, number, number, number]} */
+  const emBox = [-0.1, -0.3, advEm + 0.05, 0.95];
+  if (!axisAligned || !(size <= frame.extent)) {
     for (let i = 0; i < rects.length; i++) {
       const b = rects[i];
       if (!(b[2] > b[0] && b[3] > b[1])) continue;
-      if (glyphEmBoxOverlaps(trm, advEm, vertical, b)) {
+      if (glyphEmBoxOverlaps(trm, emBox, b)) {
         hit.push(i);
         continue;
       }
       // When advEm is 0, the em box collapses to the pen and can miss rotated glyphs whose ink sits past the pen.
-      if (vertical || axisAligned) continue;
+      if (axisAligned) continue;
       const ib = inkBoundsOf();
       if (ib && ib !== 'empty' && ib[0] < b[2] && ib[2] > b[0] && ib[1] < b[3] && ib[3] > b[1]) hit.push(i);
     }
@@ -341,7 +357,7 @@ export function glyphMarksHit(trm, advEm, vertical, rects, frame, glyph) {
     }
     if (inkSeg === 'empty') continue;
     if (inkSeg === null) {
-      if (b[2] > b[0] && b[3] > b[1] && glyphEmBoxOverlaps(trm, advEm, false, b)) hit.push(i);
+      if (b[2] > b[0] && b[3] > b[1] && glyphEmBoxOverlaps(trm, emBox, b)) hit.push(i);
       continue;
     }
     if (segmentCrosses(inkSeg, grown, along)) hit.push(i);
