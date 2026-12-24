@@ -193,6 +193,9 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
     page().lines[1].words[0].text = 'Lien';
     page().lines[1].words[1].style.font = 'Q&A Sans';
     page().lines[1].words[2].style.font = "O'Brien; Serif";
+    page().lines[1].words[3].text = "l'été";
+    page().lines[1].words[4].text = 'd‘une';
+    page().lines[1].words[5].text = '"été"';
     edited = /** @type {string} */ (await doc.exportData('hocr'));
     reimported = await scribe.openDocument({ ocrFiles: [new TextEncoder().encode(edited).buffer] });
 
@@ -415,6 +418,9 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
     expect(reimported.getPage(0).lines[1].words[0].conf, 'the edited word lost its confidence on re-import').toBe(96);
     expect(reimported.getPage(0).lines[1].words[1].style.font, 'a font name holding an ampersand changed across an hOCR round trip').toBe('Q&A Sans');
     expect(reimported.getPage(0).lines[1].words[2].style.font, 'a font name holding an apostrophe and a semicolon changed across an hOCR round trip').toBe("O'Brien; Serif");
+    expect(reimported.getPage(0).lines[1].words[3].text, 'a straight apostrophe before an accented letter was not curled on hOCR import').toBe('l’été');
+    expect(reimported.getPage(0).lines[1].words[4].text, 'an opening single quote between two letters was not read as an apostrophe on hOCR import').toBe('d’une');
+    expect(reimported.getPage(0).lines[1].words[5].text, 'straight double quotes around a word of accented letters were not curled on hOCR import').toBe('“été”');
     const pageAfter = reimported.getPage(0);
     expect(pageAfter.pars.map((par) => par.lines.map((line) => pageAfter.lines.indexOf(line))), 'paragraphs changed across an hOCR export and re-import').toEqual(parsBefore);
   });

@@ -152,29 +152,21 @@ export function pass2(pageObj, rotateAngle) {
     ocr.updateLineBbox(lineObj);
   }
 
-  // Transform bounding boxes if rotation is specified.
-  // This option is used when an image is rotated before it is sent to Tesseract,
-  // however the HOCR needs to be applied to the original image.
-  if (Math.abs(rotateAngle) > 0.05) {
-    for (let i = 0; i < pageObj.lines.length; i++) {
-      ocr.rotateLine(pageObj.lines[i], rotateAngle, null, true);
-    }
-  }
-
-  // Flag words that are small caps, incorrectly identified as capital letters in a normal style.
-  // Unlike Abbyy, which generally identifies small caps as lowercase letters (and identifies small cap text explicitly as a formatting property),
-  // Tesseract (at least the Legacy model) reports them as upper-case letters.
+  // Detect small caps before rotating bounding boxes below, because rotation tilts each line and shifts letter top coordinates across a word.
   for (let i = 0; i < pageObj.lines.length; i++) {
     const lineObj = pageObj.lines[i];
-    let firstWord = false;
-    const smallCapsWordArr = [];
-    const titleCaseArr = [];
+    /**
+     * Candidate small-caps words on the current line.
+     * @type {Array<{word: OcrWord, flagged: boolean, titleCase: boolean, smallHeight: number}>}
+     */
+    const candidates = [];
     for (let j = 0; j < lineObj.words.length; j++) {
       const wordObj = lineObj.words[j];
       // Skip words that are already identified as small caps, however they can be used to validate other words.
       if (wordObj.style.smallCaps) {
-        smallCapsWordArr.push(wordObj);
-        firstWord = true;
+        candidates.push({
+          word: wordObj, flagged: true, titleCase: false, smallHeight: 0,
+        });
         continue;
       }
 
@@ -192,16 +184,17 @@ export function pass2(pageObj, rotateAngle) {
         const otherLetterHeightArr = otherLetters.map((x) => x.bbox.bottom - x.bbox.top);
         const otherLetterHeightMax = Math.max(...otherLetterHeightArr);
         const otherLetterHeightMin = Math.min(...otherLetterHeightArr);
+        const otherLetterTopMin = Math.min(...otherLetters.map((x) => x.bbox.top));
 
         const firstLetterThresh = ['q', 'Q'].includes(letterChars[0].text) ? 1.3 : 1.1;
 
-        // If the first letter is significantly larger than the others, then this word would need to be in title case.
-        if (firstLetterHeight > otherLetterHeightMax * firstLetterThresh) {
+        // Require the first letter to rise above the others, because a descender or a mark touching it from below can inflate its height on an all-caps word.
+        if (firstLetterHeight > otherLetterHeightMax * firstLetterThresh && letterChars[0].bbox.top <= otherLetterTopMin - 0.07 * otherLetterHeightMax) {
           // If the other letters are all around the same size, then the word is small caps.
           if ((otherLetterHeightMax / otherLetterHeightMin) < 1.15) {
-            smallCapsWordArr.push(wordObj);
-            if (j === 0) firstWord = true;
-            titleCaseArr[smallCapsWordArr.length - 1] = true;
+            candidates.push({
+              word: wordObj, flagged: false, titleCase: true, smallHeight: quantile(otherLetterHeightArr, 0.5),
+            });
           }
         } else {
           // Otherwise, all the letters need to be about the same size for this to be small caps.
@@ -212,39 +205,38 @@ export function pass2(pageObj, rotateAngle) {
           const allLetterHeightMin = Math.min(...allLetterHeightArr);
 
           if ((allLetterHeightMax / allLetterHeightMin) < 1.15) {
-            smallCapsWordArr.push(wordObj);
-            if (j === 0) firstWord = true;
-            titleCaseArr[smallCapsWordArr.length - 1] = false;
+            candidates.push({
+              word: wordObj, flagged: false, titleCase: false, smallHeight: quantile(allLetterHeightArr, 0.5),
+            });
           }
         }
       }
     }
 
     // To avoid false positives, single words in the middle of a line cannot be small caps.
-    if (firstWord || smallCapsWordArr.length >= 2) {
-      const titleCaseTotal = titleCaseArr.reduce((x, y) => Number(x) + Number(y), 0);
+    if (candidates.length >= 2 || candidates.some((x) => x.flagged || x.word === lineObj.words[0])) {
+      const lineSmallHeight = quantile(candidates.filter((x) => x.titleCase).map((x) => x.smallHeight), 0.5);
 
-      for (let k = 0; k < smallCapsWordArr.length; k++) {
-        const wordObj = smallCapsWordArr[k];
+      for (const candidate of candidates) {
+        // Keep this skip inside the loop so capital words taller or shorter than the line's small capitals still count toward the two-candidate check above.
+        // Without counting them, a single mid-line small-caps word beside a Roman numeral or acronym is missed.
+        if (lineSmallHeight && !candidate.flagged && !candidate.titleCase && Math.abs(candidate.smallHeight - lineSmallHeight) > 0.12 * lineSmallHeight) continue;
+
+        const wordObj = candidate.word;
         wordObj.style.smallCaps = true;
-        if (!wordObj.chars || !titleCaseTotal) continue;
+        if (!wordObj.chars || !lineSmallHeight) continue;
 
-        // If title case, convert all letters after the first to lowercase.
-        if (titleCaseArr[k]) {
-          wordObj.chars.slice(1).forEach((x) => {
-            x.text = x.text.toLowerCase();
-          });
-          wordObj.text = wordObj.chars.map((x) => x.text).join('');
-        } else {
-          // If not title case (but title case is used on this line), assume the entire word is lower case.
-          // This should be refined at some point to check the actual bounding boxes,
-          // however this heuristic is generally reliable.
-          wordObj.chars.forEach((x) => {
-            x.text = x.text.toLowerCase();
-          });
-          wordObj.text = wordObj.chars.map((x) => x.text).join('');
-        }
+        wordObj.chars.slice(candidate.titleCase ? 1 : 0).forEach((x) => {
+          x.text = x.text.toLowerCase();
+        });
+        wordObj.text = wordObj.chars.map((x) => x.text).join('');
       }
+    }
+  }
+
+  if (Math.abs(rotateAngle) > 0.05) {
+    for (let i = 0; i < pageObj.lines.length; i++) {
+      ocr.rotateLine(pageObj.lines[i], rotateAngle, null, true);
     }
   }
 
@@ -381,7 +373,7 @@ export function pass3(pageObj, inferAngle = true) {
       if (wordObj.chars && wordObj.chars.length !== wordObj.text.length) continue;
 
       // Quotes at the start of a word are assumed to be opening quotes
-      if (['"', "'"].includes(letterArr[0]) && letterArr.length > 1 && /[a-z\d]/i.test(letterArr[1])) {
+      if (['"', "'"].includes(letterArr[0]) && letterArr.length > 1 && /[\p{L}\p{N}]/u.test(letterArr[1])) {
         if (letterArr[0] === '"') {
           letterArr[0] = '“';
           if (charObjArr) charObjArr[0].text = '“';
@@ -392,7 +384,7 @@ export function pass3(pageObj, inferAngle = true) {
       }
 
       // Quotes at the end of a word are assumed to be closing quotes
-      if (['"', "'"].includes(letterArr[letterArr.length - 1]) && /[a-z\d][.,!?;]?['"]$/i.test(wordObj.text)) {
+      if (['"', "'"].includes(letterArr[letterArr.length - 1]) && /[\p{L}\p{N}][.,!?;]?['"]$/u.test(wordObj.text)) {
         if (letterArr[letterArr.length - 1] === '"') {
           letterArr[letterArr.length - 1] = '”';
           if (charObjArr) charObjArr[letterArr.length - 1].text = '”';
@@ -402,9 +394,9 @@ export function pass3(pageObj, inferAngle = true) {
         }
       }
 
-      // Single quotes between two letters are assumed to be apostrophes
+      // Tesseract sometimes reads a mid-word apostrophe as a left single quote.
       for (let k = 0; k < letterArr.length; k++) {
-        if (["'"].includes(letterArr[k]) && k > 0 && k + 1 < letterArr.length && /[a-z\d]/i.test(letterArr[k + 1]) && /[a-z\d]/i.test(letterArr[k - 1])) {
+        if (["'", '‘'].includes(letterArr[k]) && k > 0 && k + 1 < letterArr.length && /[\p{L}\p{N}]/u.test(letterArr[k + 1]) && /[\p{L}\p{N}]/u.test(letterArr[k - 1])) {
           letterArr[k] = '’';
           if (charObjArr) charObjArr[k].text = '’';
         }

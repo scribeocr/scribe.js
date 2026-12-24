@@ -90,6 +90,11 @@ describe('Check font optimization features.', () => {
     expect(doc.fonts.state.enableOpt).toBe(true);
   });
 
+  test('An apostrophe between two letters is written as an apostrophe', async () => {
+    const words = doc.getPage(0).lines.flatMap((line) => line.words.map((word) => word.text));
+    expect(words.filter((text) => /^market.s$/.test(text)), 'an apostrophe between two letters came back as an opening quote').toEqual(['market’s', 'market’s', 'market’s']);
+  });
+
   afterAll(async () => {
     await scribe.terminate();
   });
