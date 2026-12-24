@@ -2148,7 +2148,7 @@ export function createThumbnailPanel(scribe, {
     menuElem.appendChild(document.createElement('hr')).className = 'scribe-thumb-menu-divider';
     addItem(multi ? 'Cut' : 'Cut page', false, () => copySelection(multi ? [...selected] : [n], 'cut'));
     addItem(multi ? 'Copy' : 'Copy page', false, () => copySelection(multi ? [...selected] : [n], 'copy'));
-    appendArrivalItems('Paste after this page', 'Insert file after this page', n + 1);
+    appendArrivalItems('Paste after this page', 'Insert file after this page…', n + 1);
     menuElem.appendChild(document.createElement('hr')).className = 'scribe-thumb-menu-divider';
     if (onExtract) {
       addItem(multi ? 'New document from selection' : 'New document from page', false,
@@ -2177,7 +2177,7 @@ export function createThumbnailPanel(scribe, {
     clearContextHighlight();
     const gap = dropIndicator.show(clientX, clientY);
     menuElem.replaceChildren();
-    appendArrivalItems('Paste here', 'Insert file here', gap);
+    appendArrivalItems('Paste here', 'Insert file here…', gap);
     if (!compact) {
       // Without a positional action, the insertion line would mark a spot nothing acts on.
       if (menuElem.firstChild) menuElem.appendChild(document.createElement('hr')).className = 'scribe-thumb-menu-divider';

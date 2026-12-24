@@ -629,7 +629,7 @@ function buildAppMenu(closeLabel, closeTab) {
           toolTip: 'New documents totaling 100 pages or fewer are recognized as they arrive. Larger additions ask first.',
           click: send('recognize-auto'),
         },
-        { id: 'library-storage', label: 'Library Storage…', enabled: false, click: send('library-storage') },
+        { id: 'library-storage', label: 'Library Storage', enabled: false, click: send('library-storage') },
         { type: 'separator' },
         ...(closeTab ? [
           { id: 'close-tab', label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: send('close-tab') },

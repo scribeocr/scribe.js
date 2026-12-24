@@ -1291,7 +1291,7 @@ class ScribePDFViewer {
     /** @type {?ReturnType<typeof import('../js/controls/automatePanel.js').createAutomatePanel>} The Automate panel (right dock), or null until its module loads. */
     this._automatePanel = null;
     /**
-     * Whether the automation content is on: the catalog and composer, their toolbar opener, the "Automate…" app-menu row, and the selection-menu hand-offs.
+     * Whether the automation content is on: the catalog and composer, their toolbar opener, the "Automate" app-menu row, and the selection-menu hand-offs.
      * The right panel itself ships with every editor, since the mode workspaces live in it.
      */
     this._automateEnabled = edit && automate;
@@ -1387,7 +1387,7 @@ class ScribePDFViewer {
         'recognize-auto': () => this._library?.toggleAutoRecognize?.(),
         'library-storage': () => this._library?.openStorage?.(),
       };
-      appMenu.addAction('Open file', OPEN_SVG, this._menuCommands.open, shortcutLabel('O'));
+      appMenu.addAction('Open file…', OPEN_SVG, this._menuCommands.open, shortcutLabel('O'));
       this._recentsSubmenu = appMenu.addSubmenu('Open recent', RECENT_SVG);
       this._recents.onChange(() => {
         /** @type {Array<'sep' | {label: string, onClick: () => void, onRemove?: () => void}>} */
@@ -1395,7 +1395,7 @@ class ScribePDFViewer {
         if (rows.length) rows.push('sep', { label: 'Clear list', onClick: () => this._recents.clear() });
         this._recentsSubmenu.setItems(rows);
       });
-      this._printMenuRow = appMenu.addAction('Print', PRINT_SVG, this._menuCommands.print, shortcutLabel('P'));
+      this._printMenuRow = appMenu.addAction('Print…', PRINT_SVG, this._menuCommands.print, shortcutLabel('P'));
       this._menuCommands.inspect = () => this._enterInspectFromMenu();
       this._inspectMenuRow = appMenu.addAction('Inspect Document', ICON_INSPECT, this._menuCommands.inspect);
       this._menuCommands.compare = () => { if (!this._frontSurface()) this._compareTool?.toolbarElem.click(); };
@@ -9715,7 +9715,7 @@ class ScribePDFViewer {
           exportItem.classList.remove('busy');
         }
       };
-      const exportItem = appMenu.addAction('Export PDF', ICON_EXPORT, this._menuCommands['export-pdf']);
+      const exportItem = appMenu.addAction('Export PDF…', ICON_EXPORT, this._menuCommands['export-pdf']);
       this._exportItem = exportItem;
 
       /**
@@ -9748,10 +9748,13 @@ class ScribePDFViewer {
       ];
       for (const [format, label] of exportFormats) this._menuCommands[`export-${format}`] = exportAs(format, label);
       this._menuCommands['save-session'] = exportAs('scribe', 'the session');
-      const exportAsMenu = appMenu.addSubmenu('Export as…', ICON_EXPORT);
-      exportAsMenu.setItems(exportFormats.map(([format, label]) => ({ label, onClick: this._menuCommands[`export-${format}`] })));
+      const exportAsMenu = appMenu.addSubmenu('Export as', ICON_EXPORT);
+      exportAsMenu.setItems(exportFormats.map(([format, label]) => ({ label: `${label}…`, onClick: this._menuCommands[`export-${format}`] })));
       this._exportAsItem = exportAsMenu.row;
-      this._saveSessionItem = appMenu.addAction('Save session (.scribe)', ICON_SESSION, this._menuCommands['save-session']);
+      const savesWithDialog = Boolean(/** @type {Window & {electronAPI?: unknown, acquireVsCodeApi?: unknown}} */ (window).electronAPI
+        || /** @type {Window & {acquireVsCodeApi?: unknown}} */ (window).acquireVsCodeApi
+        || scribe.opt.saveAs);
+      this._saveSessionItem = appMenu.addAction(savesWithDialog ? 'Save session (.scribe)…' : 'Save session (.scribe)', ICON_SESSION, this._menuCommands['save-session']);
 
       appMenu.addSeparator();
 
@@ -9780,7 +9783,7 @@ class ScribePDFViewer {
           await this._automateReady;
           this._automatePanel?.open();
         };
-        appMenu.addAction('Automate…', ICON_AUTOMATE, this._menuCommands.automate);
+        appMenu.addAction('Automate', ICON_AUTOMATE, this._menuCommands.automate);
       }
 
       // Flipping the toggle sets an explicit light/dark preference that overrides the system default.

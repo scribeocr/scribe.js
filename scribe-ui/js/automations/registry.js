@@ -90,7 +90,7 @@ export const AUTOMATIONS = [
   },
   {
     id: 'export',
-    title: 'Export…',
+    title: 'Export',
     description: 'Preview the document in any export format beside it, then export the file you see.',
     category: 'Extract',
     engine: 'mechanical',

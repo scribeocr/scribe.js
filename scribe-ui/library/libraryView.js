@@ -4981,7 +4981,8 @@ export function createLibraryInstance(viewer, opts) {
           if (entry) openEntrySide(paths[0], entry);
         });
       }
-      addItem(all.length === 1 ? 'Save a copy…' : 'Save copies…', false, () => saveCopies(all));
+      const saveEllipsis = shell || 'acquireVsCodeApi' in window || scribeLib.opt.saveAs ? '…' : '';
+      addItem(all.length === 1 ? `Save a copy${saveEllipsis}` : `Save copies${saveEllipsis}`, false, () => saveCopies(all));
       addItem(all.length === 1 ? 'Copy name' : 'Copy names', false, () => navigator.clipboard?.writeText(all.map(titleOf).join('\n')).catch(() => { }));
       if (!readOnly && paths.length) addItem('Move to…', false, () => openMovePicker(moveSetFor(relPath), card));
       addIndexItem(paths);
@@ -4992,9 +4993,9 @@ export function createLibraryInstance(viewer, opts) {
       const revertPath = single && single.status === 'indexed' && single.hash && (single.editedAt || single.recognizedAt) ? paths[0] : null;
       const canRemove = isLibrary && paths.length > 0 && !otherPaths.length;
       if (revertPath || canRemove) menuElem.appendChild(document.createElement('hr')).className = 'scribe-thumb-menu-divider';
-      if (revertPath) addItem('Revert to original…', true, () => openRevertDialog(revertPath));
+      if (revertPath) addItem('Revert to original', true, () => openRevertDialog(revertPath));
       if (canRemove) {
-        addItem('Delete notes and edits…', true, async () => {
+        addItem('Delete notes and edits', true, async () => {
           if (!store || !manifest) return;
           const msg = paths.length === 1
             ? `Delete the notes and edits saved for “${titleOf(paths[0])}”?\n\nThe document file itself is not touched.`
@@ -9554,13 +9555,13 @@ export function createLibraryInstance(viewer, opts) {
       const exp = document.createElement('button');
       exp.type = 'button';
       exp.className = 'act';
-      exp.textContent = 'Export';
+      exp.textContent = 'Export…';
       exp.addEventListener('click', () => exportTo((dest) => s.exportNotes(dest)));
       fills.push(() => { exp.disabled = !(storageSizes && storageSizes.notes + storageSizes.details > 0); });
       const imp = document.createElement('button');
       imp.type = 'button';
       imp.className = 'act';
-      imp.textContent = 'Import';
+      imp.textContent = 'Import…';
       imp.disabled = docs === 0;
       imp.addEventListener('click', async () => {
         const src = await pickerWindow.showDirectoryPicker({ mode: 'read' }).catch(() => null);
@@ -9803,7 +9804,7 @@ export function createLibraryInstance(viewer, opts) {
           const locate = document.createElement('button');
           locate.type = 'button';
           locate.className = 'act';
-          locate.textContent = 'Locate';
+          locate.textContent = 'Locate…';
           locate.addEventListener('click', async () => {
             if (!(await locateFolder(item)) || store !== s || !storageOpen) return;
             storageInventory = null;
@@ -9817,7 +9818,7 @@ export function createLibraryInstance(viewer, opts) {
           const exp = document.createElement('button');
           exp.type = 'button';
           exp.className = 'act';
-          exp.textContent = 'Export';
+          exp.textContent = 'Export…';
           exp.addEventListener('click', () => exportTo((dest) => LibraryStore.exportNotes(item.id, dest)));
           acts.appendChild(exp);
         }
@@ -11285,7 +11286,7 @@ export function createLibraryInstance(viewer, opts) {
       ...(shell ? [{
         svg: '', label: 'Recognize New Documents Automatically', act: toggleAutoRecognize, checked: autoRecognizeOn, tip: autoTip,
       }] : []),
-      { svg: MENU_STORAGE_SVG, label: 'Library Storage…', act: () => openStorage() },
+      { svg: MENU_STORAGE_SVG, label: 'Library Storage', act: () => openStorage() },
       'sep',
       closeFolderRow,
     );
@@ -11307,8 +11308,8 @@ export function createLibraryInstance(viewer, opts) {
   /** @type {?ReturnType<NonNullable<typeof viewer._appMenu>['addToggle']>} */
   let autoToggle = null;
   if (viewer._appMenu && isLibrary) {
-    openFolderItem = viewer._appMenu.addAction('Open folder', MENU_FOLDER_SVG, openFolder);
-    // Sits directly under "Open file".
+    openFolderItem = viewer._appMenu.addAction('Open folder…', MENU_FOLDER_SVG, openFolder);
+    // Sits directly under "Open file…".
     viewer._appMenu.menuElem.insertBefore(openFolderItem, viewer._appMenu.menuElem.children[1] ?? null);
     closeFolderItem = viewer._appMenu.addAction('Close folder', MENU_CLOSE_SVG, () => { if (store) closeFolder(); });
     viewer._appMenu.menuElem.insertBefore(closeFolderItem, openFolderItem.nextSibling);
@@ -11323,7 +11324,7 @@ export function createLibraryInstance(viewer, opts) {
       autoToggle.item.title = autoTip;
       viewer._appMenu.menuElem.insertBefore(autoToggle.item, recognizeItem.nextSibling);
     }
-    storageItem = viewer._appMenu.addAction('Library storage…', MENU_STORAGE_SVG, () => { if (store) openStorage(); });
+    storageItem = viewer._appMenu.addAction('Library storage', MENU_STORAGE_SVG, () => { if (store) openStorage(); });
     viewer._appMenu.menuElem.insertBefore(storageItem, (autoToggle?.item ?? recognizeItem).nextSibling);
   }
   const folderDocCount = () => viewer._tabs.filter((t) => ownsTab(t) && (t.libraryHash || t.libraryRelPath)).length;
