@@ -53,12 +53,12 @@ export function ensureSelectionStyleSheet() {
   // multiply keeps glyphs at full contrast under the wash, unlike a translucent per-rect background, and matches how the highlight layer below already blends.
   styleEl.textContent = '.scribe-layer-select{mix-blend-mode:multiply;pointer-events:none}'
     + '.scribe-sel-rect{position:absolute;background:var(--scribe-sel,#a6c8ff)}'
-    + '.scribe-mark-rect{position:absolute;background:var(--scribe-match);border-radius:calc(2px / var(--scribe-zoom,1));transition:background-color .12s ease}'
-    + '.scribe-mark-rect.scribe-mark-active{background:var(--scribe-match-active)}'
-    + '.scribe-mark-rect.scribe-mark-cited{background:var(--scribe-cite)}'
-    + '.scribe-mark-rect.scribe-mark-diff-removed{background:var(--scribe-diff-removed-wash)}'
-    + '.scribe-mark-rect.scribe-mark-diff-added{background:var(--scribe-diff-added-wash)}'
-    + '.scribe-mark-rect.scribe-mark-diff-current{box-shadow:0 0 0 calc(2px / var(--scribe-zoom,1)) var(--scribe-accent-ring)}'
+    + '.scribe-mark-rect{position:absolute;background:var(--scribe-match,#4278f550);border-radius:calc(2px / var(--scribe-zoom,1));transition:background-color .12s ease}'
+    + '.scribe-mark-rect.scribe-mark-active{background:var(--scribe-match-active,#ff990088)}'
+    + '.scribe-mark-rect.scribe-mark-cited{background:var(--scribe-cite,rgba(255,233,59,.45))}'
+    + '.scribe-mark-rect.scribe-mark-diff-removed{background:var(--scribe-diff-removed-wash,rgba(216,22,0,.23))}'
+    + '.scribe-mark-rect.scribe-mark-diff-added{background:var(--scribe-diff-added-wash,rgba(0,159,55,.22))}'
+    + '.scribe-mark-rect.scribe-mark-diff-current{box-shadow:0 0 0 calc(2px / var(--scribe-zoom,1)) var(--scribe-accent-ring,rgba(28,98,212,.30))}'
     + `.scribe-mark-doclink{position:absolute;${DOC_LINK_MARK_CSS}}`
     + '.scribe-mark-doclink.hot{--scribe-doclink-color:var(--scribe-accent,#1c62d4)}'
     + '@media (prefers-reduced-motion: reduce){.scribe-mark-rect{transition:none}}'
@@ -1249,7 +1249,7 @@ export class TextSelection {
           if (local.x < box.left || local.x > box.right) continue;
           const word = entry.words[wi];
           // A word with a native-text entry belongs to Edit Text, so Proofread Text's click does not pick it.
-          if (UiText.enableEditing && this.viewer.doc && nativeTextForPage(this.viewer.doc, word.line.page)[word.id]) return null;
+          if (this.viewer.proofreadEditing && this.viewer.doc && nativeTextForPage(this.viewer.doc, word.line.page)[word.id]) return null;
           return this.viewer.ensureWordObjs(n).get(word.id) ?? null;
         }
       }
@@ -1396,9 +1396,9 @@ export class TextSelection {
         const point = this.pointAt(event.clientX, event.clientY);
         if (!point) { this.clear(); return; }
         // A double-click captures the word to arm in-place editing, which `_onDragEnd` opens.
-        const editWord = (UiText.enableEditing && this._lastDown.count === 2 && !event.altKey)
+        const editWord = (this.viewer.proofreadEditing && this._lastDown.count === 2 && !event.altKey)
           ? this.wordAt(event.clientX, event.clientY) : null;
-        const clickWord = (UiText.enableEditing && this._lastDown.count === 1 && !event.altKey && !event.shiftKey)
+        const clickWord = (this.viewer.proofreadEditing && this._lastDown.count === 1 && !event.altKey && !event.shiftKey)
           ? this.wordAt(event.clientX, event.clientY) : null;
         // Shift-click extends from the far end of the existing selection rather than restarting it.
         let anchor = point;

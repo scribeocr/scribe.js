@@ -301,6 +301,8 @@ export async function appendPageBake(pageText, contentsRefs, ops, resourcesDictT
  * @param {boolean} [params.rotateBackground]
  * @param {number} [params.confThreshHigh]
  * @param {number} [params.confThreshMed]
+ * @param {boolean} [params.ligatures]
+ * @param {boolean} [params.kerning]
  * @param {number} [params.proofOpacity]
  * @param {boolean} [params.humanReadable=false]
  * @param {Array<Array<Annotation>>} [params.annotationsPages=[]]
@@ -337,7 +339,7 @@ export async function rebuildPdfSubset({
   pageIndices, startingNextObjNum,
   ocrArr, annotationOcrArr = null, pageMetricsArr, pdfFonts,
   textMode, rotateText, rotateBackground,
-  confThreshHigh, confThreshMed, proofOpacity,
+  confThreshHigh, confThreshMed, ligatures, kerning, proofOpacity,
   humanReadable = false,
   annotationsPages = [],
   stampSourcesPages = [],
@@ -568,7 +570,7 @@ export async function rebuildPdfSubset({
         if (mainPage.lines.length > 0) {
           const res = await ocrPageToPDFStream(
             mainPage, pixelDims, pdfFonts, /** @type {'ebook'|'eval'|'proof'|'invis'} */ (textMode), angle, docFonts,
-            rotateText, rotateBackground, confThreshHigh, confThreshMed,
+            rotateText, rotateBackground, confThreshHigh, confThreshMed, { ligatures, kerning },
           );
           textContentObjStr = res.textContentObjStr || '';
           pageFontsUsed = res.pdfFontsUsed;
@@ -580,7 +582,7 @@ export async function rebuildPdfSubset({
         if (fillLines.length > 0) {
           const res = await ocrPageToPDFStream(
             { ...pageObj, lines: fillLines }, pixelDims, pdfFonts, 'ebook', 0, docFonts,
-            false, false, confThreshHigh, confThreshMed,
+            false, false, confThreshHigh, confThreshMed, { ligatures, kerning },
           );
           if (res.textContentObjStr) {
             fillTextObjStr = `/GSF gs\n${res.textContentObjStr}`;

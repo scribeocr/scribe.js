@@ -179,6 +179,23 @@ describe('Check .alto export function.', () => {
     const normalizedExported = normalizeAlto(altoOutStr);
 
     expect(normalizedExported).toBe(normalizedOriginal);
+
+    const words = doc.getPage(0).lines.flatMap((line) => line.words);
+    for (const word of words) word.lang = 'block"<i>&';
+    words[1].lang = 'word"<i>&';
+    words[1].style.size = 'size"<i>&';
+    const quotedAlto = writeAlto({ ocrData: docPages(doc) });
+    expect(quotedAlto, 'a quote in the language of a TextBlock ends its attribute').toContain(' language="block&quot;&lt;i&gt;&amp;"');
+    expect(quotedAlto, 'a quote in the language of a String ends its attribute').toContain(' language="word&quot;&lt;i&gt;&amp;"');
+    expect(quotedAlto, 'text in a font size is written into FONTSIZE').not.toContain('size"<i>');
+    const entity = '&(?:amp|lt|gt|quot|apos);';
+    const innermost = new RegExp(`<([\\w:]+)(?:\\s+[\\w:]+="(?:[^"<&]|${entity})*")*\\s*(?:/>|>(?:[^<&]|${entity})*</\\1>)`, 'g');
+    let left = quotedAlto.replace(/^<\?xml[^<>]*\?>/, '');
+    for (let last = ''; left !== last;) {
+      last = left;
+      left = left.replace(innermost, '');
+    }
+    expect(left.trim(), 'the ALTO file is not well-formed XML').toBe('');
   });
 
   afterAll(async () => {

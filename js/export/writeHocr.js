@@ -118,7 +118,7 @@ export function* writeHocrChunks({
   const pageBody = (i) => {
     const pageObj = ocrData[i];
 
-    if (!pageObj) return `\n  <div class='ocr_page' id='page_${i + 1}' title='bbox 0 0 ${pageMetrics[i].dims.width} ${pageMetrics[i].dims.height}'>\n  </div>`;
+    if (!pageObj) return `\n  <div class='ocr_page' id='page_${i + 1}' title='bbox 0 0 ${Number(pageMetrics[i].dims.width)} ${Number(pageMetrics[i].dims.height)}'>\n  </div>`;
 
     const src = sourceOf(i, pageObj);
 
@@ -180,7 +180,7 @@ export function* writeHocrChunks({
       return out;
     };
 
-    if (!src) return `\n  <div class='ocr_page' id='page_${i + 1}' title='bbox 0 0 ${pageObj.dims.width} ${pageObj.dims.height}'>${writeGroups(pageObj.lines, '   ')}\n  </div>`;
+    if (!src) return `\n  <div class='ocr_page' id='page_${i + 1}' title='bbox 0 0 ${Number(pageObj.dims.width)} ${Number(pageObj.dims.height)}'>${writeGroups(pageObj.lines, '   ')}\n  </div>`;
 
     /** @type {Map<string, OcrLine>} */
     const linesById = new Map(pageObj.lines.map((l) => [l.id, l]));
@@ -225,7 +225,7 @@ export function* writeHocrChunks({
     const pageId = src.open.match(idRe)?.[1];
     const pageOpen = pageBbox && Number(pageBbox[3]) === pageObj.dims.width && Number(pageBbox[4]) === pageObj.dims.height
       ? `\n${src.open}`
-      : `\n  <div class='ocr_page' id='${escAttr(pageId || `page_${i + 1}`)}' title='bbox 0 0 ${pageObj.dims.width} ${pageObj.dims.height}'>`;
+      : `\n  <div class='ocr_page' id='${escAttr(pageId || `page_${i + 1}`)}' title='bbox 0 0 ${Number(pageObj.dims.width)} ${Number(pageObj.dims.height)}'>`;
 
     // eslint-disable-next-line no-control-regex
     const parts = src.template.split(/\u0000([^\u0000]*)\u0000/);

@@ -4,7 +4,7 @@
 import { win1252Chars } from '../../../fonts/encoding.js';
 import { determineSansSerif, getStyleLookup } from '../../utils/miscUtils.js';
 import { GlobalFonts } from '../../containers/fontContainer.js';
-import { subsetFont } from '../../utils/fontUtils.js';
+import { addLigatures, subsetFont } from '../../utils/fontUtils.js';
 import { getWordStyleSegments } from '../../objects/ocrObjects.js';
 import { encodeStreamObject, encodeBinaryStreamObject } from './writePdfStreams.js';
 
@@ -384,8 +384,9 @@ export async function createEmbeddedFontType0(options) {
  * @param {?Array<OcrPage>} [ocrArr] - Array of OcrPage objects
  *    Used to subset supplementary fonts to only the characters that are actually used.
  * @param {DocFonts} [docFonts] - Per-document fonts.
+ * @param {Parameters<typeof addLigatures>[2]} [settings] - Must match what `ocrPageToPDFStream` gets, or it draws letters the subsets lack.
  */
-export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts) => {
+export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts, settings) => {
   if (!GlobalFonts.raw) throw new Error('No fonts loaded.');
 
   const fonts = docFonts;
@@ -421,12 +422,13 @@ export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts) => {
         for (const ocrWord of ocrLine.words) {
           const wordFont = docFonts.getWordFont(ocrWord);
           if (!wordFont) continue;
-          addChars(`${wordFont.family}|`, ocrWord.text);
+          const charArr = addLigatures(ocrWord, docFonts, settings);
           const segments = getWordStyleSegments(ocrWord);
-          if (segments) {
-            for (const segment of segments) addChars(`${wordFont.family}|${getStyleLookup(segment.style)}`, ocrWord.text.slice(segment.start, segment.end));
-          } else {
-            for (const style of wordFont.style === 'normal' ? ['normal', 'italic', 'bold', 'boldItalic'] : [wordFont.style]) addChars(`${wordFont.family}|${style}`, ocrWord.text);
+          for (const { start, end, style } of segments || [{ start: 0, end: charArr.length, style: ocrWord.style }]) {
+            let text = charArr.slice(start, end).join('');
+            if (style.smallCaps) text += text.toUpperCase();
+            addChars(`${wordFont.family}|`, text);
+            for (const face of !segments && wordFont.style === 'normal' ? ['normal', 'italic', 'bold', 'boldItalic'] : [getStyleLookup(style)]) addChars(`${wordFont.family}|${face}`, text);
           }
         }
       }

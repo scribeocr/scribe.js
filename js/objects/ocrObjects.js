@@ -683,6 +683,43 @@ function asciiPunctuation(text) {
   return text.replace(ASCII_PUNCT_ALL_RE, (m) => ASCII_PUNCT_MAP[m]);
 }
 
+// Skip NFD/NFC normalization for non-ASCII punctuation and symbols, which are far more common than accented letters in English text.
+const SEARCH_KEY_FOLD_RE = /[\u00c0-\u024f\u1e00-\u1eff\u212a\u212b\ufb00-\ufb06«»‹›\p{M}]/u;
+const LATIN_MARKS_RE = /(\p{Script=Latin})\p{M}+/gu;
+const SEARCH_KEY_ALL_RE = /[ßœæ«»‹›]/g;
+const SEARCH_KEY_MAP = {
+  ß: 'ss', œ: 'oe', æ: 'ae', '«': '"', '»': '"', '‹': "'", '›': "'",
+};
+
+/**
+ * Return the normalized form of `text` used by Find, quote highlights, and quote redactions.
+ * By default, folds case, ligatures, accents on Latin letters, guillemets, and typographic punctuation.
+ * Also expands ß, œ, and æ to "ss", "oe", and "ae".
+ * Applying it to its own output must return that output unchanged, since callers may key text that was already normalized.
+ * @param {string} text
+ * @param {boolean} [matchAccents=false] - Ignore only case and typographic punctuation.
+ * @returns {string}
+ */
+function searchKey(text, matchAccents = false) {
+  const lower = text.toLowerCase();
+  if (matchAccents) return asciiPunctuation(lower);
+  // A loop and not a regular expression, which costs more to enter than a plain word takes to scan.
+  let plain = true;
+  for (let i = 0; i < lower.length; i++) {
+    const code = lower.charCodeAt(i);
+    // The backtick is the one ASCII character `asciiPunctuation` replaces.
+    if (code > 0x7f || code === 0x60) {
+      plain = false;
+      break;
+    }
+  }
+  if (plain) return lower;
+  if (!SEARCH_KEY_FOLD_RE.test(lower)) return asciiPunctuation(lower);
+  // Use NFD with replaceLigatures because NFKD also turns superscript 2 into plain "2".
+  const folded = replaceLigatures(lower).normalize('NFD').replace(LATIN_MARKS_RE, '$1').normalize('NFC');
+  return asciiPunctuation(folded.replace(SEARCH_KEY_ALL_RE, (m) => SEARCH_KEY_MAP[m]));
+}
+
 /**
  * The source name a page's own readings carry.
  * @param {OcrPage} page
@@ -1193,12 +1230,14 @@ function getQuoteRuns(text, ocrPage) {
 
 /**
  * Gets words in a line that match the provided text.
- * Case and the typographic punctuation `asciiPunctuation` replaces are ignored.
+ * Matching ignores case, accents, ligatures, guillemets, and typographic punctuation by default.
  * @param {string} text
  * @param {OcrLine} line
+ * @param {Object} [options]
+ * @param {boolean} [options.matchAccents=false] - Ignore only case and typographic punctuation.
  */
-function getMatchingWordsInLine(text, line) {
-  text = asciiPunctuation(text.trim().toLowerCase());
+function getMatchingWordsInLine(text, line, { matchAccents = false } = {}) {
+  text = searchKey(text.trim(), matchAccents);
 
   if (!text) return [];
   const textArr = text.split(' ');
@@ -1210,10 +1249,10 @@ function getMatchingWordsInLine(text, line) {
   for (let i = 0; i <= wordArr.length - textArr.length; i++) {
     const word = wordArr[i];
 
-    if (!asciiPunctuation(word.text.toLowerCase()).includes(textArr[0])) continue;
+    if (!searchKey(word.text, matchAccents).includes(textArr[0])) continue;
 
     const candArr = wordArr.slice(i, i + textArr.length);
-    const candText = asciiPunctuation(candArr.map((x) => x.text).join(' ').toLowerCase());
+    const candText = searchKey(candArr.map((x) => x.text).join(' '), matchAccents);
 
     if (candText.includes(text)) {
       matchArr.push(...candArr);
@@ -1225,12 +1264,12 @@ function getMatchingWordsInLine(text, line) {
 
 /**
  * Gets word IDs that match the provided text.
- * Case and the typographic punctuation `asciiPunctuation` replaces are ignored.
+ * Matching ignores case, accents, ligatures, guillemets, and typographic punctuation.
  * @param {string} text
  * @param {OcrPage} ocrPage
  */
 function getMatchingWordIds(text, ocrPage) {
-  text = asciiPunctuation(text.trim().toLowerCase());
+  text = searchKey(text.trim());
 
   if (!text) return [];
   const textArr = text.split(' ');
@@ -1242,12 +1281,12 @@ function getMatchingWordIds(text, ocrPage) {
   for (let i = 0; i < wordArr.length - (textArr.length - 1); i++) {
     const word = wordArr[i];
 
-    if (!asciiPunctuation(word.text.toLowerCase()).includes(textArr[0])) continue;
+    if (!searchKey(word.text).includes(textArr[0])) continue;
 
     const candArr = wordArr.slice(i, i + textArr.length);
-    const candText = asciiPunctuation(candArr.map((x) => x.text).join(' ').toLowerCase());
+    const candText = searchKey(candArr.map((x) => x.text).join(' '));
 
-    if (candText.toLowerCase().includes(text)) {
+    if (candText.includes(text)) {
       matchIdArr.push(...candArr.map((x) => x.id));
     }
   }
@@ -1257,14 +1296,16 @@ function getMatchingWordIds(text, ocrPage) {
 
 /**
  * Gets every match of `text` across all pages, in reading order, as one entry per non-overlapping occurrence.
- * Case and the typographic punctuation `asciiPunctuation` replaces are ignored.
+ * Matching ignores case, accents, ligatures, guillemets, and typographic punctuation by default.
  * Each entry's `wordIds[0]` is the occurrence's first (anchor) word.
  * @param {string} text
  * @param {Array<?{n: number, lines: Array<{words: Array<{id: string, text: string}>}>}>} ocrPages
+ * @param {Object} [options]
+ * @param {boolean} [options.matchAccents=false] - Ignore only case and typographic punctuation.
  * @returns {Array<{pageN: number, wordIds: Array<string>}>}
  */
-function getDocMatches(text, ocrPages) {
-  text = asciiPunctuation(text.trim().toLowerCase());
+function getDocMatches(text, ocrPages, { matchAccents = false } = {}) {
+  text = searchKey(text.trim(), matchAccents);
 
   if (!text) return [];
   const textArr = text.split(' ');
@@ -1280,10 +1321,10 @@ function getDocMatches(text, ocrPages) {
     for (let i = 0; i <= wordArr.length - textArr.length; i++) {
       const word = wordArr[i];
 
-      if (!asciiPunctuation(word.text.toLowerCase()).includes(textArr[0])) continue;
+      if (!searchKey(word.text, matchAccents).includes(textArr[0])) continue;
 
       const candArr = wordArr.slice(i, i + textArr.length);
-      const candText = asciiPunctuation(candArr.map((x) => x.text).join(' ').toLowerCase());
+      const candText = searchKey(candArr.map((x) => x.text).join(' '), matchAccents);
 
       if (candText.includes(text)) {
         matches.push({ pageN: page.n, wordIds: candArr.map((x) => x.id) });
@@ -1608,6 +1649,7 @@ const ocr = {
   deletePageWords,
   replaceLigatures,
   asciiPunctuation,
+  searchKey,
   groupReadings,
   readingSource,
   ligatureForText,

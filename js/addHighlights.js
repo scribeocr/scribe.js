@@ -10,16 +10,23 @@ const GROUP_PREFIX = 'hl-';
 export { bboxToPageSpace };
 
 /**
+ * Specification for one highlight, underline, or strikeout annotation.
  * @typedef {Object} HighlightSpec
  * @property {number} page - Page index (0-based).
- * @property {number} [startLine] - First line index to highlight (0-based). If omitted, uses quote-only mode.
- * @property {number} [endLine] - Last line index to highlight (0-based). If omitted, defaults to startLine.
- * @property {string} [text] - Quote text to highlight. In line mode, narrows the first/last line to the
- *   matching words. In quote-only mode (no startLine/endLine), searches the entire page for this text.
- * @property {'highlight'|'underline'|'strikeout'} [markup='highlight'] - Markup kind: a /Highlight fill,
- *   /Underline, or /StrikeOut line.
+ * @property {number} [startLine] - First line index to highlight (0-based).
+ *   If omitted, uses quote-only mode.
+ * @property {number} [endLine] - Last line index to highlight (0-based).
+ *   If omitted, defaults to startLine.
+ * @property {string} [text] - Quote text to highlight.
+ *   In line mode, narrows the first and last lines to the matching words.
+ *   In quote-only mode (no startLine or endLine), searches the entire page for this text.
+ *   Quote-only matching ignores case, accents, ligatures, guillemets, and typographic punctuation.
+ *   It also expands ß, œ, and æ to "ss", "oe", and "ae".
+ *   In line mode, trimming tries matching with accents on each boundary line first and falls back to accent-insensitive matching only when that line has no match.
+ * @property {'highlight'|'underline'|'strikeout'} [markup='highlight'] - Markup kind: a /Highlight fill, /Underline, or /StrikeOut line.
  * @property {string} [color='#ffff00'] - Hex color for the highlight.
- * @property {number} [opacity=0.4] - Opacity (0 to 1). Underline/strikeout default to 1 instead.
+ * @property {number} [opacity=0.4] - Opacity (0 to 1).
+ *   Underline and strikeout default to 1.
  * @property {string} [comment] - Comment text for the annotation.
  */
 
@@ -82,6 +89,11 @@ export function addHighlights(doc, highlights) {
       const textWords = highlight.text ? highlight.text.trim().split(/\s+/) : [];
       const startSnippet = textWords.length > 0 ? textWords.slice(0, 3).join(' ') : null;
       const endSnippet = textWords.length > 0 ? textWords.slice(-3).join(' ') : null;
+      // Match with accents first and fall back to ignoring accents only on a miss, so trimming does not pick "el" over "él" when both appear on the same line.
+      const trimWords = (/** @type {string} */ snippet, /** @type {OcrLine} */ line) => {
+        const exact = ocr.getMatchingWordsInLine(snippet, line, { matchAccents: true });
+        return exact.length > 0 ? exact : ocr.getMatchingWordsInLine(snippet, line);
+      };
 
       for (let lineIdx = startLine; lineIdx <= endLine; lineIdx++) {
         const line = pageObj.lines[lineIdx];
@@ -90,7 +102,7 @@ export function addHighlights(doc, highlights) {
         let wordsToHighlight = [...line.words];
 
         if (lineIdx === startLine && startSnippet) {
-          const matchWords = ocr.getMatchingWordsInLine(startSnippet, line);
+          const matchWords = trimWords(startSnippet, line);
           if (matchWords.length > 0) {
             const firstMatchIdx = line.words.indexOf(matchWords[0]);
             if (firstMatchIdx >= 0) {
@@ -100,7 +112,7 @@ export function addHighlights(doc, highlights) {
         }
 
         if (lineIdx === endLine && endSnippet) {
-          const matchWords = ocr.getMatchingWordsInLine(endSnippet, line);
+          const matchWords = trimWords(endSnippet, line);
           if (matchWords.length > 0) {
             const lastMatchIdx = line.words.indexOf(matchWords[matchWords.length - 1]);
             if (lastMatchIdx >= 0) {
@@ -568,11 +580,15 @@ export function clearTextAnnots(doc) {
 }
 
 /**
+ * Specification for one redaction mark.
  * @typedef {Object} RedactionSpec
  * @property {number} page - Page index (0-based).
  * @property {bbox} [bbox] - Region mode: rect to redact, page coords (top-left origin, same frame as OCR words).
  * @property {string} [text] - Quote mode: marks every occurrence of this text on the page.
  *   Matching is whole-word (an occurrence inside a longer word marks that whole word).
+ *   Matching ignores case, accents, ligatures, guillemets, and typographic punctuation by default.
+ *   It also expands ß, œ, and æ to "ss", "oe", and "ae".
+ * @property {boolean} [matchAccents=false] - Quote mode: ignore only case and typographic punctuation, so "Pena" does not mark "Peña".
  */
 
 /**
@@ -627,7 +643,7 @@ export function addRedactions(doc, redactions) {
     const wordsById = new Map();
     for (const word of ocr.getPageWords(pageObj)) wordsById.set(word.id, word);
 
-    for (const match of ocr.getDocMatches(spec.text, [pageObj])) {
+    for (const match of ocr.getDocMatches(spec.text, [pageObj], { matchAccents: spec.matchAccents })) {
       const groupId = `rd-${groupN++}`;
       /** @type {Array<bbox>} */
       const groupBboxes = [];

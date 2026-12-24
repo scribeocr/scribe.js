@@ -270,7 +270,7 @@ export const VERBS = [
   },
   {
     name: 'search_document',
-    description: 'Find every occurrence of a phrase across the whole document (ignoring case and the style of quotes and dashes, consecutive words in reading order). '
+    description: 'Find every occurrence of a phrase across the whole document (ignoring case, accents and the style of quotes and dashes, consecutive words in reading order). '
       + 'Returns up to 50 matches as {page, line, lineText}. Use find_text instead when the user should see the matches in the find bar.',
     params: {
       type: 'object',
@@ -363,7 +363,7 @@ export const VERBS = [
   {
     name: 'find_text',
     description: "Run the viewer's find bar on a phrase the user should see for themselves: opens the bar, highlights every match, and jumps to the first match at or after the page in view. "
-      + "Matching is the find bar's own (case-insensitive, across consecutive words).",
+      + "Matching is the find bar's own (ignoring case and accents, across consecutive words).",
     params: {
       type: 'object',
       properties: { query: { type: 'string' } },
@@ -543,7 +543,7 @@ export const VERBS = [
       const res = resolveQuote(got.pageObj, params.quote, { unique: false });
       if (!res.ok) return { isError: true, result: { error: res.error } };
       await showWords(host.viewer, params.page, res.occurrences[0].words, false);
-      const out = doc.addRedactions([{ page: params.page, text: params.quote }]);
+      const out = doc.addRedactions([{ page: params.page, text: params.quote, matchAccents: true }]);
       host.viewer.renderRedactions?.(params.page);
       host.viewer._rebuildCommentsPanel?.();
       const groupIds = out.groups.map((g) => g.groupId);

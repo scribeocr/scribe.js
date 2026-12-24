@@ -1845,8 +1845,8 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       --scribe-accent-soft: #e8f0fd;
       --scribe-accent-ring: rgba(28, 98, 212, .30);
       --scribe-accent-wash: rgba(28, 98, 212, .14);
-      --scribe-match: #e4e6ea;
-      --scribe-match-active: #a4c0ee;
+      --scribe-match: rgba(0, 19, 57, .106);
+      --scribe-match-active: rgba(0, 78, 207, .357);
       --scribe-cite: rgba(255, 233, 59, .45);
       --scribe-warn-soft: #fbf1d3;
       --scribe-danger: #d1493d;
@@ -1883,8 +1883,8 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       --scribe-accent-soft: #1e2c44;
       --scribe-accent-ring: rgba(79, 139, 240, .38);
       --scribe-accent-wash: rgba(79, 139, 240, .22);
-      --scribe-match: #e4e6ea;
-      --scribe-match-active: #a4c0ee;
+      --scribe-match: rgba(0, 19, 57, .106);
+      --scribe-match-active: rgba(0, 78, 207, .357);
       --scribe-cite: rgba(255, 233, 59, .45);
       --scribe-warn-soft: #3a3117;
       --scribe-danger: #ef7a6c;

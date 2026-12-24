@@ -20,7 +20,7 @@ import {
   parsePageFonts, glyphInkBox, glyphOutlineEmpty, zeroAdvanceGlyphSpan,
 } from './fonts/parsePdfFonts.js';
 import { parsePagePaths } from './parsePdfPaths.js';
-import { detectTableRegions } from './detectPdfTables.js';
+import { detectTableRegions, NUM_TOKEN_RE } from './detectPdfTables.js';
 import {
   extractPdfAnnotations, pdfHighlightToAnnotation, pdfFreeTextToAnnotation, pdfTextAnnotToAnnotation, pdfShapeToAnnotation, pdfRedactToAnnotations,
 } from './parsePdfAnnots.js';
@@ -3529,13 +3529,13 @@ function convertDetectedTable(dt, dataTablePage, pageObj) {
   if (dataTable.headerRows === null && dt.rows && dt.rows.length >= 2) {
     const sortedRows = [...dt.rows].sort((a, b) => a.y - b.y);
     const rowTokens = (row) => row.lineIndices.flatMap((li) => pageObj.lines[li].words.map((w) => w.text));
-    const isDataTok = (t) => /^[\d,$%.()+-]+$/.test(t) && /\d/.test(t) && !/^(?:19|20)\d\d$/.test(t);
+    const isDataTok = (t) => NUM_TOKEN_RE.test(t) && /\d/.test(t) && !/^(?:19|20)\d\d$/.test(t);
     const firstToks = rowTokens(sortedRows[0]);
     const firstData = firstToks.filter(isDataTok).length;
     const bodyRows = sortedRows.slice(1);
     const bodyData = bodyRows.reduce((s, r) => s + rowTokens(r).filter(isDataTok).length, 0) / bodyRows.length;
     if (firstData >= 2 || (firstData >= 1 && bodyData >= 1)) dataTable.headerRows = 0;
-    else if (firstData === 0 && firstToks.some((t) => /[A-Za-z]/.test(t))) dataTable.headerRows = 1;
+    else if (firstData === 0 && firstToks.some((t) => /\p{L}/u.test(t))) dataTable.headerRows = 1;
   }
   return dataTable;
 }

@@ -23,7 +23,9 @@ describe('Check export for .html files.', () => {
     expect(cdnHtml).not.toContain('data:font/');
 
     // Opt-in: a self-contained file that opens offline / from `file://` with no remote URL.
-    const embeddedHtml = /** @type {string} */ (await doc.exportData('html', { displayMode: 'proof', embedFonts: true }));
+    const embeddedHtml = /** @type {string} */ (await doc.exportData('html', {
+      displayMode: 'proof', embedFonts: true, ligatures: true, kerning: false,
+    }));
     expect(embeddedHtml).not.toContain('cdn.jsdelivr.net');
     expect(embeddedHtml).not.toContain("src: url('http");
     const embeddedFaceCount = (embeddedHtml.match(/@font-face/g) || []).length;
@@ -32,6 +34,8 @@ describe('Check export for .html files.', () => {
     expect(dataFontCount).toBe(1);
     // This document's single face is the built-in NimbusSans woff.
     expect(embeddedHtml).toContain("src: url('data:font/woff;base64,");
+    expect(embeddedHtml, 'the `ligatures` option passed to the export drew no joined letter').toContain('>ﬁle</span>');
+    expect(embeddedHtml, 'the `kerning` option passed to the export did not reach the page style').toContain('font-kerning:none');
 
     const plainHtml = /** @type {string} */ (await doc.exportData('html', { displayMode: 'proof', reflow: false, htmlFitWindow: false }));
     expect(plainHtml, 'the default HTML export differs from the export with reflow and htmlFitWindow at their defaults').toBe(cdnHtml);
@@ -53,6 +57,24 @@ describe('Check export for .html files.', () => {
     expect([...idFragment.body.matchAll(/ data-par="([^"]*)"/g)].map((m) => m[1]), 'the fragment with paragraph ids does not carry each line\'s paragraph id')
       .toEqual(['par_oHg9iJ4y_1', 'par_oHg9iJ4y_1', 'par_oHg9iJ4y_1', 'par_oHg9iJ4y_2', 'par_oHg9iJ4y_2', 'par_oHg9iJ4y_2', 'par_oHg9iJ4y_2', 'par_oHg9iJ4y_2']);
     expect(idFragment.body.replace(/ data-par="[^"]*"/g, ''), 'the paragraph ids change the fragment beyond the attribute').toBe(fragment.body);
+
+    const line = doc.getPage(0).lines[3];
+    const [plain, smallCaps, mixed] = line.words;
+    plain.text = 'A<B>C';
+    plain.id = 'word"1';
+    smallCaps.text = 'D<E>F';
+    smallCaps.style.smallCaps = true;
+    mixed.text = 'G<H>I';
+    mixed.styleRuns = [{ i: 1, style: { bold: true } }];
+    /** @type {OcrPar} */ (line.par).id = 'par"2';
+    const bracketHtml = /** @type {string} */ (await doc.exportData('html', { displayMode: 'proof' }));
+    expect(bracketHtml, 'angle brackets in a word are written as a tag').toContain('>A&lt;B&gt;C</span>');
+    expect(bracketHtml, 'angle brackets in a small-caps word are written as a tag').toContain('>D&lt;E&gt;F</span>');
+    expect(bracketHtml, 'angle brackets in a word with mixed styles are written as a tag').toContain('>&lt;H&gt;I</span>');
+    expect(bracketHtml, 'a quote in a word id ends its attribute').toContain(' id="word&quot;1"');
+    const bracketParams = { ...fragmentParams, ocrPages: docPages(doc), parIds: true };
+    expect(writeHtmlFragment(bracketParams).body, 'a quote in a paragraph id ends its attribute in the page view').toContain(' data-par="par&quot;2"');
+    expect(writeHtmlFragment({ ...bracketParams, reflowText: true }).body, 'a quote in a paragraph id ends its attribute in the reflowed view').toContain(' data-par="par&quot;2"');
 
     await doc.clear();
   });

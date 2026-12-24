@@ -55,6 +55,8 @@ import { substituteFaceOutputObjects, recordFaceTag } from '../../pdf/substitute
  * @param {boolean} [params.rotateBackground=false]
  * @param {number} [params.confThreshHigh=85]
  * @param {number} [params.confThreshMed=75]
+ * @param {boolean} [params.ligatures] - Defaults to `scribeDocDefaults.ligatures`.
+ * @param {boolean} [params.kerning] - Defaults to `scribeDocDefaults.kerning`.
  * @param {number} [params.proofOpacity=0.8]
  * @param {boolean} [params.humanReadable=false]
  * @param {Array<Array<Annotation>>} [params.annotationsPages=[]]
@@ -92,6 +94,8 @@ export async function overlayPdfText({
   rotateBackground = false,
   confThreshHigh = 85,
   confThreshMed = 75,
+  ligatures,
+  kerning,
   proofOpacity = 0.8,
   humanReadable = false,
   annotationsPages = [],
@@ -218,7 +222,7 @@ export async function overlayPdfText({
   /** @type {Object<string, PdfFontFamily>} */
   let pdfFonts = {};
   if (needsOcrFonts) {
-    const fontRefs = await createPdfFontRefs(nextObjNum, ocrArr, docFonts);
+    const fontRefs = await createPdfFontRefs(nextObjNum, ocrArr, docFonts, { ligatures });
     pdfFonts = fontRefs.pdfFonts;
     nextObjNum = fontRefs.objectI;
   }
@@ -285,6 +289,8 @@ export async function overlayPdfText({
     rotateBackground,
     confThreshHigh,
     confThreshMed,
+    ligatures,
+    kerning,
     proofOpacity,
     pdfFonts,
     startingNextObjNum: nextObjNum,
@@ -403,7 +409,7 @@ export async function overlayPdfText({
       if (mainPage.lines.length > 0) {
         const res = await ocrPageToPDFStream(
           mainPage, pixelDims, pdfFonts, textMode, angle, docFonts,
-          rotateText, rotateBackground, confThreshHigh, confThreshMed,
+          rotateText, rotateBackground, confThreshHigh, confThreshMed, { ligatures, kerning },
         );
         textContentObjStr = res.textContentObjStr || '';
         pageFontsUsed = res.pdfFontsUsed;
@@ -415,7 +421,7 @@ export async function overlayPdfText({
       if (fillLines.length > 0) {
         const res = await ocrPageToPDFStream(
           { ...pageObj, lines: fillLines }, pixelDims, pdfFonts, 'ebook', 0, docFonts,
-          false, false, confThreshHigh, confThreshMed,
+          false, false, confThreshHigh, confThreshMed, { ligatures, kerning },
         );
         if (res.textContentObjStr) {
           fillTextObjStr = `/GSF gs\n${res.textContentObjStr}`;

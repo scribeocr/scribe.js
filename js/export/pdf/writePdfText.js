@@ -25,9 +25,10 @@ const MAX_WORD_TC_RATIO = 0.05;
  * @param {boolean} rotateBackground
  * @param {number} confThreshHigh
  * @param {number} confThreshMed
+ * @param {Parameters<typeof calcWordMetrics>[3]} [settings]
  */
 export async function ocrPageToPDFStream(pageObj, outputDims, pdfFonts, textMode, angle, docFonts,
-  rotateText = false, rotateBackground = false, confThreshHigh = 85, confThreshMed = 75) {
+  rotateText = false, rotateBackground = false, confThreshHigh = 85, confThreshMed = 75, settings = undefined) {
   // Callers treat a non-empty stream as a written text layer, so return an empty string when no words have text.
   if (!pageObj || !pageObj.lines.some((line) => line.words.some((w) => w.text))) {
     return { textContentObjStr: '', pdfFontsUsed: new Set() };
@@ -85,7 +86,7 @@ export async function ocrPageToPDFStream(pageObj, outputDims, pdfFonts, textMode
 
     let wordFont = docFonts.getWordFont(wordJ);
 
-    const word0Metrics = calcWordMetrics(wordJ, docFonts, angle);
+    const word0Metrics = calcWordMetrics(wordJ, docFonts, angle, settings);
 
     let wordFontSize = word0Metrics.fontSize;
 
@@ -153,7 +154,7 @@ export async function ocrPageToPDFStream(pageObj, outputDims, pdfFonts, textMode
     for (let j = 0; j < words.length; j++) {
       wordJ = words[j];
 
-      const wordMetrics = calcWordMetrics(wordJ, docFonts, angle);
+      const wordMetrics = calcWordMetrics(wordJ, docFonts, angle, settings);
       wordFontSize = wordMetrics.fontSize;
       const charSpacing = wordMetrics.charSpacing;
       const charArr = wordMetrics.charArr;
@@ -327,8 +328,10 @@ export async function ocrPageToPDFStream(pageObj, outputDims, pdfFonts, textMode
           pdfFontLetter = pdfFonts[wordFont.family][getStyleLookup(styleLetter)];
           if (pdfFontLetter !== pdfFont) pdfFontsUsed.add(pdfFontLetter);
         }
-        const letter = styleLetter.smallCaps ? charArr[k].toUpperCase() : charArr[k];
-        const fontSizeLetter = styleLetter.smallCaps && letterSrc !== letter ? wordFontSize * wordFont.smallCapsMult : wordFontSize;
+        const capital = styleLetter.smallCaps ? letterSrc.toUpperCase() : letterSrc;
+        // `charToGlyphIndex` reads only the first code point, so check `length === 1` or multi-character `toUpperCase()` results like "SS" are drawn as "S".
+        const letter = capital === letterSrc || (capital.length === 1 && pdfFontLetter.opentype.charToGlyphIndex(capital)) ? capital : letterSrc;
+        const fontSizeLetter = capital !== letterSrc ? wordFontSize * wordFont.smallCapsMult : wordFontSize;
 
         // Encoding needs to come from `pdfFontLetter`, not `wordFont`, as the `pdfFontLetter` will have a different index when subset.
         const baseGid = pdfFontLetter.type === 0 ? pdfFontLetter.opentype.charToGlyphIndex(letter) : null;

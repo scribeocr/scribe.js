@@ -251,13 +251,17 @@ export function calcWordMetrics(word, docFonts, angle = 0, settings) {
 
   const charArr = addLigatures(word, docFonts, settings);
 
-  const charArr2 = word.style.smallCaps ? charArr.map((x) => (x.toUpperCase())) : charArr;
+  // `charToGlyphIndex` reads only the first code point, so check `length === 1` or multi-character `toUpperCase()` results like "SS" are measured as "S".
+  const charArr2 = word.style.smallCaps ? charArr.map((x) => {
+    const capital = x.toUpperCase();
+    return capital.length === 1 && fontOpentype.charToGlyphIndex(capital) ? capital : x;
+  }) : charArr;
 
   const { advanceArr, kerningArr } = calcWordCharMetrics(charArr2, fontOpentype, settings);
 
   if (word.style.smallCaps) {
     for (let i = 0; i < charArr2.length; i++) {
-      if (charArr2[i] !== charArr[i]) {
+      if (charArr[i] !== charArr[i].toUpperCase()) {
         advanceArr[i] *= fontI.smallCapsMult;
         if (kerningArr[i]) kerningArr[i] *= fontI.smallCapsMult;
       }
@@ -274,10 +278,10 @@ export function calcWordMetrics(word, docFonts, angle = 0, settings) {
 
   let wordLeftBearing = wordFirstGlyphMetrics.xMin || 0;
   let lastGlyphMax = wordLastGlyphMetrics.xMax || 0;
-  if (word.style.smallCaps && charArr2[charArr2.length - 1] !== charArr[charArr2.length - 1]) lastGlyphMax *= fontI.smallCapsMult;
+  if (word.style.smallCaps && charArr[charArr.length - 1] !== charArr[charArr.length - 1].toUpperCase()) lastGlyphMax *= fontI.smallCapsMult;
   let wordRightBearing = advanceArr[advanceArr.length - 1] - lastGlyphMax;
-  if (word.style.smallCaps && charArr2[0] !== charArr[0]) wordLeftBearing *= fontI.smallCapsMult;
-  if (word.style.smallCaps && charArr2[charArr2.length - 1] !== charArr[charArr2.length - 1]) wordRightBearing *= fontI.smallCapsMult;
+  if (word.style.smallCaps && charArr[0] !== charArr[0].toUpperCase()) wordLeftBearing *= fontI.smallCapsMult;
+  if (word.style.smallCaps && charArr[charArr.length - 1] !== charArr[charArr.length - 1].toUpperCase()) wordRightBearing *= fontI.smallCapsMult;
 
   const wordWidth = word.visualCoords ? wordWidth1 - wordRightBearing - wordLeftBearing : wordWidth1;
   const wordWidthPx = wordWidth * (fontSize / fontOpentype.unitsPerEm);

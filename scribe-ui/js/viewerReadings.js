@@ -303,7 +303,7 @@ export function readingsListSync(viewer) {
   const selected = viewer.CanvasSelection.getUiWords().filter((w) => w.selected);
   const itext = selected.length === 1 ? selected[0] : null;
   if (itext !== dismissedWord) dismissedWord = null;
-  if (!UiText.enableEditing || !itext || !itext.el || !scribe.utils.ocr.groupReadings(itext.word).some((g) => !g.own) || UiText.input || itext === dismissedWord) {
+  if (!viewer.proofreadEditing || !itext || !itext.el || !scribe.utils.ocr.groupReadings(itext.word).some((g) => !g.own) || UiText.input || itext === dismissedWord) {
     if (!listViewer || listViewer === viewer) readingsListHide();
     return;
   }

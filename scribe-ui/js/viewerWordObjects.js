@@ -97,8 +97,6 @@ export class UiText {
    */
   static inputRemove = null;
 
-  static enableEditing = false;
-
   static smartQuotes = true;
 
   /** Client coordinates of the pointer at the last edit-triggering double-click, read by `getCursorIndex`. */
@@ -325,7 +323,7 @@ export class UiText {
       /** @type {any} */ (this.el)._scribeObj = this;
 
       this.el.addEventListener('dblclick', (event) => {
-        if (!UiText.enableEditing) return;
+        if (!this.viewer?.proofreadEditing) return;
         if (event.button !== 0) return;
         if (this.word?.line?.page && this.viewer?.doc && nativeTextForPage(this.viewer.doc, this.word.line.page)[this.word.id]) return;
         UiText._lastPointerClient = { x: event.clientX, y: event.clientY };
@@ -519,18 +517,7 @@ export class UiText {
       this.viewer?.scheduleMarkRepaint(this.word.line.page.n);
       return;
     }
-    if (this._activeMatch) this.el.style.backgroundColor = 'var(--scribe-match-active)';
-    else if (this._fillBox) this.el.style.backgroundColor = 'var(--scribe-match)';
-    else if (this._diff) this.el.style.backgroundColor = this._diff === 'removed' ? 'var(--scribe-diff-removed-wash)' : 'var(--scribe-diff-added-wash)';
-    else if (this._cited) this.el.style.backgroundColor = 'var(--scribe-cite)';
-    else this.el.style.backgroundColor = '';
-    // Multiplied like the custom engine's mark layer, so in invis mode the wash sits behind the raster's ink.
-    this.el.style.mixBlendMode = this._activeMatch || this._fillBox || this._diff || this._cited ? 'multiply' : '';
-    this.el.style.boxShadow = this._diffCurrent ? '0 0 0 calc(2px / var(--scribe-zoom, 1)) var(--scribe-accent-ring)' : '';
-
-    if (this._selected) this.el.style.outline = 'calc(2px / var(--scribe-zoom, 1)) solid rgba(40,123,181,1)';
-    else if (this._outline) this.el.style.outline = 'calc(2px / var(--scribe-zoom, 1)) solid black';
-    else this.el.style.outline = 'none';
+    this._applyStateStyleOn(this.el);
   }
 
   /**
@@ -704,13 +691,14 @@ export class UiText {
    * @param {HTMLSpanElement} elem
    */
   _applyStateStyleOn(elem) {
-    if (this._activeMatch) elem.style.backgroundColor = 'var(--scribe-match-active)';
-    else if (this._fillBox) elem.style.backgroundColor = 'var(--scribe-match)';
-    else if (this._diff) elem.style.backgroundColor = this._diff === 'removed' ? 'var(--scribe-diff-removed-wash)' : 'var(--scribe-diff-added-wash)';
-    else if (this._cited) elem.style.backgroundColor = 'var(--scribe-cite)';
+    // The text layer is its own stacking context, so `multiply` never reaches the page image, and an opaque fill would hide it.
+    if (this._activeMatch) elem.style.backgroundColor = 'var(--scribe-match-active, #ff990088)';
+    else if (this._fillBox) elem.style.backgroundColor = 'var(--scribe-match, #4278f550)';
+    else if (this._diff) elem.style.backgroundColor = this._diff === 'removed' ? 'var(--scribe-diff-removed-wash, rgba(216, 22, 0, .23))' : 'var(--scribe-diff-added-wash, rgba(0, 159, 55, .22))';
+    else if (this._cited) elem.style.backgroundColor = 'var(--scribe-cite, rgba(255, 233, 59, .45))';
     else elem.style.backgroundColor = '';
     elem.style.mixBlendMode = this._activeMatch || this._fillBox || this._diff || this._cited ? 'multiply' : '';
-    elem.style.boxShadow = this._diffCurrent ? '0 0 0 calc(2px / var(--scribe-zoom, 1)) var(--scribe-accent-ring)' : '';
+    elem.style.boxShadow = this._diffCurrent ? '0 0 0 calc(2px / var(--scribe-zoom, 1)) var(--scribe-accent-ring, rgba(28, 98, 212, .30))' : '';
 
     if (this._selected) elem.style.outline = 'calc(2px / var(--scribe-zoom, 1)) solid rgba(40,123,181,1)';
     else if (this._outline) elem.style.outline = 'calc(2px / var(--scribe-zoom, 1)) solid black';
@@ -755,12 +743,12 @@ export class UiText {
    * @param {number} fontSizeHTMLSmallCaps
    */
   static makeSmallCapsDivs = (text, fontSizeHTMLSmallCaps) => {
-    const textDivs0 = text.match(/([a-z]+)|([^a-z]+)/g);
+    const textDivs0 = text.match(/\p{Ll}+|\P{Ll}+/gu);
     if (!textDivs0) return '';
     const textDivs = textDivs0.map((x) => {
-      const lower = /[a-z]/.test(x);
+      const lower = /\p{Ll}/u.test(x);
       const styleStr = lower ? `style="font-size:${fontSizeHTMLSmallCaps}px"` : '';
-      return `<span class="input-sub" ${styleStr}>${x}</span>`;
+      return `<span class="input-sub" ${styleStr}>${scribe.utils.ocr.escapeXml(x)}</span>`;
     });
     return textDivs.join('');
   };

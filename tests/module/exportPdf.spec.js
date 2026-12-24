@@ -1183,6 +1183,22 @@ describe('Check export for .pdf files.', () => {
     expect(dropCapRow.quadCorners?.length, 'the drop cap has a quad of its own beside the quad of its line').toBe(2);
     doc.clearHighlights();
 
+    const plainQuote = doc.addHighlights([{ page: 20, text: 'Pena' }]);
+    expect(plainQuote.groups.flatMap((g) => doc.annotations.pages[20].filter((a) => a.groupId === g.groupId))
+      .flatMap((a) => wordsUnderMarkup(doc.getPage(20), /** @type {AnnotationHighlight} */ (a))),
+    'a highlight whose quote is typed "Pena" covers the word the page prints as "Peña,"').toEqual(['356:Peña,']);
+    doc.clearHighlights();
+    expect(doc.addRedactions([{ page: 20, text: 'Pena' }]).groups.map((g) => g.bbox), 'a redaction whose quote is typed "Pena" marks the box of "Peña,"').toEqual([{
+      left: 2280, top: 1743, right: 2337, bottom: 1765,
+    }]);
+    doc.removeRedactions();
+    expect(doc.addRedactions([{ page: 20, text: 'Pena', matchAccents: true }]).marksAdded, 'with matchAccents set, the unaccented quote marks nothing').toBe(0);
+    expect([
+      doc.addRedactions([{ page: 2, text: '$5.81' }, { page: 9, text: '$5.81' }]).marksAdded,
+      doc.addRedactions([{ page: 2, text: '$581' }, { page: 9, text: '$581' }]).marksAdded,
+    ], 'an amount is found typed with its decimal point, and not typed without it').toEqual([2, 0]);
+    doc.removeRedactions();
+
     const originals = docPages(doc);
     const pageBudget = scribe.opt.pageBudget;
     scribe.opt.pageBudget = 1;

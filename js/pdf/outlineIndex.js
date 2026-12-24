@@ -1,39 +1,7 @@
 import { findRootObjNum } from './parsePdfUtils.js';
 import { readDocProducer, OCR_PRODUCER_RE } from './structTree.js';
-import { resolveArrayValue, resolveDictValue } from './pdfPrimitives.js';
+import { decodePdfString, resolveArrayValue, resolveDictValue } from './pdfPrimitives.js';
 import { normalizeHeadingText } from '../utils/miscUtils.js';
-
-/**
- * Decode a PDF string body (literal-escape or hex, with UTF-16BE BOM support) to a JS string.
- * @param {?string} raw
- * @param {boolean} isHex
- */
-function decodePdfString(raw, isHex) {
-  if (raw == null) return '';
-  if (isHex) {
-    const h = raw.replace(/\s+/g, '');
-    const bytes = [];
-    for (let i = 0; i + 1 < h.length; i += 2) bytes.push(parseInt(h.slice(i, i + 2), 16));
-    if (bytes[0] === 0xFE && bytes[1] === 0xFF) {
-      let s = '';
-      for (let i = 2; i + 1 < bytes.length; i += 2) s += String.fromCharCode((bytes[i] << 8) | bytes[i + 1]);
-      return s;
-    }
-    return bytes.map((b) => String.fromCharCode(b)).join('');
-  }
-  const s = raw.replace(/\\([nrtbf()\\]|[0-7]{1,3})/g, (m, g) => {
-    if (g === 'n') return '\n'; if (g === 'r') return '\r'; if (g === 't') return '\t';
-    if (g === '(') return '('; if (g === ')') return ')'; if (g === '\\') return '\\';
-    if (/^[0-7]+$/.test(g)) return String.fromCharCode(parseInt(g, 8));
-    return g;
-  });
-  if (s.charCodeAt(0) === 0xFE && s.charCodeAt(1) === 0xFF) {
-    let o = '';
-    for (let i = 2; i + 1 < s.length; i += 2) o += String.fromCharCode((s.charCodeAt(i) << 8) | s.charCodeAt(i + 1));
-    return o;
-  }
-  return s;
-}
 
 /**
  * Is this bookmark title shaped like a heading (a short label) rather than a running paragraph?
@@ -49,13 +17,11 @@ function headingShaped(title) {
   // Rejecting "1." / "10)" running-paragraph enumerators also skips real numbered headings ("1. Introduction"): those are virtually always geometrically distinct, so geometry already classifies them.
   if (/^\(?\d{1,4}[.)]/.test(t)) return false;
   if (/^\(?[a-z]{1,3}[.)]\s/i.test(t)) return false; // list marker: "(a)" "iv."
-  if ((t.match(/[A-Za-z]/g) || []).length < 2) return false; // "..." / numeric-only
+  if ((t.match(/\p{L}/gu) || []).length < 2) return false;
   if (!/^[\p{L}\p{Nd}]/u.test(t)) return false; // leading symbol ("* depending on model")
-  // A real heading's first word carries an uppercase letter (Title-case, ALL-CAPS, or a camelCase brand token like "iDrive").
-  // An all-lowercase Latin first word marks a sentence fragment or footnote bookmark, not a heading.
-  // Non-Latin first words (CJK/Cyrillic) are exempt.
+  // Reject only an all-lowercase first word so camelCase headings ("iDrive") and uncased scripts (CJK) still pass.
   const w0 = t.split(/\s+/)[0];
-  if (/[a-z]/.test(w0) && !/[A-Z]/.test(w0)) return false;
+  if (/\p{Ll}/u.test(w0) && !/\p{Lu}/u.test(w0)) return false;
   return true;
 }
 
@@ -80,10 +46,10 @@ function buildNameTree(objCache, rootRef, out) {
   function recText(t, depth) {
     const body = resolveArrayValue(t, 'Names', objCache);
     if (body != null) {
-      const re = /\(((?:[^()\\]|\\.)*)\)\s*(\[[\s\S]*?\]|\d+\s+\d+\s+R|<<[\s\S]*?>>)|<([0-9A-Fa-f\s]+)>\s*(\[[\s\S]*?\]|\d+\s+\d+\s+R|<<[\s\S]*?>>)/g;
+      const re = /\(((?:[^()\\]|\\[^])*)\)\s*(\[[\s\S]*?\]|\d+\s+\d+\s+R|<<[\s\S]*?>>)|<([0-9A-Fa-f\s]+)>\s*(\[[\s\S]*?\]|\d+\s+\d+\s+R|<<[\s\S]*?>>)/g;
       let m;
       while ((m = re.exec(body))) {
-        const name = m[1] != null ? decodePdfString(m[1], false) : decodePdfString(m[3], true);
+        const name = decodePdfString(m[1] != null ? `(${m[1]})` : `<${m[3]}>`);
         out.set(name, m[2] || m[4]);
       }
     }
@@ -132,10 +98,10 @@ function resolveDest(objCache, val, nameDests, oldDests) {
   if (val.startsWith('[')) return destArrayPageObj(val);
   const refM = /^(\d+)\s+\d+\s+R/.exec(val);
   if (refM) { const t = objCache.getObjectText(Number(refM[1])) || ''; return t.trim().startsWith('[') ? destArrayPageObj(t) : null; }
-  const litM = /^\(((?:[^()\\]|\\.)*)\)/.exec(val);
-  if (litM) return resolveNamedDest(objCache, nameDests, oldDests, decodePdfString(litM[1], false));
-  const hexM = /^<([0-9A-Fa-f\s]+)>/.exec(val);
-  if (hexM) return resolveNamedDest(objCache, nameDests, oldDests, decodePdfString(hexM[1], true));
+  const litM = /^\((?:[^()\\]|\\[^])*\)/.exec(val);
+  if (litM) return resolveNamedDest(objCache, nameDests, oldDests, decodePdfString(litM[0]));
+  const hexM = /^<[0-9A-Fa-f\s]+>/.exec(val);
+  if (hexM) return resolveNamedDest(objCache, nameDests, oldDests, decodePdfString(hexM[0]));
   const nameM = /^\/([^\s/<>\[\]()]+)/.exec(val);
   if (nameM) return resolveNamedDest(objCache, nameDests, oldDests, nameM[1]);
   return null;
@@ -188,26 +154,26 @@ export function buildOutlineHeadingIndex(objCache, pdfBytes, pageObjs) {
       seen.add(cur);
       const d = objCache.getObjectText(cur) || '';
 
-      let tLit = /\/Title\s*\(((?:[^()\\]|\\.)*)\)/.exec(d);
-      let tHex = /\/Title\s*<([0-9A-Fa-f\s]+)>/.exec(d);
+      let tLit = /\/Title\s*(\((?:[^()\\]|\\[^])*\))/.exec(d);
+      let tHex = /\/Title\s*(<[0-9A-Fa-f\s]+>)/.exec(d);
       if (!tLit && !tHex) {
         const tRef = /\/Title\s+(\d+)\s+\d+\s+R/.exec(d);
         const rb = tRef ? (objCache.getObjectText(Number(tRef[1])) || '') : '';
-        tLit = /^\s*\(((?:[^()\\]|\\.)*)\)/.exec(rb);
-        tHex = /^\s*<([0-9A-Fa-f\s]+)>/.exec(rb);
+        tLit = /^\s*(\((?:[^()\\]|\\[^])*\))/.exec(rb);
+        tHex = /^\s*(<[0-9A-Fa-f\s]+>)/.exec(rb);
       }
       let title = '';
-      if (tLit && (!tHex || tLit.index <= tHex.index)) title = decodePdfString(tLit[1], false);
-      else if (tHex) title = decodePdfString(tHex[1], true);
+      if (tLit && (!tHex || tLit.index <= tHex.index)) title = decodePdfString(tLit[1]);
+      else if (tHex) title = decodePdfString(tHex[1]);
 
       if (headingShaped(title)) {
         // Destination: /Dest directly, else a /GoTo action's /D.
-        const destM = /\/Dest\s*(\[[\s\S]*?\]|\(((?:[^()\\]|\\.)*)\)|<[0-9A-Fa-f\s]+>|\/[^\s/<>[\]()]+|\d+\s+\d+\s+R)/.exec(d);
+        const destM = /\/Dest\s*(\[[\s\S]*?\]|\(((?:[^()\\]|\\[^])*)\)|<[0-9A-Fa-f\s]+>|\/[^\s/<>[\]()]+|\d+\s+\d+\s+R)/.exec(d);
         let pageObj = destM ? resolveDest(objCache, destM[1], nameDests, oldDests) : null;
         if (pageObj == null) {
           const ab = resolveDictValue(d, 'A', objCache);
           if (ab && /\/S\s*\/GoTo\b/.test(ab)) {
-            const dM = /\/D\s*(\[[\s\S]*?\]|\(((?:[^()\\]|\\.)*)\)|<[0-9A-Fa-f\s]+>|\/[^\s/<>[\]()]+|\d+\s+\d+\s+R)/.exec(ab);
+            const dM = /\/D\s*(\[[\s\S]*?\]|\(((?:[^()\\]|\\[^])*)\)|<[0-9A-Fa-f\s]+>|\/[^\s/<>[\]()]+|\d+\s+\d+\s+R)/.exec(ab);
             if (dM) pageObj = resolveDest(objCache, dM[1], nameDests, oldDests);
           }
         }

@@ -1088,7 +1088,7 @@ export const createSearchEngine = (storage, settings = {}) => {
         }
       }
       const chunkHeap = chunks.size * (HEAP_TYPED_ARRAY + HEAP_STRING + 40);
-      const mismatch = Object.keys(indexRules).filter((rule) => indexRules[rule] !== options.tokenizer[rule]);
+      const mismatch = [...new Set([...Object.keys(indexRules), ...Object.keys(options.tokenizer)])].filter((rule) => indexRules[rule] !== options.tokenizer[rule]);
       return {
         residentBytes: cacheBytes + chunkHeap + readerBytes + manifestBytes,
         cacheBytes,

@@ -91,9 +91,19 @@ describe('Check markdown import.', () => {
 
   beforeAll(async () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/markdown-field-guide.md`]);
+
+    const edited = doc.getPage(1).lines[3].words;
+    edited[0].text = 'Maßstäbe';
+    edited[0].style.smallCaps = true;
+    // Garamond has `ð` but not its capital.
+    edited[10].text = 'Garður';
+    edited[10].style.smallCaps = true;
+    edited[10].style.font = 'Garamond';
+
     plainText = /** @type {string} */ (await doc.exportData('text'));
     const markdown = /** @type {string} */ (await doc.exportData('md'));
-    const pdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf'));
+    doc.getPage(1).lines[26].words[5].styleRuns = [{ i: 1, style: { smallCaps: true } }];
+    const pdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { ligatures: true }));
 
     mdBlocks = readMarkdown(markdown);
 
@@ -391,6 +401,16 @@ describe('Check markdown import.', () => {
       .toBe(wordSequence(doc).replace(/\s+/g, ''));
     expect(docPdfReimport.getPage(0).lines[0].words.map((word) => word.text).join(' '),
       'the heading must come back as readable text from the exported PDF').toBe('Coastal Survey Field Guide');
+  });
+
+  test('Small capitals and ligatures keep every letter in an exported PDF', () => {
+    const page = docPages(docPdfReimport)[1];
+    const words = page.lines[3].words;
+    expect(words[0].text, 'a word in small capitals lost a letter or part of its ß').toBe('Maßstäbe');
+    expect(words[10].text, 'a small capital was dropped because its font has no capital for it').toBe('Garður');
+    expect(page.lines[28].words[5].text, 'a word partly in small capitals lost a letter').toBe('Every');
+    expect(words[1].chars.map((char) => char.text), 'the `ligatures` option passed to the export drew no joined letter')
+      .toEqual(['ﬁ', 'e', 'l', 'd']);
   });
 
   afterAll(async () => {

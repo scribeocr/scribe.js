@@ -165,6 +165,10 @@ export function median(arr) {
   return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
 }
 
+// Outside ASCII, require a multi-character same-script word or a known one-letter word.
+// Symbol fonts, broken encodings, and equations often put lone non-ASCII letters at line starts, so matching any lowercase letter causes false line joins.
+export const STARTS_LOWER_RE = /^(?:[a-z]|[àè]$|(?=\p{Ll})(?:\p{Script=Latin}[\p{Script=Latin}\p{M}'’-]|\p{Script=Greek}{2}|\p{Script=Cyrillic}{2}))/u;
+
 /**
  * Normalize a heading line for an exact equality test against an outline bookmark title.
  * @param {string} s

@@ -290,10 +290,23 @@ describe('Check .scribe export function.', () => {
 
     const scribeStr = /** @type {string} */ (scribeData);
     expect(scribeStr.includes('"textSource":"pdf"'), 'the .scribe export no longer serializes textSource, so the legacy-tag round-trip below is vacuous').toBe(true);
-    const legacyScribeData = scribeStr.replaceAll('"textSource":"pdf"', '"textSource":"stext"');
+    const legacyScribeData = JSON.parse(scribeStr.replaceAll('"textSource":"pdf"', '"textSource":"stext"'));
+    // Without images, HTML export writes page width only for rotated pages, so page 0 uses a numeric rotation to exercise dims.width.
+    legacyScribeData.ocr[0].dims = { width: '"><i id=width>', height: '"><i id=height>' };
+    legacyScribeData.ocr[0].lines[0].words[0].style.size = '"><i id=size>';
+    legacyScribeData.ocr[1].angle = '"><i id=angle>';
+    legacyScribeData.pageRotations = [90, '"><i id=rotation>'];
     await scribe.terminate();
-    doc = await scribe.openDocument({ scribeFiles: [encoder.encode(legacyScribeData).buffer] });
+    doc = await scribe.openDocument({ scribeFiles: [encoder.encode(JSON.stringify(legacyScribeData)).buffer] });
     expect(doc.getPage(0).textSource, "a legacy .scribe 'stext' tag must restore as 'pdf'").toBe('pdf');
+
+    /** @type {Array<string>} */
+    const leaked = [];
+    for (const format of /** @type {const} */ (['html', 'hocr', 'alto'])) {
+      const text = /** @type {string} */ (await doc.exportData(format, { pageArr: [0, 1], autoRotate: false }));
+      leaked.push(...new Set([...text.matchAll(/"><i id=(\w+)>/g)].map((m) => `${format} ${m[1]}`)));
+    }
+    expect(leaked, 'text in a number field of a .scribe file reaches an export as markup').toEqual([]);
 
     scribe.ScribeDoc.defaults.compressScribe = true;
     await doc.clear();
@@ -674,6 +687,9 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
       return pageCount;
     }, (err) => err.message);
 
+    pages.pageMetrics[0].dims = { width: '"><i>', height: '"><i>' };
+    outside.textlessMarkup = [await pages.exportData('hocr'), await pages.exportData('alto')].map((text) => String(text).includes('"><i>'));
+
     await filing.close();
     await image.close();
     await pages.close();
@@ -775,6 +791,10 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     expect(outside.sessionAlone, 'a session file opened with no PDF beside it gave a page the size of another page')
       .toEqual(['612x792', '3300x2550', '3300x2550', '2025x3000', '2550x3300', '2550x3300', '2550x3300', '2550x3300', '2025x3000']);
     expect(outside.defaultFileHasSession, 'a default .scribe export must hold no session block, with or without pages of other files').toBe(false);
+  });
+
+  test('The size of a page with no text is written as a number', () => {
+    expect(outside.textlessMarkup, 'text in the size of a page with no text reaches the hOCR or the ALTO export as markup').toEqual([false, false]);
   });
 
   test('A page whose picture the document cannot draw is refused at the paste', () => {

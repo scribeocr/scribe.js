@@ -172,12 +172,12 @@ const calcFontMetrics = (fontI, fontSize) => {
  * @param {number} fontSizeHTMLSmallCaps
  */
 const makeSmallCapsDivs = (text, fontSizeHTMLSmallCaps) => {
-  const textDivs0 = text.match(/([a-z]+)|([^a-z]+)/g);
+  const textDivs0 = text.match(/\p{Ll}+|\P{Ll}+/gu);
   if (!textDivs0) return '';
   const textDivs = textDivs0.map((x) => {
-    const lower = /[a-z]/.test(x);
+    const lower = /\p{Ll}/u.test(x);
     const styleStr = lower ? `style="font-size:${fontSizeHTMLSmallCaps}px"` : '';
-    return `<span class="input-sub" ${styleStr}>${x}</span>`;
+    return `<span class="input-sub" ${styleStr}>${ocr.escapeXml(x)}</span>`;
   });
   return textDivs.join('');
 };
@@ -217,6 +217,7 @@ export function writeHtmlFragment(params) {
  * @param {number} [params.confThreshHigh] - Defaults to `scribeDocDefaults.confThreshHigh`.
  * @param {number} [params.confThreshMed] - Defaults to `scribeDocDefaults.confThreshMed`.
  * @param {number} [params.overlayOpacity] - Defaults to `scribeDocDefaults.overlayOpacity`.
+ * @param {boolean} [params.ligatures] - Defaults to `scribeDocDefaults.ligatures`.
  * @param {boolean} [params.kerning] - Defaults to `scribeDocDefaults.kerning`.
  * @param {boolean} [params.autoRotate] - Whether page images are already deskewed so text needs no skew rotation.
  *    Defaults to `scribeDocDefaults.autoRotate`.
@@ -239,6 +240,7 @@ export function* writeHtmlChunks({
   confThreshHigh = scribeDocDefaults.confThreshHigh,
   confThreshMed = scribeDocDefaults.confThreshMed,
   overlayOpacity = scribeDocDefaults.overlayOpacity,
+  ligatures = scribeDocDefaults.ligatures,
   kerning = scribeDocDefaults.kerning,
   autoRotate = scribeDocDefaults.autoRotate,
   parIds = false,
@@ -512,7 +514,7 @@ export function* writeHtmlChunks({
             const firstRef = !referenced.has(word.footnoteParId);
             referenced.add(word.footnoteParId);
             // The reference stays attached to the word before it.
-            const refHtml = `<sup class="scribe-fnref"><a href="#scribe-fn-${word.footnoteParId}"${firstRef ? ` id="scribe-fnref-${word.footnoteParId}"` : ''}>${esc(label)}</a></sup>${esc(ref.tail)}`;
+            const refHtml = `<sup class="scribe-fnref"><a href="#scribe-fn-${esc(String(word.footnoteParId))}"${firstRef ? ` id="scribe-fnref-${esc(String(word.footnoteParId))}"` : ''}>${esc(label)}</a></sup>${esc(ref.tail)}`;
             out += runFonts && word.style.font ? `<span data-font="${esc(word.style.font)}">${refHtml}</span>` : refHtml;
           }
         }
@@ -539,8 +541,8 @@ export function* writeHtmlChunks({
     const notesHtml = (list) => {
       let s = '<section class="scribe-notes">\n<ol>\n';
       for (const note of list) {
-        const back = referenced.has(note.id) ? ` <a class="scribe-fnback" href="#scribe-fnref-${note.id}">↩</a>` : '';
-        s += `<li id="scribe-fn-${note.id}"${parIds ? ` data-par="${note.id}" data-page="${note.n}"` : ''}${note.own ? ` data-own-label="${esc(note.own)}"` : ''}><span class="scribe-fnlabel"${note.font ? ` data-font="${esc(note.font)}"` : ''}>${esc(note.label)}</span>${note.html}${back}</li>\n`;
+        const back = referenced.has(note.id) ? ` <a class="scribe-fnback" href="#scribe-fnref-${esc(String(note.id))}">↩</a>` : '';
+        s += `<li id="scribe-fn-${esc(String(note.id))}"${parIds ? ` data-par="${esc(String(note.id))}" data-page="${note.n}"` : ''}${note.own ? ` data-own-label="${esc(note.own)}"` : ''}><span class="scribe-fnlabel"${note.font ? ` data-font="${esc(note.font)}"` : ''}>${esc(note.label)}</span>${note.html}${back}</li>\n`;
       }
       return `${s}</ol>\n</section>\n`;
     };
@@ -549,7 +551,7 @@ export function* writeHtmlChunks({
     /** @type {Array<number>} The left edges the page's list items start at, one per nesting depth. */
     let depthLefts = [];
     /** @param {?OcrPar} par */
-    const attrs = (par) => (parIds ? `${par ? ` data-par="${par.id}"` : ''} data-page="${pageN}"` : '');
+    const attrs = (par) => (parIds ? `${par ? ` data-par="${esc(String(par.id))}"` : ''} data-page="${pageN}"` : '');
     /** @type {Array<OcrLine>} The lines of the paragraph being written. */
     let parLines = [];
     const writePar = () => {
@@ -799,7 +801,7 @@ export function* writeHtmlChunks({
       }
       if (activeLine.bodyWordsStr !== '') {
         const topHTML = Math.round((activeLine.y1 - activeLine.maxFontBoundingBoxAscentLine) * 1000) / 1000;
-        const parAttr = parIds && activeLine.parId ? ` data-par="${activeLine.parId}"` : '';
+        const parAttr = parIds && activeLine.parId ? ` data-par="${ocr.escapeXml(String(activeLine.parId))}"` : '';
         let lineStr = `    <div class="scribe-line"${parAttr} style="left:${activeLine.left}px;top:${topHTML}px;">\n`;
         lineStr += '        ';
         lineStr += activeLine.bodyWordsStr;
@@ -839,10 +841,10 @@ export function* writeHtmlChunks({
 
       bodyStr += `  <div class="scribe-page" id="page${g}" style="position:absolute;top:${top}px;">\n`;
 
-      const { dims } = pageMetricsArr[g];
-      const userRotation = pageMetricsArr[g].rotation || 0;
+      const dims = { width: Number(pageMetricsArr[g].dims.width), height: Number(pageMetricsArr[g].dims.height) };
+      const userRotation = Number(pageMetricsArr[g].rotation) || 0;
       const disp = userRotation % 180 === 90 ? { width: dims.height, height: dims.width } : dims;
-      const pageAngle = pageMetricsArr[g].angle || 0;
+      const pageAngle = Number(pageMetricsArr[g].angle) || 0;
       const textRotation = autoRotate ? 0 : pageAngle;
 
       const imageObj = images ? images[g] : null;
@@ -885,7 +887,7 @@ export function* writeHtmlChunks({
 
             const scale = 1;
 
-            const { leftSideBearing } = calcWordMetrics(wordObj, docFonts);
+            const { leftSideBearing } = calcWordMetrics(wordObj, docFonts, 0, { ligatures, kerning });
 
             const angleAdj = autoRotate && Math.abs(pageAngle) > 0.05 ? ocr.calcLineStartAngleAdj(wordObj.line, pageAngle) : { x: 0, y: 0 };
 
@@ -904,7 +906,7 @@ export function* writeHtmlChunks({
 
           const {
             charSpacing, leftSideBearing, rightSideBearing, fontSize, charArr, advanceArr, kerningArr, font,
-          } = calcWordMetrics(wordObj, docFonts);
+          } = calcWordMetrics(wordObj, docFonts, 0, { ligatures, kerning });
 
           fontsUsed.add(font);
 
@@ -958,10 +960,10 @@ export function* writeHtmlChunks({
             if (styleSegments) {
               innerHTML = styleSegments.map((segment) => {
                 const fontSegment = docFonts.getFont(segment.style, wordObj.lang);
-                return `<span style="font-style:${fontSegment.fontFaceStyle};font-weight:${fontSegment.fontFaceWeight};">${wordStr.slice(segment.start, segment.end)}</span>`;
+                return `<span style="font-style:${fontSegment.fontFaceStyle};font-weight:${fontSegment.fontFaceWeight};">${ocr.escapeXml(wordStr.slice(segment.start, segment.end))}</span>`;
               }).join('');
             } else {
-              innerHTML = wordStr;
+              innerHTML = ocr.escapeXml(wordStr);
             }
           }
 
@@ -1033,7 +1035,7 @@ export function* writeHtmlChunks({
               styleStrSpace += `text-underline-offset:${Math.ceil(fontSizeHTML / 12) + Math.ceil(fontSizeHTML / 24)}px;`;
             }
 
-            activeLine.bodyWordsStr += `<span class="scribe-space" style=${styleStrSpace}> </span>`;
+            activeLine.bodyWordsStr += `<span class="scribe-space" style="${styleStrSpace}"> </span>`;
           }
 
           if (href && href !== activeLine.href) {
@@ -1041,7 +1043,7 @@ export function* writeHtmlChunks({
             activeLine.href = href;
           }
 
-          activeLine.bodyWordsStr += `<span class="scribe-word" id="${wordObj.id}" style="${styleStr}">${innerHTML}</span>`;
+          activeLine.bodyWordsStr += `<span class="scribe-word" id="${ocr.escapeXml(String(wordObj.id))}" style="${styleStr}">${innerHTML}</span>`;
 
           underlinePrev = wordObj.style.underline;
 

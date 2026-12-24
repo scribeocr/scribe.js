@@ -13,36 +13,37 @@ import { buildInfoDictBody, patchFileId, FILE_ID_PLACEHOLDER } from './pdfObject
 
 /**
  * Create a PDF from an array of ocrPage objects.
+ * A valid PDF will be created if an empty array is provided for `ocrArr`, as long as `pageArr` is non-empty.
  *
  * @param {Object} params
- * @param {PageMetrics[]} params.pageMetricsArr -
- * @param {?Array<OcrPage>} [params.ocrArr] -
- * @param {?Array<number>} [params.pageArr=null] - Array of 0-based page indices to include. Overrides minpage/maxpage when provided.
- * @param {number} [params.minpage=0] -
- * @param {number} [params.maxpage=-1] -
- * @param {('ebook'|'eval'|'proof'|'invis'|'annot')} [params.textMode='ebook'] -
- * @param {boolean} [params.rotateText=false] -
- * @param {boolean} [params.rotateBackground=false] -
- * @param {boolean} [params.rotateOrientation=false] - If true, canvas is adjusted to flip width/height to account for image rotation
- *    of 90 or 270 degrees. This argument is currently only used in a dev script and may not be the best approach.
- * @param {dims} [params.dimsLimit] -
- * @param {number} [params.confThreshHigh=85] -
- * @param {number} [params.confThreshMed=75] -
- * @param {number} [params.proofOpacity=0.8] -
- * @param {?Array<ImageWrapper>} [params.images=null] - Array of images to include in PDF
- * @param {boolean} [params.includeImages=false] - Whether to include images in the PDF
+ * @param {PageMetrics[]} params.pageMetricsArr
+ * @param {?Array<OcrPage>} [params.ocrArr]
+ * @param {?Array<number>} [params.pageArr=null] - Array of 0-based page indices to include.
+ *   Overrides `minpage` and `maxpage` when provided.
+ * @param {number} [params.minpage=0]
+ * @param {number} [params.maxpage=-1]
+ * @param {('ebook'|'eval'|'proof'|'invis'|'annot')} [params.textMode='ebook']
+ * @param {boolean} [params.rotateText=false]
+ * @param {boolean} [params.rotateBackground=false]
+ * @param {boolean} [params.rotateOrientation=false] - If true, flip page width and height to account for 90 or 270 degree image rotation.
+ * @param {dims} [params.dimsLimit]
+ * @param {number} [params.confThreshHigh=85]
+ * @param {number} [params.confThreshMed=75]
+ * @param {boolean} [params.ligatures] - Defaults to `scribeDocDefaults.ligatures`.
+ * @param {boolean} [params.kerning] - Defaults to `scribeDocDefaults.kerning`.
+ * @param {number} [params.proofOpacity=0.8]
+ * @param {?Array<ImageWrapper>} [params.images=null]
+ * @param {boolean} [params.includeImages=false]
  * @param {?Array<?Array<{image: ImageWrapper, bbox: bbox, rotation?: number}>>} [params.pageImages=null] - Per-page sub-page images, indexed by document page index.
  *   Each entry is drawn at its bbox (top-left origin, same frame as the page dims) under the page's text content.
- * @param {?Array<Array<Annotation>>} [params.annotationsPages=null] - Per-page annotation arrays
- * @param {boolean} [params.humanReadable=false] - If true, emit uncompressed
- *   streams + hex-wrapped fonts for diffing. Default emits FlateDecode.
+ * @param {?Array<Array<Annotation>>} [params.annotationsPages=null]
+ * @param {boolean} [params.humanReadable=false] - If true, emit uncompressed streams and hex-wrapped fonts for diffing.
+ *   Default emits FlateDecode.
  * @param {import('../../containers/fontContainer.js').DocFonts} [params.docFonts] - Per-document fonts.
  * @param {?import('../../containers/scribeDoc.js').ScribeDoc} [params.doc=null] - Owning document for progress reporting.
  * @param {(message: string) => void} [params.warningHandler] - Reports each annotation skipped on error.
  * @param {?Object<string, ?string>} [params.docInfo=null] - Document information entries.
  *   There is no source document here, so the output carries only what the caller supplies.
- *
- * A valid PDF will be created if an empty array is provided for `ocrArr`, as long as `pageArr` is non-empty.
  */
 export async function writePdf({
   pageMetricsArr,
@@ -57,6 +58,8 @@ export async function writePdf({
   dimsLimit = { width: -1, height: -1 },
   confThreshHigh = 85,
   confThreshMed = 75,
+  ligatures,
+  kerning,
   proofOpacity = 0.8,
   images = null,
   includeImages = false,
@@ -87,7 +90,7 @@ export async function writePdf({
   let pdfFontObjStrArr = [];
 
   if (ocrArr && ocrArr.length > 0 && textMode !== 'annot') {
-    const fontRefs = await createPdfFontRefs(objectI, ocrArr, docFonts);
+    const fontRefs = await createPdfFontRefs(objectI, ocrArr, docFonts, { ligatures });
     pdfFonts = fontRefs.pdfFonts;
     pdfFontRefs = fontRefs.pdfFontRefs;
     pdfFontObjStrArr = fontRefs.pdfFontObjStrArr;
@@ -170,6 +173,8 @@ export async function writePdf({
       rotateBackground,
       confThreshHigh,
       confThreshMed,
+      ligatures,
+      kerning,
       imageObjIndices: pageImageObjIndices,
       imageName,
       imageAngle: hasImage ? images[k % images.length].angle || 0 : 0,
@@ -361,7 +366,7 @@ ${xrefOffset}
 
 /**
  * Generates PDF objects for a single page of OCR data.
- * @param {Object} params - Parameters object
+ * @param {Object} params
  * @param {OcrPage} [params.pageObj]
  * @param {dims} params.inputDims
  * @param {dims} params.outputDims
@@ -376,14 +381,15 @@ ${xrefOffset}
  * @param {boolean} [params.rotateBackground=false]
  * @param {number} [params.confThreshHigh=85]
  * @param {number} [params.confThreshMed=75]
- * @param {?import('../../font-parser/src/font.js').Font} [params.fontChiSim=null]
- * @param {Array<number>} [params.imageObjIndices=[]] - Array of image object indices
+ * @param {boolean} [params.ligatures]
+ * @param {boolean} [params.kerning]
+ * @param {Array<number>} [params.imageObjIndices=[]]
  * @param {?string} [params.imageName=null]
  * @param {number} [params.imageAngle=0] - Angle the full-page image was already deskewed by, in degrees.
  * @param {number} [params.imageOrientation=1] - EXIF orientation of the full-page image's stored pixels.
  * @param {Array<{objIndex: number, bbox: bbox, rotation: number, orientation: number}>} [params.regionImages=[]] - Sub-page images drawn at their bboxes under the text content.
  * @param {number} [params.pageRotation=0] - User rotation (multiple of 90) written as the page's /Rotate.
- * @param {Array<Annotation>} [params.pageAnnotations=[]] - Annotations (highlights + FreeText) for this page
+ * @param {Array<Annotation>} [params.pageAnnotations=[]]
  * @param {boolean} [params.humanReadable=false]
  * @param {import('../../containers/fontContainer.js').DocFonts} [params.docFonts] - Per-document fonts.
  * @param {(message: string) => void} [params.warningHandler] - Reports each annotation skipped on error.
@@ -404,6 +410,8 @@ async function ocrPageToPDF({
   rotateBackground = false,
   confThreshHigh = 85,
   confThreshMed = 75,
+  ligatures,
+  kerning,
   imageObjIndices = [],
   imageName = null,
   imageAngle = 0,
@@ -483,7 +491,7 @@ async function ocrPageToPDF({
       pdfObj.push(await encodeStreamObject(firstObjIndex + 2, imageContentObjStr, { humanReadable }));
     } else {
       const textResult = await ocrPageToPDFStream(pageObj, outputDims, pdfFonts, textMode, angle, docFonts,
-        rotateText, rotateBackground, confThreshHigh, confThreshMed);
+        rotateText, rotateBackground, confThreshHigh, confThreshMed, { ligatures, kerning });
       pdfFontsUsed = textResult.pdfFontsUsed;
 
       let pdfFontsStr = '';

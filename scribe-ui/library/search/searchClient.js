@@ -224,7 +224,12 @@ export const createSearchClient = (settings = {}) => {
      */
     findRuns: (runs, query) => serial('findRuns', { runs, query }),
     stats: () => serial('stats'),
-    reset: () => serial('reset').then(() => unwritten.clear()),
+    reset: () => {
+      const upTo = postSeq;
+      return serial('reset').then(() => {
+        for (const [hash, held] of unwritten) if (held.seq <= upTo) unwritten.delete(hash);
+      });
+    },
     close: () => {
       openArgs = null;
       return serial('close').then(() => unwritten.clear());

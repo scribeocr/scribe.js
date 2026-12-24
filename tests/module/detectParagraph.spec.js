@@ -4,6 +4,7 @@ import {
 import scribe from '../../scribe.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
 import { docPages } from './_pages.js';
+import { lineEndEvidence, lineJoin } from '../../js/utils/reflowPars.js';
 
 /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
 let doc;
@@ -220,5 +221,27 @@ describe('Check paragraph detection with hanging-indent CV entries.', () => {
 
   afterAll(async () => {
     await scribe.terminate();
+  });
+});
+
+describe('Check how a line-end hyphen before a coordinator word joins the next line.', () => {
+  // lineJoin only checks the coordinator list when lineEndEvidence sees the closed-up form elsewhere in the document, so each case adds a third line with that form.
+  const joinOf = (/** @type {Array<string>} */ texts) => {
+    const page = { n: 0, lines: [] };
+    for (const text of texts) {
+      const line = { page, words: [] };
+      for (const word of text.split(' ')) line.words.push({ text: word, line });
+      page.lines.push(line);
+    }
+    return lineJoin(page.lines[0], page.lines[1], lineEndEvidence([page]));
+  };
+
+  test('A French suspended hyphen keeps its space, and a compound that holds the same word still joins', () => {
+    expect(joinOf(['les soins pré-', 'et post-opératoires', 'les examens pré-et post-opératoires']), 'a suspended hyphen before "et" was closed up into "pré-et"')
+      .toEqual({ joinNext: false, dropHyphen: false });
+    expect(joinOf(['un moteur mono-', 'ou polyphasé', 'un réseau mono-ou polyphasé']), 'a suspended hyphen before "ou" was closed up into "mono-ou"')
+      .toEqual({ joinNext: false, dropHyphen: false });
+    expect(joinOf(['un incessant va-', 'et-vient de voitures', 'le va-et-vient des trains']), 'the compound "va-et-vient" was left open at its line break')
+      .toEqual({ joinNext: true, dropHyphen: false });
   });
 });

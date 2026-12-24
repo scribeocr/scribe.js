@@ -493,6 +493,10 @@ describe('Check iris.docx footnote data survives .scribe export/import round-tri
   test('Should preserve footnote count after .scribe round-trip', async () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/iris.docx`]);
 
+    const quotedPar = /** @type {OcrPar} */ (doc.getPage(0).pars.find((par) => par.id === '4777F001'));
+    scribe.utils.ocr.getPageWord(quotedPar.page, quotedPar.footnoteRefId).footnoteParId = 'note"2';
+    quotedPar.id = 'note"2';
+
     const scribeData = await doc.exportData('scribe');
     await scribe.terminate();
     doc = await scribe.openDocument({ scribeFiles: [scribeData] });
@@ -529,6 +533,11 @@ describe('Check iris.docx footnote data survives .scribe export/import round-tri
     expect(refWord).not.toBeNull();
     expect(refWord.text).toBe('1');
     expect(refWord.footnoteParId).toBe('11821BFA');
+
+    const html = /** @type {string} */ (await doc.exportData('html', { reflow: true, includeImages: false }));
+    expect(html, 'a reference to a footnote whose id holds a quote does not link to it').toContain('<a href="#scribe-fn-note&quot;2" id="scribe-fnref-note&quot;2">2</a>');
+    expect(html, 'a footnote whose id holds a quote cannot be reached from its reference').toContain('<li id="scribe-fn-note&quot;2">');
+    expect(html, 'a footnote whose id holds a quote does not link back to its reference').toContain('<a class="scribe-fnback" href="#scribe-fnref-note&quot;2">');
   });
 
   afterAll(async () => {

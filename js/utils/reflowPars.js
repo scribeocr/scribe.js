@@ -1,5 +1,5 @@
 import { OcrPar } from '../objects/ocrObjects.js';
-import { calcBboxUnion, quantile } from './miscUtils.js';
+import { calcBboxUnion, quantile, STARTS_LOWER_RE } from './miscUtils.js';
 
 // The hyphen a typesetter breaks a word with: a hyphen-minus, a Unicode hyphen or a soft hyphen after a letter or digit.
 const LINE_END_HYPHEN_RE = /[\p{L}\p{N}][-‐­]$/u;
@@ -12,7 +12,7 @@ const EXPLICIT_URL_RE = /^[\p{Ps}\p{Pi}"'<]*(?:https?:\/\/|www\.)/iu;
 const URL_CHARS_RE = /^[A-Za-z0-9\-._~:/?#@!$&'()*+,;=%]+$/;
 const URL_TRIM_RE = /^[\p{Ps}\p{Pi}"'<]+|[\p{Pe}\p{Pf}"'.,;:!?>]+$/gu;
 // Words that follow a suspended hyphen ("pre- and post-trial"), where the space belongs to the text.
-const COORDINATORS = new Set(['and', 'or', 'nor', 'to', 'versus', 'und', 'oder']);
+const COORDINATORS = new Set(['and', 'or', 'nor', 'to', 'versus', 'und', 'oder', 'et', 'ou']);
 // Hyphenated words that are a different word from their closed form, as "re-sign" is from "resign".
 const HOMOGRAPH_RE = /^(?:re-(?:act|claim|coil|collect|count|cover|creat|dress|fin|form|fund|fus|lay|leas|mark|pair|pos|present|press|prov|sent|serv|sign|solv|sort|sound|stor|strain|tir|trac|treat)(?:e|es|ed|d|ing|s)?|re-creations?|re-laid|un-ioni[sz](?:e|es|ed|ing)|multi-ply|co-ops?)$/;
 const LETTERS_RE = /\p{L}+/gu;
@@ -270,9 +270,8 @@ export function assignParagraphs(page, angle) {
         if (lastOpen > lastClose) isRealListItem = false;
       }
     }
-    // This will not work with non-English alphabets.  Should be replaced with a more general solution at some point.
-    const lowerStart = /[a-z]/.test(line.words[0].text.slice(0, 1));
-    const letterEnd = /\w/.test(line.words[line.words.length - 1].text.slice(-1));
+    const lowerStart = STARTS_LOWER_RE.test(line.words[0].text);
+    const letterEnd = /[\p{L}\p{N}_]$/u.test(line.words[line.words.length - 1].text);
     // If one line ends with a non-punctuation character and the next line starts with a lowercase letter,
     // they are likely part of the same paragraph.
     // This heuristic can override some but not all other heuristics that would otherwise split the paragraph.

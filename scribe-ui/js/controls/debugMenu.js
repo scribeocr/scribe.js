@@ -1,5 +1,4 @@
 // Debug menu: developer-only tools, installed only when `DEBUG_MENU` in scribe-ui/devFlags.js is on and stripped from public builds.
-import { UiText } from '../viewerWordObjects.js';
 import { makeOutlineNode } from '../../../js/objects/outlineObjects.js';
 import { saveAs } from '../../../js/utils/miscUtils.js';
 import { calcEvalStatsDoc } from '../../../js/recognizeConvert.js';
@@ -79,10 +78,10 @@ export function installDebugMenu(appMenu, viewer, openFiles, host) {
   appMenu.addToggle(
     'Proof mode (word editing)',
     BUG_SVG,
-    () => UiText.enableEditing,
+    () => viewer.proofreadEditing,
     () => {
-      UiText.enableEditing = !UiText.enableEditing;
-      viewer.state.displayMode = UiText.enableEditing ? 'proof' : 'invis';
+      viewer.proofreadEditing = !viewer.proofreadEditing;
+      viewer.state.displayMode = viewer.proofreadEditing ? 'proof' : 'invis';
       viewer.destroyText(false);
       viewer.displayPage(viewer.state.cp.n, false, true);
     },

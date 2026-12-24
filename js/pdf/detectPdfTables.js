@@ -6,8 +6,11 @@ import { cmykToRgb } from './pdfColorFunctions.js';
 // Skip these pages to avoid severe performance issues.
 const MAX_TABLE_DETECTION_PATHS = 20000;
 
-const isNumToken = (t) => /^[\d,$%.()+-]+$/.test(t);
+export const NUM_TOKEN_RE = /^[\d,$€£%.()+-]+$/;
+const isNumToken = (t) => NUM_TOKEN_RE.test(t);
 const isNumWord = (t) => isNumToken(t) && (/\d/.test(t) || t === '-');
+// Use `\p{LC}` instead of `\p{L}` because CJK text arrives as one word per character, so counting all letters would treat CJK table cells as prose.
+const TEXT_WORD_RE = /\p{LC}/u;
 
 /**
  * Detect rows where a label is followed by 3+ right-clustered numeric tokens.
@@ -172,7 +175,7 @@ export function detectTableRegions(pageObj, paths, scale, visualHeightPts, boxOr
         for (const sub of subRows) {
           if (sub.length === 1) {
             const w = lines[sub[0]].words;
-            if (w.length === 1 && /^[\d,$%.()+-]+$/.test(w[0].text) && /\d/.test(w[0].text)) {
+            if (w.length === 1 && NUM_TOKEN_RE.test(w[0].text) && /\d/.test(w[0].text)) {
               pureNumericSubs++;
             }
           }
@@ -193,7 +196,7 @@ export function detectTableRegions(pageObj, paths, scale, visualHeightPts, boxOr
         let subNumericCount = 0;
         for (const idx of sub) {
           for (const word of lines[idx].words) {
-            if (/^[\d,$%.()+-]+$/.test(word.text) && /\d/.test(word.text)) subNumericCount++;
+            if (NUM_TOKEN_RE.test(word.text) && /\d/.test(word.text)) subNumericCount++;
           }
         }
         if (subNumericCount >= 1 || sub.length >= 3) {
@@ -207,7 +210,7 @@ export function detectTableRegions(pageObj, paths, scale, visualHeightPts, boxOr
     let numericWordCount = 0;
     for (const idx of indices) {
       for (const word of lines[idx].words) {
-        if (/^[\d,$%.()+-]+$/.test(word.text) && /\d/.test(word.text)) {
+        if (NUM_TOKEN_RE.test(word.text) && /\d/.test(word.text)) {
           numericWordCount++;
         }
       }
@@ -380,7 +383,7 @@ export function detectTableRegions(pageObj, paths, scale, visualHeightPts, boxOr
       if (line.bbox.right < rbr.left || line.bbox.left > rbr.right) continue;
       for (const w of line.words) {
         topBandWords.push(w);
-        if (/^[\d,$%.()+-]+$/.test(w.text) && /\d/.test(w.text)) topBandHasNumeric = true;
+        if (NUM_TOKEN_RE.test(w.text) && /\d/.test(w.text)) topBandHasNumeric = true;
       }
     }
     let topBandClusters = 0;
@@ -672,7 +675,8 @@ export function detectTableRegions(pageObj, paths, scale, visualHeightPts, boxOr
     const endsInTotal = (rowSpec) => {
       for (const li of rowSpec.lineIndices) {
         const text = lines[li].words.map((w) => w.text).join(' ').trim();
-        if (/^Total\b/i.test(text)) return true;
+        // `\b` counts an accented letter as the end of a word, so it would read "Gesamtübersicht" as "Gesamt".
+        if (/^(?:Total|Totale|Totaux|Summe|Gesamt)(?![\p{L}\p{N}_])/iu.test(text)) return true;
       }
       return false;
     };
@@ -2038,15 +2042,14 @@ function validateCandidate(candidate, lines) {
   // Infographics and feature diagrams sit at aligned y-positions with step-number badges and paragraphs of description, so they group into a candidate with no column structure.
   // A cell of several words is still data when it carries numbers, because multi-column listings often merge a multi-word label with its values into one line object.
   // A row needs two numeric cells to escape, since an infographic row still carries the one number in its step badge.
-  const hasLetter = (s) => /[a-zA-Z]/.test(s);
-  const isNumToken = (s) => /^[\d,$%.()+-]+$/.test(s) && /\d/.test(s);
+  const isNumToken = (s) => NUM_TOKEN_RE.test(s) && /\d/.test(s);
   const cellIsProse = (lineIdx) => {
     const words = lines[lineIdx].words;
     if (words.length < 3) return false;
     let alpha = 0;
     let numeric = 0;
     for (const w of words) {
-      if (hasLetter(w.text)) alpha++;
+      if (TEXT_WORD_RE.test(w.text)) alpha++;
       if (isNumToken(w.text)) numeric++;
     }
     return alpha >= 3 && numeric === 0;
@@ -2068,7 +2071,7 @@ function validateCandidate(candidate, lines) {
   const cellIsTextFragment = (lineIdx) => {
     const words = lines[lineIdx].words;
     if (words.length < 2) return false;
-    for (const w of words) if (hasLetter(w.text)) return true;
+    for (const w of words) if (TEXT_WORD_RE.test(w.text)) return true;
     return false;
   };
   const multiSegRowCount = rows.filter((r) => r.lineIndices.length >= 2).length;
@@ -3300,7 +3303,7 @@ function detectHeaders(table, lines) {
     }
   }
 
-  const isDataValueToken = (t) => /^[\d,$%.()+-]+$/.test(t) && /\d/.test(t) && !/^(?:19|20)\d\d$/.test(t);
+  const isDataValueToken = (t) => NUM_TOKEN_RE.test(t) && /\d/.test(t) && !/^(?:19|20)\d\d$/.test(t);
 
   const extractCells = (items) => {
     const allWords = [];
@@ -3347,7 +3350,7 @@ function detectHeaders(table, lines) {
         if (isDataValueToken(w.text)) {
           allText = false;
           dataCount++;
-        } else if (/[a-zA-Z]/.test(w.text)) {
+        } else if (TEXT_WORD_RE.test(w.text)) {
           alphaCount++;
         }
       }
@@ -3372,7 +3375,7 @@ function detectHeaders(table, lines) {
   // A lone cell of up to four alphabetic words is a section title or unit marker, while a longer one is a paragraph and no part of the band.
   const countAlpha = (cell) => {
     let n = 0;
-    for (const w of cell.words) if (/[a-zA-Z]/.test(w.text)) n++;
+    for (const w of cell.words) if (TEXT_WORD_RE.test(w.text)) n++;
     return n;
   };
   const isHeaderLikeRow = (a) => {
@@ -3545,7 +3548,7 @@ function extractStructure(table, lines) {
     for (const word of line.words) {
       if (/^[*.]+$/.test(word.text)) continue;
       totalCount++;
-      if (/^[\d,$%.()+-]+$/.test(word.text) && /\d/.test(word.text)) numericCount++;
+      if (NUM_TOKEN_RE.test(word.text) && /\d/.test(word.text)) numericCount++;
       else if (/^[$€£¥¢]+$/.test(word.text)) numericCount++;
     }
     if (totalCount <= 6) return false;
@@ -3556,7 +3559,7 @@ function extractStructure(table, lines) {
   const isYearLike = (text) => /^(?:19|20)\d\d$/.test(text);
   /** @param {string} text */
   const isFootnoteMarker = (text) => /^\(\d\)$/.test(text);
-  const isDataValueWord = (text) => /^[\d,$%.()+-]+$/.test(text) && /\d/.test(text) && !isYearLike(text) && !isFootnoteMarker(text);
+  const isDataValueWord = (text) => NUM_TOKEN_RE.test(text) && /\d/.test(text) && !isYearLike(text) && !isFootnoteMarker(text);
   let firstDataRowIdx = -1;
   for (let ri = 0; ri < table.rows.length; ri++) {
     const r = table.rows[ri];
@@ -3579,7 +3582,7 @@ function extractStructure(table, lines) {
     /** @param {any} line */
     const lineIsPureText = (line) => {
       for (const word of line.words) {
-        if (/^[\d,$%.()+-]+$/.test(word.text) && /\d/.test(word.text)) return false;
+        if (NUM_TOKEN_RE.test(word.text) && /\d/.test(word.text)) return false;
         if (/^[$€£¥¢]+$/.test(word.text)) return false;
       }
       return true;
@@ -3593,7 +3596,7 @@ function extractStructure(table, lines) {
           for (const j of r.lineIndices) {
             if (j === i) continue;
             for (const word of lines[j].words) {
-              if (/^[\d,$%.()+-]+$/.test(word.text) && /\d/.test(word.text)) { otherHasNumeric = true; break; }
+              if (NUM_TOKEN_RE.test(word.text) && /\d/.test(word.text)) { otherHasNumeric = true; break; }
               if (/^[$€£¥¢]+$/.test(word.text)) { otherHasNumeric = true; break; }
             }
             if (otherHasNumeric) break;
@@ -3855,8 +3858,9 @@ function refineTableTop(table, lines, topFloor = 0) {
     const r = sortedRows[firstIdx];
     if (r.lineIndices.length !== 1) break;
     const line = lines[r.lineIndices[0]];
-    const lastText = line.words.length > 0 ? line.words[line.words.length - 1].text : '';
-    const lastIsNumeric = /^[\d,$%.()+-]+$/.test(lastText) && /\d/.test(lastText) && /[\d)%]$/.test(lastText);
+    let lastText = line.words.length > 0 ? line.words[line.words.length - 1].text : '';
+    if (/^[€£]$/.test(lastText) && line.words.length > 1) lastText = line.words[line.words.length - 2].text + lastText;
+    const lastIsNumeric = NUM_TOKEN_RE.test(lastText) && /\d/.test(lastText) && /[\d)%€£]$/.test(lastText);
     if (lastIsNumeric) break;
     const wide = (line.bbox.right - line.bbox.left) > candidateWidthForSkip * 0.5;
     const sentenceEnd = /[.!?:]$/.test(lastText) && line.words.length >= 3;
@@ -4220,7 +4224,7 @@ function detectHeaderUnderlineTables(hLines, pageObj) {
       for (const idx of row.lineIndices) {
         for (const word of lines[idx].words) {
           if (!/\d/.test(word.text)) continue;
-          if (!/^[\d,$%.()+-]+$/.test(word.text)) continue;
+          if (!NUM_TOKEN_RE.test(word.text)) continue;
           const cx = (word.bbox.left + word.bbox.right) / 2;
           for (let ci = 0; ci < colBounds.length - 1; ci++) {
             if (cx >= colBounds[ci] && cx < colBounds[ci + 1]) {
@@ -4538,7 +4542,7 @@ function extendTableToAdjacentContent(table, lines, siblings) {
         if (line.bbox.left < newLeft) newLeft = line.bbox.left;
         if (line.bbox.right > maxRight) maxRight = line.bbox.right;
         for (const word of line.words) {
-          if (/[a-zA-Z]/.test(word.text)) { alphabeticLines++; break; }
+          if (/\p{L}/u.test(word.text)) { alphabeticLines++; break; }
         }
       }
     }

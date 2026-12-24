@@ -1,6 +1,6 @@
 import { OcrPar, OcrLine } from '../objects/ocrObjects.js';
 import {
-  quantile, calcBboxUnion, normalizeHeadingText, cleanFamilyName, maxOf, minOf,
+  quantile, calcBboxUnion, normalizeHeadingText, cleanFamilyName, maxOf, minOf, STARTS_LOWER_RE,
 } from '../utils/miscUtils.js';
 
 // Superscript-digit footnote markers are unreliable in CJK text, where ordinary digits get spuriously flagged as superscript, so every digit-convention site skips CJK lines.
@@ -27,6 +27,32 @@ const FAMILY_STYLE_SUFFIXES = [
   'psmt', 'ps', 'mt', 'bolditalic', 'boldoblique', 'semibold', 'demibold', 'extrabold', 'bold', 'italic', 'oblique',
   'condensed', 'light', 'black', 'heavy', 'medium', 'book', 'regular',
 ];
+
+/**
+ * Count the letters of `text` with and without case, its capitals and its ASCII digits.
+ * @param {string} text
+ */
+function countLetters(text) {
+  let cased = 0; let uncased = 0; let capitals = 0; let digits = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 128) {
+      const point = /** @type {number} */ (text.codePointAt(i));
+      if (point > 0xFFFF) i++;
+      const char = String.fromCodePoint(point);
+      if (/\p{LC}/u.test(char)) {
+        cased++;
+        if (/\p{Lu}/u.test(char)) capitals++;
+      } else if (/\p{L}/u.test(char)) uncased++;
+    } else if (code >= 65 && code <= 90) {
+      cased++; capitals++;
+    } else if (code >= 97 && code <= 122) cased++;
+    else if (code >= 48 && code <= 57) digits++;
+  }
+  return {
+    cased, uncased, capitals, digits,
+  };
+}
 
 /**
  * Collapse a font family name to its typeface identity, erasing subset prefixes and style or foundry suffixes.
@@ -196,14 +222,8 @@ function collectLineFeatures(pages, opts) {
       for (let k = 0; k < wParKeys.length; k++) if (wParWts[k] > structBest) { structBest = wParWts[k]; structId = wParKeys[k]; structRoleSel = wParRoles[k]; }
       const structResolved = structId != null && nChar > 0 && structBest / nChar >= 0.6;
 
-      let nLetters = 0; let nUpper = 0;
-      let nDigits = 0;
-      for (let ci = 0; ci < text.length; ci++) {
-        const cc = text.charCodeAt(ci);
-        if (cc >= 65 && cc <= 90) { nLetters++; nUpper++; } else if (cc >= 97 && cc <= 122) nLetters++;
-        else if (cc >= 48 && cc <= 57) nDigits++;
-      }
-      const allCaps = nLetters >= 2 && nUpper / nLetters >= 0.8;
+      const count = countLetters(text);
+      const allCaps = count.cased >= 2 && count.capitals / (count.cased + count.uncased) >= 0.8;
 
       // Skip trailing footnote reference markers before the terminal-punctuation test, or a reference sitting after the sentence's punctuation defeats it.
       // Both marker forms qualify: a superscript digit/symbol, and the full-size baseline LEXIS "nN" form (a trailing "n4" after the sentence's punctuation).
@@ -237,14 +257,13 @@ function collectLineFeatures(pages, opts) {
         nChar,
         allCaps,
         endsTerminal,
-        endsLetter: /[A-Za-z0-9]\s*$/.test(text),
         // The class is hyphen-minus, soft hyphen, hyphen, NB hyphen, solidus; the soft hyphen is invisible in source.
         endsHyphen: /[-­‐‑/]\s*$/.test(text),
-        startsLower: /^[a-z]/.test(line.words[0].text),
+        startsLower: STARTS_LOWER_RE.test(line.words[0].text),
         firstWordWidth: (line.words[0].bbox.right - line.words[0].bbox.left) || 0,
         firstWordSup: !!(line.words[0].style && line.words[0].style.sup),
         dropCap: line.words.length >= 3 && line.words[0].text.length <= 2
-          && /^[A-Z]/.test(line.words[0].text)
+          && /^\p{Lu}/u.test(line.words[0].text)
           && size > 0 && (line.words[0].style.size || 0) >= size * 1.25,
         enumerator: lineEnumerator(line),
         orientation: line.orientation || 0,
@@ -292,8 +311,8 @@ function collectLineFeatures(pages, opts) {
         footnoteOpener: false,
         lnSplit: false,
         // Not updated by the line-number split on either the shortened record or its line-number clone.
-        nAsciiLetters: nLetters,
-        nAsciiDigits: nDigits,
+        nCased: count.cased,
+        nDigits: count.digits,
       });
       // Seed V8's double representation on the first record so a later non-integer value does not transition the hidden class and migrate existing records.
       if (feats.length === 1) {
@@ -402,7 +421,7 @@ function profileDocument(pages, opts, feats, carryOut) {
     // A run entirely below the body is a footnote/endnote number block, and locking on it would strip the note numbers, so require a member at or above the lowest body line.
     // 'Body' means a non-member line carrying letters, so a bare page number at the bottom cannot extend the span down and re-admit the block.
     // Skipped under 4 body lines so a fully-numbered case-B page whose members are the body stays accepted.
-    const bodyLines = pf.filter((f) => !memberSet.has(f) && /[A-Za-z]/.test(f.text || ''));
+    const bodyLines = pf.filter((f) => !memberSet.has(f) && /\p{L}/u.test(f.text || ''));
     const bodyBottom = bodyLines.length ? maxOf(bodyLines, (f) => f.top) : Infinity;
     const bodyOverlap = bodyLines.length < 4 || bestRun.some((c) => c.top <= bodyBottom);
     // The run cap (LN_MAX_RUN) is skipped for a standalone case-A column (saFrac >= 0.5), which can legitimately be long on a dense single-spaced page.
@@ -498,7 +517,7 @@ function profileDocument(pages, opts, feats, carryOut) {
     if (j === 0 || j >= ws.length) continue;
     const w0 = ws[j];
     f.left = w0.bbox.left;
-    f.startsLower = /^[a-z]/.test(w0.text);
+    f.startsLower = STARTS_LOWER_RE.test(w0.text);
     f.firstWordWidth = (w0.bbox.right - w0.bbox.left) || 0;
     f.firstWordSup = !!(w0.style && w0.style.sup);
   }
@@ -865,8 +884,8 @@ function profileDocument(pages, opts, feats, carryOut) {
           // The three marker forms end on mutually exclusive character classes (symbol, ASCII digit, superscript digit), so one last-char check routes to at most one regex.
           const lc = wt.charCodeAt(wt.length - 1);
           if (lc === 42 || lc === 8224 || lc === 8225 || lc === 8727) {
-            const gm = /[A-Za-z0-9][*†‡∗]{1,3}$/.exec(wt);
-            if (gm) addLabel(p, gm[0].slice(1));
+            const gm = /[\p{L}\p{N}]([*†‡∗]{1,3})$/u.exec(wt);
+            if (gm) addLabel(p, gm[1]);
           } else if (lc >= 48 && lc <= 57) {
             // "FN"+number reference ("FN2", or glued to its host word as "flawed.FN2") anchors its note block under the number's value.
             // Matched by content since the marker carries no sup style.
@@ -938,7 +957,7 @@ function profileDocument(pages, opts, feats, carryOut) {
           if (g === f || g.inTable || g.runningFurniture) continue;
           if (Math.abs(g.top - f.top) > bodySize * 0.6) continue;
           if (g.left <= f.left || g.left - f.right > bodySize * 3) continue;
-          if (!/[A-Za-z]{2,}/.test(g.text)) continue;
+          if (!/\p{L}{2,}/u.test(g.text)) continue;
           noteText = g;
           break;
         }
@@ -1219,7 +1238,7 @@ function findNotesAndFurniture(pages, opts, feats, profile, carryOut) {
       rawSepY.set(p, y);
       const corroborated = pf3.some((f) => {
         if (f.top <= y) return false;
-        if (f.sizeRatio <= 0.86 && /[A-Za-z]{2,}/.test(f.text)) return true;
+        if (f.sizeRatio <= 0.86 && /\p{L}{2,}/u.test(f.text)) return true;
         // A note opener: led by a marker in an active numbering sequence, superscript ("¹⁵") or regular numbered ("18.", "67.").
         // A reference-list underline has author-name-led citations below it (no enumerator), so it fails.
         const sc = f.enumerator && schemeRuns[f.enumerator.scheme];
@@ -1294,7 +1313,7 @@ function findNotesAndFurniture(pages, opts, feats, profile, carryOut) {
     }
     if (noteTop === Infinity) return null;
     const notes = pageFeats3[q].filter((f) => f.top >= noteTop && !f.inTable
-      && !f.allCaps && /[A-Za-z]{2,}/.test(f.text) && f.left < noteLeftMax(q));
+      && !f.allCaps && /\p{L}{2,}/u.test(f.text) && f.left < noteLeftMax(q));
     if (!notes.length) return null;
     const refs = bodyRefLabels.get(q);
     const realNotes = notes.filter((g) => {
@@ -1306,7 +1325,7 @@ function findNotesAndFurniture(pages, opts, feats, profile, carryOut) {
       const lead = ((g.line.words[0] && g.line.words[0].text) || '').trim().replace(/[.)\]]+$/, '');
       if (!/^[\d*†‡]{1,3}$/.test(lead) || !refs.has(lead)) return false;
       // A note opener starts a sentence or citation, so a lowercase second word means the marker is running body text, not a note.
-      return !(g.line.words[1] && /^[a-z]/.test(g.line.words[1].text || ''));
+      return !(g.line.words[1] && STARTS_LOWER_RE.test(g.line.words[1].text || ''));
     });
     if (!realNotes.length) return null;
     // an open note reaches the page bottom and ends without terminal punctuation
@@ -1321,7 +1340,7 @@ function findNotesAndFurniture(pages, opts, feats, profile, carryOut) {
     const openSize = p > 0 ? openNoteAt(p - 1) : (carryIn ? carryIn.openNoteSize : null);
     if (openSize == null) continue;
     const curNotes = pageFeats3[p].filter((f) => f.top > sepCur && !f.inTable
-      && !f.allCaps && /[A-Za-z]{2,}/.test(f.text) && f.left < noteLeftMax(p));
+      && !f.allCaps && /\p{L}{2,}/u.test(f.text) && f.left < noteLeftMax(p));
     if (!curNotes.length) continue;
     // A continued note is bottom-anchored like any footnote, so a zone whose last line leaves most of the page blank below it is not one.
     const curH = pages[p].dims?.height || 0;
@@ -1357,11 +1376,16 @@ function findNotesAndFurniture(pages, opts, feats, profile, carryOut) {
       const stat = lineStats.get(f.page);
       stat.tot++;
       const refs = (t.match(/\b\d{1,3}:\d{1,3}\b/g) || []).length;
-      // Count of maximal letter runs of length >= 2 (what /[A-Za-z]{2,}/g matches), without materializing the match strings.
       let words = 0; let run = 0;
       for (let ci = 0; ci <= t.length; ci++) {
         const cc = ci < t.length ? t.charCodeAt(ci) : 0;
-        if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122)) run++;
+        let letter = (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122);
+        if (cc >= 128) {
+          const point = /** @type {number} */ (t.codePointAt(ci));
+          if (point > 0xFFFF) ci++;
+          letter = /\p{L}/u.test(String.fromCodePoint(point));
+        }
+        if (letter) run++;
         else { if (run >= 2) words++; run = 0; }
       }
       if (/(^|\s)\S+\s\(\d{1,3}\)/.test(t) || (refs >= 2 && refs >= words)) stat.conc++;
@@ -1393,7 +1417,7 @@ function findNotesAndFurniture(pages, opts, feats, profile, carryOut) {
   layout.pageCount = opts.docPageCount ?? pages.length;
   for (const f of feats) {
     if (!(f.topFrac < 0.12 || f.bottomFrac > 0.88)) continue;
-    const key = `${f.bottomFrac > 0.88 ? 'b' : 't'}|${f.text.toLowerCase().replace(/\d+/g, '').replace(/[^a-z]+/g, ' ').trim()}`;
+    const key = `${f.bottomFrac > 0.88 ? 'b' : 't'}|${f.text.toLowerCase().replace(/\d+/g, '').replace(/[^\p{L}]+/gu, ' ').trim()}`;
     if (key.length < 5) continue; // 'b|'/'t|' + at least 3 letters: skips bare page numbers and trivial marks
     f.marginKey = key;
     if (!marginGroups.has(key)) marginGroups.set(key, []);
@@ -1503,14 +1527,13 @@ function findNotesAndFurniture(pages, opts, feats, profile, carryOut) {
   const phraseForms = [
     /^[-–—]+\s*(\d{1,4})\s*[-–—]+$/, // "- 12 -"
     /^[[(]\s*(\d{1,4})\s*[\])]$/, // "[12]", "(12)"
-    /^(?:page\s*)?(\d{1,4})\s*of\s*\d{1,4}$/i, // "12 of 40", "Page 12 of 40"
-    /^page\s*(?:no\.?\s*)?[-–—]?\s*(\d{1,4})\s*[-–—]?$/i, // "Page 12", "Page No. 12", "Page - 12 -"
+    /^(?:(?:page|seite|p[áa]gina)\s*)?(\d{1,4})\s*(?:of|von|de|di|sur)\s*\d{1,4}$/i,
+    /^(?:page|seite|p[áa]gina)\s*(?:no\.?\s*)?[-–—]?\s*(\d{1,4})\s*[-–—]?$/i,
     /^(?:p\s*a\s*g\s*e\s*\|\s*(\d{1,4})|(\d{1,4})\s*\|\s*p\s*a\s*g\s*e)$/i, // "Page | 12", "12 | Page"
   ];
   const bareForm = /^(\d{1,4})$/;
   const numForms = [bareForm, ...phraseForms];
-  // Every form opens with a digit, a dash, a bracket or "page".
-  const formStart = /^[-–—[(\dp]/i;
+  const formStart = /^[-–—[(\dps]/i;
 
   /** @type {Map<number, Array<PageNumCandidate>>} */
   const placeGroups = new Map();
@@ -1932,7 +1955,7 @@ function findNotesAndFurniture(pages, opts, feats, profile, carryOut) {
     if (f.left > (pageFlush.get(f.page) ?? bodyLeft) + bodySize * (fy != null && f.top > fy ? 2 : 1)) continue;
     const w0t = ((f.line.words[0] && f.line.words[0].text) || '').trim();
     const lead = w0t.replace(/[.)\]/]+$/, '');
-    const glued = /^([*†‡∗]{1,3})[A-Za-z0-9(“"'‘]/.exec(w0t);
+    const glued = /^([*†‡∗]{1,3})[\p{L}\p{N}(“"'‘]/u.exec(w0t);
     if ((/^[*†‡∗]{1,3}$/.test(lead) && rp.has(lead))
         || (glued && rp.has(glued[1]))
         || (/^\d{1,3}$/.test(lead) && rp.has(lead) && usesBaselineMarker)) noteStyleLines.push(f);
@@ -2093,18 +2116,8 @@ function classifyLineRoles(pages, opts, feats, profile, notes, carryOut) {
     const fTrim = f.text.trim();
     const ldText = f.enumerator && enumLed && fTrim.startsWith(f.enumerator.raw)
       ? fTrim.slice(f.enumerator.raw.length) : f.text;
-    let letters = 0; let digits = 0;
-    if (ldText === f.text) {
-      letters = f.nAsciiLetters;
-      digits = f.nAsciiDigits;
-    } else {
-      for (let ci = 0; ci < ldText.length; ci++) {
-        const cc = ldText.charCodeAt(ci);
-        if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122)) letters++;
-        else if (cc >= 48 && cc <= 57) digits++;
-      }
-    }
-    if (enumLed ? letters >= digits : (letters >= 2 && letters >= digits)) s.letterDom++;
+    const { cased, digits } = ldText === f.text ? { cased: f.nCased, digits: f.nDigits } : countLetters(ldText);
+    if (enumLed ? cased >= digits : (cased >= 2 && cased >= digits)) s.letterDom++;
     if (f.startsLower && !enumLed) s.lowerStart++;
     // A subtitle or sub-heading can separate a heading from its body, so substantial text two rows down also qualifies.
     const b1 = f.belowFeat;
@@ -3016,9 +3029,9 @@ function buildParagraphs(pages, opts, profile, roles, carryOut) {
         // A bracketed marker far more often opens a reference, a note or a wrapped citation than a paragraph.
         const w1 = par.lines[0].words[1];
         const bracketEntry = scheme === 'bracket-num'
-          && (inRefs || !w1 || /^[a-z]/.test(w1.text) || /^\S+\s+(?:(?:[A-Z]\.\s?){1,3}[A-Z][A-Za-z'’-]+|.*(?:https?:\/\/|www\.))/.test(f0.text));
+          && (inRefs || !w1 || STARTS_LOWER_RE.test(w1.text) || /^\S+\s+(?:(?:\p{Lu}\.\s?){1,3}\p{Lu}[\p{L}'’-]+|.*(?:https?:\/\/|www\.))/u.test(f0.text));
         const entry = bracketEntry
-          || /^\S+\s+(?:[“"]|[A-Z][A-Za-z'’-]+,\s*(?:[A-Z]\.|[A-Z][a-z]+\s[A-Z]\.)|[A-Z][A-Za-z'’-]+\s[A-Z]{1,2},|.*\((?:19|20)\d\d\))/.test(f0.text)
+          || /^\S+\s+(?:[“"]|\p{Lu}[\p{L}'’-]+,\s*(?:\p{Lu}\.|\p{Lu}\p{Ll}+\s\p{Lu}\.)|\p{Lu}[\p{L}'’-]+\s\p{Lu}{1,2},|.*\((?:19|20)\d\d\))/u.test(f0.text)
           || (par.lines.length <= 2 && !!fLast && !fLast.endsTerminal && !continued);
         cands.push({ i, v: e.value, entry });
       }
@@ -3554,17 +3567,11 @@ function geometricBreak(f, prev, model, curParFirst) {
     const lead = words.slice(0, k);
     const leadAllCaps = k >= 2 && lead.every((w) => {
       const t = (w.text || '').trim();
-      return /[A-Z]/.test(t) && t === t.toUpperCase();
+      return /\p{Lu}/u.test(t) && t === t.toUpperCase();
     });
-    const leadText = lead.map((w) => w.text || '').join('');
-    let letters = 0; let digits = 0;
-    for (let ci = 0; ci < leadText.length; ci++) {
-      const cc = leadText.charCodeAt(ci);
-      if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122)) letters++;
-      else if (cc >= 48 && cc <= 57) digits++;
-    }
+    const { cased, digits } = countLetters(lead.map((w) => w.text || '').join(''));
     const bodyFamily = model.pageBodyFamily.get(f.page) || model.bodyFontFamily || '';
-    const leadHeadingFace = k >= 2 && model.familyHeading && letters >= 2 && letters >= digits && !f.startsLower
+    const leadHeadingFace = k >= 2 && model.familyHeading && cased >= 2 && cased >= digits && !f.startsLower
       && lead.every((w) => w.style && w.style.font && w.style.font !== bodyFamily);
     const bodyAfter = k < words.length && !(words[k].style && words[k].style.bold);
     const prevComplete = prev.endsTerminal || f.top - prev.top > model.leading * 1.3;
@@ -3869,8 +3876,8 @@ function tocTagsFuseEntries(pf) {
     considered++;
     const t = f.text.trim();
     if (/(?:\.\s*){3,}\d{1,4}$/.test(t) // solid or spaced dot leaders -> page number
-      || (/[A-Za-z]/.test(t) && /\bp{1,2}\.\s*\d{1,4}\.?$/.test(t)) // "... p. 684."
-      || /\.\s+See\s+(?:also\s+)?[A-Z]/.test(t)) { // "Headword. See Other."
+      || (/\p{L}/u.test(t) && /\bp{1,2}\.\s*\d{1,4}\.?$/.test(t))
+      || /\.\s+See\s+(?:also\s+)?\p{Lu}/u.test(t)) { // "Headword. See Other."
       entryLike++;
       if (f.structId != null) endersByElement.set(f.structId, (endersByElement.get(f.structId) || 0) + 1);
     }
@@ -3943,7 +3950,7 @@ function classifyRole(f, model, colWidth, prev) {
   // The left bound reaches 4x bodySize to admit the note indent but stays left of page center so a centered page number or footer below the separator is not swept in.
   // The size ceiling is the open note's own size (footnoteContinues stores it), so larger body or display text cannot be swept into a continuation.
   if (model.footnoteContinues && model.footnoteContinues.has(f.page) && fnLineY != null && noteEnvelope
-      && f.top > fnLineY && !f.allCaps && !f.inTable && /[A-Za-z]{2,}/.test(t)
+      && f.top > fnLineY && !f.allCaps && !f.inTable && /\p{L}{2,}/u.test(t)
       && f.size <= (model.footnoteContinues.get(f.page) || 0) * 1.15
       && f.left < (model.pageFlush.get(f.page) ?? model.bodyLeft) + model.bodySize * 4) return 'footnote';
   // The envelope still gates f.endnote, so a bold display heading inside a note-dominated block stays a heading, not an endnote.
@@ -3973,7 +3980,7 @@ function classifyRole(f, model, colWidth, prev) {
     const lead = w0t.replace(/[.)\]/]+$/, '');
     // A symbol marker glued to the note's first word ("*Non-GAAP...") is the same convention set in one text run.
     // The collector admits the matching glued in-text form ("margins*"), so both sides pair up.
-    const glued = /^([*†‡∗]{1,3})[A-Za-z0-9(“"'‘]/.exec(w0t);
+    const glued = /^([*†‡∗]{1,3})[\p{L}\p{N}(“"'‘]/u.exec(w0t);
     if (model.bodyRefLabels.get(f.page)?.has(lead) || (glued && model.bodyRefLabels.get(f.page)?.has(glued[1]))) {
       // A symbol marker cannot collide with the document's own numbered paragraphs, so a reference match alone admits it.
       // A full-size number can, so admitting it is gated on the baseline-marker convention (usesBaselineMarker).
@@ -3985,22 +3992,14 @@ function classifyRole(f, model, colWidth, prev) {
   // A definition-list item's bold lead term can otherwise promote to a heading and split from its definition.
   if (f.structRole === 'LI') return 'body';
   if (f.inTable) return 'body';
-  const letters = f.nAsciiLetters;
-  const digits = f.nAsciiDigits;
-  let letterDom = letters >= 2 && letters >= digits;
+  let letterDom = f.nCased >= 2 && f.nCased >= f.nDigits;
   // An all-marker heading ("I.", "b.") is under-lettered, so re-judge on the text after the marker, whose letters-vs-digits test still keeps digit junk ("[2] [3] [4]") out.
   const en = f.enumerator;
   if (!letterDom && en && en.scheme !== 'sup-ref' && en.scheme !== 'bullet' && en.value != null
       && model.schemes[en.scheme] && model.schemes[en.scheme].sequenceValues
       && model.schemes[en.scheme].sequenceValues.has(en.value)) {
-    const rest = t.startsWith(en.raw) ? t.slice(en.raw.length) : t;
-    let rl = 0; let rd = 0;
-    for (let ci = 0; ci < rest.length; ci++) {
-      const cc = rest.charCodeAt(ci);
-      if ((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122)) rl++;
-      else if (cc >= 48 && cc <= 57) rd++;
-    }
-    letterDom = rl >= rd;
+    const rest = countLetters(t.startsWith(en.raw) ? t.slice(en.raw.length) : t);
+    letterDom = rest.cased >= rest.digits;
   }
   const col = columnFor(f.left, (model.pageColumns && model.pageColumns.get(f.page)) || null, model.bodySize);
   const short = f.width < (col ? col.width : colWidth) * 0.85;
@@ -4085,7 +4084,7 @@ function classifyRole(f, model, colWidth, prev) {
         && Math.abs(li - ri) < Math.max(model.bodySize * 0.5, Math.min(li, ri) * 0.5);
       // The assigned column can be the neighbor left of the line's real one, so an indent past the column's middle is not read as one.
       const deepIndent = f.left > flushL + Math.max(model.indentDelta, 0) + model.bodySize && f.left < (flushL + rightM) / 2;
-      enumSetOffHeading = (wrap || subsection || deepIndent || centered) && f.sizeRatio >= 0.95 && letters >= 2 && letters >= digits;
+      enumSetOffHeading = (wrap || subsection || deepIndent || centered) && f.sizeRatio >= 0.95 && f.nCased >= 2 && f.nCased >= f.nDigits;
       if (enumSetOffHeading) f.setOffHead = head || f;
     }
   }
@@ -4583,9 +4582,11 @@ function enumeratedListItemStart(f, model) {
  * @property {?LineFeat} [aboveFeat] - nearest horizontally-overlapping line above within the window.
  * @property {string} text
  * @property {number} nChar
+ * @property {number} nCased - letters with case.
+ * Heading checks identify prose by lowercase line starts, which uncased scripts lack, so counting uncased letters here classifies their paragraphs as headings.
+ * @property {number} nDigits - ASCII digits.
  * @property {boolean} allCaps
  * @property {boolean} endsTerminal
- * @property {boolean} endsLetter - line text ends with a letter or digit.
  * @property {boolean} endsHyphen - line text ends with a hyphen or solidus.
  * @property {boolean} startsLower
  * @property {number} firstWordWidth - bbox width of the line's first word.

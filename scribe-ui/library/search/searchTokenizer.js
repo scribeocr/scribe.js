@@ -1,19 +1,21 @@
 /**
  * @typedef {Object} TokenizerRules
- * @property {boolean} oneCharTokens - One-character tokens kept, and § ¶ % $ kept as tokens of their own.
+ * @property {boolean} oneCharTokens - One-character tokens kept, and § ¶ % $ € £ kept as tokens of their own.
  * @property {boolean} hyphenJoin - A line-end hyphenation yields the joined word as well as its two halves.
  * @property {boolean} compat - Compatibility normalization (NFKD), diacritics stripped, ligatures expanded.
+ *   ß, œ and æ become "ss", "oe" and "ae".
  * @property {boolean|'both'} markersUnpositioned - How a transcript line number or a superscript footnote marker is indexed.
  *   When true, it takes no position.
  *   When 'both', it keeps its position and is also listed in the page's `markers`, positions a phrase may step over.
  *   Under 'both', a run of line numbers that labels table cells or counts from 0 is not taken for line numbers.
  *   When false, it is an ordinary token.
  * @property {boolean} apostrophes - Apostrophes (straight and curly) deleted inside a token.
+ * @property {boolean} [elision] - When `apostrophes` is true, also emit the word after an elided French or Italian particle ("écran" in "l'écran") at the joined word's position.
  */
 
 /** @type {TokenizerRules} */
 export const TOKENIZER_DEFAULTS = Object.freeze({
-  oneCharTokens: true, hyphenJoin: true, compat: true, markersUnpositioned: 'both', apostrophes: true,
+  oneCharTokens: true, hyphenJoin: true, compat: true, markersUnpositioned: 'both', apostrophes: true, elision: true,
 });
 
 /** The dictionary term whose postings hold each page's `markers`. */
@@ -40,11 +42,11 @@ export const MARKER_TERM = '\u0000marker';
 
 /**
  * A page's token stream.
- * Tokens are in emission order: reading order, a joined hyphenation before its two halves.
+ * Tokens are in emission order: reading order, a joined hyphenation before its two halves, and the word after an elided particle after its joined word.
  * @typedef {Object} TokenStream
  * @property {string} text - The page's words joined by one space, its lines by one newline.
  * @property {string[]} terms
- * @property {number[]} pos - Each token's position, which a joined word shares with its first half.
+ * @property {number[]} pos - Each token's position, which a joined word shares with its first half, and the word after an elided particle with its joined word.
  * @property {number[]} span - 1 when the token covers two positions (a joined hyphenation), else 0.
  * @property {number[]} charStart
  * @property {number[]} charEnd
@@ -54,8 +56,16 @@ export const MARKER_TERM = '\u0000marker';
  * @property {number[]} markers - When `markersUnpositioned` is 'both', the positions of marker tokens, ascending.
  */
 
-const SYMBOL_TOKENS = new Set(['§', '¶', '%', '$']);
+const SYMBOL_TOKENS = new Set(['§', '¶', '%', '$', '€', '£']);
+const TWO_LETTERS = new Map([['ß', 'ss'], ['œ', 'oe'], ['æ', 'ae']]);
 const APOSTROPHES = new Set(["'", '’', '‘', 'ʼ', '′']);
+/** French and Italian words that elide before a vowel or silent h, written without the apostrophe. */
+const ELIDED = new Set([
+  'c', 'd', 'j', 'l', 'm', 'n', 's', 't', 'qu', 'jusqu', 'lorsqu', 'puisqu', 'quoiqu',
+  'v', 'un', 'all', 'dall', 'dell', 'nell', 'sull', 'quell', 'quest',
+]);
+/** Starting letters that allow a preceding French or Italian word to elide. */
+const ELISION_NEXT = new Set(['a', 'e', 'i', 'o', 'u', 'y', 'h']);
 const MARK_RE = /\p{M}+/gu;
 const WORD_CHAR_RE = /^[\p{L}\p{N}\p{M}]$/u;
 const HYPHEN_END_RE = /[\p{L}][-‐‑­]$/u;
@@ -93,8 +103,11 @@ const normalizeWord = (raw, compat) => {
     const code = /** @type {number} */ (raw.codePointAt(i));
     const ch = String.fromCodePoint(code);
     let n = ch;
-    if (!compat) n = ch.toLowerCase();
-    else if (WORD_CHAR_RE.test(ch)) n = ch.normalize('NFKD').replace(MARK_RE, '').toLowerCase();
+    if (!compat || code < 0x80) n = ch.toLowerCase();
+    else if (WORD_CHAR_RE.test(ch)) {
+      n = ch.normalize('NFKD').replace(MARK_RE, '').toLowerCase();
+      n = TWO_LETTERS.get(n) ?? n;
+    }
     const end = i + (code > 0xffff ? 2 : 1);
     for (let j = 0; j < n.length; j++) {
       rawAt.push(i);
@@ -113,9 +126,12 @@ const normalizeWord = (raw, compat) => {
  */
 const splitWord = (norm, rules) => {
   const out = [];
+  // Slice runs from `norm` because appending each character costs a tenth of tokenization time on English pages.
   let term = '';
   let start = -1;
+  let from = -1;
   const flush = (end) => {
+    if (start >= 0) term += norm.slice(from, end);
     if (term && (rules.oneCharTokens || term.length >= 2)) out.push({ term, start, end });
     term = '';
     start = -1;
@@ -126,10 +142,14 @@ const splitWord = (norm, rules) => {
     // The apostrophe set is left out of the letter class, since U+02BC is a letter to Unicode and an apostrophe on a page.
     const alnum = (code >= 48 && code <= 57) || (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code > 0x7e && WORD_CHAR_RE.test(ch) && !APOSTROPHES.has(ch));
     if (alnum) {
-      if (start < 0) start = i;
-      term += ch;
+      if (start < 0) {
+        start = i;
+        from = i;
+      }
     } else if (APOSTROPHES.has(ch) && rules.apostrophes) {
       if (start < 0) start = i;
+      else term += norm.slice(from, i);
+      from = i + 1;
     } else {
       flush(i);
       if (SYMBOL_TOKENS.has(ch) && rules.oneCharTokens) out.push({ term: ch, start: i, end: i + 1 });
@@ -137,6 +157,25 @@ const splitWord = (norm, rules) => {
   }
   flush(norm.length);
   return out;
+};
+
+/**
+ * Find the word after an elided particle at the start of a token.
+ * @param {string} norm - The normalized word the token was split from.
+ * @param {{term: string, start: number, end: number}} token
+ * @param {TokenizerRules} rules
+ * @returns {?{term: string, start: number}} The word and its start offset in `norm`, or null when the token starts with no elided particle.
+ */
+const bareWordOf = (norm, token, rules) => {
+  if (!rules.elision) return null;
+  let letters = 0;
+  for (let i = token.start; i < token.end; i++) {
+    if (!APOSTROPHES.has(norm[i])) letters++;
+    else if (letters && ELIDED.has(token.term.slice(0, letters)) && ELISION_NEXT.has(norm[i + 1])) {
+      return rules.oneCharTokens || token.term.length - letters >= 2 ? { term: token.term.slice(letters), start: i + 1 } : null;
+    }
+  }
+  return null;
 };
 
 /**
@@ -272,6 +311,15 @@ export const tokenizePage = (page, rules = TOKENIZER_DEFAULTS) => {
         out.charStart.push(startOf(t.start));
         out.charEnd.push(endOf(t.end));
         out.wordIndex.push(index);
+        const bare = t.end - t.start > t.term.length ? bareWordOf(norm, t, rules) : null;
+        if (bare) {
+          out.terms.push(bare.term);
+          out.pos.push(out.positions - 1);
+          out.span.push(0);
+          out.charStart.push(startOf(bare.start));
+          out.charEnd.push(endOf(t.end));
+          out.wordIndex.push(index);
+        }
       }
     }
   }
@@ -289,7 +337,7 @@ export const tokenizePage = (page, rules = TOKENIZER_DEFAULTS) => {
   return out;
 };
 
-const QUOTE_MARK_RE = /["“”„‟＂]/;
+const QUOTE_MARK_RE = /["“”„‟＂«»]/;
 
 /**
  * One unit of a query, either a quoted phrase or a single unquoted term.
@@ -352,7 +400,10 @@ export const recordTokenTerm = (rec, k, rules) => {
   let nth = 0;
   for (let j = k - 1; j >= 0 && rec.charStart[j] === start; j--) if (!rec.span[j] && rec.charEnd[j] === end) nth++;
   for (const t of splitWord(norm, rules)) {
-    if (from + (rawAt ? rawAt[t.start] : t.start) !== start || from + (rawEnd ? rawEnd[t.end - 1] : t.end) !== end) continue;
+    if (from + (rawEnd ? rawEnd[t.end - 1] : t.end) !== end) continue;
+    const bare = t.end - t.start > t.term.length ? bareWordOf(norm, t, rules) : null;
+    if (bare && from + (rawAt ? rawAt[bare.start] : bare.start) === start) return bare.term;
+    if (from + (rawAt ? rawAt[t.start] : t.start) !== start) continue;
     if (nth === 0) return t.term;
     nth--;
   }

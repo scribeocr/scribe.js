@@ -198,7 +198,7 @@ export function selectRightWord(viewer, selectMultiple = false) {
     selectedWord = _viewer.CanvasSelection.selectedWordFirst;
   }
 
-  const eligible = (w) => !UiText.enableEditing || !nativeTextForPage(_viewer.doc, w.line.page)[w.id];
+  const eligible = (w) => !_viewer.proofreadEditing || !nativeTextForPage(_viewer.doc, w.line.page)[w.id];
   const selectedWordIndex = selectedWord.word.line.words.findIndex((word) => word.id === selectedWord.word.id);
   let rightWord = selectedWord.word.line.words.slice(selectedWordIndex + 1).find(eligible);
   if (!rightWord) {
@@ -249,7 +249,7 @@ export function selectLeftWord(viewer, selectMultiple = false) {
     selectedWord = _viewer.CanvasSelection.selectedWordFirst;
   }
 
-  const eligible = (w) => !UiText.enableEditing || !nativeTextForPage(_viewer.doc, w.line.page)[w.id];
+  const eligible = (w) => !_viewer.proofreadEditing || !nativeTextForPage(_viewer.doc, w.line.page)[w.id];
   const selectedWordIndex = selectedWord.word.line.words.findIndex((word) => word.id === selectedWord.word.id);
   let leftWord = selectedWord.word.line.words.slice(0, selectedWordIndex).reverse().find(eligible);
   if (!leftWord) {
@@ -297,7 +297,7 @@ export function selectAboveWord(viewer) {
     prevLine = scribe.utils.ocr.getPrevLine(prevLine);
   }
   if (!prevLine) return;
-  const candidates = prevLine.words.filter((w) => !UiText.enableEditing || !nativeTextForPage(_viewer.doc, w.line.page)[w.id]);
+  const candidates = prevLine.words.filter((w) => !_viewer.proofreadEditing || !nativeTextForPage(_viewer.doc, w.line.page)[w.id]);
   if (!candidates.length) return;
   const selectedWordCenter = (selectedWord.word.bbox.right + selectedWord.word.bbox.left) / 2;
   let bestDist = 5000;
@@ -341,7 +341,7 @@ export function selectBelowWord(viewer) {
     nextLine = scribe.utils.ocr.getNextLine(nextLine);
   }
   if (!nextLine) return;
-  const candidates = nextLine.words.filter((w) => !UiText.enableEditing || !nativeTextForPage(_viewer.doc, w.line.page)[w.id]);
+  const candidates = nextLine.words.filter((w) => !_viewer.proofreadEditing || !nativeTextForPage(_viewer.doc, w.line.page)[w.id]);
   if (!candidates.length) return;
   const selectedWordCenter = (selectedWord.word.bbox.right + selectedWord.word.bbox.left) / 2;
   let bestDist = 5000;
@@ -478,7 +478,7 @@ export function handleKeyboardEvent(viewer, event) {
 
   if (event.key === 'Tab') {
     if (activeElem && activeElem.closest('.scribe-field')) return;
-    if (UiText.enableEditing) {
+    if (_viewer.proofreadEditing) {
       selectNextToCheck(_viewer, event.shiftKey ? -1 : 1);
     } else if (event.shiftKey) {
       selectPrevWord(_viewer);

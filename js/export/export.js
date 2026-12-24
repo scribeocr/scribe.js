@@ -51,6 +51,8 @@ import { bytesToBase64 } from '../utils/imageUtils.js';
  * @property {boolean} [autoRotate]
  * @property {number} [confThreshHigh]
  * @property {number} [confThreshMed]
+ * @property {boolean} [ligatures] - Draw `ff`, `fi`, and `fl` as single joined letters in PDF and exact-layout HTML exports.
+ * @property {boolean} [kerning] - Apply the fonts' kerning in PDF and exact-layout HTML exports.
  * @property {boolean} [standardizePageSize]
  * @property {boolean} [humanReadablePDF]
  * @property {boolean} [reflow]
@@ -82,8 +84,8 @@ import { bytesToBase64 } from '../utils/imageUtils.js';
  * @property {boolean} [dropPageHeadersFooters=false] - Omit page headers, footers, page numbers, and margin line numbers from reflowed text, Markdown, Word, and HTML exports.
  * @property {boolean | import('../pdf/metadata/sanitizeMetadata.js').SanitizeOptions} [sanitize=false] - Strip identifying metadata from the exported PDF, keeping the visible pages unchanged.
  *   Covers Info/XMP/PieceInfo, embedded files, image EXIF, actions, prior revisions, and signatures.
- *   Pass `true` for the balanced defaults, or an options object (`stripStructTree`, `stripPageLabels`,
- *   `stripViewerPrefs`, `dropOCProperties`, all `false` by default) to also remove additional PDF structures.
+ *   Pass `true` for the balanced defaults, or an options object to also remove optional PDF structures.
+ *   Optional keys (`stripStructTree`, `stripPageLabels`, `stripViewerPrefs`, `dropOCProperties`) all default to `false`.
  *   Only applies to the PDF-overlay export path (PDF input, `addOverlay`, `displayMode !== 'ebook'`).
  * @property {boolean} [flattenFormFields=false] - Bake each form field's current appearance into the page content and remove the interactive fields.
  *   Only applies to the PDF-overlay export path (PDF input, `addOverlay`, `displayMode !== 'ebook'`).
@@ -704,6 +706,8 @@ async function* exportChunks(doc, format, options) {
   const autoRotate = options.autoRotate ?? scribeDocDefaults.autoRotate;
   const confThreshHigh = options.confThreshHigh ?? scribeDocDefaults.confThreshHigh;
   const confThreshMed = options.confThreshMed ?? scribeDocDefaults.confThreshMed;
+  const ligatures = options.ligatures ?? scribeDocDefaults.ligatures;
+  const kerning = options.kerning ?? scribeDocDefaults.kerning;
   const standardizePageSize = options.standardizePageSize ?? scribeDocDefaults.standardizePageSize;
   const humanReadablePDF = options.humanReadablePDF ?? scribeDocDefaults.humanReadablePDF;
   const reflow = options.reflow ?? scribeDocDefaults.reflow;
@@ -1012,6 +1016,8 @@ async function* exportChunks(doc, format, options) {
             rotateBackground,
             confThreshHigh,
             confThreshMed,
+            ligatures,
+            kerning,
             proofOpacity: overlayOpacity / 100,
             humanReadable: humanReadablePDF,
             annotationsPages: overlayAnnotationsPages,
@@ -1082,6 +1088,8 @@ async function* exportChunks(doc, format, options) {
           dimsLimit: { width: -1, height: -1 },
           confThreshHigh,
           confThreshMed,
+          ligatures,
+          kerning,
           proofOpacity: overlayOpacity / 100,
           images,
           includeImages,
@@ -1104,6 +1112,8 @@ async function* exportChunks(doc, format, options) {
         dimsLimit,
         confThreshHigh,
         confThreshMed,
+        ligatures,
+        kerning,
         proofOpacity: overlayOpacity / 100,
         annotationsPages: annotationsExport,
         humanReadable: humanReadablePDF,
@@ -1176,6 +1186,8 @@ async function* exportChunks(doc, format, options) {
       confThreshHigh,
       confThreshMed,
       overlayOpacity,
+      ligatures,
+      kerning,
       autoRotate,
       embedFonts,
       htmlFitWindow,

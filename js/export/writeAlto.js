@@ -83,7 +83,7 @@ export function* writeAltoChunks({
   if (stylesMap.size > 0) {
     altoOut += '<Styles>';
     for (const [, style] of stylesMap) {
-      altoOut += `<TextStyle ID="${style.id}" FONTFAMILY="${ocr.escapeXml(style.fontFamily)}" FONTSIZE="${style.fontSize}"/>`;
+      altoOut += `<TextStyle ID="${style.id}" FONTFAMILY="${ocr.escapeXml(style.fontFamily)}" FONTSIZE="${Number(style.fontSize)}"/>`;
     }
     altoOut += '\n</Styles>\n';
   }
@@ -105,7 +105,7 @@ export function* writeAltoChunks({
       pageWidth = pageMetrics[pageIndex].dims.width;
     }
 
-    altoOut += `<Page ID="Page${pageIndex + 1}" PHYSICAL_IMG_NR="${pageIndex + 1}" HEIGHT="${pageHeight}" WIDTH="${pageWidth}">\n`;
+    altoOut += `<Page ID="Page${pageIndex + 1}" PHYSICAL_IMG_NR="${pageIndex + 1}" HEIGHT="${Number(pageHeight)}" WIDTH="${Number(pageWidth)}">\n`;
 
     if (!pageObj || pageObj.lines.length === 0) {
       altoOut += '</Page>\n';
@@ -113,7 +113,7 @@ export function* writeAltoChunks({
       continue;
     }
 
-    altoOut += `<PrintSpace HEIGHT="${pageHeight}" WIDTH="${pageWidth}" VPOS="0" HPOS="0">\n`;
+    altoOut += `<PrintSpace HEIGHT="${Number(pageHeight)}" WIDTH="${Number(pageWidth)}" VPOS="0" HPOS="0">\n`;
 
     let parCurrent = null;
     let blockIndex = 0;
@@ -187,7 +187,7 @@ export function* writeAltoChunks({
         altoOut += `HEIGHT="${blockHeight}" WIDTH="${blockWidth}" `;
         altoOut += `VPOS="${blockTop}" HPOS="${blockLeft}"`;
         if (blockLang) {
-          altoOut += ` language="${langToBcp47(blockLang) || blockLang}"`;
+          altoOut += ` language="${ocr.escapeXml(langToBcp47(blockLang) || blockLang)}"`;
         }
         if (blockStyleRef) {
           altoOut += ` STYLEREFS="${blockStyleRef}"`;
@@ -242,7 +242,7 @@ export function* writeAltoChunks({
         if (wordObj.lang) {
           // Only add language if it differs from the block-level language
           if (wordObj.lang !== blockLang) {
-            langAttr = ` language="${langToBcp47(wordObj.lang) || wordObj.lang}"`;
+            langAttr = ` language="${ocr.escapeXml(langToBcp47(wordObj.lang) || wordObj.lang)}"`;
           }
         }
 

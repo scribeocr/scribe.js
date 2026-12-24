@@ -1240,7 +1240,7 @@ export const hideTouchCallout = () => {
 /** Open the in-place word editor on a single-word touch selection. */
 const calloutEditTextClick = () => {
   const viewer = mv();
-  if (!UiText.enableEditing) return;
+  if (!viewer.proofreadEditing) return;
   const words = viewer.getWordsUnderTextSelection();
   if (words.length !== 1) return;
   const kw = words[0];
@@ -1488,7 +1488,7 @@ export const showTouchCallout = (viewer, kind, kw = null, slot = 'highlight') =>
     show.bookmark = bookmarkTargetPage >= 0;
     show.identify = !!viewer._inspectIdentify;
     // Resolving the words is O(selection), so gate on a small single-page range first.
-    if (UiText.enableEditing && viewer.textSel.range?.kind === 'linear') {
+    if (viewer.proofreadEditing && viewer.textSel.range?.kind === 'linear') {
       const r = viewer.textSel.range;
       if (r.start.n === r.end.n && r.end.off - r.start.off <= 40) {
         const words = viewer.getWordsUnderTextSelection();
@@ -1737,7 +1737,7 @@ export const contextMenuFunc = (viewer, event) => {
     let enableCopyHighlight = false;
     // Word editing (split / merge / delete) is gated on the proof mode's flag or the editor-only canvas selection.
     // Deleting a highlight is not, so the read-only viewer still offers it.
-    const wordEditing = viewer.enableCanvasSelection || UiText.enableEditing;
+    const wordEditing = viewer.enableCanvasSelection || viewer.proofreadEditing;
     if (wordEditing && !viewer.state.layoutMode && selectedUiWords.length > 0) enableDeleteWords = true;
     if (!viewer.state.layoutMode && targetObj instanceof UiOcrWord) {
       viewer.contextMenuWord = targetObj;
