@@ -2168,6 +2168,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-app-menu-item.scribe-touch-row { display: none; }
     .${r}.scribe-coarse .scribe-app-menu-item.scribe-touch-row,
     .${r}.scribe-phone .scribe-app-menu-item.scribe-touch-row { display: flex; }
+    .${r}.scribe-phone .scribe-app-menu-item.scribe-fit-row { display: none; }
 
     /* ---- Phone layout (scribe-phone): the thumb dock replaces the top toolbar. ----
        The dock carries the irreducible set (menu, find, page pill, panels) at the bottom in thumb reach, above the home indicator.

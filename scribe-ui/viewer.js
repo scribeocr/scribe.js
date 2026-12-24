@@ -654,6 +654,31 @@ export class ScribeViewer {
     /** @type {?() => void} */
     this._touchCalloutHide = null;
 
+    /**
+     * Automatic fit state the host last applied to `doc`.
+     * The viewer is at that fit while its zoom equals `zoom`.
+     * `zoom` is null when a restored manual zoom matched the fit zoom.
+     * A refit zooms around `pinDown` CSS px below the viewer's top edge while the scroll offset stays at `pinAt`.
+     * `pinY` is the vertical document position anchored at `pinDown`, in page pixels, or null until a refit sets it.
+     * @type {?{doc: import('../js/containers/scribeDoc.js').ScribeDoc, mode: ?('fill-width'|'whole-page'), zoom: ?number, rowDims: dims, pinDown: number, pinAt: ?number, pinY: ?number}}
+     */
+    this._autoFit = null;
+    /**
+     * Saved view state for the host to restore on the next fit.
+     * The host clears this field when that fit runs.
+     * `pageY` is the distance in page pixels from the top edge of page `n` to the top edge of the viewport, or null to skip restoring position.
+     * `cx` is the offset in page pixels of the viewport center from the document center.
+     * A null `zoom` uses the automatic fit zoom.
+     * @type {?{n: number, pageY: ?number, zoom: ?number, fit: ?('fill-width'|'whole-page'), cx: number}}
+     */
+    this._restoreView = null;
+    /**
+     * Returns the viewer to its automatic fit.
+     * Called by Ctrl/Cmd+0 when set by the host.
+     * @type {?() => void}
+     */
+    this.resetZoom = null;
+
     // Phone-layout seams the hosting app sets and this file only reads.
     /** @type {boolean} */
     this._phoneUi = false;
@@ -2668,9 +2693,8 @@ export class ScribeViewer {
   /**
    * Set the initial position and zoom of the canvas to reasonable defaults.
    * @param {dims} imgDims - Dimensions of image
-   * @param {{fitWidth?: boolean}} [options]
    */
-  setInitialPositionZoom(imgDims, { fitWidth = false } = {}) {
+  setInitialPositionZoom(imgDims) {
     this.runSetInitial = false;
 
     const totalHeight = this.scrollContainer.clientHeight;
@@ -2678,7 +2702,7 @@ export class ScribeViewer {
     const bottomMarginHeight = 50;
     const targetHeight = totalHeight - interfaceHeight - bottomMarginHeight;
 
-    const zoom = fitWidth ? (this.scrollContainer.clientWidth - 24) / imgDims.width : targetHeight / imgDims.height;
+    const zoom = targetHeight / imgDims.height;
     this.zoomLevel = zoom;
     this._applyZoomTransform(zoom);
     // Populate `_contentWidth`/`_contentHeight` and size the content sizer before the scroll writes below.

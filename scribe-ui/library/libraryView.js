@@ -196,7 +196,7 @@ const RESUME_STORAGE_KEY = 'scribe-library-resume';
  * @property {(files: File[], target?: {group?: 0|1, move?: boolean}) => Promise<File[]>} [openDroppedFromFolder]
  *   Document library only: open the dropped PDFs that already live in the folder as the folder's documents, and return the files left to place.
  * @property {(tab: Object) => void} [showTab] Document library only: show the folder view with the tab's document selected.
- * @property {(hash: string, path: ?string, target?: {group?: 0|1, preview?: boolean, program?: boolean, pageN?: number, fitWidth?: boolean, openAddress?: string})
+ * @property {(hash: string, path: ?string, target?: {group?: 0|1, preview?: boolean, program?: boolean, pageN?: number, openAddress?: string})
  *   => Promise<?{tab: Object, changed: boolean}>} [openByHash]
  *   Document library only: open the folder's document with this hash into the group `target` names, and return its tab.
  *   With no such hash it opens the document at `path` and sets `changed`.
@@ -1623,10 +1623,11 @@ export function createLibraryInstance(viewer, opts) {
   /** Whether shell teardown has started. */
   let tearingDown = false;
   /**
-   * The open-tab record the previous page load left in sessionStorage.
-   * The first `openLibrary` consumes it, so a later folder switch cannot replay it.
-   * @type {?{v: number, folder: string, tabs: Array<{hash: string, relPath: string, page: number, preview?: boolean}>, active: number,
-   *   view: ?{zoom: number, sx: number, sy: number}, lib: number}}
+   * The open-tab record loaded from resume storage.
+   * Each tab's `view` stores `TabView` page-pixel coordinates (`y` and optional `x`), manual `zoom`, and `fit` mode.
+   * Top-level `view` stays null for compatibility with older app versions that read active-tab zoom and scroll offsets from it.
+   * @type {?{v: number, folder: string, tabs: Array<{hash: string, relPath: string, page: number, preview?: boolean,
+   *   view?: {y: number, zoom?: number, x?: number, fit?: string}}>, active: number, view: null, lib: number}}
    */
   let resumeRecord = null;
   if (isLibrary && !shell?.freshWindow) {
@@ -2641,18 +2642,26 @@ export function createLibraryInstance(viewer, opts) {
     return {
       v: 2,
       folder: store?.id ?? '',
-      tabs: libTabs.map((t) => ({
-        hash: t.libraryHash || '',
-        relPath: t.libraryRelPath || '',
-        page: t === activeT ? viewer.scribe.state.cp.n : (t.lastPage ?? 0),
-        ...(t.preview ? { preview: true } : {}),
-      })),
+      tabs: libTabs.map((t) => {
+        const shown = t.view ? null : viewer._viewerShowing(t.doc);
+        if (shown) viewer._recordTabView(t, shown);
+        const left = t.lastView && t.lastView.n === (t.lastPage ?? 0) && t.lastView.pageY != null ? t.lastView : null;
+        return {
+          hash: t.libraryHash || '',
+          relPath: t.libraryRelPath || '',
+          page: t.lastPage ?? 0,
+          ...(t.preview ? { preview: true } : {}),
+          ...(left ? {
+            view: {
+              y: Math.round(left.pageY),
+              ...(left.zoom ? { zoom: left.zoom, x: Math.round(left.cx) } : {}),
+              ...(left.fit ? { fit: left.fit } : {}),
+            },
+          } : {}),
+        };
+      }),
       active: activeT ? libTabs.indexOf(activeT) : -1,
-      view: activeT && libTabs.includes(activeT) ? {
-        zoom: viewer.scribe.zoomLevel,
-        sx: viewer.scribe.scrollContainer?.scrollLeft ?? 0,
-        sy: viewer.scribe.scrollContainer?.scrollTop ?? 0,
-      } : null,
+      view: null,
       lib: visible && form === 'full' ? 1 : 0,
     };
   };
@@ -7829,8 +7838,9 @@ export function createLibraryInstance(viewer, opts) {
    * @param {string} relPath
    * @param {import('./libraryStore.js').LibraryDocEntry} entry
    * @param {{pageN?: number, query?: string, near?: import('./libraryDocLoads.js').NearMatches, background?: boolean, group?: 0|1, preview?: boolean, program?: boolean,
-   *   move?: boolean, fitWidth?: boolean, openAddress?: string}} [target]
+   *   move?: boolean, view?: ?import('../basic-viewer/pdf-viewer.js').TabView, openAddress?: string}} [target]
    *   `background` opens the tab without activating it.
+   *   `view` is the view a newly created tab restores when it is first shown.
    *   `move` brings a document already open into `group`, as a drop does.
    *   `query` and `near`, the clicked row's search and its near matches, mark the hit's words on the opened page while the find bar stays closed.
    *   `group` is the editor group the document opens in, the lane by default.
@@ -7929,7 +7939,7 @@ export function createLibraryInstance(viewer, opts) {
           group: target.group ?? 0,
           preview: !!target.preview,
           program: !!target.program,
-          fitWidth: !!target.fitWidth,
+          lastView: target.view ?? null,
           openAddress: target.openAddress ?? null,
         });
         wrapMutators(pooled, tab);
@@ -7955,7 +7965,7 @@ export function createLibraryInstance(viewer, opts) {
           group: target.group ?? 0,
           preview: !!target.preview,
           program: !!target.program,
-          fitWidth: !!target.fitWidth,
+          lastView: target.view ?? null,
           openAddress: target.openAddress ?? null,
           libraryOwner: instanceId,
           libraryHash: entry.hash,
@@ -8010,6 +8020,7 @@ export function createLibraryInstance(viewer, opts) {
         libraryHash: hash,
         libraryRelPath: relPath,
         lastPage: target.pageN ?? 0,
+        lastView: target.view ?? null,
         activate: !target.background,
         group: target.group ?? 0,
         preview: !!target.preview,
@@ -8056,10 +8067,10 @@ export function createLibraryInstance(viewer, opts) {
   });
 
   /**
-   * Open the folder's document with this hash into the group `target` names, and return its tab.
+   * Open the document with this hash from the document library into the group specified by `target` and return its tab.
    * @param {string} hash
    * @param {?string} path
-   * @param {{group?: 0|1, preview?: boolean, program?: boolean, pageN?: number, fitWidth?: boolean, openAddress?: string}} [target]
+   * @param {{group?: 0|1, preview?: boolean, program?: boolean, pageN?: number, openAddress?: string}} [target]
    * @returns {Promise<?{tab: Object, changed: boolean}>}
    */
   const openByHash = async (hash, path, target = {}) => {
@@ -10731,8 +10742,6 @@ export function createLibraryInstance(viewer, opts) {
         const toLibrary = !!record.lib;
         const activeRec = !toLibrary && record.active >= 0 ? record.tabs[record.active] : null;
         const ordered = activeRec ? [activeRec, ...record.tabs.filter((t) => t !== activeRec)] : record.tabs;
-        const view = record.view && Number.isFinite(record.view.zoom)
-          && record.view.zoom > 0.01 && record.view.zoom < 100 ? record.view : null;
         let activeRestored = false;
         // The record keeps no groups, so every tab restores into the lane, where one preview replaces another.
         // Only the first recorded preview restores as one, so a second group's preview is not lost.
@@ -10755,14 +10764,20 @@ export function createLibraryInstance(viewer, opts) {
           if (entry.hash && viewer._tabs.some((t) => t.libraryHash === entry.hash && ownsTab(t))) continue;
           // Never take the foreground from a document that reached it first (e.g. a shell-opened file).
           const background = toLibrary || viewer._activeTab >= 0;
-          // Set before the open, so the attach paints at this zoom rather than at a fit.
-          if (!background && rec === activeRec && view) viewer._restoreView = { zoom: view.zoom, sx: view.sx, sy: view.sy };
           const tabsBefore = viewer._tabs.length;
           const preview = !!rec.preview && !previewRestored;
           if (preview) previewRestored = true;
-          await openEntry(entryPath, entry, { pageN: rec.page || 0, background, preview });
-          // An open that failed before attaching must not leak the view onto whatever attaches next.
-          viewer._restoreView = null;
+          const saved = rec.view && Number.isFinite(rec.view.y) ? rec.view : null;
+          const view = saved ? {
+            n: rec.page || 0,
+            pageY: saved.y,
+            zoom: Number.isFinite(saved.zoom) && saved.zoom > 0.01 && saved.zoom < 100 ? saved.zoom : null,
+            fit: saved.fit === 'fill-width' || saved.fit === 'whole-page' ? saved.fit : null,
+            cx: Number.isFinite(saved.x) ? saved.x : 0,
+          } : null;
+          await openEntry(entryPath, entry, {
+            pageN: rec.page || 0, background, preview, view,
+          });
           // The active record opens first so its page paints first, and each open appends to the strip.
           // Each restored tab therefore moves to its recorded place among those already restored.
           const opened = viewer._tabs.length > tabsBefore

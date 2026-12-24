@@ -183,15 +183,19 @@ function createWindow({ fresh = false } = {}) {
   const bounds = cascade ? {
     x: cascade.x + 28, y: cascade.y + 28, width: cascade.width, height: cascade.height,
   } : restoredBounds;
-  const { workArea } = screen.getPrimaryDisplay();
+  const { workArea } = bounds ? screen.getDisplayMatching(bounds) : screen.getPrimaryDisplay();
   // Wide enough for the whole toolbar with a folder open and the rotate pair shed.
   // Windows counts its 138px caption-button overlay, Linux the shell's 1px borders.
   const minWidth = process.platform === 'darwin' ? 788 : process.platform === 'win32' ? 878 : 850;
+  const width = Math.min(Math.max(minWidth, bounds ? bounds.width : 1300), Math.max(minWidth, workArea.width));
+  const height = Math.min(bounds ? bounds.height : Math.min(1100, workArea.height - 40), workArea.height);
   const win = new BrowserWindow({
-    width: Math.max(minWidth, bounds ? bounds.width : 900),
-    // The portrait default must still fit a 1080p work area on first run.
-    height: bounds ? bounds.height : Math.min(1100, workArea.height - 40),
-    ...(bounds ? { x: bounds.x, y: bounds.y } : {}),
+    width,
+    height,
+    ...(bounds ? {
+      x: Math.min(Math.max(bounds.x, workArea.x), workArea.x + Math.max(0, workArea.width - width)),
+      y: Math.min(Math.max(bounds.y, workArea.y), workArea.y + workArea.height - height),
+    } : {}),
     minWidth,
     minHeight: 440,
     // macOS: decorated window with the native traffic lights overlaying the toolbar.
@@ -670,6 +674,14 @@ function buildAppMenu(closeLabel, closeTab) {
     {
       label: 'View',
       submenu: [
+        // The page claims these keys before the menu sees them, so the accelerators only label the rows.
+        { id: 'zoom-in', label: 'Zoom In', accelerator: 'CmdOrCtrl+Plus', enabled: false, click: send('zoom-in') },
+        { id: 'zoom-out', label: 'Zoom Out', accelerator: 'CmdOrCtrl+-', enabled: false, click: send('zoom-out') },
+        { id: 'zoom-reset', label: 'Reset Zoom', accelerator: 'CmdOrCtrl+0', enabled: false, click: send('zoom-reset') },
+        { type: 'separator' },
+        { id: 'fit-width', label: 'Fit Width', enabled: false, click: send('fit-width') },
+        { id: 'fit-page', label: 'Fit Page', enabled: false, click: send('fit-page') },
+        { type: 'separator' },
         { id: 'rotate-left', label: 'Rotate Left', accelerator: 'Shift+CmdOrCtrl+L', enabled: false, click: send('rotate-left') },
         { id: 'rotate-right', label: 'Rotate Right', accelerator: 'Shift+CmdOrCtrl+R', enabled: false, click: send('rotate-right') },
         { type: 'separator' },
@@ -728,6 +740,11 @@ function applyMenuState(state) {
   set('save-session', { enabled: state.docOpen });
   set('rotate-left', { enabled: state.docOpen });
   set('rotate-right', { enabled: state.docOpen });
+  set('zoom-in', { enabled: state.docOpen });
+  set('zoom-out', { enabled: state.docOpen });
+  set('zoom-reset', { enabled: state.docOpen });
+  set('fit-width', { enabled: state.docOpen });
+  set('fit-page', { enabled: state.docOpen });
   set('split', { enabled: state.split });
   set('cover-alone', { enabled: state.coverEnabled, checked: state.coverChecked });
   set('highlight-fields', { enabled: state.fieldsEnabled, checked: state.fieldsChecked });

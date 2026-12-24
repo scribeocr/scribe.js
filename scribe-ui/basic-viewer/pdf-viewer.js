@@ -260,6 +260,8 @@ const SIDEBAR_TABS_HEIGHT = 36;
 const AUTO_FIT_MAX_SCALE = 1.25;
 /** The widest raster, in device pixels, the automatic fit zooms to. */
 const AUTO_FIT_MAX_RASTER_PX = 3500;
+/** The gap, in CSS pixels, the automatic fit keeps on each side of the page when the lane's width limits it. */
+const FIT_SIDE_MARGIN = 16;
 /** Default drop hint shown when an open document has no pages. */
 const EMPTY_DOC_HINT = 'or drop PDFs or images here';
 
@@ -412,6 +414,9 @@ const COMPARE_LINK_SVG = editIcon('<path d="M10 14a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5
 // A stroked arrowhead stays legible at this size, where a filled one blurs.
 const ICON_ROTATE_LEFT = appMenuIcon('<path d="M3.2 6A5 5 0 1 0 7.5 3.5H5.5M7.5 1.5l-2 2 2 2"/>');
 const ICON_ROTATE_RIGHT = appMenuIcon('<path d="M11.8 6A5 5 0 1 1 7.5 3.5h2M7.5 1.5l2 2-2 2"/>');
+const ICON_FIT_WIDTH = appMenuIcon('<path d="M2.5 3.5v10M13.5 3.5v10M4.5 8.5h7M6.5 6.5l-2 2 2 2M9.5 6.5l2 2-2 2"/>');
+const ICON_FIT_PAGE = appMenuIcon('<path d="M3.5 5.5v-3h3M9.5 2.5h3v3M12.5 10.5v3h-3M6.5 13.5h-3v-3"/>');
+const ICON_RESET_ZOOM = appMenuIcon('<circle cx="7.5" cy="7.5" r="5"/><path d="M11 11l2.5 2.5M6.5 6l1-1v5"/>');
 
 /**
  * @typedef {object} FitResult
@@ -421,7 +426,17 @@ const ICON_ROTATE_RIGHT = appMenuIcon('<path d="M11.8 6A5 5 0 1 1 7.5 3.5h2M7.5 
  */
 
 /**
- * @typedef {'width' | 'height' | 'page' | ((imgDims: {width: number, height: number}, viewerDims: {width: number, height: number}) => FitResult)} FitMode
+ * @typedef {'auto' | 'width' | 'height' | 'page' | ((imgDims: {width: number, height: number}, viewerDims: {width: number, height: number}) => FitResult)} FitMode
+ */
+
+/**
+ * Where a tab's document was left in a viewer.
+ * @typedef {Object} TabView
+ * @property {number} n - 0-based page index.
+ * @property {?number} pageY - Distance from that page's top edge to the viewer's top edge in page pixels, or null to skip restoring it.
+ * @property {?number} zoom - The zoom when it was set by hand, else null.
+ * @property {?('fill-width'|'whole-page')} fit - Active Fit Width or Fit Page mode, or null.
+ * @property {number} cx - The viewer center's horizontal offset from the document's center, in page pixels.
  */
 
 /**
@@ -655,7 +670,7 @@ function attachSheetDrag(sheet, handle, {
  * @property {0|1} group - 0 for the left lane, 1 for the right group.
  * @property {boolean} preview - Replaced by the next preview tab opened in the same group.
  * @property {boolean} [anchored] - Pinned tab that redirects document library and citation opens to the other split group when that group has no pinned tab.
- * @property {boolean} [fitWidth] - Fit page width when first shown in the right group.
+ * @property {?TabView} [lastView] - Where the tab's document was left, restored the next time either group shows it.
  * @property {?string} [openAddress] - Document address to jump to when first shown in the right group.
  * @property {boolean} [placedByAddress] - Whether activation already scrolled to `openAddress`.
  * @property {string} [icon] - SVG markup shown before a Side by side item's name.
@@ -710,62 +725,68 @@ class ScribePDFViewer {
   static _coreErrorsWired = false;
 
   /**
-   * @param {HTMLElement} container - Element the viewer mounts into. The viewer fills it.
+   * @param {HTMLElement} container - Element the viewer mounts into and fills.
    * @param {object} [options]
-   * @param {number | 'auto'} [options.width='auto'] - Initial viewer width in px, or 'auto' to
-   *   fill the container's current clientWidth.
-   * @param {number | 'auto'} [options.height='auto'] - Initial viewer height in px, or 'auto' to
-   *   fill the container's current clientHeight.
-   * @param {boolean | { colors: string[], defaultColor?: string }} [options.highlight=true]
-   *   Controls the highlight toolbar. `true` renders the toggle and all built-in colors. `false`
-   *   removes the toggle and color picker from the toolbar entirely. An object restricts the picker
-   *   to the given hex colors. Disabling the toolbar does not block programmatic `applyHighlight` calls.
+   * @param {number | 'auto'} [options.width='auto'] - Initial viewer width in px, or 'auto' to fill the container's current clientWidth.
+   * @param {number | 'auto'} [options.height='auto'] - Initial viewer height in px, or 'auto' to fill the container's current clientHeight.
+   * @param {boolean | { colors: string[], defaultColor?: string }} [options.highlight=true] - Controls the highlight toolbar.
+   *   `true` renders the toggle and all built-in colors.
+   *   `false` removes the toggle and color picker from the toolbar entirely.
+   *   An object restricts the picker to the given hex colors.
+   *   Disabling the toolbar does not block programmatic `applyHighlight` calls.
    * @param {boolean} [options.showToolbar=true] - Render the toolbar (page nav, zoom, highlight controls).
    *   When false the viewer fills the container with the canvas only.
-   * @param {number} [options.toolbarHeight=40] - Height of the toolbar in px. Clamped to [24, 80].
+   * @param {number} [options.toolbarHeight=40] - Height of the toolbar in px, clamped to [24, 80].
    * @param {boolean} [options.showDropZone=true] - Render the drag-and-drop file upload zone.
    *   When false, consumers must load documents via `importFile` or `attachDocument`.
    * @param {boolean} [options.showScrollbars=true] - Render scrollbars.
    * @param {boolean} [options.showSidebar=true] - Render the collapsible sidebar and its toolbar toggle.
    *   The sidebar holds page thumbnails, bookmarks, and (with `comments`) comments.
    *   Thumbnails render lazily: only on-screen rows, at low DPI.
-   * @param {FitMode} [options.fit='height'] - How to size the first page when a document opens.
-   *   `'width'` fits page width to the viewer. `'height'` (default) fits page height. `'page'` fits
-   *   the whole page. A function receives the page dims and viewer dims and returns `{zoom, x?, y?}`.
-   * @param {boolean} [options.autoResize=true] - Install a ResizeObserver on `container` and
-   *   resize the viewer to match its dimensions whenever they change.
+   * @param {FitMode} [options.fit='auto'] - How to size the page when a document opens.
+   *   `'auto'` (default) fits the page's width, up to 1.25 CSS pixels per PDF point and never above an image's own pixels.
+   *   In two-page view it fits the whole spread.
+   *   It refits whenever the viewer is resized, until the user zooms.
+   *   `'width'` fits page width, `'height'` fits page height, and `'page'` fits the whole page.
+   *   A function receives the page and viewer dimensions and returns `{zoom, x?, y?}`.
+   *   Custom fit functions bypass the auto-fit raster cap.
+   * @param {boolean} [options.autoResize=true] - Install a ResizeObserver on `container` and resize the viewer to match its dimensions whenever they change.
    * @param {'focused'|'global'|'off'} [options.keyboardScope='focused'] - How far this viewer's keyboard shortcuts reach.
-   *   `'focused'` (default) handles keystrokes only when interaction is inside this viewer
-   *   (safe beside host UI and for multiple viewers on one page).
-   *   `'global'` handles them anywhere on the page when this is the active viewer,
-   *   for a full-screen single-viewer app. `'off'` disables them.
-   * @param {boolean} [options.comments=false] - Enable the note tool, comments side panel, and rendering of imported /Text sticky-note annotations.
+   *   `'focused'` (default) handles keystrokes only when interaction is inside this viewer, safe beside host UI and for multiple viewers on one page.
+   *   `'global'` handles them anywhere on the page when this is the active viewer, for a full-screen single-viewer app.
+   *   `'off'` disables them.
+   * @param {boolean} [options.comments=false] - Enable the note tool, comments side panel, and rendering of imported /Text note annotations.
    *   The note tool also needs `highlight` enabled.
    * @param {boolean} [options.coarsePointer] - Size controls for a touch-primary device.
-   *   Defaults to the `(pointer: coarse)` media query; pass explicitly to override.
+   *   Defaults to the `(pointer: coarse)` media query.
+   *   Pass explicitly to override.
    * @param {boolean} [options.edit=true] - Enable editing: page ops (reorder/delete/rotate/insert), text recognition, redaction, the Export/Split app-menu actions, and the dark-mode toggle.
    *   Pass `false` for a lean read-only viewer.
    * @param {boolean} [options.redact=edit] - Enable redaction marks, reached through the context menu's "Redact".
-   *   Defaults to `edit`. Pass `false` to keep editing on but redaction off. Ignored when `edit` is false.
+   *   Defaults to `edit`.
+   *   Pass `false` to keep editing on with redaction off.
+   *   Ignored when `edit` is false.
    * @param {boolean} [options.editText=edit] - Enable the Edit Text tool and its toolbar button.
-   *   Defaults to `edit`. Pass `false` to keep editing on but text editing off.
+   *   Defaults to `edit`.
+   *   Pass `false` to keep editing on with text editing off.
    * @param {boolean} [options.recognition=edit] - Enable the Recognize Text tool and its toolbar button.
-   *   Defaults to `edit`. Pass `false` to keep editing on but recognition off, for a host that ships no OCR engine.
-   * @param {boolean} [options.automate=false] - Enable the Automate panel, a right-docked surface for running document automations.
+   *   Defaults to `edit`.
+   *   Pass `false` to keep editing on with recognition off, for a host that ships no OCR engine.
+   * @param {boolean} [options.automate=false] - Enable the Automate right-docked panel for running document automations.
    *   It adds a toolbar opener, an app-menu row, and hand-off rows in the selection menu.
    *   Requires `edit`.
    *   Under construction.
-   * @param {?import('../js/assistant/assistant.js').AssistantAdapter} [options.assistantAdapter=null] - The LLM connection
-   *   behind the Automate panel's assistant, injected by hosts that hold their own credentials.
+   * @param {?import('../js/assistant/assistant.js').AssistantAdapter} [options.assistantAdapter=null] - LLM connection for the Automate panel's assistant.
+   *   Injected by hosts that hold their own credentials.
    *   Without it, the panel offers in-app key entry and constructs the Anthropic adapter from the pasted key.
    *   An adapter that exposes a `models` roster gets the composer's model picker.
    * @param {boolean|{settings?: Object}} [options.library=false] - Enable the document library.
    *   Silently ignored in browsers without the File System Access API, which only Chromium has.
-   *   `settings` overrides the library's search engine defaults, `ENGINE_DEFAULTS` in searchEngine.js.
-   * @param {number} [options.docMemoryBudgetMB] - Device memory budget for open documents; opening past it is refused.
+   *   `settings` overrides the document library's search engine defaults, `ENGINE_DEFAULTS` in searchEngine.js.
+   * @param {number} [options.docMemoryBudgetMB] - Device memory budget for open documents, beyond which opening is refused.
    *   Defaults to 600 on iOS-class WebKit and unlimited elsewhere.
-   * @param {ScribeViewer} [options.scribe] - Attach to an existing `ScribeViewer` instance instead
-   *   of creating a new one. Use to share state with an already-instantiated viewer.
+   * @param {ScribeViewer} [options.scribe] - Attach to an existing `ScribeViewer` instance instead of creating a new one.
+   *   Use to share state with an already-instantiated viewer.
    */
   constructor(container, options = {}) {
     const {
@@ -777,7 +798,7 @@ class ScribePDFViewer {
       showDropZone = true,
       showScrollbars = true,
       showSidebar = true,
-      fit = 'height',
+      fit = 'auto',
       autoResize = true,
       keyboardScope = 'focused',
       comments = false,
@@ -934,18 +955,6 @@ class ScribePDFViewer {
     this._pageLayoutSetting = this._readPageLayoutSetting();
     this._applyPageLayoutPref();
 
-    /**
-     * @type {?{imgDims: {width: number, height: number}, docW: number, zoom: number, isDefaultFit: boolean, widthMode: boolean}}
-     *   Last automatic fit, so a resize can re-run it.
-     *   `docW` is the widest page, not the first.
-     */
-    this._autoFit = null;
-    /**
-     * View the next document attach opens at, in place of computing a fit.
-     * That attach consumes and clears it.
-     * @type {?{zoom: number, sx: number, sy: number}}
-     */
-    this._restoreView = null;
     /** @type {WeakSet<object>} */
     this._textLandingWatched = new WeakSet();
     /** @type {WeakSet<object>} */
@@ -1358,6 +1367,11 @@ class ScribePDFViewer {
         print: () => { if (!this._frontSurface()) print.printElem.click(); },
         'rotate-left': () => { const v = this._activeViewer(); if (!this._frontSurface()) v.rotatePage(v.state.cp.n, -90); },
         'rotate-right': () => { const v = this._activeViewer(); if (!this._frontSurface()) v.rotatePage(v.state.cp.n, 90); },
+        'zoom-in': () => { const v = this._activeViewer(); if (!this._frontSurface() && v.doc?.pageMetrics?.length > 0) v.zoom(1.1, v.getViewportCenter()); },
+        'zoom-out': () => { const v = this._activeViewer(); if (!this._frontSurface() && v.doc?.pageMetrics?.length > 0) v.zoom(0.9, v.getViewportCenter()); },
+        'zoom-reset': () => this._setFit(null),
+        'fit-width': () => this._setFit('fill-width'),
+        'fit-page': () => this._setFit('whole-page'),
         undo: () => { if (this._fieldOwnsUndo()) document.execCommand('undo'); else if (!this._frontSurface()) this._doUndo(false); },
         redo: () => { if (this._fieldOwnsUndo()) document.execCommand('redo'); else if (!this._frontSurface()) this._doUndo(true); },
         find: () => {
@@ -1588,7 +1602,9 @@ class ScribePDFViewer {
     // _setPhoneUi above early-returns when the layout does not change, so a desktop boot applies the empty-state dimming here.
     this._syncDocGatedControls();
 
-    this._installFit(fit, options.fit === undefined);
+    /** @type {FitMode} The fit both viewers run until Fit Width or Fit Page replaces it. */
+    this._fitMode = fit;
+    this._installFit(this.scribe);
 
     this.scribe.init(this.viewerContainer, initWidth, initHeight - this._topBarsHeight() - this._bottomBarsHeight());
 
@@ -1609,6 +1625,29 @@ class ScribePDFViewer {
     /** @type {Array<{tool: {installBehaviors: (viewer?: ScribeViewer) => (() => void)}, teardown: () => void}>} */
     this._toolBindings = [];
     this._teardownCallbacks.push(() => { for (const b of this._toolBindings) b.teardown(); });
+
+    // A resolution query matches one density only, so each change subscribes to a query for the new one.
+    if (window.matchMedia) {
+      /** @type {?MediaQueryList} */
+      let densityQuery = null;
+      const onDensityChange = () => {
+        for (const sv of [this.scribe, this._rightGroup?.viewer]) {
+          if (!sv?.scrollContainer || !sv.doc?.pageMetrics?.length) continue;
+          // Both page-position snapping and the auto-fit raster cap depend on devicePixelRatio.
+          sv._updateContentSize();
+          this._refitAuto(sv);
+          sv._scheduleReraster();
+        }
+        watchDensity();
+      };
+      const watchDensity = () => {
+        densityQuery?.removeEventListener('change', onDensityChange);
+        densityQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+        densityQuery.addEventListener('change', onDensityChange);
+      };
+      watchDensity();
+      this._teardownCallbacks.push(() => densityQuery?.removeEventListener('change', onDensityChange));
+    }
 
     // The app menu's outside-click listener is document-level, so retire it on destroy.
     if (this._appMenu) this._teardownCallbacks.push(() => this._appMenu.destroy());
@@ -1693,6 +1732,25 @@ class ScribePDFViewer {
     };
     document.addEventListener('keydown', onUndoKey);
     this._teardownCallbacks.push(() => document.removeEventListener('keydown', onUndoKey));
+
+    // Fallback zoom shortcuts when focus is on a viewer control outside the document area, which the runtime listener ignores.
+    // The runtime listener runs first and calls preventDefault() when it handles a key, so this does not zoom a second time.
+    const onZoomKey = (/** @type {KeyboardEvent} */ e) => {
+      if (e.defaultPrevented || !(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const zoomIn = ['+', '=', '×'].includes(e.key);
+      if (!zoomIn && !['-', '_', '–', '0'].includes(e.key)) return;
+      // The Edit Text line editor mounts its input under <body>, outside this viewer, so 'focused' keyboard scope rejects it.
+      const fromEditLine = this.scribe.opt.keyboardScope !== 'off' && !!this.scribe._editTextLineEditor?.ownsInput(e.target);
+      if (!fromEditLine && !viewerClaimsKeystroke(this.scribe, e, this.pdfViewerElem)
+        && !(this._rightGroup && viewerClaimsKeystroke(this._rightGroup.viewer, e, this.pdfViewerElem))) return;
+      const sv = fromEditLine ? this.scribe : this._activeViewer();
+      if (this._frontSurface() || !(sv.doc?.pageMetrics?.length > 0)) return;
+      e.preventDefault();
+      if (e.key === '0') this._setFit(null, sv);
+      else sv.zoom(zoomIn ? 1.1 : 0.9, sv.getViewportCenter());
+    };
+    document.addEventListener('keydown', onZoomKey);
+    this._teardownCallbacks.push(() => document.removeEventListener('keydown', onZoomKey));
 
     // Ctrl/Cmd+P prints (scoped by keyboardScope), replacing the browser's print-the-page default.
     if (this._print) {
@@ -1912,6 +1970,7 @@ class ScribePDFViewer {
 
     // Every page-structure or rotation edit must refresh the passive mirrors that render pages by index, or the thumbnail bar and the bookmarks/comments panels keep showing the pre-edit pages.
     this.scribe.onPageEditCallback = (kind) => {
+      this._refitAuto(this.scribe);
       // Rotation can originate outside the rail (the page context menu, the touch menu rows), and its thumbs would keep the old aspect.
       // A structural edit's refresh would restyle rows mid-slide, and the rail already updates itself in place for those.
       if (kind === 'rotate' && this._thumbnailPanel) this._thumbnailPanel.refit();
@@ -2449,15 +2508,15 @@ class ScribePDFViewer {
    * Open a provisional document from `seed` as a tab.
    * Resolves once the initial page displays, or once the tab is created when `activate` is `false`.
    * @param {ProvisionalSeed} seed
-   * @param {{activate?: boolean, group?: 0|1, preview?: boolean, program?: boolean, fitWidth?: boolean, openAddress?: string, [field: string]: any}} [opts] - Extra fields are copied onto the tab.
+   * @param {{activate?: boolean, group?: 0|1, preview?: boolean, program?: boolean, openAddress?: string, [field: string]: any}} [opts] - Extra fields are copied onto the tab.
    * @returns {Promise<Object>} The created tab.
    */
   async openProvisional(seed, {
-    activate = true, group = 0, preview = false, program = false, fitWidth = false, openAddress = null, ...fields
+    activate = true, group = 0, preview = false, program = false, openAddress = null, ...fields
   } = {}) {
     const doc = this._hookProvisional(seed);
     return this._openDocAsTab(doc, seed.name || 'Document', {
-      ...fields, lastPage: seed.initialPage ?? 0, activate, group, preview, program, fitWidth, openAddress,
+      ...fields, lastPage: seed.initialPage ?? 0, activate, group, preview, program, openAddress,
     });
   }
 
@@ -2468,6 +2527,8 @@ class ScribePDFViewer {
    */
   async _replaceTabDoc(tab, seed) {
     const prev = tab.doc;
+    const shown = this._viewerShowing(prev);
+    if (shown) this._recordTabView(tab, shown);
     const doc = this._hookProvisional(seed);
     const page = Math.min(seed.initialPage ?? tab.lastPage ?? 0, Math.max(0, doc.inputData.pageCount - 1));
     tab.doc = doc;
@@ -2475,9 +2536,7 @@ class ScribePDFViewer {
     this._modes.rebase(tab);
     const g = this._rightGroup;
     if (this.doc === prev) {
-      const zoom = this.scribe.zoomLevel;
-      await this._setDoc(doc, page, false, false, { keepSurface: true });
-      this.zoomTo(zoom);
+      await this._setDoc(doc, page, false, false, { keepSurface: true, view: this._tabViewAt(tab, page) });
     } else if (g && g.viewer.doc === prev) {
       g.active = null;
       await this._activateGroupTab(tab);
@@ -2551,11 +2610,12 @@ class ScribePDFViewer {
    * @param {number} initialPage
    * @param {boolean} owns - Whether the viewer created `doc`.
    * @param {boolean | undefined} terminatePrevious - Explicit override of the outgoing-doc terminate.
-   * @param {{preview?: boolean, keepSurface?: boolean}} [options] - `preview` marks the document as a document library preview.
-   *   `keepSurface` leaves a lit library in front of a tab's document.
+   * @param {{preview?: boolean, keepSurface?: boolean, view?: ?TabView}} [options] - `preview` marks the document as a document library preview.
+   *   `keepSurface` keeps the document library view open in front of the tab's document.
+   *   `view` overrides the automatic fit with a saved zoom and scroll position.
    * @returns {Promise<?import('../../js/containers/scribeDoc.js').ScribeDoc>} The displaced document.
    */
-  async _setDoc(doc, initialPage, owns, terminatePrevious, { keepSurface = false } = {}) {
+  async _setDoc(doc, initialPage, owns, terminatePrevious, { keepSurface = false, view = null } = {}) {
     const prev = this.doc;
     const displaced = prev && prev !== doc ? prev : null;
     const terminatePrev = terminatePrevious ?? this._ownsDoc;
@@ -2649,8 +2709,10 @@ class ScribePDFViewer {
     // Before the first display, so it renders the warm window.
     this._tierFront(doc, initialPage);
     this.scribe.runSetInitial = true;
-    // A restore view has already set the scroll offsets, and the page-landing scroll would overwrite them.
-    const firstDisplay = this.scribe.displayPage(initialPage, initialPage > 0 && !this._restoreView);
+    // displayPage consumes _restoreView before its first await, so clearing it immediately prevents a later document load from reading it.
+    this.scribe._restoreView = view;
+    const firstDisplay = this.scribe.displayPage(initialPage, initialPage > 0 && view?.pageY == null);
+    this.scribe._restoreView = null;
     // Rebuilt after the display call but before awaiting it, so the thumbnails of the pages on screen are cut from the renders it staged.
     if (this._thumbnailPanel) this._thumbnailPanel.rebuild(initialPage);
     try {
@@ -2931,7 +2993,6 @@ class ScribePDFViewer {
    * @param {string} name
    * @param {Object} [extra] - Additional fields carried on the tab (e.g. the library's `libraryHash`).
    *   `activate: false` adds the tab without switching to it.
-   *   `fitWidth: true` fits the page to the group's width when the tab first shows in the group to the right.
    *   `openAddress` is a document address whose passage the tab opens at in the group to the right.
    * @returns {Promise<Object>} The created tab.
    */
@@ -2942,13 +3003,12 @@ class ScribePDFViewer {
       return this._openPortfolio(doc, name, { libraryHash, libraryRelPath, libraryOwner });
     }
     const {
-      activate = true, group = 0, preview = false, program = false, fitWidth = false, openAddress = null, ...fields
+      activate = true, group = 0, preview = false, program = false, openAddress = null, ...fields
     } = extra;
     const tab = {
       ...this._newTab(doc, name), ...fields, group: group === 1 && !this._phoneUi && this._tabStrip ? 1 : 0, preview: !!preview,
     };
     if (tab.group === 1 && !this._rightGroup) this._openGroup({ program: true });
-    if (fitWidth && tab.group === 1) tab.fitWidth = true;
     if (openAddress && tab.group === 1) tab.openAddress = openAddress;
     const prev = preview ? this._groupTabs(tab.group).find((t) => t.preview) : null;
     if (prev) this._modes.carry(prev, tab);
@@ -3307,7 +3367,7 @@ class ScribePDFViewer {
       return;
     }
     if (this._activeTab >= 0 && this._activeTab < this._tabs.length) {
-      this._tabs[this._activeTab].lastPage = this.scribe.state.cp.n;
+      this._recordTabView(this._tabs[this._activeTab], this.scribe);
       // The outgoing tab's sidecar saves in the background, and its document stays alive across the switch.
       const outgoing = this._tabs[this._activeTab];
       Promise.all(this._libraryInstances.map((inst) => inst.saveTabIfDirty(outgoing))).catch(() => {});
@@ -3324,7 +3384,7 @@ class ScribePDFViewer {
     }
     this._renderTabs();
     this._syncTabNotice();
-    await this._setDoc(tab.doc, tab.lastPage, false, false, { keepSurface });
+    await this._setDoc(tab.doc, tab.lastPage, false, false, { keepSurface, view: this._tabViewAt(tab, tab.lastPage) });
     this._applyTabResourcePolicy();
   }
 
@@ -3452,7 +3512,7 @@ class ScribePDFViewer {
       if (!tab) {
         for (const inst of this._libraryInstances) {
           const got = inst.openByHash ? await inst.openByHash(address.hash, address.path, {
-            group: to, preview: true, program: true, pageN: address.pageIndex, fitWidth: to === 1, openAddress: uri,
+            group: to, preview: true, program: true, pageN: address.pageIndex, openAddress: uri,
           }) : null;
           if (got) {
             tab = got.tab;
@@ -3572,6 +3632,7 @@ class ScribePDFViewer {
       this.openDocAddress(entry.uri, { from: viewer }).catch((err) => console.error('Failed to open the cited passage.', err));
     };
     viewer.init(body, 10, 10);
+    this._installFit(viewer);
     body.appendChild(empty);
     const bars = createScrollbars(viewer, body);
     viewer.scrollContainer.addEventListener('keydown', (e) => {
@@ -3599,6 +3660,7 @@ class ScribePDFViewer {
     };
     viewer.onWordTextChange = () => this._syncUndoState();
     viewer.onPageEditCallback = (kind) => {
+      this._refitAuto(viewer);
       if (kind === 'rotate' && side.thumbnails) side.thumbnails.refit();
       if (side.bookmarks) side.bookmarks.rebuild();
       if (side.comments) side.comments.rebuild();
@@ -3641,7 +3703,7 @@ class ScribePDFViewer {
     if (!g) return;
     const side = this._groupTabs(1);
     const shown = g.active && !g.active.view ? g.active : null;
-    if (shown && g.viewer.doc === shown.doc) shown.lastPage = g.viewer.state.cp.n;
+    if (shown && g.viewer.doc === shown.doc) this._recordTabView(shown, g.viewer);
     const docs = [];
     for (const tab of side) {
       if (tab.view) { this._removeTab(tab); this._dropSideView(tab); continue; }
@@ -4033,8 +4095,11 @@ class ScribePDFViewer {
       set anim(v) { s.anim = v; },
       setInset: (raw) => {
         const inset = Math.min(Math.max(0, raw), Math.max(0, s.width - 80));
-        g.viewer.scrollContainer.style.marginLeft = `${inset}px`;
+        const gsc = g.viewer.scrollContainer;
+        const scrollBefore = gsc.scrollTop;
+        gsc.style.marginLeft = `${inset}px`;
         g.viewer.resize(s.width - 1 - inset, s.bodyH);
+        this._refitAuto(g.viewer, scrollBefore);
       },
       relayout: () => this._relayout(),
     };
@@ -4196,7 +4261,7 @@ class ScribePDFViewer {
     if (!g || tab.group !== 1 || !this._tabs.includes(tab)) return;
     const prev = g.active;
     if (prev && prev !== tab) {
-      if (g.viewer.doc === prev.doc) prev.lastPage = g.viewer.state.cp.n;
+      if (g.viewer.doc === prev.doc) this._recordTabView(prev, g.viewer);
       // A view item is hidden even when its document has not shown yet, since it can still hold the item it replaced.
       if (prev.view) this._hideSideView();
       else if (g.viewer.doc === prev.doc) Promise.all(this._libraryInstances.map((inst) => inst.saveTabIfDirty(prev))).catch(() => {});
@@ -4221,11 +4286,7 @@ class ScribePDFViewer {
     for (const inst of this._libraryInstances) inst.showingChanged();
     if (this._activeGroup === 1) this._disarmMarkers();
     const pageIndex = Math.min(tab.lastPage || 0, Math.max(0, tab.doc.inputData.pageCount - 1));
-    if (tab.fitWidth) {
-      delete tab.fitWidth;
-      const dims = tab.doc.pageMetrics[pageIndex]?.dims;
-      if (dims) g.viewer.setInitialPositionZoom(dims, { fitWidth: true });
-    }
+    const view = tab.view ? null : this._tabViewAt(tab, pageIndex);
     this._syncGroupSidebarDoc(g, pageIndex);
     // Before the first display, so it renders the warm window.
     this._tierFront(tab.doc, pageIndex);
@@ -4238,12 +4299,22 @@ class ScribePDFViewer {
       if (target.state === 'ok' && target.words.length && this._rightGroup === g && g.viewer.doc === tab.doc) {
         // The address chose this page, so later moves are measured from it.
         this._tierFront(tab.doc, target.pageIndex);
-        await showCitedWords(g.viewer, target.pageIndex, target.words);
+        g.viewer.runSetInitial = true;
+        g.viewer._restoreView = view && { ...view, pageY: null };
+        const shown = showCitedWords(g.viewer, target.pageIndex, target.words);
+        g.viewer._restoreView = null;
+        await shown;
         placed = true;
       }
     }
     tab.placedByAddress = placed;
-    if (!placed) await g.viewer.displayPage(pageIndex, true, false);
+    if (!placed) {
+      g.viewer.runSetInitial = true;
+      g.viewer._restoreView = view;
+      const shown = g.viewer.displayPage(pageIndex, view?.pageY == null, false);
+      g.viewer._restoreView = null;
+      await shown;
+    }
     if (tab.view) {
       await this._showSideView(tab);
       // A second view is not announced to the modes.
@@ -4387,7 +4458,7 @@ class ScribePDFViewer {
       const lane = this._groupTabs(0);
       const pos = lane.indexOf(tab);
       const wasActive = this._activeTab >= 0 && this._tabs[this._activeTab] === tab;
-      if (wasActive) tab.lastPage = this.scribe.state.cp.n;
+      if (wasActive) this._recordTabView(tab, this.scribe);
       this._placeInGroup(tab, 1, index);
       if (wasActive) {
         const rest = this._groupTabs(0);
@@ -4405,7 +4476,7 @@ class ScribePDFViewer {
       const pos = side.indexOf(tab);
       const wasActive = !!g && g.active === tab;
       if (wasActive && g) {
-        tab.lastPage = g.viewer.state.cp.n;
+        this._recordTabView(tab, g.viewer);
         g.active = null;
       }
       this._placeInGroup(tab, 0, index);
@@ -7159,10 +7230,10 @@ class ScribePDFViewer {
     sc.style.marginLeft = `${colW + inset}px`;
     sc.style.marginTop = `${topInset}px`;
     this.scribe.resize(areaW - groupW, areaH - topInset);
-    if (laneDelta && laneScroll > 0) {
-      sc.scrollTop = laneScroll + laneDelta;
-      this._compare?.expectScroll?.(0, sc.scrollTop);
-    }
+    const laneShift = laneScroll > 0 ? laneDelta : 0;
+    if (laneShift) sc.scrollTop = laneScroll + laneShift;
+    this._refitAuto(this.scribe, laneScroll, laneShift);
+    if (laneShift) this._compare?.expectScroll?.(0, sc.scrollTop);
     if (this._tabStripElem) {
       this._tabStripElem.style.marginLeft = colW ? `${colW}px` : '';
       this._tabStripElem.style.width = group ? `${inset + areaW - groupW}px` : (colW ? `${this._width - colW}px` : '');
@@ -7190,10 +7261,10 @@ class ScribePDFViewer {
       });
       Object.assign(group.sash.style, { left: `${left}px`, top: `${groupTop}px`, height: `${areaH + band}px` });
       layoutGroupSidebar(group, groupW, Math.max(1, areaH + band - TAB_STRIP_HEIGHT - 1 - groupTopInset - noticeH));
-      if (groupDelta && groupScroll > 0) {
-        gsc.scrollTop = groupScroll + groupDelta;
-        this._compare?.expectScroll?.(1, gsc.scrollTop);
-      }
+      const groupShift = groupScroll > 0 ? groupDelta : 0;
+      if (groupShift) gsc.scrollTop = groupScroll + groupShift;
+      this._refitAuto(group.viewer, groupScroll, groupShift);
+      if (groupShift) this._compare?.expectScroll?.(1, gsc.scrollTop);
     }
     for (const inst of this._libraryInstances) inst.positionSurface?.();
     if (this.dropZone && group) this.dropZone.style.width = `${colW + inset + areaW - groupW - 6}px`;
@@ -7812,37 +7883,67 @@ class ScribePDFViewer {
     this._syncModeOverflow();
     // _relayout places the drop zone, sizes the canvas and panel (its width is user-owned) and insets the document by the panel's width.
     this._relayout();
-    this._refitAuto();
   }
 
   /**
-   * The highest zoom an automatic fit may choose.
-   * @param {number} docW
+   * The highest zoom a fit may choose for the document `sv` shows.
+   * @param {ScribeViewer} sv
+   * @param {number} docW - Width of the document's widest row, in page pixels.
    * @returns {number}
    */
-  _autoFitCap(docW) {
+  // eslint-disable-next-line class-methods-use-this
+  _autoFitCap(sv, docW) {
     const raster = docW > 0 ? AUTO_FIT_MAX_RASTER_PX / (docW * (window.devicePixelRatio || 1)) : Infinity;
-    const scale = this.doc?.inputData?.pdfMode ? AUTO_FIT_MAX_SCALE * (72 / 300) : Infinity;
-    return Math.min(raster, scale);
+    const pages = sv.doc?.pageMetrics || [];
+    if (sv.doc?.inputData?.pdfMode) {
+      // A page's stored width is not always its 300 dpi width: an OCR file or a saved session replaces it, and a wide page is stored smaller.
+      let pxPerPt = 0;
+      for (let n = 0; n < pages.length; n++) {
+        const width300 = sv.doc.images?.pdfDims300?.[n]?.width;
+        const stored = pages[n].dims?.width;
+        pxPerPt = Math.max(pxPerPt, width300 > 0 && stored > 0 ? (300 / 72) * (stored / width300) : 300 / 72);
+      }
+      return Math.min(raster, AUTO_FIT_MAX_SCALE / (pxPerPt || 300 / 72));
+    }
+    let shortSide = 0;
+    for (const page of pages) shortSide = Math.max(shortSide, Math.min(page.dims.width, page.dims.height));
+    return Math.min(raster, shortSide > 0 ? Math.min(1, (AUTO_FIT_MAX_SCALE * 612) / shortSide) : Infinity);
   }
 
-  _refitAuto() {
-    const af = this._autoFit;
-    if (!af || !af.isDefaultFit || !this.scribe.scrollContainer || !(af.zoom > 0)
-      || Math.abs(this.scribe.zoomLevel - af.zoom) / af.zoom >= 0.05) return;
-    const sc = this.scribe.scrollContainer;
-    const docW = this.scribe._contentWidth || af.docW;
-    const hZoom = (sc.clientHeight - 150) / af.imgDims.height;
-    const widthMode = this._phoneUi || hZoom * docW > sc.clientWidth;
-    if (!widthMode && !af.widthMode) return;
-    const target = Math.min(this._autoFitCap(docW), widthMode ? sc.clientWidth / docW : hZoom);
-    if (target > 0 && Math.abs(target - this.scribe.zoomLevel) / this.scribe.zoomLevel > 0.01) {
-      // Refits anchor at the top edge because a center-anchored zoom-out near the document's start clamps scrollTop at zero, so zooming back in would not restore the view.
-      const rect = sc.getBoundingClientRect();
-      this.scribe.zoom(target / this.scribe.zoomLevel, { x: rect.left + rect.width / 2, y: rect.top });
-      af.zoom = target;
-      af.widthMode = widthMode;
+  /**
+   * Recompute the automatic fit for `sv` unless the user has zoomed manually.
+   * @param {ScribeViewer} sv
+   * @param {?number} [scrollBefore=null] - `sv.scrollContainer.scrollTop` before the caller resized or shifted it.
+   * @param {number} [shift=0] - Vertical scroll adjustment already applied by the caller when a top banner appears or hides.
+   */
+  _refitAuto(sv, scrollBefore = null, shift = 0) {
+    const af = sv._autoFit;
+    const sc = sv.scrollContainer;
+    if (!af || af.doc !== sv.doc || !sc || !sv.doc?.pageMetrics?.length || !(sv.zoomLevel > 0)) return;
+    const mode = af.mode || this._fitMode;
+    if (mode !== 'auto' && mode !== 'fill-width' && mode !== 'whole-page') return;
+    if (!(af.zoom > 0) || Math.abs(sv.zoomLevel - af.zoom) > 1e-6 * af.zoom) return;
+    if (sv === this._rightGroup?.viewer && this._sideView?.link) return;
+    // Pin the zoom anchor to one window y-coordinate as bars open and close until the user scrolls, so toggling a bar restores the same view.
+    if (!(scrollBefore > 0) || af.pinAt === null || Math.abs(af.pinAt - scrollBefore) >= 1) {
+      af.pinDown = 0;
+      af.pinY = null;
     }
+    af.pinDown -= shift;
+    af.pinAt = scrollBefore === null ? null : scrollBefore + shift;
+    // The size `ScribeViewer.resize` wrote is read from the style, so a call that does not zoom forces no reflow.
+    const laneW = parseFloat(sc.style.width) || sc.clientWidth;
+    const laneH = parseFloat(sc.style.height) || sc.clientHeight;
+    const target = this._fitFor(sv, af.mode, af.rowDims, laneW, laneH).zoom;
+    if (!(target > 0) || Math.abs(target - sv.zoomLevel) * (sv._contentWidth || af.rowDims.width) < 0.5) return;
+    // Start the y anchor at the top edge instead of the vertical center, because zooming out around the center near the top clamps scrollTop to 0, so zooming back in cannot restore the view.
+    const rect = sc.getBoundingClientRect();
+    if (af.pinY === null) af.pinY = (sc.scrollTop + af.pinDown) / sv.zoomLevel;
+    sv.zoom(target / sv.zoomLevel, { x: rect.left + rect.width / 2, y: rect.top + af.pinDown });
+    // Recompute scrollTop from pinY because sv.zoom updates it incrementally, which accumulates rounding error and cannot undo clamping at the end of the scroll range.
+    sc.scrollTop = af.pinY * sv.zoomLevel - af.pinDown;
+    af.zoom = sv.zoomLevel;
+    af.pinAt = sc.scrollTop;
   }
 
   /**
@@ -9248,6 +9349,7 @@ class ScribePDFViewer {
     const g = this._rightGroup;
     dim(this._sidebarToggleElem, this._activeGroup === 1 && g ? !g.active : closed);
     dim(this._searchBar?.searchElem ?? null, activeDisabled);
+    for (const el of this._fitRows || []) dim(el, activeDisabled);
     for (const el of [
       this._twoPageBtn,
       this._bookmarksPanel?.toggleElem,
@@ -9414,81 +9516,141 @@ class ScribePDFViewer {
   }
 
   /**
-   * Install a `setInitialPositionZoom` implementation on `ScribeViewer` based on the requested fit mode.
-   * @param {FitMode} fitMode
-   * @param {boolean} [isDefaultFit=false] - `fitMode` is the constructor default, not a caller choice.
-   *   Only then may the width-fit override apply.
+   * Install the app's `setInitialPositionZoom` and `resetZoom` handlers on `sv`.
+   * When `sv._restoreView` is set, `setInitialPositionZoom` restores its position and any saved zoom or fit mode, using the configured fit when neither is saved.
+   * @param {ScribeViewer} sv
    */
-  _installFit(fitMode, isDefaultFit = false) {
-    this.scribe.setInitialPositionZoom = (imgDims) => {
-      this.scribe.runSetInitial = false;
-      const sc = this.scribe.scrollContainer;
-      // The restored view is the user's own zoom rather than a fit, so `_autoFit` stays null.
-      const restoreView = this._restoreView;
-      if (restoreView) {
-        this._restoreView = null;
-        this.scribe.calcPageLayout();
-        this.scribe.zoomLevel = restoreView.zoom;
-        this.scribe._applyZoomTransform(restoreView.zoom);
-        this.scribe._updateContentSize();
-        sc.scrollTop = restoreView.sy;
-        sc.scrollLeft = restoreView.sx;
-        this.scribe.onZoomChange?.(restoreView.zoom);
-        return;
-      }
-      const stageW = sc.clientWidth;
-      const stageH = sc.clientHeight;
-
-      // The scroll extent is the widest page, not the first one, so a document mixing page sizes must fit that width or it opens overflowing horizontally.
+  _installFit(sv) {
+    sv.resetZoom = () => this._setFit(null, sv);
+    sv.setInitialPositionZoom = (rowDims) => {
+      sv.runSetInitial = false;
+      const sc = sv.scrollContainer;
+      const view = sv._restoreView;
+      sv._restoreView = null;
       // Only `calcPageLayout` computes `_contentWidth`, and on a first load nothing has needed the page layout yet.
-      this.scribe.calcPageLayout();
-      const docW = this.scribe._contentWidth || imgDims.width;
-
-      // The phone takes width-fit either way.
-      const heightFitOverflows = ((stageH - 150) / imgDims.height) * docW > stageW;
-      const widthFitDefault = isDefaultFit && (this._phoneUi || heightFitOverflows);
-      const effectiveMode = widthFitDefault ? 'width' : fitMode;
-
-      let zoom;
-      // `y` is the desired gap, in screen px, from the top of the viewport to the top of the first page.
-      let y;
-      if (typeof effectiveMode === 'function') {
-        const r = effectiveMode(imgDims, { width: stageW, height: stageH });
-        zoom = r.zoom;
-        y = r.y ?? 30;
-      } else if (effectiveMode === 'width') {
-        zoom = stageW / docW;
-        y = 30;
-      } else if (effectiveMode === 'page') {
-        const wZoom = stageW / imgDims.width;
-        const hZoom = (stageH - 60) / imgDims.height;
-        zoom = Math.min(wZoom, hZoom);
-        y = Math.max(30, (stageH - imgDims.height * zoom) / 2);
-      } else {
-        const interfaceHeight = 100;
-        const bottomMarginHeight = 50;
-        zoom = (stageH - interfaceHeight - bottomMarginHeight) / imgDims.height;
-        y = interfaceHeight;
-      }
-      const cap = this._autoFitCap(docW);
-      if (zoom > cap) {
-        zoom = cap;
-        if (effectiveMode === 'page') y = Math.max(30, (stageH - imgDims.height * zoom) / 2);
-      }
-
-      this.scribe.zoomLevel = zoom;
-      this.scribe._applyZoomTransform(zoom);
-      this.scribe._updateContentSize();
-      const page0 = this.scribe.getPageStop(0) ?? 0;
-      sc.scrollTop = Math.max(0, page0 * zoom - y);
-      sc.scrollLeft = Math.max(0, (this.scribe._contentWidth * zoom - stageW) / 2);
-
-      this._autoFit = {
-        imgDims, docW, zoom, isDefaultFit, widthMode: widthFitDefault,
+      sv.calcPageLayout();
+      const mode = view?.fit ?? null;
+      const fit = this._fitFor(sv, mode, rowDims, sc.clientWidth, sc.clientHeight);
+      const byHand = !!view && view.zoom > 0;
+      const zoom = byHand ? view.zoom : fit.zoom;
+      sv.zoomLevel = zoom;
+      sv._applyZoomTransform(zoom);
+      sv._updateContentSize();
+      const stop = view && view.pageY != null ? sv.getPageStop(view.n) : null;
+      sc.scrollTop = Math.max(0, stop != null ? (stop + view.pageY) * zoom : (sv.getPageStop(0) ?? 0) * zoom - fit.y);
+      sc.scrollLeft = Math.max(0, (sv._contentWidth * zoom - sc.clientWidth) / 2 + (byHand ? view.cx * zoom : 0));
+      // Store null when a restored manual zoom matches `fit.zoom`, because later fit checks treat a matching `af.zoom` as an active auto-fit.
+      sv._autoFit = {
+        doc: sv.doc, mode, zoom: byHand && Math.abs(zoom - fit.zoom) <= 1e-6 * fit.zoom ? null : fit.zoom, rowDims, pinDown: 0, pinAt: null, pinY: null,
       };
       // A linked second viewer follows the zoom through this hook.
-      this.scribe.onZoomChange?.(zoom);
+      sv.onZoomChange?.(zoom);
     };
+  }
+
+  /**
+   * Compute the fit zoom and top gap above the first page for `sv` in a `laneW` by `laneH` lane.
+   * @param {ScribeViewer} sv
+   * @param {?('fill-width'|'whole-page')} mode - Fit Width, Fit Page, or null for the configured fit.
+   * @param {{width: number, height: number}} rowDims - Dimensions of the reference row, used by preset and custom function fits.
+   * @param {number} laneW
+   * @param {number} laneH
+   * @returns {{zoom: number, y: number}} `y` is the gap in screen px.
+   */
+  _fitFor(sv, mode, rowDims, laneW, laneH) {
+    const m = mode || this._fitMode;
+    if (typeof m === 'function') {
+      const r = m(rowDims, { width: laneW, height: laneH });
+      return { zoom: r.zoom, y: r.y ?? 30 };
+    }
+    const docW = sv._contentWidth || rowDims.width;
+    const cap = this._autoFitCap(sv, docW);
+    const widthZoom = (laneW - 2 * (this._phoneUi ? 0 : FIT_SIDE_MARGIN)) / docW;
+    const rowZoom = (laneH - 60) / (sv._maxRowHeight || rowDims.height);
+    if (m === 'auto') return { zoom: Math.min(cap, widthZoom, sv.state.pagesPerRow === 2 ? rowZoom : Infinity), y: 30 };
+    if (m === 'fill-width') return { zoom: widthZoom, y: 30 };
+    if (m === 'whole-page') return { zoom: Math.min(widthZoom, rowZoom), y: 30 };
+    let zoom;
+    let y;
+    if (m === 'width') {
+      zoom = laneW / docW;
+      y = 30;
+    } else if (m === 'page') {
+      zoom = Math.min(laneW / rowDims.width, (laneH - 60) / rowDims.height);
+      y = Math.max(30, (laneH - rowDims.height * zoom) / 2);
+    } else {
+      zoom = (laneH - 150) / rowDims.height;
+      y = 100;
+    }
+    if (zoom > cap) {
+      zoom = cap;
+      if (m === 'page') y = Math.max(30, (laneH - rowDims.height * zoom) / 2);
+    }
+    return { zoom, y };
+  }
+
+  /**
+   * Run `sv`'s fit again as `mode`, keeping the page the reader is on.
+   * @param {?('fill-width'|'whole-page')} mode - Fit Width, Fit Page, or null for the configured fit.
+   * @param {ScribeViewer} [sv] - Defaults to the active group's viewer.
+   */
+  _setFit(mode, sv = this._activeViewer()) {
+    const sc = sv.scrollContainer;
+    if (!sc || !sv.doc?.pageMetrics?.length || this._frontSurface()) return;
+    const n = sv.state.cp.n;
+    const row = sv.rowOfPage(n);
+    const rowDims = (row === null ? null : sv.rowDisplayDims(row)) || sv.doc.pageMetrics[n].dims;
+    let pageY = sc.scrollTop / sv.zoomLevel - sv.getPageStop(n);
+    if (mode === 'whole-page') {
+      const z = this._fitFor(sv, mode, rowDims, sc.clientWidth, sc.clientHeight).zoom;
+      pageY = -Math.max(30, (sc.clientHeight - rowDims.height * z) / 2) / z;
+    }
+    sv._restoreView = {
+      n, pageY, fit: mode, zoom: null, cx: 0,
+    };
+    sv.runSetInitial = true;
+    sv.displayPage(n, false, false);
+    sv._restoreView = null;
+    sv._scheduleReraster();
+  }
+
+  /**
+   * Record the current page and restorable view from `sv` on `tab`.
+   * @param {{doc: import('../../js/containers/scribeDoc.js').ScribeDoc, lastPage: number, lastView?: ?TabView}} tab
+   * @param {ScribeViewer} sv
+   */
+  // eslint-disable-next-line class-methods-use-this
+  _recordTabView(tab, sv) {
+    tab.lastPage = sv.state.cp.n;
+    const af = sv._autoFit;
+    const sc = sv.scrollContainer;
+    const z = sv.zoomLevel;
+    // Until its first fit of a document, a viewer still holds the zoom and scroll of the one before.
+    if (sv.doc !== tab.doc || af?.doc !== tab.doc || !sc || !(z > 0)) return;
+    const stop = sv.getPageStop(tab.lastPage);
+    if (stop == null) return;
+    const byHand = !(af.zoom > 0) || Math.abs(z - af.zoom) > 1e-6 * af.zoom;
+    const margin = Math.max(0, (sc.clientWidth - sv._contentWidth * z) / 2);
+    tab.lastView = {
+      n: tab.lastPage,
+      pageY: sc.scrollTop / z - stop,
+      zoom: byHand ? z : null,
+      fit: af.mode,
+      cx: byHand ? (sc.scrollLeft + sc.clientWidth / 2 - margin) / z - sv._contentWidth / 2 : 0,
+    };
+  }
+
+  /**
+   * Return the saved view for `tab` targeting `pageIndex`, or null if none was recorded.
+   * Preserves the vertical offset only when `pageIndex` matches the page `tab` was left on.
+   * @param {{lastView?: ?TabView}} tab
+   * @param {number} pageIndex
+   * @returns {?TabView}
+   */
+  // eslint-disable-next-line class-methods-use-this
+  _tabViewAt(tab, pageIndex) {
+    const v = tab.lastView;
+    return v ? { ...v, n: pageIndex, pageY: v.n === pageIndex ? v.pageY : null } : null;
   }
 
   /**
@@ -9628,6 +9790,13 @@ class ScribePDFViewer {
       // Flipping the toggle sets an explicit light/dark preference that overrides the system default.
       // The switch reflects the theme in effect each time the menu opens.
       appMenu.addSeparator();
+      /** App menu items for Fit width, Fit page, and Reset zoom. */
+      this._fitRows = [
+        appMenu.addAction('Fit width', ICON_FIT_WIDTH, this._menuCommands['fit-width']),
+        appMenu.addAction('Fit page', ICON_FIT_PAGE, this._menuCommands['fit-page']),
+        appMenu.addAction('Reset zoom', ICON_RESET_ZOOM, this._menuCommands['zoom-reset'], shortcutLabel('0')),
+      ];
+      for (const row of this._fitRows) row.classList.add('scribe-fit-row');
       // The row shows only while pages are paired, so it never describes a state that is not on screen.
       this._menuCommands['cover-alone'] = () => { if (!this._frontSurface()) this._toggleCoverAlone(); };
       this._menuCommands['dark-mode'] = () => this._toggleDarkMode();
@@ -10187,11 +10356,17 @@ class ScribePDFViewer {
    */
   _setPageLayout(pagesPerRow, coverAlone) {
     const s = this.scribe;
-    const af = this._autoFit;
+    const af = s._autoFit;
     const atAutoFit = !!(af && af.zoom > 0 && s.scrollContainer && s.zoomLevel > 0
-      && Math.abs(s.zoomLevel - af.zoom) / af.zoom < 0.05);
-    if (atAutoFit && this.doc) s.runSetInitial = true;
+      && Math.abs(s.zoomLevel - af.zoom) <= 1e-6 * af.zoom);
+    if (atAutoFit && this.doc) {
+      s.runSetInitial = true;
+      s._restoreView = {
+        n: 0, pageY: null, zoom: null, fit: af.mode, cx: 0,
+      };
+    }
     s.setPagesPerRow(pagesPerRow, coverAlone);
+    s._restoreView = null;
     this._syncPageLayoutControls();
   }
 

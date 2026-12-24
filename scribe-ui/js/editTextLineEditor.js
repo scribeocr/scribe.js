@@ -1083,6 +1083,7 @@ export function createLineEditor(scribe, {
 
   const onKeydown = (ev) => {
     if (!st) return;
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ['+', '=', '×', '-', '_', '–', '0'].includes(ev.key)) return;
     ev.stopPropagation();
     if (st.committing) {
       ev.preventDefault();
@@ -1566,6 +1567,11 @@ export function createLineEditor(scribe, {
     bandClientRect,
     // The plate takes focus while it is up; a pick or a close hands the keyboard back here.
     focus: () => { if (st) hiddenInput.focus({ preventScroll: true }); },
+    /**
+     * Whether `node` is the active line editor's hidden input.
+     * That input sits under `<body>`, outside the viewer element.
+     */
+    ownsInput: (/** @type {?EventTarget} */ node) => !!st && node === hiddenInput,
     undo: () => stepHistory(false),
     redo: () => stepHistory(true),
     canUndo: () => !!st && st.undoStack.length > 0,

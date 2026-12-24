@@ -384,6 +384,19 @@ export function handleKeyboardEvent(viewer, event) {
   // With Option held a Mac reports the key as a non-breaking space, so the physical key is checked too.
   const peekChord = (event.ctrlKey || (IS_MAC && event.altKey))
     && (event.code === 'Space' || event.key === ' ' || event.key === '\u00a0');
+  // Handle zoom shortcuts before the text-field guard below so they still work while an input has focus.
+  const zoomIn = ['+', '=', '×'].includes(event.key);
+  const zoomOut = ['-', '_', '–'].includes(event.key);
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && _viewer.doc?.pageMetrics?.length > 0
+    && (zoomIn || zoomOut || (event.key === '0' && _viewer.resetZoom))) {
+    if (zoomIn || zoomOut) _viewer.zoom(zoomIn ? 1.1 : 0.9);
+    else _viewer.resetZoom();
+    event.preventDefault();
+    event.stopPropagation();
+    _viewer.interactionCallback(event);
+    return;
+  }
+
   // Let scan peek through from the word editor so Option+Space on macOS does not type a non-breaking space into the word.
   // Let Tab through from the word editor so the Tab branch below commits and steps, preventing the browser from moving focus out of the document.
   if (activeElem && !((peekChord || event.key === 'Tab') && activeElem === UiText.input) && (activeElem instanceof HTMLInputElement
@@ -393,24 +406,6 @@ export function handleKeyboardEvent(viewer, event) {
     && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter'].includes(event.key)) return;
 
   const selectedWords = _viewer.CanvasSelection.getUiWords();
-
-  // The modifier keys change what `event.key` is for the same button.
-  // `+` becomes `=` when shift is pressed, and `×` when control and alt are pressed.
-  if ((event.ctrlKey || event.metaKey) && !event.altKey && ['+', '=', '×'].includes(event.key)) {
-    _viewer.zoom(1.1);
-    event.preventDefault();
-    event.stopPropagation();
-    _viewer.interactionCallback(event);
-    return;
-  }
-
-  if ((event.ctrlKey || event.metaKey) && !event.altKey && ['-', '_', '–'].includes(event.key)) {
-    _viewer.zoom(0.9);
-    event.preventDefault();
-    event.stopPropagation();
-    _viewer.interactionCallback(event);
-    return;
-  }
 
   // A viewer-only app with nothing recorded leaves Ctrl+Z to the browser, so the host page's own undo still works.
   {
