@@ -52,7 +52,7 @@ export async function initGeneralWorker() {
     const messageHandler = async (data) => {
       if (workerPromises[data.id]) {
         if (data.status === 'reject') {
-          workerPromises[data.id].reject(data.data);
+          workerPromises[data.id].reject(data.data?.name === 'LanguageLoadError' ? Object.assign(new Error(data.data.message), { name: data.data.name, langs: data.data.langs }) : data.data);
           delete workerPromises[data.id];
         } else {
           workerPromises[data.id].resolve(data.data);
@@ -105,6 +105,7 @@ export async function initGeneralWorker() {
     obj.compareOCRPageImp = wrap('compareOCRPageImp');
 
     obj.reinitialize = wrap('reinitialize');
+    obj.loadLangData = wrap('loadLangData');
     obj.recognize = wrap('recognize');
     obj.recognizeAndConvert = wrap('recognizeAndConvert');
     obj.renderPageStaticImp = wrap('renderPageStaticImp');
@@ -397,6 +398,16 @@ export class gs {
     // @ts-ignore
     gs.#resReadyTesseract(true);
     return gs.schedulerReadyTesseract;
+  };
+
+  /**
+   * Load language data for `langs` into the cache without creating or reinitializing any recognition engine.
+   * @param {string[]} langs
+   * @throws {Error} Named `LanguageLoadError` when a language's data cannot be loaded.
+   */
+  static loadLangData = async (langs) => {
+    await gs.getGeneralScheduler();
+    return gs.schedulerInner.workers[0].loadLangData({ langs, langPath: opt.langPath });
   };
 
   /**

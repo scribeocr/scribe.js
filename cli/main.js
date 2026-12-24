@@ -25,6 +25,7 @@ scribe.ScribeDoc.defaults.saveDebugImages = debugMode;
  * @param {Object} [params.modelOptions] - Options forwarded to the model.
  * @param {('all'|'auto'|'autoShallow'|'autoDeep'|'none')} [params.ocrPages] - Which pages to OCR (`recognize` only).
  * @param {?number} [params.minOcrLayerAccuracy] - Keep an existing OCR layer whose estimated accuracy reaches this bar (`recognize` only).
+ * @param {string[]} [params.langs] - Languages for the built-in engine, defaulting to English.
  */
 async function main(func, params) {
   scribe.opt.workerN = params.workerN || null;
@@ -38,118 +39,125 @@ async function main(func, params) {
   const needsOcr = (func === 'check' || func === 'eval' || func === 'recognize' || params.robustConfMode) && !usingCloudModel;
   const needsPdf = func === 'overlay' || func === 'recognize' || func === 'check' || func === 'eval' || func === 'debug';
   const needsFont = needsPdf || needsOcr;
-  await scribe.init({
-    ocr: needsOcr,
-    font: needsFont,
-  });
+  try {
+    await scribe.init({
+      ocr: needsOcr,
+      font: needsFont,
+      ocrParams: { langs: params.langs },
+    });
 
-  const robustConfMode = func === 'check' || params.robustConfMode || false;
+    const robustConfMode = func === 'check' || params.robustConfMode || false;
 
-  scribe.ScribeDoc.defaults.displayMode = params.overlayMode || 'invis';
-  const combineMode = robustConfMode ? 'conf' : 'data';
+    scribe.ScribeDoc.defaults.displayMode = params.overlayMode || 'invis';
+    // Use `'none'` for `eval` so `doc.recognize` does not merge the uploaded ground-truth layer into the OCR output being scored.
+    const combineMode = robustConfMode ? 'conf' : func === 'eval' ? 'none' : 'data';
 
-  const output = {};
+    const output = {};
 
-  const doc = await scribe.openDocument(params.files);
+    const doc = await scribe.openDocument(params.files);
 
-  const outputStem = doc.inputData.defaultDownloadFileName.replace(/\.\w{1,6}$/i, '') || 'output';
+    const outputStem = doc.inputData.defaultDownloadFileName.replace(/\.\w{1,6}$/i, '') || 'output';
 
-  const outputDir = params.outputDir || '.';
+    const outputDir = params.outputDir || '.';
 
-  if (outputDir) fs.mkdirSync(outputDir, { recursive: true });
-
-  // Is this comment still relevant?
-  // TODO: (1) Find out why font data is not being imported correctly from .hocr files.
-  // (2) Use Tesseract Legacy font data when (1) recognition is being run anyway and (2) no font metrics data exists already.
-  if (robustConfMode || func === 'eval' || func === 'recognize') {
-    // Only the `recognize` command exposes the per-page OCR policy. `eval`/`check`/`overlay --robust`
-    // measure or compare OCR over the whole document, so they OCR every page.
-    const ocrPages = func === 'recognize' ? params.ocrPages : 'all';
-    const minOcrLayerAccuracy = func === 'recognize' ? params.minOcrLayerAccuracy : undefined;
-    if (usingCloudModel) {
-      await doc.recognize({
-        model: params.model, modelOptions: params.modelOptions || {}, ocrPages, minOcrLayerAccuracy,
-      });
-    } else {
-      await doc.recognize({
-        modeAdv: 'combined',
-        combineMode,
-        ocrPages,
-        minOcrLayerAccuracy,
-      });
+    if (func === 'eval' && !doc.layers.includes('User Upload')) {
+      throw new Error('No ground-truth OCR file provided: `eval` needs a .hocr or Abbyy .xml file to score the recognition against.');
     }
-    if (func === 'recognize') {
-      const pageTexts = [];
+
+    if (outputDir) fs.mkdirSync(outputDir, { recursive: true });
+
+    // Is this comment still relevant?
+    // TODO: (1) Find out why font data is not being imported correctly from .hocr files.
+    // (2) Use Tesseract Legacy font data when (1) recognition is being run anyway and (2) no font metrics data exists already.
+    if (robustConfMode || func === 'eval' || func === 'recognize') {
+      // Only the `recognize` command exposes the per-page OCR policy. `eval`/`check`/`overlay --robust`
+      // measure or compare OCR over the whole document, so they OCR every page.
+      const ocrPages = func === 'recognize' ? params.ocrPages : 'all';
+      const minOcrLayerAccuracy = func === 'recognize' ? params.minOcrLayerAccuracy : undefined;
+      if (usingCloudModel) {
+        await doc.recognize({
+          model: params.model, modelOptions: params.modelOptions || {}, ocrPages, minOcrLayerAccuracy,
+        });
+      } else {
+        await doc.recognize({
+          langs: params.langs,
+          modeAdv: 'combined',
+          combineMode,
+          ocrPages,
+          minOcrLayerAccuracy,
+        });
+      }
+      if (func === 'eval') output.evalMetrics = scribe.utils.calcEvalStatsDoc((await doc.compareOCR('Combined', 'User Upload')).metrics);
+      if (func === 'recognize') {
+        const pageTexts = [];
+        for (let n = 0; n < doc.pageCount; n++) {
+          const page = doc.pageStore.readOnlyPage(n);
+          pageTexts.push(page ? scribe.utils.ocr.getPageText(page) : '');
+        }
+        output.text = pageTexts.join('\n');
+      }
+    }
+
+    if (func === 'check' || func === 'conf' || params.printConf) {
+      let highConf = 0;
+      let total = 0;
       for (let n = 0; n < doc.pageCount; n++) {
         const page = doc.pageStore.readOnlyPage(n);
-        pageTexts.push(page ? scribe.utils.ocr.getPageText(page) : '');
+        if (!page) continue;
+        const conf = scribe.utils.calcConf([page]);
+        highConf += conf.highConf;
+        total += conf.total;
       }
-      output.text = pageTexts.join('\n');
+      console.log(`Confidence: ${highConf / total} (${highConf} of ${total})`);
+      if (func === 'conf') return output;
     }
-  }
 
-  if (func === 'check' || func === 'conf' || params.printConf) {
-    let highConf = 0;
-    let total = 0;
-    for (let n = 0; n < doc.pageCount; n++) {
-      const page = doc.pageStore.readOnlyPage(n);
-      if (!page) continue;
-      const conf = scribe.utils.calcConf([page]);
-      highConf += conf.highConf;
-      total += conf.total;
-    }
-    console.log(`Confidence: ${highConf / total} (${highConf} of ${total})`);
-    if (func === 'conf') {
-      await scribe.terminate();
-      return output;
-    }
-  }
-
-  if (['overlay', 'recognize'].includes(func) && (doc.inputData.pdfMode || doc.inputData.imageMode)) {
-    let outputSuffix = '';
-    if (scribe.ScribeDoc.defaults.displayMode === 'proof') {
-      outputSuffix = '_vis';
-    } else if (scribe.ScribeDoc.defaults.displayMode === 'invis') {
-      // Check if output file would overwrite any input file, and if so, add a suffix to avoid overwriting.
-      // This software is still in development--nobody should be ovewriting input files.
-      const resolvedOutputFileTmp = path.resolve(`${outputDir}/${outputStem}.pdf`);
-      for (let i = 0; i < params.files.length; i++) {
-        const resolvedInputFile = path.resolve(params.files[i]);
-        if (resolvedInputFile === resolvedOutputFileTmp) {
-          outputSuffix = '_ocr';
-          console.log(`Saving output with ${outputSuffix} suffix to avoid overwriting input: ${resolvedInputFile}`);
-          break;
+    if (['overlay', 'recognize'].includes(func) && (doc.inputData.pdfMode || doc.inputData.imageMode)) {
+      let outputSuffix = '';
+      if (scribe.ScribeDoc.defaults.displayMode === 'proof') {
+        outputSuffix = '_vis';
+      } else if (scribe.ScribeDoc.defaults.displayMode === 'invis') {
+        // Check if output file would overwrite any input file, and if so, add a suffix to avoid overwriting.
+        // This software is still in development--nobody should be ovewriting input files.
+        const resolvedOutputFileTmp = path.resolve(`${outputDir}/${outputStem}.pdf`);
+        for (let i = 0; i < params.files.length; i++) {
+          const resolvedInputFile = path.resolve(params.files[i]);
+          if (resolvedInputFile === resolvedOutputFileTmp) {
+            outputSuffix = '_ocr';
+            console.log(`Saving output with ${outputSuffix} suffix to avoid overwriting input: ${resolvedInputFile}`);
+            break;
+          }
         }
       }
+
+      const outputPath = path.resolve(`${outputDir}/${outputStem}${outputSuffix}.pdf`);
+      await doc.download('pdf', outputPath);
+
+      if (params.hocr) {
+        const outputPathHocr = path.resolve(`${outputDir}/${outputStem}.hocr`);
+        await doc.download('hocr', outputPathHocr);
+      }
     }
 
-    const outputPath = path.resolve(`${outputDir}/${outputStem}${outputSuffix}.pdf`);
-    await doc.download('pdf', outputPath);
+    if (debugMode) {
+      const debugDir = `${outputDir}/${outputStem}_debug`;
+      fs.mkdirSync(debugDir, { recursive: true });
+      const outputPathCsv = `${debugDir}/_debug.csv`;
+      scribe.utils.writeDebugCsv({ pages: doc.pageStore.pageList('active', true), fileName: outputPathCsv });
 
-    if (params.hocr) {
-      const outputPathHocr = path.resolve(`${outputDir}/${outputStem}.hocr`);
-      await doc.download('hocr', outputPathHocr);
+      scribe.utils.dumpDebugImages(doc, debugDir);
+      scribe.utils.dumpHOCR(doc, debugDir);
+
+      for (let i = 0; i < doc.pageCount; i++) {
+        const outputPathPngI = `${debugDir}/page_vis_${i}.png`;
+        fs.writeFileSync(outputPathPngI, await doc.renderPageStatic(doc.pageStore.readOnlyPage(i)));
+      }
     }
+
+    return output;
+  } finally {
+    await scribe.terminate();
   }
-
-  if (debugMode) {
-    const debugDir = `${outputDir}/${outputStem}_debug`;
-    fs.mkdirSync(debugDir, { recursive: true });
-    const outputPathCsv = `${debugDir}/_debug.csv`;
-    scribe.utils.writeDebugCsv({ pages: doc.pageStore.pageList('active', true), fileName: outputPathCsv });
-
-    scribe.utils.dumpDebugImages(doc, debugDir);
-    scribe.utils.dumpHOCR(doc, debugDir);
-
-    for (let i = 0; i < doc.pageCount; i++) {
-      const outputPathPngI = `${debugDir}/page_vis_${i}.png`;
-      fs.writeFileSync(outputPathPngI, await doc.renderPageStatic(doc.pageStore.readOnlyPage(i)));
-    }
-  }
-
-  await scribe.terminate();
-
-  return output;
 }
 
 /**
@@ -164,8 +172,9 @@ export const conf = async (files) => (main('conf', { files, workerN: 1 }));
  * @param {string[]} files - Paths to input files.
  * @param {Object} options
  * @param {number} [options.workers]
+ * @param {string[]} [options.lang]
  */
-export const check = async (files, options) => (main('check', { files, workerN: options?.workers }));
+export const check = async (files, options) => (main('check', { files, workerN: options?.workers, langs: options?.lang }));
 
 /**
  * Evaluate internal OCR engine.
@@ -173,8 +182,9 @@ export const check = async (files, options) => (main('check', { files, workerN: 
  * @param {string[]} files - Paths to input files.
  * @param {Object} options
  * @param {number} [options.workers]
+ * @param {string[]} [options.lang]
  */
-export const evalInternal = async (files, options) => (main('eval', { files, workerN: options?.workers }));
+export const evalInternal = async (files, options) => (main('eval', { files, workerN: options?.workers, langs: options?.lang }));
 
 /**
  *
@@ -185,9 +195,10 @@ export const evalInternal = async (files, options) => (main('eval', { files, wor
  * @param {boolean} [options.conf]
  * @param {"eval" | "ebook" | "proof" | "invis"} [options.overlayMode]
  * @param {number} [options.workers]
+ * @param {string[]} [options.lang]
  */
 export const overlay = async (files, outputDir, options) => (main('overlay', {
-  files, outputDir, robustConfMode: options?.robust || false, printConf: options?.conf || false, overlayMode: options?.overlayMode || 'invis', workerN: options?.workers,
+  files, outputDir, robustConfMode: options?.robust || false, printConf: options?.conf || false, overlayMode: options?.overlayMode || 'invis', workerN: options?.workers, langs: options?.lang,
 }));
 
 /**
@@ -202,6 +213,7 @@ export const overlay = async (files, outputDir, options) => (main('overlay', {
  * @param {Object} [options.modelOption] - Options collected from --model-option flags.
  * @param {('all'|'auto'|'autoShallow'|'autoDeep'|'none')} [options.ocrPages] - Which pages to OCR.
  * @param {?number} [options.minOcrAccuracy] - Keep an existing OCR layer whose estimated accuracy reaches this bar.
+ * @param {string[]} [options.lang] - Languages for the built-in engine.
  */
 export const recognize = async (files, options) => (main('recognize', {
   files,
@@ -213,6 +225,7 @@ export const recognize = async (files, options) => (main('recognize', {
   modelOptions: options?.modelOption,
   ocrPages: options?.ocrPages,
   minOcrLayerAccuracy: options?.minOcrAccuracy,
+  langs: options?.lang,
 }));
 
 /**

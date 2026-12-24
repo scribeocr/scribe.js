@@ -27,6 +27,15 @@ const parseShare = (value) => {
   return share;
 };
 
+/** @param {string} value */
+const parseLangs = (value) => {
+  const langs = value.split('+');
+  if (langs.some((code) => !/^\w+$/.test(code))) throw new InvalidArgumentError(`Expected language codes joined by '+', such as deu or eng+fra, not '${value}'.`);
+  return langs;
+};
+
+const LANG_HELP = 'Language(s) of the document for the built-in engine, as Tesseract codes joined by "+" (e.g. deu or eng+fra). Default: eng.';
+
 const details = program
   .command('details')
   .description('Read and write the details of a document library\'s documents (title, authors, date, type, publication, tags), kept in its details.json and never in the PDFs.');
@@ -84,6 +93,7 @@ program
 program
   .command('check')
   .option('-w, --workers <number>', 'Number of workers to use. Default is up to 8.')
+  .option('--lang <codes>', LANG_HELP, parseLangs)
   .argument('<files...>', 'Input PDF file and OCR file(s).  Accepts .hocr and Abbyy .xml (with character-level data enabled).')
   .description('Calculate confidence metric for OCR data by running Tesseract OCR and comparing results.')
   .action(checkCLI);
@@ -91,6 +101,7 @@ program
 program
   .command('eval')
   .option('-w, --workers <number>', 'Number of workers to use. Default is up to 8.')
+  .option('--lang <codes>', LANG_HELP, parseLangs)
   .argument('<files...>', 'Input PDF file and OCR file(s).  Accepts .hocr and Abbyy .xml (with character-level data enabled).')
   .description('Evaluate internal OCR engine by recognizing document (provided PDF file), and comparing to ground truth (provided OCR file).')
   .action(evalInternalCLI);
@@ -124,6 +135,7 @@ program
   .option('-c, --conf', 'Print average confidence metric for document.')
   .option('-r, --robust', 'Generate confidence metrics by running Tesseract OCR and comparing, rather than using confidence info in provided data.')
   .option('-w, --workers <number>', 'Number of workers to use. Default is up to 8.')
+  .option('--lang <codes>', `With --robust: ${LANG_HELP}`, parseLangs)
   .argument('<files...>', 'Input PDF file and OCR file(s).  Accepts .hocr and Abbyy .xml (with character-level data enabled).')
   .description('Add OCR data to provided PDF file and save result as PDF.')
   .action(overlayCLI);
@@ -134,6 +146,7 @@ program
   .option('-v, --vis', 'Print OCR text visibly over provided PDF file with colors coded by confidence.')
   .option('-h, --hocr', 'Output .hocr intermediate data in addition to .pdf.')
   .option('-w, --workers <number>', 'Number of workers to use. Default is up to 8.')
+  .option('--lang <codes>', LANG_HELP, parseLangs)
   .option('--model <name>', `Cloud recognition model. One of: ${Object.keys(recognitionModels).join(', ')}. Requires the matching @scribe.js/* adapter package. Default: built-in model.`)
   .option('-O, --model-option <key=value>', 'Option forwarded to the cloud model (e.g. --model-option region=us-east-1). Repeatable.', parseModelOption, {})
   .option('--local-adapters', 'Resolve --model from this repo\'s cloud-adapters/ tree instead of npm. For running from a scribe.js checkout. Also enabled by SCRIBE_LOCAL_ADAPTERS=1.')
@@ -145,7 +158,7 @@ program
   .option(
     '--min-ocr-accuracy <share>',
     'Keep a PDF\'s existing OCR text layer when its estimated word accuracy, from 0 to 1, reaches this bar, '
-    + 'and recognize the document only when it falls short. English only. Default: off.',
+    + 'and recognize the document only when it falls short. The estimate reads English text alone, so it needs the default --lang eng. Default: off.',
     parseShare,
   )
   .argument('<files...>', 'Input PDF file and OCR file(s).  Accepts .hocr and Abbyy .xml (with character-level data enabled).')
@@ -205,4 +218,11 @@ program
   .description('Generate and write Tesseract debugging images.')
   .action(debugCLI);
 
-program.parse(process.argv);
+// `parse` returns before an async action settles, so only `parseAsync` hands a command's rejection to this catch.
+try {
+  await program.parseAsync(process.argv);
+} catch (err) {
+  if (err?.name !== 'LanguageLoadError') throw err;
+  console.error(err.message);
+  process.exitCode = 1;
+}

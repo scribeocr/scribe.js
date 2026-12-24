@@ -1,12 +1,12 @@
 import {
-  describe, it, expect, beforeAll, beforeEach, afterEach, afterAll,
+  describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi,
 } from 'vitest';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import scribe from '../../scribe.js';
 import {
-  checkCLI, confCLI, detectPDFTypeCLI, extractCLI, overlayCLI, recognizeCLI, renderCLI, subsetCLI,
+  checkCLI, confCLI, detectPDFTypeCLI, evalInternalCLI, extractCLI, overlayCLI, recognizeCLI, renderCLI, subsetCLI,
 } from '../../cli/cli.js';
 import {
   detailsFieldsCLI, detailsGetCLI, detailsInitCLI, detailsListCLI, detailsPruneCLI, detailsSetCLI, detailsVerifyCLI,
@@ -14,10 +14,11 @@ import {
 import { locateDetails, openDetails } from '../../js/docDetailsNode.js';
 import { getRandomAlphanum } from '../../js/utils/miscUtils.js';
 import { getPngIHDRInfo } from '../../js/utils/imageUtils.js';
-import { ASSETS_PATH } from '../module/_paths.js';
+import { ASSETS_PATH, LANG_PATH } from '../module/_paths.js';
 import { docPages } from '../module/_pages.js';
 
 scribe.opt.workerN = 1;
+scribe.opt.langPath = LANG_PATH;
 
 /**
  * Build a 1-page PDF whose page content stream only invokes a Form XObject (`/Fm0 Do`),
@@ -98,8 +99,8 @@ describe('Check Node.js commands.', () => {
   it('Should check contents of Abbyy .xml file.', async () => {
     // CLI equivalent: node cli/scribe.js check tests/test-assets/henreys_grave.pdf tests/test-assets/henreys_grave.abbyy.xml
     // Workers is set to 1 to avoid results changing based on the number of CPU cores due to the OCR engine learning.
-    await checkCLI([`${ASSETS_PATH}/henreys_grave.pdf`, `${ASSETS_PATH}/henreys_grave.abbyy.xml`], { workers: 1 });
-    expect(consoleOutput).toMatch(/180 of 185/);
+    await checkCLI([`${ASSETS_PATH}/henreys_grave.pdf`, `${ASSETS_PATH}/henreys_grave.abbyy.xml`], { workers: 1, lang: ['eng'] });
+    expect(consoleOutput, '`check --lang eng` reports the confidence the default language gives').toMatch(/180 of 185/);
   }, 30000);
 
   // Regression: this PDF draws its entire text layer inside a Form XObject, with the page content stream doing only `/Fm0 Do`.
@@ -147,6 +148,55 @@ describe('Check Node.js commands.', () => {
       output: tmpUnique.get(), ocrPages: 'autoShallow', minOcrAccuracy: 93, workers: 1,
     }), 'a bar of 93 is not a share from 0 to 1 and must be refused').rejects.toThrow(/from 0 to 1/);
   }, 60000);
+
+  it('Should print the word error rate of the engine\'s own reading against a ground-truth file (`eval`).', async () => {
+    const noTruth = await evalInternalCLI([`${ASSETS_PATH}/henreys_grave.pdf`], { workers: 1 }).then(() => null, (e) => e);
+    expect(noTruth?.message, '`eval` with no ground-truth file is refused, not scored as NaN')
+      .toBe('No ground-truth OCR file provided: `eval` needs a .hocr or Abbyy .xml file to score the recognition against.');
+    await evalInternalCLI([`${ASSETS_PATH}/henreys_grave.pdf`, `${ASSETS_PATH}/henreys_grave.abbyy.xml`], { workers: 1 });
+    expect(consoleOutput, '`eval` prints the error rate of the engine\'s own reading, 5 of the 185 ground-truth words').toContain('Word Error Rate: 0.03');
+  }, 30000);
+
+  it('Should fail a run whose `--lang` has no language data with an error naming the language (`recognize --lang`).', async () => {
+    const outDir = `${tmpUnique.get()}/lang-missing`;
+    const err = await recognizeCLI([`${ASSETS_PATH}/scribe_test_pdf1.pdf`], {
+      output: outDir, ocrPages: 'all', lang: ['zzz'], workers: 1,
+    }).then(() => null, (e) => e);
+    expect([err instanceof Error, err?.name], 'a language whose data cannot be loaded rejects the run with an Error named LanguageLoadError').toEqual([true, 'LanguageLoadError']);
+    const opening = `Could not load the language data for "zzz" from ${LANG_PATH}/zzz.traineddata.gz: `;
+    expect(err.message.slice(0, opening.length), 'the error names the language passed as `--lang` and the file it looked for').toBe(opening);
+    expect(fs.existsSync(`${outDir}/scribe_test_pdf1.pdf`), 'a run whose language never loaded writes no PDF').toBe(false);
+  }, 30000);
+
+  it('Should refuse a `--lang` that cannot take effect before opening anything.', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitCodeBefore = process.exitCode;
+    const outDir = `${tmpUnique.get()}/lang-refused`;
+    const pdf = `${ASSETS_PATH}/scribe_test_pdf1.pdf`;
+    try {
+      process.exitCode = 0;
+      await recognizeCLI([pdf], { output: outDir, lang: ['deu'], minOcrAccuracy: 0.9 });
+      expect([process.exitCode, errorSpy.mock.calls.at(-1)?.[0]], '`--min-ocr-accuracy` with a language other than English is refused, since the estimate reads English alone')
+        .toEqual([1, '--min-ocr-accuracy estimates English text alone, so it cannot be combined with --lang deu.']);
+      process.exitCode = 0;
+      await recognizeCLI([pdf], { output: outDir, lang: ['eng', 'fra'], minOcrAccuracy: 0.9 });
+      expect([process.exitCode, errorSpy.mock.calls.at(-1)?.[0]], '`--min-ocr-accuracy` with English plus another language is refused too')
+        .toEqual([1, '--min-ocr-accuracy estimates English text alone, so it cannot be combined with --lang eng+fra.']);
+      process.exitCode = 0;
+      await overlayCLI([`${ASSETS_PATH}/henreys_grave.pdf`, `${ASSETS_PATH}/henreys_grave.abbyy.xml`], { output: outDir, lang: ['deu'] });
+      expect([process.exitCode, errorSpy.mock.calls.at(-1)?.[0]], '`overlay --lang` without `--robust` is refused, since that command then recognizes nothing')
+        .toEqual([1, '--lang applies to overlay only with --robust, which is what runs recognition.']);
+      process.exitCode = 0;
+      await recognizeCLI([pdf], { output: outDir, lang: ['deu'], model: 'textract' });
+      expect([process.exitCode, errorSpy.mock.calls.at(-1)?.[0]], '`recognize --lang` with a cloud model is refused, since the flag sets the built-in engine\'s language')
+        .toEqual([1, '--lang sets the language of the built-in engine, so it cannot be combined with --model. Pass a cloud model its own language options with -O.']);
+      expect(errorSpy.mock.calls.length, 'each refusal prints exactly one line').toBe(4);
+      expect(fs.existsSync(outDir), 'a refused command creates no output directory').toBe(false);
+    } finally {
+      errorSpy.mockRestore();
+      process.exitCode = exitCodeBefore;
+    }
+  });
 
   describe('overlayCLI on henreys_grave (vis mode) — output PDF contract', () => {
     /** @type {string} */

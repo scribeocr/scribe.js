@@ -185,6 +185,17 @@ const reinitialize = async ({
 };
 
 /**
+ * Load language data for `langs` into the cache without creating or reinitializing the worker.
+ * @param {Object} param
+ * @param {Array<string>} param.langs
+ * @param {?string} [param.langPath]
+ */
+const loadLangData = async ({ langs, langPath }) => {
+  if (langPath !== undefined && langPath !== null) tessOptions.langPath = langPath;
+  await TessWorker.loadLanguageData(langs, oemCurrent, tessOptions);
+};
+
+/**
  * Recognize one page image and convert the result into scribe.js page objects.
  * @param {Object} params
  * @param {Parameters<TessWorker['recognize']>[0]} params.image
@@ -344,6 +355,7 @@ const handleMessage = async (data) => {
 
     // Recognition
     reinitialize,
+    loadLangData,
     recognize,
     recognizeAndConvert,
 
@@ -353,7 +365,8 @@ const handleMessage = async (data) => {
     dropFontsWorker,
   })[func](args)
     .then((x) => parentPort.postMessage({ data: x, id, status: 'resolve' }))
-    .catch((err) => parentPort.postMessage({ data: err, id, status: 'reject' }));
+    // postMessage drops custom Error.name values when cloning to the main thread.
+    .catch((err) => parentPort.postMessage({ data: err?.name === 'LanguageLoadError' ? { name: err.name, message: err.message, langs: err.langs } : err, id, status: 'reject' }));
 };
 
 if (typeof process === 'undefined') {

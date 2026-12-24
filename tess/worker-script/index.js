@@ -2,40 +2,7 @@ import {
   PSM, imageType, defaultParams, defaultOutput,
 } from '../constants.js';
 import { parseJpegHeader } from '../../js/utils/imageUtils.js';
-
-/**
- * Loosely validate a URL `string`.
- * Logic copied from `is-url` package.
- * https://github.com/segmentio/is-url/blob/master/index.js
- *
- * @param {String} string
- */
-const isURL = (string) => {
-  const protocolAndDomainRE = /^(?:\w+:)?\/\/(\S+)$/;
-  const localhostDomainRE = /^localhost[:?\d]*(?:[^:?\d]\S*)?$/;
-  const nonLocalhostDomainRE = /^[^\s.]+\.\S{2,}$/;
-
-  if (typeof string !== 'string') {
-    return false;
-  }
-
-  const match = string.match(protocolAndDomainRE);
-  if (!match) {
-    return false;
-  }
-
-  const everythingAfterProtocol = match[1];
-  if (!everythingAfterProtocol) {
-    return false;
-  }
-
-  if (localhostDomainRE.test(everythingAfterProtocol)
-      || nonLocalhostDomainRE.test(everythingAfterProtocol)) {
-    return true;
-  }
-
-  return false;
-};
+import { loadLangData, deleteLangCache } from './utils/langData.js';
 
 // Function logic copied from `wasm-feature-detect` package (v1.8.0).
 // https://github.com/GoogleChromeLabs/wasm-feature-detect
@@ -45,36 +12,6 @@ const isURL = (string) => {
 export const relaxedSimd = async () => WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 15, 1, 13, 0, 65, 1, 253, 15, 65, 2, 253, 15, 253, 128, 2, 11]));
 
 export const simd = async () => WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]));
-
-const cache = {
-  readCache: async (...args) => {
-    let readCacheImp;
-    if (typeof process === 'undefined') {
-      readCacheImp = (await import('./utils/cache-browser.js')).readCache;
-    } else {
-      readCacheImp = (await import('./utils/cache-node.js')).readCache;
-    }
-    return readCacheImp(...args);
-  },
-  writeCache: async (...args) => {
-    let writeCacheImp;
-    if (typeof process === 'undefined') {
-      writeCacheImp = (await import('./utils/cache-browser.js')).writeCache;
-    } else {
-      writeCacheImp = (await import('./utils/cache-node.js')).writeCache;
-    }
-    return writeCacheImp(...args);
-  },
-  deleteCache: async (...args) => {
-    let deleteCacheImp;
-    if (typeof process === 'undefined') {
-      deleteCacheImp = (await import('./utils/cache-browser.js')).deleteCache;
-    } else {
-      deleteCacheImp = (await import('./utils/cache-node.js')).deleteCache;
-    }
-    return deleteCacheImp(...args);
-  },
-};
 
 /**
  * setImage
@@ -92,20 +29,6 @@ const setImage = (TessModule, api, image, angle = 0, upscale = false) => {
   const res = api.SetImageFile(exif, angle, upscale);
   if (res === 1) throw Error('Error attempting to read image.');
 };
-
-/**
- * Decompresses gzip data using native browser DecompressionStream API
- * @param {Uint8Array} data - The gzipped data to decompress
- * @returns {Promise<Uint8Array>} The decompressed data
- */
-async function gunzip(data) {
-  const ds = new DecompressionStream('gzip');
-  const blob = new Blob([data]);
-  const decompressedStream = blob.stream().pipeThrough(ds);
-  const decompressedBlob = await new Response(decompressedStream).blob();
-  const arrayBuffer = await decompressedBlob.arrayBuffer();
-  return new Uint8Array(arrayBuffer);
-}
 
 const parentPort = typeof process === 'undefined' ? globalThis : (await import('node:worker_threads')).parentPort;
 if (!parentPort) throw new Error('This file must be run in a worker');
@@ -294,112 +217,45 @@ const loadLanguage = async (
   const langsArr = typeof langs === 'string' ? langs.split('+') : langs;
   let progress = 0;
 
-  const loadAndGunzipFile = async (_lang) => {
-    const lang = typeof _lang === 'string' ? _lang : _lang.code;
-    langEntries.set(lang, _lang);
-    const readCache = ['refresh', 'none'].includes(cacheMethod)
-      ? () => Promise.resolve()
-      : cache.readCache;
-    let data = null;
-    let newData = false;
-
-    // Check for existing .traineddata file in cache
-    // This automatically fails if cacheMethod is set to 'refresh' or 'none'
-    try {
-      const _data = await readCache(`${cachePath || '.'}/${lang}.traineddata`);
-      if (typeof _data !== 'undefined') {
-        data = _data;
-        dataFromCache = true;
-      } else {
-        throw Error('Not found in cache');
-      }
-    // Attempt to fetch new .traineddata file
-    } catch (e) {
-      newData = true;
-      if (typeof _lang === 'string') {
-        let path = null;
-
-        // If `langPath` if not explicitly set by the user, the jsdelivr CDN is used.
-        // Data supporting the Legacy model is only included if `lstmOnly` is not true.
-        // This saves a significant amount of data for the majority of users that use LSTM only.
-        const langPathDownload = langPath || (lstmOnly ? `https://cdn.jsdelivr.net/npm/@tesseract.js-data/${lang}/4.0.0_best_int` : `https://cdn.jsdelivr.net/npm/@tesseract.js-data/${lang}/4.0.0`);
-
-        // For Node.js, langPath may be a URL or local file path
-        // For the browser version, langPath is assumed to be a URL
-        if (typeof process === 'undefined' || isURL(langPathDownload) || langPathDownload.startsWith('moz-extension://') || langPathDownload.startsWith('chrome-extension://') || langPathDownload.startsWith('file://')) { /** When langPathDownload is an URL */
-          path = langPathDownload.replace(/\/$/, '');
-        }
-
-        // langPathDownload is a URL, fetch from server
-        if (path !== null) {
-          const fetchUrl = `${path}/${lang}.traineddata${gzip ? '.gz' : ''}`;
-          const resp = await fetch(fetchUrl);
-          if (!resp.ok) {
-            throw Error(`Network error while fetching ${fetchUrl}. Response code: ${resp.status}`);
-          }
-          // A host that answers a missing path with its app page returns 200 and HTML.
-          if (/^text\/html\b/i.test(resp.headers.get('content-type') || '')) {
-            throw Error(`${fetchUrl} returned an HTML page, not language data`);
-          }
-          data = new Uint8Array(await resp.arrayBuffer());
-
-        // langPathDownload is a local file, read .traineddata from local filesystem
-        // (cache.readCache is a generic file read function in Node.js version)
-        } else {
-          data = await cache.readCache(`${langPathDownload}/${lang}.traineddata${gzip ? '.gz' : ''}`);
-        }
-      } else {
-        data = _lang.data;
-      }
-    }
-
-    progress += 0.5 / langsArr.length;
-    if (res) res.progress({ workerId, status: statusText, progress });
-
-    // Check for gzip magic numbers (1F and 8B in hex)
-    const isGzip = (data[0] === 31 && data[1] === 139) || (data[1] === 31 && data[0] === 139);
-
-    if (isGzip) {
-      data = await gunzip(data);
-    }
-
-    if (TessModule) {
-      if (dataPath) {
-        try {
-          TessModule.FS.mkdir(dataPath);
-        } catch (err) {
-          if (res) res.reject(err.toString());
-        }
-      }
-      // The file store keeps `data` itself rather than a copy, so `initialize` can release it after `Init`.
-      // A caller's own buffer (`{ code, data }`) and a view into a larger buffer are copied instead, since something else may still use them.
-      const own = (typeof _lang === 'string' || data !== _lang.data) && data.byteOffset === 0 && data.byteLength === data.buffer.byteLength;
-      TessModule.FS.writeFile(`${dataPath || '.'}/${lang}.traineddata`, data, { canOwn: own });
-      if (own) langFileBuffers.set(lang, data.buffer);
-    }
-
-    if (newData && ['write', 'refresh', undefined].includes(cacheMethod)) {
-      try {
-        await cache.writeCache(`${cachePath || '.'}/${lang}.traineddata`, data);
-      // eslint-disable-next-line no-empty
-      } catch (err) {
-      }
-    }
-
-    progress += 0.5 / langsArr.length;
-    // Make sure last progress message is 1 (not 0.9999)
-    if (Math.round(progress * 100) === 100) progress = 1;
-    if (res) res.progress({ workerId, status: statusText, progress });
-  };
-
   if (res) res.progress({ workerId, status: statusText, progress: 0 });
   try {
-    await Promise.all(langsArr.map(loadAndGunzipFile));
+    await Promise.all(langsArr.map(async (_lang) => {
+      const lang = typeof _lang === 'string' ? _lang : _lang.code;
+      langEntries.set(lang, _lang);
+      const { data, fromCache } = await loadLangData(_lang, {
+        langPath, cachePath, cacheMethod, gzip, lstmOnly,
+      });
+      if (fromCache) dataFromCache = true;
+
+      progress += 0.5 / langsArr.length;
+      if (res) res.progress({ workerId, status: statusText, progress });
+
+      if (TessModule) {
+        if (dataPath) {
+          try {
+            TessModule.FS.mkdir(dataPath);
+          } catch (err) {
+            if (res) res.reject(err.toString());
+          }
+        }
+        // The file store keeps `data` itself rather than a copy, so `initialize` can release it after `Init`.
+        // A caller's own buffer (`{ code, data }`) and a view into a larger buffer are copied instead, since something else may still use them.
+        const own = (typeof _lang === 'string' || data !== _lang.data) && data.byteOffset === 0 && data.byteLength === data.buffer.byteLength;
+        TessModule.FS.writeFile(`${dataPath || '.'}/${lang}.traineddata`, data, { canOwn: own });
+        if (own) langFileBuffers.set(lang, data.buffer);
+      }
+
+      progress += 0.5 / langsArr.length;
+      // Make sure last progress message is 1 (not 0.9999)
+      if (Math.round(progress * 100) === 100) progress = 1;
+      if (res) res.progress({ workerId, status: statusText, progress });
+    }));
     if (res) res.resolve(langs);
   } catch (err) {
     // A reload from `initialize` has no job of its own to reject, so its caller must see the failure.
     if (!res) throw err;
-    res.reject(err.toString());
+    // An error's name does not survive the copy to another thread, so a failed language load crosses as name and message.
+    res.reject(err?.name === 'LanguageLoadError' ? { name: err.name, message: err.message, langs: err.langs } : err.toString());
   }
 };
 
@@ -491,7 +347,7 @@ const initialize = async ({
       // is definitely unrelated to cached data] or (2) cache is set to read-only
       // [so we do not have permission to make any changes].
       if (['write', 'refresh', undefined].includes(loadLanguageOptionsWorker.cacheMethod)) {
-        const delCachePromise = langsArr.map((lang) => cache.deleteCache(`${loadLanguageOptionsWorker.cachePath || '.'}/${lang}.traineddata`));
+        const delCachePromise = langsArr.map((lang) => deleteLangCache(lang, loadLanguageOptionsWorker));
         await Promise.all(delCachePromise);
 
         // Check for the case when (1) data was loaded from the cache and
@@ -511,7 +367,7 @@ const initialize = async ({
           await loadLanguage({ workerId, payload: { langs: langsArr.map((lang) => langEntries.get(lang) ?? lang), options: loadLanguageOptionsWorker } });
           status = api.Init(null, langs, oem, configFile);
           if (status === -1) {
-            const delCachePromise2 = langsArr.map((lang) => cache.deleteCache(`${loadLanguageOptionsWorker.cachePath || '.'}/${lang}.traineddata`));
+            const delCachePromise2 = langsArr.map((lang) => deleteLangCache(lang, loadLanguageOptionsWorker));
             await Promise.all(delCachePromise2);
           }
         }
@@ -543,7 +399,7 @@ const initialize = async ({
     }
 
     if (status === -1) {
-      res.reject('initialization failed');
+      res.reject({ name: 'LanguageLoadError', message: `Could not initialize the recognition engine with the language data for "${langs}"`, langs: langsArr });
       return;
     }
 
@@ -552,7 +408,7 @@ const initialize = async ({
     });
     res.resolve();
   } catch (err) {
-    res.reject(err.toString());
+    res.reject(err?.name === 'LanguageLoadError' ? { name: err.name, message: err.message, langs: err.langs } : err.toString());
   }
 };
 

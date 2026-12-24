@@ -683,6 +683,9 @@ async function recognizeAllPages(
 
   await gs.initTesseract({
     anyOk: false, vanillaMode, langs, config,
+  }).catch((err) => {
+    throwIfAborted(signal);
+    throw err;
   });
   throwIfAborted(signal);
 

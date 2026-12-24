@@ -1,6 +1,7 @@
 import { OEM, PSM } from './constants.js';
 import { base64ToBytes } from '../js/utils/imageUtils.js';
 import { Worker } from '../js/utils/crossOriginWorker.js';
+import { loadLangData } from './worker-script/utils/langData.js';
 
 const loadImage = async (image) => {
   if (typeof image === 'string') return base64ToBytes(image);
@@ -80,8 +81,43 @@ export class TessWorker {
 
   static async create(langs = 'eng', oem = OEM.LSTM_ONLY, options = {}, config = {}) {
     const instance = new TessWorker(langs, oem, options, config);
-    await instance.ready;
+    try {
+      await instance.ready;
+    } catch (err) {
+      // No caller holds the instance of a failed start, so nothing else could stop its worker thread.
+      await instance.terminate();
+      throw err;
+    }
     return instance;
+  }
+
+  /**
+   * Load the data of `langs` into the cache without creating an engine.
+   * Reads and writes the cache entries an engine created with the same `oem` and `options` would.
+   * @param {string | string[]} langs
+   * @param {number} oem
+   * @param {Object} options - As for `create`.
+   * @throws {Error} Named `LanguageLoadError` when a language's data cannot be loaded.
+   */
+  static async loadLanguageData(langs, oem, options) {
+    const loadOptions = TessWorker.#languageOptions(oem, options);
+    await Promise.all((typeof langs === 'string' ? langs.split('+') : langs).map((lang) => loadLangData(lang, loadOptions)));
+  }
+
+  /**
+   * The language-load options of an engine in mode `oem`.
+   * @param {number} oem
+   * @param {Object} options - As for `create`.
+   */
+  static #languageOptions(oem, options) {
+    return {
+      langPath: options.langPath,
+      dataPath: options.dataPath,
+      cachePath: options.cachePath,
+      cacheMethod: options.cacheMethod,
+      gzip: options.gzip,
+      lstmOnly: [OEM.LSTM_ONLY, OEM.TESSERACT_LSTM_COMBINED].includes(oem) && !options.legacyLang,
+    };
   }
 
   async #initWorker(langs, oem, config) {
@@ -135,14 +171,16 @@ export class TessWorker {
     } else if (status === 'reject') {
       const pending = this.#promises[promiseId];
       delete this.#promises[promiseId];
-      if (pending) pending.reject(responseData);
-      if (action === 'load') workerResReject(responseData);
+      // A failed language load arrives as name and message, since an error's name does not survive the copy between threads.
+      const reason = responseData?.name === 'LanguageLoadError' ? Object.assign(new Error(responseData.message), { name: responseData.name, langs: responseData.langs }) : responseData;
+      if (pending) pending.reject(reason);
+      if (action === 'load') workerResReject(reason);
       if (this.#errorHandler) {
-        this.#errorHandler(responseData);
+        this.#errorHandler(reason);
       } else if (!pending) {
         // In Node a throw here is an uncaught exception that kills the thread hosting this worker, so a rejection already delivered above is not thrown as well.
         // An error nobody awaits is still thrown, so it is not lost.
-        throw Error(responseData);
+        throw reason instanceof Error ? reason : Error(reason);
       }
     } else if (status === 'progress') {
       this.#logger({ ...responseData, userJobId: jobId });
@@ -177,18 +215,7 @@ export class TessWorker {
   }
 
   #loadLanguageInternal(langs, jobId) {
-    return this.#startJob('loadLanguage', {
-      langs,
-      options: {
-        langPath: this.#options.langPath,
-        dataPath: this.#options.dataPath,
-        cachePath: this.#options.cachePath,
-        cacheMethod: this.#options.cacheMethod,
-        gzip: this.#options.gzip,
-        lstmOnly: [OEM.LSTM_ONLY, OEM.TESSERACT_LSTM_COMBINED].includes(this.#currentOem)
-          && !this.#options.legacyLang,
-      },
-    }, jobId);
+    return this.#startJob('loadLanguage', { langs, options: TessWorker.#languageOptions(this.#currentOem, this.#options) }, jobId);
   }
 
   #initializeInternal(langs, oem, config, jobId) {

@@ -1,6 +1,7 @@
 import scribe from '../../scribe.js';
 import { fillShapeFlags } from '../../js/containers/pageStore.js';
 import { IMAGE_EXTENSIONS, IMAGE_MIME_TYPES } from '../../js/import/import.js';
+import { gs } from '../../js/generalWorkerMain.js';
 import { ScribeViewer } from '../viewer.js';
 import { viewerClaimsKeystroke, getActiveViewer, setActiveViewer } from '../js/viewerRuntime.js';
 // Both engines are imported so `ScribeViewer.customSelection` can toggle between them at runtime.
@@ -268,7 +269,10 @@ const EMPTY_DOC_HINT = 'or drop PDFs or images here';
  * In Edit Pages the mode bar takes the view-switch strip's slot above the thumbnail rail, so a taller bar covers the first row of thumbnails.
  */
 const MODE_BANNER_HEIGHT = 36;
-/** Minimum width in px for the mode bar's hint before it is hidden. */
+/**
+ * Minimum width in px for the mode bar's hint before it is hidden.
+ * Applies only when the hint text is at least this wide.
+ */
 const MODE_BANNER_HINT_MIN_WIDTH = 120;
 /** The `?` on the mode bar's help button. */
 const MODE_BANNER_HELP_SVG = '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -1057,6 +1061,21 @@ class ScribePDFViewer {
     this._queueRun = null;
     /** The document whose last run did not finish, so the row can say so until the next Start. */
     this._recognizeFailedDoc = null;
+    /**
+     * The language whose data could not be loaded, when that is what ended the run on `_recognizeFailedDoc`.
+     * @type {?string}
+     */
+    this._recognizeFailedLang = null;
+    /**
+     * Pending language selection in the Recognize Text controls while its data loads.
+     * @type {?{code: string, slow: boolean, loaded: Promise<boolean>}}
+     */
+    this._recognizeLangPick = null;
+    /**
+     * Error message shown when data for a picked language fails to load.
+     * @type {?string}
+     */
+    this._recognizeLangPickFailure = null;
     /** @type {?HTMLDivElement} The docked verb bar for the picked line or placement. */
     this._vbarElem = null;
     this._fsBarOn = false;
@@ -5352,7 +5371,7 @@ class ScribePDFViewer {
     this._modeBannerParts.help.style.display = this._modeHelpText ? '' : 'none';
     this._modeBannerParts.help.ariaLabel = `${activeBtn.ariaLabel} help`;
     this._modeBannerParts.hint.textContent = activeBtn.dataset.modeNote ?? '';
-    this._modeBannerParts.hint.classList.remove('scribe-mode-banner-hint-armed');
+    this._modeBannerParts.hint.classList.remove('scribe-mode-banner-hint-armed', 'scribe-mode-banner-hint-failed');
 
     // The lines above just wrote the mode's own hint, so an armed tool's instruction has to be put back.
     if (this._inspectTool && activeBtn === this._inspectTool.toolbarElem) this._setToolHint(this._inspectTool);
@@ -6297,7 +6316,15 @@ class ScribePDFViewer {
     document.addEventListener('keydown', onSheetKey, true);
     this._teardownCallbacks.push(() => document.removeEventListener('keydown', onSheetKey, true));
     this._recognizeSheetElem = sheet;
-    this._recognizeSheetParts = { select, segFast, segAccurate };
+    const langNote = document.createElement('div');
+    langNote.className = 'scribe-recog-note';
+    langNote.setAttribute('role', 'status');
+    langRow.after(langNote);
+    this._recognizeSheetParts = {
+      select, segFast, segAccurate, langNote,
+    };
+    // Clearing `_recognizeLangPick` makes any in-flight `_pickRecognizeLang` continuation and timer return early after teardown.
+    this._teardownCallbacks.push(() => { this._recognizeLangPick = null; });
   }
 
   /**
@@ -6321,17 +6348,18 @@ class ScribePDFViewer {
     const before = fit ? shape() : null;
     runBtn.classList.toggle('busy', !!run || waiting);
     runBtn.textContent = run ? 'Recognizing…' : waiting ? 'Waiting…' : offer.pages === 0 && offer.again ? 'Recognize again' : 'Start';
-    runBtn.disabled = !run && !waiting && (!!this._recognizeRun || (offer.pages === 0 && !offer.again));
+    runBtn.disabled = !run && !waiting && (!!this._recognizeRun || !!this._recognizeLangPick || (offer.pages === 0 && !offer.again));
     this._recognizeSettings.style.display = run || waiting ? 'none' : '';
     const receipt = !run && !waiting && this._recognizeAlreadyRan();
     const failed = !run && !waiting && !!doc && this._recognizeFailedDoc === doc;
-    const langCode = opt.langs?.[0] || 'eng';
-    const langName = (RECOGNIZE_LANGS.find(([code]) => code === langCode) || [langCode, langCode])[1];
+    const langCode = this._recognizeLangPick?.code ?? (opt.langs?.[0] || 'eng');
+    const langName = this._recognizeLangName(langCode);
+    const pickNote = this._recognizeLangPickFailure || (this._recognizeLangPick?.slow ? `Loading ${langName}…` : '');
     const fast = !!opt.vanillaMode || opt.recognizeMode === 'speed';
     const speedName = fast ? 'Fast' : 'Accurate';
     ui.chipLang.textContent = langName;
     ui.chipSpeed.textContent = ` · ${speedName}`;
-    ui.twoLead.textContent = !receipt ? 'Didn’t finish — nothing changed'
+    ui.twoLead.textContent = !receipt ? (this._recognizeFailedLang ? `Couldn’t load ${this._recognizeLangName(this._recognizeFailedLang)} — nothing changed` : 'Didn’t finish — nothing changed')
       : opt.vanillaMode || opt.ignorePdfText ? `✓ Recognized${opt.vanillaMode ? ' with Tesseract' : ''}${opt.ignorePdfText ? ', PDF text ignored' : ''}`
         : '✓ Recognized — text is selectable';
     ui.twoSumText.textContent = `${langName} · ${speedName}`;
@@ -6347,9 +6375,11 @@ class ScribePDFViewer {
       const { hint } = this._modeBannerParts;
       if (run) hint.textContent = '';
       else if (waiting) hint.textContent = WAITING_HINTS[held?.waitingOn ?? 'queue'];
+      else if (pickNote) hint.textContent = pickNote;
       else if (offer.pages === 0) hint.textContent = offer.again ? 'Text is already searchable. Recognize again to replace it.' : 'Text is already selectable on every page';
       else if (!offer.trusted) hint.textContent = 'Searchable text looks incomplete or low-quality. Recognize text to replace it.';
       else hint.textContent = '';
+      hint.classList.toggle('scribe-mode-banner-hint-failed', !run && !waiting && !!this._recognizeLangPickFailure);
     }
     if (waiting) {
       ui.progLabel.textContent = 'Waiting…';
@@ -6386,6 +6416,8 @@ class ScribePDFViewer {
     const sp = this._recognizeSheetParts;
     if (![...sp.select.options].some((o) => o.value === langCode)) sp.select.add(new Option(langCode, langCode));
     sp.select.value = langCode;
+    sp.langNote.textContent = pickNote;
+    sp.langNote.classList.toggle('failed', !!this._recognizeLangPickFailure);
     sp.segFast.classList.toggle('on', fast);
     sp.segFast.setAttribute('aria-pressed', String(fast));
     sp.segAccurate.classList.toggle('on', !fast);
@@ -6940,7 +6972,7 @@ class ScribePDFViewer {
     if (wasShort) setLabels(false);
     this._modeBannerShed = 0;
     const fits = () => banner.scrollWidth <= banner.clientWidth + 0.5;
-    if (fits() && (!hasHint || parts.hint.clientWidth >= MODE_BANNER_HINT_MIN_WIDTH)) return;
+    if (fits() && (!hasHint || parts.hint.clientWidth >= Math.min(MODE_BANNER_HINT_MIN_WIDTH, parts.hint.scrollWidth))) return;
     showHint(false);
     this._modeBannerShed = 1;
     if (fits()) return;
@@ -9760,8 +9792,18 @@ class ScribePDFViewer {
    * @returns {Promise<boolean>} Whether a viewer run recognized pages without aborting or failing, or true once a document-library run is queued.
    */
   async _startRecognition({ again = false, picked = false } = {}) {
-    const held = this.doc ? this._libraryRecognition(this.doc) : null;
-    if (!held) return this._recognizeAll(again);
+    let { doc } = this;
+    const pick = this._recognizeLangPick;
+    if (pick) {
+      const tab = this._tabs.find((t) => t.doc === doc);
+      // `_pickRecognizeLang` adopts the language and clears `_recognizeLangPick` when `pick.loaded` settles, so a non-null value afterward means a newer pick replaced it.
+      if (!(await pick.loaded) || this._recognizeLangPick) return false;
+      if (tab ? !this._tabs.includes(tab) : doc !== this.doc) return false;
+      // A tab's document can be replaced in place while its tab stays open.
+      if (tab) doc = tab.doc;
+    }
+    const held = doc ? this._libraryRecognition(doc) : null;
+    if (!held) return this._recognizeAll(again, doc);
     if (held.tab.preview) {
       held.tab.preview = false;
       this._renderTabs();
@@ -9772,14 +9814,73 @@ class ScribePDFViewer {
   }
 
   /**
-   * Set the active recognition language across the viewer and open document libraries.
+   * Set `code` as the recognition language for the viewer and all open document libraries.
+   * Does not load language data.
    * @param {string} code
    */
-  _pickRecognizeLang(code) {
+  _setRecognizeLang(code) {
     this.scribe.opt.langs = [code];
     this._recognizeLangShow?.(code);
     for (const inst of this._libraryInstances) inst.setRecognizeLangs?.([code]);
     this._syncRecognizeRow();
+  }
+
+  /**
+   * Load language data for `code` and adopt it as the recognition language once loaded.
+   * Failed loads leave the current language unchanged.
+   * @param {string} code
+   */
+  async _pickRecognizeLang(code) {
+    this._recognizeLangPickFailure = null;
+    if (code === (this.scribe.opt.langs?.[0] || 'eng')) {
+      this._recognizeLangPick = null;
+      this._recognizeLangShow?.(code);
+      this._syncRecognizeRow();
+      return;
+    }
+    const pick = {
+      code,
+      slow: false,
+      loaded: gs.loadLangData([code]).then(() => true, (err) => {
+        console.error(`Recognition language ${code} could not be loaded:`, err);
+        return false;
+      }),
+    };
+    this._recognizeLangPick = pick;
+    this._recognizeLangShow?.(code);
+    this._syncRecognizeRow();
+    setTimeout(() => {
+      if (this._recognizeLangPick !== pick) return;
+      pick.slow = true;
+      this._syncRecognizeRow();
+    }, 300);
+    const loaded = await pick.loaded;
+    if (this._recognizeLangPick !== pick) return;
+    this._recognizeLangPick = null;
+    if (loaded) {
+      this._setRecognizeLang(code);
+      return;
+    }
+    // The advice to check the connection is for a language fetched from the CDN, which `langPath` being unset means.
+    const failure = `Couldn’t load ${this._recognizeLangName(code)}.${scribe.opt.langPath === null ? ' Check your internet connection and try again.' : ''}`;
+    this._recognizeLangPickFailure = failure;
+    this._recognizeLangShow?.(this.scribe.opt.langs?.[0] || 'eng');
+    this._syncRecognizeRow();
+    // Fall back to a toast when _shedModeBanner hides the hint to fit the bar or the user closed the phone settings sheet during the load.
+    const hint = this._modeBannerParts?.hint;
+    const said = (hint?.textContent === failure && hint.getClientRects().length > 0) || !!this._recognizeSheetElem?.classList.contains('open');
+    if (!said) this._showToast(failure);
+  }
+
+  /**
+   * Return the display name shown in the Recognize Text controls for a language code.
+   * Falls back to `code` if the language is not in the menu.
+   * @param {string} code
+   * @returns {string}
+   */
+  // eslint-disable-next-line class-methods-use-this
+  _recognizeLangName(code) {
+    return (RECOGNIZE_LANGS.find(([listed]) => listed === code) || [code, code])[1];
   }
 
   /**
@@ -9851,6 +9952,7 @@ class ScribePDFViewer {
    */
   _showRunBegun(run) {
     if (this._recognizeFailedDoc === run.doc) this._recognizeFailedDoc = null;
+    this._recognizeLangPickFailure = null;
     this._closeRecognizeSheet();
     this.pdfViewerElem.classList.add('scribe-recog-alive');
     // The desktop toolbar line runs from a 0.04 sliver to 0.9, reserving the last tenth for the compare/optimize tail (no page index), which the snap-to-full fills on success.
@@ -9951,10 +10053,10 @@ class ScribePDFViewer {
    * Run text recognition on a standalone document open in this viewer.
    * Documents belonging to a document library go through the document library queue instead.
    * @param {boolean} [again] - Re-recognize pages that already have a kept OCR layer.
+   * @param {?import('../../js/containers/scribeDoc.js').ScribeDoc} [doc] - The lane's document when omitted.
    * @returns {Promise<boolean>} Whether pages were recognized without aborting or failing.
    */
-  async _recognizeAll(again = false) {
-    const { doc } = this;
+  async _recognizeAll(again = false, doc = this.doc) {
     if (!doc || doc.pageMetrics.length === 0 || this._recognizeRun) return false;
     const opt = this.scribe.opt;
     const runSig = this._recognizeRunSig();
@@ -10015,9 +10117,14 @@ class ScribePDFViewer {
       } else {
         console.error('OCR failed:', err);
         this._recognizeFailedDoc = doc;
+        this._recognizeFailedLang = err?.name === 'LanguageLoadError' ? (err.langs?.[0] ?? (opt.langs?.[0] || 'eng')) : null;
         // A banner, since recognition is a long async job the user may have stepped away from, except while the phone's row can carry the failure itself.
         const inRow = this._phoneUi && this.doc === doc && !!this._recognizeTool && this._modeBannerBtn === this._recognizeTool.toolbarElem;
-        if (!inRow) this._showBanner('Text recognition didn’t finish. The document was left unchanged.');
+        if (!inRow) {
+          this._showBanner(this._recognizeFailedLang
+            ? `Text recognition couldn’t start because ${this._recognizeLangName(this._recognizeFailedLang)} couldn’t be loaded.${scribe.opt.langPath === null ? ' Check your internet connection and try again.' : ''}`
+            : 'Text recognition didn’t finish. The document was left unchanged.');
+        }
       }
     } finally {
       doc.progressHandler = prevProgress;

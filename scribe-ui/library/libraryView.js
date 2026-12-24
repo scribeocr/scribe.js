@@ -8336,7 +8336,9 @@ export function createLibraryInstance(viewer, opts) {
     // Check ocrQueued so a canceled recognition task leaves the path bar before its in-flight run finishes aborting.
     // Match finished so a completed run stays in the path bar until onDocDone.
     const finished = ingest?.recognized?.outcome === 'done' ? ingest.recognized.relPath : null;
-    const recognizing = ingest?.inFlight.find((t) => t.kind === 'recognize' && (!!manifest?.docs[t.relPath]?.ocrQueued || t.relPath === finished)) ?? null;
+    // Exclude tasks back in recognizeLane because a language-load failure re-queues the task before it leaves inFlight.
+    const recognizing = ingest?.inFlight.find((t) => t.kind === 'recognize' && (!!manifest?.docs[t.relPath]?.ocrQueued || t.relPath === finished)
+      && !ingest.recognizeLane.some((r) => r.relPath === t.relPath)) ?? null;
     // Exclude queueRun.lastDone because a finished task stays in inFlight with ocrQueued cleared during onDocDone until ingest removes it.
     const aborting = !recognizing && !!ingest?.inFlight.some((t) => t.kind === 'recognize' && t.relPath !== queueRun.lastDone);
     const task = ingest?.inFlight.filter((t) => t.kind !== 'recognize').pop() ?? null;
@@ -10460,7 +10462,8 @@ export function createLibraryInstance(viewer, opts) {
     }
     // The root folder was closed, or another opened, while this one was being read.
     if (store !== s) return;
-    if (manifest.recognizeLangs?.length) viewer._pickRecognizeLang(manifest.recognizeLangs[0]);
+    // Adopt the manifest language immediately instead of calling _pickRecognizeLang, whose async load would let the queue below start runs in the previous language.
+    if (manifest.recognizeLangs?.length) viewer._setRecognizeLang(manifest.recognizeLangs[0]);
     ingest = new LibraryIngest(store, manifest, {
       engine,
       onProgress: ({
@@ -10607,6 +10610,16 @@ export function createLibraryInstance(viewer, opts) {
             } else if (recognized.outcome === 'failed') {
               if (!queueRun.failed.includes(relPath)) queueRun.failed.push(relPath);
               noticeFailures(queueRun, false);
+            } else if (recognized.outcome === 'no-language') {
+              viewer._showBanner(`Recognition is paused because ${viewer._recognizeLangName(recognized.lang)} couldn’t be loaded.`, {
+                actions: [{
+                  label: 'Resume',
+                  onClick: () => {
+                    viewer._hideBanner();
+                    setRecognitionPaused(false);
+                  },
+                }],
+              });
             }
           }
           const tab = doneEntry?.hash ? viewer._tabs.find((t) => t.libraryHash === doneEntry.hash && ownsTab(t)) : null;

@@ -285,6 +285,8 @@ active layer.
 | `mode` | `'speed' \| 'quality'` | `'quality'` | Convenience mode (`speed` -> LSTM, `quality` -> Legacy). |
 | `langs` | `Array<string>` | `['eng']` | Languages in the document. |
 | `modeAdv` | `'lstm' \| 'legacy' \| 'combined'` | `'combined'` | Engine selection. Overrides `mode`. |
+| `ocrPages` | `'all' \| 'auto' \| 'autoShallow' \| 'autoDeep' \| 'none' \| Array<boolean>` | `ScribeDoc.defaults.ocrPages` (`'all'`) | Which pages to send to OCR: `'autoShallow'` runs OCR only on scanned pages and pages with broken font encodings; `'autoDeep'` (alias `'auto'`) also checks pages whose inline images or vector paths may contain text; `'none'` skips OCR; `'all'` runs OCR on every page; or pass a boolean array indexed by 0-based page number. In automatic modes on text-native PDFs (or PDFs with a kept OCR layer), OCR replaces a page's text only when it finds text missing from the PDF layer. |
+| `minOcrLayerAccuracy` | `number \| null` | `ScribeDoc.defaults.minOcrLayerAccuracy` (`null`) | Minimum estimated word accuracy (`0`–`1`) required to keep an existing OCR text layer. Layers scoring below this threshold (or containing under 50 words) are re-recognized, while detected non-English or non-Latin layers are kept as-is (see [`OcrLayerQuality`](#ocrlayerquality)). Applies only when `langs` is `['eng']` and `ocrPages` is automatic (or omitted, which defaults `ocrPages` to `'autoShallow'`). |
 | `combineMode` | `'conf' \| 'data' \| 'none'` | `'data'` | How to combine with existing OCR data. |
 | `vanillaMode` | `boolean` | `false` | Use the unmodified Tesseract.js model. |
 | `config` | `Object<string, string>` | `{}` | Raw Tesseract config parameters. |
@@ -293,6 +295,16 @@ active layer.
 | `signal` | `AbortSignal` | — | Cancel a custom-model run; completed pages are preserved. |
 
 Returns `Promise<void>`. (Async)
+
+#### `doc.estimateOcrLayerQuality(options?)`
+
+Estimate the word accuracy of an English PDF's existing OCR text layer without running recognition. Detected text in common non-English Latin-script languages returns `status: 'not-english'` without a score; undetected or other Latin-script text is scored against English.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `options.minAccuracy` | `number` | `0.93` | Accuracy threshold (`0`–`1`) used to compute `belowMinAccuracy`. |
+
+Returns `Promise<OcrLayerQuality>` (see [`OcrLayerQuality`](#ocrlayerquality)). (Async)
 
 #### `doc.compareOCR(layerA, layerB, options?, progressCallback?)`
 
@@ -508,6 +520,20 @@ For a page made from an image file, `dims` is the picture's displayed size, with
 | `xmlMode` | `Array<boolean>` | Whether OCR data exists per page. |
 | `pageCount` | `number` | Total pages. |
 | `inputFileNames` | `Array<string>` | Source file names. |
+
+### OcrLayerQuality
+
+The result of [`doc.estimateOcrLayerQuality`](#docestimateocrlayerqualityoptions). The nullable fields are `null` unless `status` is `'scored'`.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `status` | `'scored' \| 'out-of-scope' \| 'no-layer' \| 'already-recognized' \| 'too-little-text' \| 'unsupported-script' \| 'not-english'` | `'scored'` when an estimate was produced; otherwise why none was (`'out-of-scope'` when the input is not a PDF with invisible text over a graphic, `'no-layer'` when the PDF text layer was not retained on import, `'already-recognized'` when another text layer already exists, `'too-little-text'` under 50 kept words, `'unsupported-script'` for non-Latin scripts, or `'not-english'` for detected non-English text). |
+| `estimatedAccuracy` | `number \| null` | Estimated word accuracy from `0` to `1`. |
+| `belowMinAccuracy` | `boolean \| null` | Whether `estimatedAccuracy` is below `minAccuracy`. |
+| `pages` | `number` | Pages with invisible text over a graphic. |
+| `words` | `number` | Invisible words kept on those pages. |
+| `tableShare` | `number \| null` | Share of kept words inside detected tables (`0`–`1`). |
+| `adjustedScore` | `number \| null` | Model log-odds score adjusted for table content. |
 
 ### SortedInputFiles
 

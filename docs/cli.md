@@ -65,9 +65,12 @@ which it lays out onto pages before writing the requested format. This is single
 | `-o, --output <dir>` | `recognize`, `overlay`, `debug` | Output directory. |
 | `-v, --vis` | `recognize`, `overlay` | Print OCR text visibly, colored by confidence. |
 | `-h, --hocr` | `recognize` | Also write intermediate `.hocr`. |
+| `--ocr-pages <mode>` | `recognize` | Which pages to OCR: `all`, `auto` (alias for `autoDeep`), `autoShallow`, `autoDeep`, `none`. Default `autoShallow`. |
+| `--min-ocr-accuracy <share>` | `recognize` | Keep an existing OCR text layer unless it has under 50 words or its estimated word accuracy (`0`–`1`) falls below this threshold (detected non-English and non-Latin layers are kept without scoring). Applies only with `--lang eng` and automatic `--ocr-pages` modes. Off by default. |
 | `-c, --conf` | `overlay` | Print the average confidence metric. |
 | `--robust` | `overlay` | Confidence by re-running OCR rather than trusting provided data. |
 | `-w, --workers <n>` | `check`, `eval`, `overlay`, `recognize` | Worker count (default up to 8). |
+| `--lang <codes>` | `check`, `eval`, `overlay`, `recognize` | Built-in OCR language code(s) joined by `+` (e.g. `deu`, `eng+fra`). Default `eng` (requires `--robust` on `overlay`; incompatible with `--model`). |
 | `--model <name>` | `recognize` | Use a cloud recognition model instead of the built-in Tesseract engine. See [Cloud models](#cloud-models). |
 | `-O, --model-option <key=value>` | `recognize` | Option forwarded to the cloud model. Repeatable. Coerces `true`/`false`/numbers, and comma-separated values to arrays. |
 | `--local-adapters` | `recognize` | Resolve `--model` from this repo's `cloud-adapters/` tree instead of npm. For running from a scribe.js checkout. Also enabled by `SCRIBE_LOCAL_ADAPTERS=1`. |
@@ -126,6 +129,9 @@ npx scribe overlay input.pdf input.hocr --output ./out
 
 # Detect whether a PDF needs OCR
 npx scribe type input.pdf
+
+# Recognize a German scan with the German language data
+npx scribe recognize input.pdf --lang deu
 
 # Render every page of a PDF to PNG images in ./out (one file per page)
 npx scribe render input.pdf ./out --dpi 300

@@ -2385,6 +2385,11 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-recog-selwrap svg { position: absolute; right: 2px; top: 50%; width: 14px; height: 14px; transform: translateY(-50%); color: var(--scribe-ink-3); pointer-events: none; }
     .${r} .scribe-recog-row .scribe-sheet-seg { margin-left: auto; }
     .${r} .scribe-recog-row .scribe-sheet-seg button:disabled { opacity: .45; cursor: default; }
+    /* The note keeps the rows' 16px inset, and takes no room while it has nothing to say. */
+    .${r} .scribe-recog-note { padding: 0 16px 10px; font-size: 13px; line-height: 1.4; color: var(--scribe-ink-2); }
+    .${r} .scribe-recog-note:empty { display: none; }
+    /* Full ink, since the danger red falls under 4.5:1 at this size. */
+    .${r} .scribe-recog-note.failed { color: var(--scribe-ink); }
     @media (prefers-reduced-motion: reduce) {
       .${r} .scribe-recog-track.alive::after { content: none; }
       .${r} .scribe-recog-track > i { transition: none; }
@@ -5375,6 +5380,8 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     }
     .${r} .scribe-mode-banner-exit { display: inline-flex; align-items: center; flex: none; }
     .${r} .scribe-mode-banner-hint-armed { color: var(--scribe-accent); font-weight: 600; }
+    /* Full ink, since the danger red reaches only 3.9:1 on the bar's tint. */
+    .${r} .scribe-mode-banner-hint-failed { color: var(--scribe-ink); }
     .${r} .scribe-mode-banner-discard { font-weight: 600; }
     .${r} .scribe-mode-banner-save:disabled { color: var(--scribe-ink-3); cursor: default; }
     .${r} .scribe-mode-banner-save:disabled kbd { opacity: .6; }

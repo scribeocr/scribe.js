@@ -432,8 +432,14 @@ export const detectPDFTypeCLI = async (pdfFile, outputPath, options) => {
  * @param {boolean} [options.conf]
  * @param {boolean} [options.vis]
  * @param {number} [options.workers]
+ * @param {string[]} [options.lang] - Languages for the recognition run of `robust`.
  */
 export const overlayCLI = async (files, options) => {
+  if (options.lang && !options.robust) {
+    console.error('--lang applies to overlay only with --robust, which is what runs recognition.');
+    process.exitCode = 1;
+    return;
+  }
   options.overlayMode = options.vis ? 'proof' : 'invis';
   await overlay(files, options.output, options);
   process.exitCode = 0;
@@ -445,6 +451,16 @@ export const overlayCLI = async (files, options) => {
  * @param {*} options
  */
 export const recognizeCLI = async (files, options) => {
+  if (options.lang && options.model) {
+    console.error('--lang sets the language of the built-in engine, so it cannot be combined with --model. Pass a cloud model its own language options with -O.');
+    process.exitCode = 1;
+    return;
+  }
+  if (options.minOcrAccuracy !== undefined && options.lang && options.lang.join('+') !== 'eng') {
+    console.error(`--min-ocr-accuracy estimates English text alone, so it cannot be combined with --lang ${options.lang.join('+')}.`);
+    process.exitCode = 1;
+    return;
+  }
   options.overlayMode = options.vis ? 'proof' : 'invis';
   if (options.model) {
     try {

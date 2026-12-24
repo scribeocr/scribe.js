@@ -4,8 +4,6 @@ import {
 import { scribe } from '../pdf-viewer.js';
 import { shortcutLabel } from '../../js/platform.js';
 
-// The packaged app ships English OCR data (see build.sh), so recognition works offline.
-// A repo checkout run with `npm start` has no such directory, and keeps the CDN default.
 if (window.electronAPI.isPackaged) scribe.opt.langPath = 'app://bundle/lang';
 
 // Controls move in and out of the start and end zones at runtime, so the exemption covers whatever is in a zone rather than a fixed list of the controls present today.

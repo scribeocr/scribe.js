@@ -212,7 +212,9 @@ export class LibraryIngest {
     this.recognizing = null;
     /**
      * How the last recognition task ended, for the view to read at `onDocDone`.
-     * @type {?{relPath: string, outcome: 'done'|'stopped'|'failed'}}
+     * `'no-language'` means language data for `lang` failed to load while the queue still uses it.
+     * In that case the document stays queued and the queue pauses.
+     * @type {?({relPath: string, outcome: 'done'|'stopped'|'failed'} | {relPath: string, outcome: 'no-language', lang: string})}
      */
     this.recognized = null;
     /**
@@ -1308,7 +1310,24 @@ export class LibraryIngest {
       delete entry.ocrAuto;
       this.recognized = { relPath, outcome: 'done' };
     } catch (err) {
-      if (stalled || !(err instanceof Error && err.name === 'AbortError')) {
+      // An aborted run can still reject with a non-AbortError, so check the signal before handling language or task errors.
+      const canceled = controller.signal.aborted && !stalled;
+      if (!canceled && err instanceof Error && err.name === 'LanguageLoadError') {
+        const langs = this.langs?.() ?? ['eng'];
+        const lang = (/** @type {Error & {langs?: string[]}} */ (err).langs ?? langs).find((code) => langs.includes(code));
+        this.recognizeLane.unshift({
+          relPath, kind: 'recognize', auto: !!entry.ocrAuto, urgent: !!this.inFlight.find((t) => t.kind === 'recognize' && t.relPath === relPath)?.urgent, run,
+        });
+        this.recognizeDone--;
+        if (lang === undefined) {
+          this.recognized = { relPath, outcome: 'stopped' };
+        } else {
+          // Clear urgent flags because urgent tasks bypass recognizePaused and would keep retrying the failed language load.
+          for (const task of this.recognizeLane) task.urgent = false;
+          this.manifest.recognizePaused = true;
+          this.recognized = { relPath, outcome: 'no-language', lang };
+        }
+      } else if (!canceled && (stalled || !(err instanceof Error && err.name === 'AbortError'))) {
         // controller.abort() runs before the timer rejects, so Promise.race can receive AbortError and lose the timeout message.
         entry.ocrError = stalled ? `No page finished in ${Math.round(LibraryIngest.stallTimeoutMs / 1000)}s.` : err instanceof Error ? err.message : String(err);
         delete entry.ocrQueued;
