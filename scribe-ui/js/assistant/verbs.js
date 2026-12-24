@@ -588,7 +588,7 @@ export const VERBS = [
         return { isError: true, result: { error: 'Fewer than 3 usable headings were detected, so no bookmarks were generated. The document may not be a text-native PDF.' } };
       }
       const prev = doc.replaceOutline(nestHeadingOutline(candidates));
-      if (host.viewer.doc === doc) host.app._bookmarksPanel?.rebuild();
+      if (host.viewer.doc === doc) host.viewer.onPageEditCallback?.();
       return {
         result: { bookmarksAdded: candidates.length, replacedPrevious: prev.length },
         receipt: {
@@ -598,7 +598,7 @@ export const VERBS = [
             label: 'Remove generated bookmarks',
             run: () => {
               doc.replaceOutline(prev);
-              if (host.viewer.doc === doc) host.app._bookmarksPanel?.rebuild();
+              if (host.viewer.doc === doc) host.viewer.onPageEditCallback?.();
             },
           },
         },

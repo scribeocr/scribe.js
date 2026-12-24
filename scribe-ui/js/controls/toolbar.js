@@ -37,6 +37,18 @@ export function makeIconButton(label, svgInnerHTML, ariaLabel) {
   return el;
 }
 
+/**
+ * Set the disabled state and focusability of `el`.
+ * @param {?HTMLElement} el
+ * @param {boolean} off
+ */
+export function dim(el, off) {
+  if (!el) return;
+  el.classList.toggle('disabled', off);
+  el.ariaDisabled = off ? 'true' : 'false';
+  el.tabIndex = off ? -1 : 0;
+}
+
 /** @returns {HTMLSpanElement} A thin vertical toolbar separator. */
 export function makeSeparator() {
   const sep = document.createElement('span');
@@ -477,16 +489,15 @@ export function createOpenControls(scribe, rootElem, onFiles, openPicker = null)
 
 /**
  * Build the far-left app menu: a hamburger button whose dropdown collects document- and app-level actions.
- * @param {string} rootClass - The owning app's root class, unused today but kept for symmetry with the other factories.
+ * @param {string} rootClass - The owning app's root class, whose element bounds the flyouts.
  * @returns {{
  *   menuWrap: HTMLSpanElement, triggerElem: HTMLSpanElement, menuElem: HTMLDivElement,
  *   addAction: (label: string, iconSvg: string, onClick: () => void, accel?: string) => HTMLDivElement,
  *   addToggle: (label: string, iconSvg: string, getState: () => boolean, onToggle: () => void) => { item: HTMLDivElement, sync: () => void, remove: () => void },
- *   addSubmenu: (label: string, iconSvg: string) => { wrap: HTMLDivElement, setItems: (rows: Array<'sep' | { label: string, onClick: () => void, onRemove?: () => void }>) => void },
- *   addSeparator: () => HTMLDivElement, close: () => void, destroy: () => void,
+ *   addSubmenu: (label: string, iconSvg: string) => { row: HTMLDivElement, setItems: (rows: Array<'sep' | { label: string, onClick: () => void, onRemove?: () => void }>) => void },
+ *   addSeparator: () => HTMLDivElement, closeFlyout: () => void, close: () => void, destroy: () => void,
  * }}
  */
-// eslint-disable-next-line no-unused-vars
 export function createAppMenu(rootClass) {
   const menuWrap = document.createElement('span');
   menuWrap.className = 'scribe-app-menu-wrap';
@@ -496,6 +507,44 @@ export function createAppMenu(rootClass) {
   menuElem.className = 'scribe-app-menu';
   menuElem.style.display = 'none';
   menuWrap.append(triggerElem, menuElem);
+
+  /**
+   * The open flyout, or null.
+   * @type {?{wrap: HTMLDivElement, row: HTMLDivElement, pinned: boolean}}
+   */
+  let flyout = null;
+  const closeFlyout = () => {
+    if (!flyout) return;
+    flyout.wrap.classList.remove('sub-open');
+    flyout = null;
+    window.removeEventListener('scroll', onFlyoutScroll, true);
+    window.removeEventListener('resize', closeFlyout);
+    window.removeEventListener('keydown', onFlyoutKey, true);
+  };
+  /**
+   * Close the flyout when the menu or the host page scrolls its row away from its fixed coordinates.
+   * @param {Event} e
+   */
+  function onFlyoutScroll(e) {
+    if (flyout && (!(e.target instanceof Node) || e.target.contains(flyout.wrap))) closeFlyout();
+  }
+  /**
+   * Close the flyout alone on Escape or the left arrow.
+   * This runs on `window`, before the dropdown's document listener would close the whole menu.
+   * @param {KeyboardEvent} e
+   */
+  function onFlyoutKey(e) {
+    if (!flyout || (e.key !== 'Escape' && e.key !== 'ArrowLeft')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const { row } = flyout;
+    closeFlyout();
+    row.focus();
+  }
+
+  menuElem.addEventListener('click', (e) => {
+    if (/** @type {Element} */ (e.target).closest('.scribe-app-menu-item.disabled')) e.stopPropagation();
+  }, true);
 
   /** @type {Array<() => void>} Toggle-item sync functions. */
   const toggleSyncs = [];
@@ -509,7 +558,7 @@ export function createAppMenu(rootClass) {
     hide: () => {
       menuElem.style.display = 'none';
       triggerElem.classList.remove('active');
-      for (const w of menuElem.querySelectorAll('.scribe-app-menu-subwrap.sub-open')) w.classList.remove('sub-open');
+      closeFlyout();
     },
     rows: '.scribe-app-menu-item',
   });
@@ -544,6 +593,8 @@ export function createAppMenu(rootClass) {
   const addSubmenu = (label, iconSvg) => {
     const wrap = document.createElement('div');
     wrap.className = 'scribe-app-menu-subwrap';
+    // Keep hidden until the first `setItems` call, since this viewer may have no source for the submenu.
+    wrap.style.display = 'none';
     const row = makeRow(label, iconSvg);
     const chev = document.createElement('span');
     chev.className = 'scribe-app-menu-subchev';
@@ -552,10 +603,46 @@ export function createAppMenu(rootClass) {
     const sub = document.createElement('div');
     sub.className = 'scribe-app-menu scribe-app-menu-sub';
     wrap.append(row, sub);
-    // Click as well as hover, for keyboards and touch.
-    row.addEventListener('click', (e) => { e.stopPropagation(); wrap.classList.toggle('sub-open'); });
-    wrap.addEventListener('mouseenter', () => wrap.classList.add('sub-open'));
-    wrap.addEventListener('mouseleave', () => wrap.classList.remove('sub-open'));
+    /** @param {boolean} pinned */
+    const openFlyout = (pinned) => {
+      if (row.classList.contains('disabled')) return;
+      if (flyout?.wrap === wrap) {
+        flyout.pinned ||= pinned;
+        return;
+      }
+      closeFlyout();
+      flyout = { wrap, row, pinned };
+      wrap.classList.add('sub-open');
+      window.addEventListener('scroll', onFlyoutScroll, true);
+      window.addEventListener('resize', closeFlyout);
+      window.addEventListener('keydown', onFlyoutKey, true);
+
+      const at = row.getBoundingClientRect();
+      const menu = menuElem.getBoundingClientRect();
+      const root = menuWrap.closest(`.${rootClass}`)?.getBoundingClientRect() ?? new DOMRect(0, 0, window.innerWidth, window.innerHeight);
+      // The phone's menu rises from the dock, so its flyout ends level with the menu instead of covering the dock.
+      const rises = triggerElem.getBoundingClientRect().top >= menu.bottom;
+      const left = Math.max(root.left, 0) + 4;
+      const right = Math.min(root.right, window.innerWidth) - 4;
+      const beside = at.right - 6;
+      const top = Math.max(rises ? root.top + 4 : menu.top, 4);
+      const bottom = Math.min(rises ? menu.bottom : root.bottom - 4, window.innerHeight - 4);
+      Object.assign(sub.style, {
+        left: '0px', top: '0px', maxWidth: `${right - beside}px`, maxHeight: `${bottom - top}px`,
+      });
+      // A transform in the host page moves the origin of fixed coordinates, so the offsets start from where 0,0 landed.
+      const box = sub.getBoundingClientRect();
+      sub.style.left = `${Math.round(Math.max(left, Math.min(beside, right - box.width)) - box.left)}px`;
+      sub.style.top = `${Math.round(Math.max(top, Math.min(at.top - 5, bottom - box.height)) - box.top)}px`;
+    };
+    row.addEventListener('click', (e) => {
+      e.stopPropagation();
+      // A key press or a drag release arrives as a scripted click, whose detail is 0, and only ever opens.
+      if (e.detail > 0 && flyout?.wrap === wrap && flyout.pinned) closeFlyout();
+      else openFlyout(true);
+    });
+    wrap.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') openFlyout(false); });
+    wrap.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch' && flyout?.wrap === wrap && !flyout.pinned) closeFlyout(); });
     const setItems = (rows) => {
       sub.textContent = '';
       for (const r of rows) {
@@ -569,7 +656,10 @@ export function createAppMenu(rootClass) {
         item.className = 'scribe-app-menu-item';
         item.role = 'button';
         item.tabIndex = 0;
-        item.textContent = r.label;
+        const text = document.createElement('span');
+        text.className = 'scribe-app-menu-text';
+        text.textContent = r.label;
+        item.appendChild(text);
         item.addEventListener('mousedown', (e) => e.preventDefault());
         item.addEventListener('click', (e) => { e.stopPropagation(); dropdown.close(); r.onClick(); });
         if (r.onRemove) {
@@ -586,12 +676,12 @@ export function createAppMenu(rootClass) {
         }
         sub.appendChild(item);
       }
-      // An empty submenu hides its whole row rather than opening onto nothing.
-      wrap.style.display = rows.length ? '' : 'none';
+      wrap.style.display = '';
+      dim(row, rows.length === 0);
+      if (rows.length === 0 && flyout?.wrap === wrap) closeFlyout();
     };
-    setItems([]);
     menuElem.appendChild(wrap);
-    return { wrap, setItems };
+    return { row, setItems };
   };
 
   const addToggle = (label, iconSvg, getState, onToggle) => {
@@ -622,7 +712,7 @@ export function createAppMenu(rootClass) {
   };
 
   return {
-    menuWrap, triggerElem, menuElem, addAction, addToggle, addSubmenu, addSeparator, close: dropdown.close, destroy: dropdown.destroy,
+    menuWrap, triggerElem, menuElem, addAction, addToggle, addSubmenu, addSeparator, closeFlyout, close: dropdown.close, destroy: dropdown.destroy,
   };
 }
 
@@ -2015,6 +2105,9 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       left: 0;
       z-index: 30;
       min-width: 214px;
+      max-height: var(--scribe-menu-max, calc(100dvh - 140px));
+      overflow-x: hidden;
+      overflow-y: auto;
       ${MENU_PLATE_CSS}
     }
     .${r} .scribe-app-menu-item {
@@ -2032,15 +2125,17 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-app-menu-item.busy { opacity: .6; pointer-events: none; }
     .${r} .scribe-app-menu-item.disabled { color: var(--scribe-ink-3); cursor: default; }
     .${r} .scribe-app-menu-item.disabled:hover { background: none; }
+    .${r} .scribe-app-menu-item.disabled .scribe-app-menu-ic { color: inherit; }
+    .${r} .scribe-app-menu-item.disabled .scribe-app-menu-switch { opacity: .45; }
     .${r} .scribe-app-menu-accel { margin-left: auto; padding-left: 26px; font-size: 12px; color: var(--scribe-ink-3); }
     .${r} .scribe-app-menu-item[data-why]::after { content: attr(data-why); margin-left: auto; padding-left: 26px; font-size: 12px; color: var(--scribe-ink-3); }
     .${r} .scribe-app-menu-item[data-why] .scribe-app-menu-accel { display: none; }
     .${r} .scribe-app-menu-subwrap { position: relative; }
     .${r} .scribe-app-menu-subchev { margin-left: auto; padding-left: 26px; font-size: 14px; line-height: 1; color: var(--scribe-ink-3); }
-    .${r} .scribe-app-menu-sub { display: none; left: calc(100% - 6px); top: -5px; min-width: 190px; }
+    /* Fixed, since the menu's own overflow would clip it. */
+    .${r} .scribe-app-menu-sub { display: none; position: fixed; min-width: 190px; }
     .${r} .scribe-app-menu-subwrap.sub-open .scribe-app-menu-sub { display: block; }
-    .${r} .scribe-app-menu-subwrap.disabled { pointer-events: none; }
-    .${r} .scribe-app-menu-subwrap.disabled .scribe-app-menu-item { color: var(--scribe-ink-3); }
+    .${r} .scribe-app-menu-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
     .${r} .scribe-fs-pal { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 30;
       background: var(--scribe-surface); border: 1px solid var(--scribe-line); border-radius: 10px;
@@ -2221,13 +2316,10 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r} .scribe-dock .btn-group span { font-size: 16px !important; min-width: 0 !important; padding-left: 0 !important; }
     .${r} .scribe-dock .btn-group .scribe-page-sep { color: var(--scribe-ink-3); font-weight: 500; margin: 0 5px; }
 
-    /* The app menu opens upward from the dock.
-       The app sets --scribe-phone-menu-max to the height above the dock, so a long menu scrolls in place instead of leaving the top edge. */
-    .${r}.scribe-phone .scribe-app-menu {
+    /* The app menu opens upward from the dock. */
+    .${r}.scribe-phone .scribe-app-menu-wrap > .scribe-app-menu {
       top: auto;
       bottom: calc(100% + 10px);
-      max-height: var(--scribe-phone-menu-max, calc(100dvh - 140px));
-      overflow-y: auto;
     }
 
     /* Phone find bar: a full-width surface at the bottom, the mobile convention of sitting just above the keyboard.

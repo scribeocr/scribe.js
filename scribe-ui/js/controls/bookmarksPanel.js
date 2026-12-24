@@ -509,7 +509,10 @@ export function createBookmarksPanel(scribe, {
   }
 
   /** Re-render after an edit. The doc verbs already recorded it for undo/redo. */
-  function afterEdit() { rebuild(); }
+  function afterEdit() {
+    if (scribe.onPageEditCallback) scribe.onPageEditCallback();
+    else rebuild();
+  }
 
   /**
    * After an add, scroll the new row into view and put it straight into rename mode.

@@ -23,7 +23,7 @@ import {
 } from '../js/viewerCanvasInteraction.js';
 import {
   addControlStyles, makeToolbarShell, makeSeparator, makeIconButton, createPageNav, createZoomControls, createRotateControls, createPrintControls, createOpenControls, createTabStrip, createSearchBar,
-  createAppMenu, OPEN_SVG, PRINT_SVG, RECENT_SVG,
+  createAppMenu, dim, OPEN_SVG, PRINT_SVG, RECENT_SVG,
 } from '../js/controls/toolbar.js';
 import { barIcon, slotIcon } from '../js/controls/icons.js';
 import { createRecents } from '../js/controls/recents.js';
@@ -1359,7 +1359,7 @@ class ScribePDFViewer {
       appMenu.menuWrap.append(open.openControls, print.printControls);
       /**
        * The app's command handlers by id, shared between the in-window app menu and a desktop shell's native menus.
-       * The document commands refuse while a surface covers the document, since a shell's menu state lags a surface change by a message and a grayed in-window row still fires.
+       * The document commands refuse while a surface covers the document, since a shell's menu state lags a surface change by a message.
        * @type {Object<string, () => (void | Promise<void>)>}
        */
       this._menuCommands = {
@@ -1401,10 +1401,11 @@ class ScribePDFViewer {
       this._menuCommands.compare = () => { if (!this._frontSurface()) this._compareTool?.toolbarElem.click(); };
       this._compareMenuRow = appMenu.addAction('Compare Versions', ICON_COMPARE, this._menuCommands.compare);
       // Touch-only rows re-homing the controls the touch layouts drop from the bar.
-      appMenu.addAction('Rotate left', ICON_ROTATE_LEFT, this._menuCommands['rotate-left'])
-        .classList.add('scribe-touch-row');
-      appMenu.addAction('Rotate right', ICON_ROTATE_RIGHT, this._menuCommands['rotate-right'])
-        .classList.add('scribe-touch-row');
+      this._rotateRows = [
+        appMenu.addAction('Rotate left', ICON_ROTATE_LEFT, this._menuCommands['rotate-left']),
+        appMenu.addAction('Rotate right', ICON_ROTATE_RIGHT, this._menuCommands['rotate-right']),
+      ];
+      for (const row of this._rotateRows) row.classList.add('scribe-touch-row');
       if (DEBUG_MENU) {
         import('../js/controls/debugMenu.js')
           .then(({ installDebugMenu }) => installDebugMenu(appMenu, this.scribe, (files) => this.openFiles(files), this))
@@ -1601,6 +1602,7 @@ class ScribePDFViewer {
     this._setPhoneUi(initWidth <= 480 || (this._coarsePointer && initHeight <= 480));
     // _setPhoneUi above early-returns when the layout does not change, so a desktop boot applies the empty-state dimming here.
     this._syncDocGatedControls();
+    this._syncMenuCap();
 
     /** @type {FitMode} The fit both viewers run until Fit Width or Fit Page replaces it. */
     this._fitMode = fit;
@@ -2276,6 +2278,7 @@ class ScribePDFViewer {
         this._modeTrackRow1.insertBefore(this._compareTool.toolbarElem, this._modeTrackChev);
       }
       if (this._compareMenuRow && !this._compareTool) this._compareMenuRow.style.display = 'none';
+      this._compareMenuRow?.classList.add('scribe-phone-hide');
 
       /** @type {?ReturnType<typeof createExportTool>} */
       this._exportTool = null;
@@ -2807,6 +2810,7 @@ class ScribePDFViewer {
 
     if (terminatePrev) prev.close().catch(() => {});
 
+    if (this._editEnabled) this._updateSplitButton();
     // The now-empty viewer disables the desktop shell's document commands.
     this._notifyMenuState();
 
@@ -7142,6 +7146,12 @@ class ScribePDFViewer {
     }
   }
 
+  /** Cap the app menu's height to the available vertical space in the viewer. */
+  _syncMenuCap() {
+    const cap = this._phoneUi && this._dockElem ? Math.max(120, this._height - this._bottomBarsHeight() - 24) : this._height - this.toolbarHeight - 8;
+    this.pdfViewerElem.style.setProperty('--scribe-menu-max', `${cap}px`);
+  }
+
   /** Re-apply the drop zone, canvas and thumbnail-panel sizing from the current dimensions and bar heights. */
   _relayout({ inset: tweenInset = null } = {}) {
     const top = this._topBarsHeight();
@@ -7156,10 +7166,7 @@ class ScribePDFViewer {
       this._paneMsg.style.height = `${this._height - top - this._bottomBarsHeight()}px`;
     }
     if (!this.scribe.scrollContainer) return;
-    // The phone app menu opens upward from the dock, and this cap keeps long menus scrolling in place instead of running off the top edge.
-    if (this._phoneUi && this._dockElem) {
-      this.pdfViewerElem.style.setProperty('--scribe-phone-menu-max', `${Math.max(120, this._height - this._bottomBarsHeight() - 24)}px`);
-    }
+    this._syncMenuCap();
     // The view-switch strip owns a band under the toolbar, and every view starts below it.
     const stripH = (this._sidebarTabsElem && !this._phoneUi) ? SIDEBAR_TABS_HEIGHT : 0;
     const panelTop = top + stripH;
@@ -7701,7 +7708,7 @@ class ScribePDFViewer {
     return {
       docOpen: !!doc,
       split: !!doc && outlineSplitSegments(doc.outline || [], doc.pageMetrics.length).length >= 2,
-      coverEnabled: !front && this.scribe.state.pagesPerRow === 2,
+      coverEnabled: this._coverApplies(),
       coverChecked: !!this.scribe.state.coverAlone,
       darkChecked: this._effectiveTheme() === 'dark',
       fieldsEnabled: !!doc && docHasFormFields(doc),
@@ -7878,6 +7885,7 @@ class ScribePDFViewer {
     this._height = height;
     this.pdfViewerElem.style.width = `${width}px`;
     this.pdfViewerElem.style.height = `${height}px`;
+    this._appMenu?.closeFlyout();
     // Crossing the phone threshold switches the layout before the canvas is re-measured.
     this._setPhoneUi(width <= 480 || (this._coarsePointer && height <= 480));
     this._syncModeOverflow();
@@ -7962,6 +7970,7 @@ class ScribePDFViewer {
    */
   _setPhoneUi(phone) {
     if (phone === this._phoneUi) return;
+    this._appMenu?.close();
     this._phoneUi = phone;
     // Mirrored onto the viewer because the tool modes read it to pick their touch behavior.
     this.scribe._phoneUi = phone;
@@ -9335,21 +9344,10 @@ class ScribePDFViewer {
     const disabled = closed || noPages;
     const activeDisabled = !activeDoc || activeDoc.pageMetrics.length === 0 || front;
     const running = this._modes.activeBtn();
-    /**
-     * Set the disabled state and focusability of `el`.
-     * @param {?HTMLElement} el
-     * @param {boolean} off
-     */
-    const dim = (el, off) => {
-      if (!el) return;
-      el.classList.toggle('disabled', off);
-      el.ariaDisabled = off ? 'true' : 'false';
-      el.tabIndex = off ? -1 : 0;
-    };
     const g = this._rightGroup;
     dim(this._sidebarToggleElem, this._activeGroup === 1 && g ? !g.active : closed);
     dim(this._searchBar?.searchElem ?? null, activeDisabled);
-    for (const el of this._fitRows || []) dim(el, activeDisabled);
+    for (const el of [...(this._fitRows || []), ...(this._rotateRows || [])]) dim(el, activeDisabled);
     for (const el of [
       this._twoPageBtn,
       this._bookmarksPanel?.toggleElem,
@@ -9363,7 +9361,6 @@ class ScribePDFViewer {
       this._printMenuRow,
       this._exportItem,
       this._exportAsItem,
-      this._coverToggleItem,
     ]) dim(el ?? null, disabled && el !== running);
     for (const el of [
       this._thumbnailPanel?.toggleElem,
@@ -9379,6 +9376,7 @@ class ScribePDFViewer {
       else delete el.dataset.why;
     }
 
+    dim(this._coverToggleItem, !this._coverApplies());
     dim(this._fieldsToggleItem, disabled || !docHasFormFields(doc));
 
     const arriving = !!doc && !!(/** @type {typeof doc & ProvisionalDocHooks} */ (doc))._textArriving;
@@ -9401,7 +9399,7 @@ class ScribePDFViewer {
       const comparable = !front && !this._phoneUi && !!this._rightGroup && !sideShown && (docHasWords(docA) ?? true) && (docHasWords(docB) ?? true);
       cmpBtn.dataset.tip = comparable ? 'Compare Versions' : !this._rightGroup || !docB || sideShown ? 'Open the other draft on the right to compare' : 'Both drafts need text to compare';
       dim(cmpBtn, !comparable && cmpBtn !== running);
-      this._compareMenuRow?.classList.toggle('disabled', !comparable);
+      dim(this._compareMenuRow, !comparable);
     }
     const exportBtn = this._exportTool?.toolbarElem;
     if (exportBtn) dim(exportBtn, (disabled || this._phoneUi) && exportBtn !== running);
@@ -9752,13 +9750,11 @@ class ScribePDFViewer {
       this._menuCommands['save-session'] = exportAs('scribe', 'the session');
       const exportAsMenu = appMenu.addSubmenu('Export as…', ICON_EXPORT);
       exportAsMenu.setItems(exportFormats.map(([format, label]) => ({ label, onClick: this._menuCommands[`export-${format}`] })));
-      this._exportAsItem = exportAsMenu.wrap;
+      this._exportAsItem = exportAsMenu.row;
       this._saveSessionItem = appMenu.addAction('Save session (.scribe)', ICON_SESSION, this._menuCommands['save-session']);
 
-      // Separator above Split and Automate, hidden while neither shows (see `_updateSplitButton`).
-      this._appMenuDocSep = appMenu.addSeparator();
+      appMenu.addSeparator();
 
-      // Split the active document into one file per top-level bookmark. Shown only when it would yield 2+ files (see `_updateSplitButton`).
       this._menuCommands.split = async () => {
         const doc = this._frontSurface() ? null : this.doc;
         if (!doc) return;
@@ -9797,8 +9793,7 @@ class ScribePDFViewer {
         appMenu.addAction('Reset zoom', ICON_RESET_ZOOM, this._menuCommands['zoom-reset'], shortcutLabel('0')),
       ];
       for (const row of this._fitRows) row.classList.add('scribe-fit-row');
-      // The row shows only while pages are paired, so it never describes a state that is not on screen.
-      this._menuCommands['cover-alone'] = () => { if (!this._frontSurface()) this._toggleCoverAlone(); };
+      this._menuCommands['cover-alone'] = () => { if (this._coverApplies()) this._toggleCoverAlone(); };
       this._menuCommands['dark-mode'] = () => this._toggleDarkMode();
       this._menuCommands['highlight-fields'] = () => {
         if (this._fieldsToggleItem?.classList.contains('disabled')) return;
@@ -9807,6 +9802,7 @@ class ScribePDFViewer {
       };
       const coverToggle = appMenu.addToggle('Separate cover page', ICON_COVER_ALONE, () => this.scribe.state.coverAlone, this._menuCommands['cover-alone']);
       this._coverToggleItem = coverToggle.item;
+      coverToggle.item.classList.add('scribe-phone-hide');
       this._syncPageLayoutControls();
       appMenu.addToggle('Dark mode', ICON_DARK, () => this._effectiveTheme() === 'dark', this._menuCommands['dark-mode']);
       const fieldsToggle = appMenu.addToggle('Highlight fields', ICON_FIELDS, () => getHighlightFields(), this._menuCommands['highlight-fields']);
@@ -10082,13 +10078,12 @@ class ScribePDFViewer {
     this._recognizeSpeedShow(this.scribe.opt.vanillaMode ? 'speed' : this.scribe.opt.recognizeMode);
   }
 
-  /** Show the Split menu item only when the active document's top-level bookmarks would yield 2+ files. */
+  /** Dim the Split menu item unless the active document's top-level bookmarks would yield 2+ files. */
   _updateSplitButton() {
-    if (this._splitItem && this._appMenuDocSep) {
+    if (this._splitItem) {
       const doc = this._frontSurface() ? null : this.doc;
       const count = doc ? outlineSplitSegments(doc.outline || [], doc.pageMetrics.length).length : 0;
-      this._splitItem.style.display = count >= 2 ? '' : 'none';
-      this._appMenuDocSep.style.display = count >= 2 || this._automateEnabled ? '' : 'none';
+      dim(this._splitItem, count < 2);
     }
     this._notifyMenuState();
   }
@@ -10339,13 +10334,21 @@ class ScribePDFViewer {
     this._setPageLayout(two ? 2 : 1, cover);
   }
 
-  /** Flip book pairing from the app menu's cover row and persist it. */
+  /**
+   * Whether the Separate cover page toggle applies to the current view.
+   * @returns {boolean}
+   */
+  _coverApplies() {
+    const doc = this._frontSurface() ? null : this.doc;
+    return !!doc && doc.pageMetrics.length > 0 && this.scribe.state.pagesPerRow === 2;
+  }
+
+  /** Toggle and persist the separate cover page setting for two-page view. */
   _toggleCoverAlone() {
-    const two = this.scribe.state.pagesPerRow === 2;
     const cover = !this._pageLayoutSetting.endsWith('-cover');
-    this._pageLayoutSetting = two ? (cover ? 'double-cover' : 'double') : (cover ? 'single-cover' : 'single');
+    this._pageLayoutSetting = cover ? 'double-cover' : 'double';
     this._writePageLayoutSetting();
-    if (two) this._setPageLayout(2, cover);
+    this._setPageLayout(2, cover);
   }
 
   /**
@@ -10374,7 +10377,7 @@ class ScribePDFViewer {
   _syncPageLayoutControls() {
     const two = this.scribe.state.pagesPerRow === 2;
     if (this._twoPageBtn) this._twoPageBtn.classList.toggle('active', two);
-    if (this._coverToggleItem) this._coverToggleItem.style.display = two ? '' : 'none';
+    if (this._coverToggleItem) dim(this._coverToggleItem, !this._coverApplies());
     this._syncPageNumDisplay();
     this._notifyMenuState();
   }

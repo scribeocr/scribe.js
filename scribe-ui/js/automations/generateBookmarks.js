@@ -270,7 +270,7 @@ export async function run(host, params, progress) {
 
   progress(0.9, 'Building bookmarks…');
   const prev = doc.replaceOutline(nestHeadingOutline(kept));
-  if (host.viewer.doc === doc) host.app._bookmarksPanel?.rebuild();
+  if (host.viewer.doc === doc) host.viewer.onPageEditCallback?.();
 
   /** @type {Array<import('./registry.js').AutomationOutcomeRow>} */
   const rows = [];
@@ -304,7 +304,7 @@ export async function run(host, params, progress) {
       undoneText: 'Bookmarks restored to the previous set',
       onClick: () => {
         doc.replaceOutline(prev);
-        if (host.viewer.doc === doc) host.app._bookmarksPanel?.rebuild();
+        if (host.viewer.doc === doc) host.viewer.onPageEditCallback?.();
       },
     },
   };
