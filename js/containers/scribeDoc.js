@@ -868,7 +868,7 @@ export class DocHistory {
 
   /**
    * Record the layout edit performed since `snapshotLayout` as one undoable entry.
-   * It also clears the touched pages' `default` flags, which is what stops a later recognition result from replacing user-edited tables, so undo restores the prior flags too.
+   * Clears the `default` flag on a page's regions or tables, whichever changed, as part of the undoable entry.
    * @param {ReturnType<DocHistory['snapshotLayout']>} snap
    * @param {string} label - Description of the edit for the undo timeline, e.g. "Split column".
    */
@@ -880,13 +880,14 @@ export class DocHistory {
     /** @type {Array<number>} */
     const changed = [];
     for (let i = 0; i < list.length; i++) {
-      if (JSON.stringify(capture(list[i])) !== JSON.stringify(before[i])) changed.push(i);
+      const now = capture(list[i]);
+      const regionsChanged = JSON.stringify(now.regions) !== JSON.stringify(before[i].regions);
+      const tablesChanged = JSON.stringify(now.tables) !== JSON.stringify(before[i].tables);
+      if (regionsChanged) doc.layoutRegions.pages[list[i]].default = false;
+      if (tablesChanged) doc.layoutDataTables.pages[list[i]].default = false;
+      if (regionsChanged || tablesChanged) changed.push(i);
     }
     if (changed.length === 0) return;
-    changed.forEach((i) => {
-      doc.layoutRegions.pages[list[i]].default = false;
-      doc.layoutDataTables.pages[list[i]].default = false;
-    });
     const after = changed.map((i) => capture(list[i]));
     // Both directions install fresh clones into the live page wrappers, so page identity survives and the captured states stay pristine across repeated undo and redo cycles.
     const install = (/** @type {number} */ n, /** @type {ReturnType<typeof capture>} */ state) => {

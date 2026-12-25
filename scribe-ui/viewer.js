@@ -1608,6 +1608,14 @@ export class ScribeViewer {
   }
 
   /**
+   * Whether a change to page `n`'s layout boxes has to be drawn now.
+   * @param {number} n
+   */
+  _layoutBoxesShown(n) {
+    return (this.state.layoutMode && this.rowDistance(n, this.state.cp.n) < 2) || this.overlayGroupsRenderIndices.includes(n);
+  }
+
+  /**
    * Pop one entry from the document's unified history and refresh the view to match.
    * @param {'undo'|'redo'} dir
    * @returns {boolean}
@@ -1629,12 +1637,15 @@ export class ScribeViewer {
       return true;
     }
     const pageSet = new Set(res.pages);
+    const boxesShown = new Set(res.pages.filter((n) => this._layoutBoxesShown(n)));
     // A layout repaint replaces the overlay DOM, so live selection handles go stale and are dropped first.
-    const layoutRepaint = (n) => (this.state.layoutMode && this.rowDistance(n, this.state.cp.n) < 2) || this.overlayGroupsRenderIndices.includes(n);
-    if ([...pageSet].some(layoutRepaint)) this.destroyControls();
+    if (boxesShown.size > 0) this.destroyControls();
     // Word edits and restored pages replace the word spans that selection handles attach to, so drop the selection first.
     if (res.surface === 'words' || res.surface === 'content') this.destroyControls();
     for (const n of pageSet) {
+      // Hosts take this as the sign of unsaved work, so it goes out for every page.
+      this.annotationsEdited(n);
+      if (res.surface === 'layout' && !boxesShown.has(n)) continue;
       this.refreshPageRaster(n);
       this.renderWords(n);
       this.renderHighlights(n);
@@ -1644,8 +1655,7 @@ export class ScribeViewer {
       this.renderRedactions(n);
       this.renderModeMarks(n);
       this.renderFormFields(n);
-      this.annotationsEdited(n);
-      if (layoutRepaint(n)) {
+      if (boxesShown.has(n)) {
         layout.renderLayoutBoxes(this, n);
         this.layoutTablesEdited(n);
       }
@@ -1654,6 +1664,8 @@ export class ScribeViewer {
         this.textSel.renderPage(n);
       }
     }
+    // Notify listeners once when no changed page is in view so table lists still refresh.
+    if (res.surface === 'layout' && boxesShown.size === 0) this.layoutTablesEdited(res.pages[0]);
     // The tools rebuild the comments panel directly after annotation edits, so undo makes the same call.
     if (this._rebuildCommentsPanel) this._rebuildCommentsPanel();
     this._editTextRefreshFrames?.();

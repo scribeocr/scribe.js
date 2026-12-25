@@ -243,6 +243,17 @@ describe('insertParsedPage round-trips layout dataTables and restores circular r
     const filling = makeTablesPage(EMPTY_PAGE);
     doc.insertParsedPage(EMPTY_PAGE, wirePage, { engineName, dataTables: filling, mainData: false });
     expect(doc.layoutDataTables.pages[EMPTY_PAGE].tables[0].id, 'a table-bearing result still fills an empty page regardless of mainData').toBe(filling.tables[0].id);
+
+    const regionPage = doc.layoutRegions.pages[TARGET_PAGE];
+    const snap = doc.docHistory.snapshotLayout(doc, [TARGET_PAGE]);
+    const region = new scribe.layout.LayoutRegion(regionPage, 0, {
+      left: 10, top: 5, right: 100, bottom: 15,
+    }, 'exclude');
+    regionPage.boxes[region.id] = region;
+    doc.docHistory.recordLayout(snap, 'Added layout region');
+    const afterRegion = makeTablesPage(TARGET_PAGE);
+    doc.insertParsedPage(TARGET_PAGE, wirePage, { engineName, dataTables: afterRegion });
+    expect(doc.layoutDataTables.pages[TARGET_PAGE].tables[0].id, 'a table-bearing result still replaces the default tables of a page on which only a region was drawn').toBe(afterRegion.tables[0].id);
   });
 
   afterAll(async () => {

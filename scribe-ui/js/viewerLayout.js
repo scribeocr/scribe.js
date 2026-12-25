@@ -467,7 +467,28 @@ export function addLayoutDataTable(viewer, n, box) {
 }
 
 /**
- * Apply the layout regions from one page to range of other pages.
+ * Replace the layout boxes of a range of pages as one undoable step.
+ * @param {import('../viewer.js').ScribeViewer} viewer
+ * @param {number} srcN - Source page number, left unchanged.
+ * @param {number} minN
+ * @param {number} maxN - Inclusive.
+ * @param {string} label - Description of the edit for the undo timeline.
+ * @param {(n: number) => void} replace - Replaces the boxes of page `n` in the document.
+ * @returns {Array<number>} Visible modified pages, or the first modified page when none are visible.
+ */
+function replaceLayoutOnPages(viewer, srcN, minN, maxN, label, replace) {
+  const pages = Array.from({ length: maxN - minN + 1 }, (_, k) => minN + k).filter((n) => n !== srcN);
+  if (viewer.CanvasSelection.getUiLayoutBoxes().some(({ layoutBox }) => pages.includes(('table' in layoutBox ? layoutBox.table : layoutBox).page.n))) viewer.destroyControls();
+  const snap = viewer.doc.docHistory.snapshotLayout(viewer.doc, pages);
+  pages.forEach(replace);
+  viewer.doc.docHistory.recordLayout(snap, label);
+  const shown = pages.filter((n) => viewer._layoutBoxesShown(n));
+  shown.forEach((n) => renderLayoutBoxes(viewer, n));
+  return shown.length > 0 ? shown : pages.slice(0, 1);
+}
+
+/**
+ * Apply the layout regions from one page to range of other pages, as one undoable step.
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {number} srcN - Page number of the source layout.
  * @param {number} minN - Minimum page number to apply the layout to.
@@ -475,41 +496,84 @@ export function addLayoutDataTable(viewer, n, box) {
  */
 function applyLayoutRegions(viewer, srcN, minN, maxN) {
   const srcRegions = viewer.doc.layoutRegions.pages[srcN].boxes;
-  for (let i = minN; i <= maxN; i++) {
-    if (i === srcN) continue;
-    const boxes = structuredClone(srcRegions);
-    for (const [, value] of Object.entries(boxes)) {
-      value.id = scribe.utils.getRandomAlphanum(10);
-      value.page = viewer.doc.layoutRegions.pages[i];
-    }
-    viewer.doc.layoutRegions.pages[i].boxes = boxes;
-    if (viewer.rowDistance(i, viewer.state.cp.n) < 2) {
-      renderLayoutBoxes(viewer, i);
-    }
-  }
+  replaceLayoutOnPages(viewer, srcN, minN, maxN, 'Applied regions to pages', (n) => {
+    const page = viewer.doc.layoutRegions.pages[n];
+    page.boxes = {};
+    Object.values(structuredClone(srcRegions)).forEach((region) => {
+      region.id = scribe.utils.getRandomAlphanum(10);
+      region.page = page;
+      page.boxes[region.id] = region;
+    });
+  });
 }
 
 /**
- * Apply the layout data tables from one page to range of other pages.
+ * Apply the layout data tables from one page to a range of other pages as one undoable step.
+ * Only columns are copied from the source page.
+ * Target rows are derived from each page's text, while metadata and multi-line row groupings are preserved where a copied table overlaps an existing one.
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {number} srcN - Page number of the source layout.
  * @param {number} minN - Minimum page number to apply the layout to.
  * @param {number} maxN - Maximum page number to apply the layout to (inclusive).
  */
 function applyLayoutDataTables(viewer, srcN, minN, maxN) {
+  const { calcBoxOverlap, calcTableBbox, extractSingleTableContent } = scribe.utils;
+  /**
+   * Overlap between two boxes along one axis as a fraction of the shorter span.
+   * @type {(a: bbox, b: bbox, from: 'left'|'top', to: 'right'|'bottom') => number}
+   */
+  const common = (a, b, from, to) => (Math.min(a[to], b[to]) - Math.max(a[from], b[from])) / Math.min(a[to] - a[from], b[to] - b[from]);
   const srcTables = viewer.doc.layoutDataTables.pages[srcN].tables;
-  for (let i = minN; i <= maxN; i++) {
-    if (i === srcN) continue;
-    const tables = structuredClone(srcTables);
-    tables.forEach((x) => {
-      x.id = scribe.utils.getRandomAlphanum(10);
-      x.page = viewer.doc.layoutDataTables.pages[i];
+  const srcBoxes = srcTables.map(calcTableBbox);
+  replaceLayoutOnPages(viewer, srcN, minN, maxN, 'Applied tables to pages', (n) => {
+    const page = viewer.doc.layoutDataTables.pages[n];
+    const replacedArr = srcBoxes.map((bbox) => {
+      const share = (/** @type {LayoutDataTable} */ t) => calcBoxOverlap(bbox, calcTableBbox(t));
+      return page.tables.filter((t) => share(t) > 0 && common(bbox, calcTableBbox(t), 'left', 'right') > 0.5).sort((a, b) => share(b) - share(a))[0];
     });
-    viewer.doc.layoutDataTables.pages[i].tables = tables;
-    if (viewer.rowDistance(i, viewer.state.cp.n) < 2) {
-      renderLayoutBoxes(viewer, i);
-    }
-  }
+    page.tables = srcTables.map((src, i) => {
+      const table = new scribe.layout.LayoutDataTable(page);
+      table.boxes = structuredClone(src.boxes);
+      table.boxes.forEach((column) => {
+        column.id = scribe.utils.getRandomAlphanum(10);
+        column.table = table;
+      });
+      const replaced = replacedArr[i];
+      if (!replaced) return table;
+      const { detectionMethod, rowBounds } = replaced;
+      const replacedBox = calcTableBbox(replaced);
+      table.detectionMethod = detectionMethod;
+      table.bandColor = replaced.bandColor;
+      if (common(srcBoxes[i], replacedBox, 'top', 'bottom') > 0.5) {
+        table.title = replaced.title;
+        table.headerRows = replaced.headerRows;
+        table.continuesPrev = replaced.continuesPrev && replacedArr.indexOf(replaced) === replacedArr.lastIndexOf(replaced);
+      }
+
+      // Multi-line rows from text-only detection are mostly separate rows, so ignore its rowBounds.
+      // Omit replacedBox.top for the three methods below because the area above rowBounds[0] often holds header lines that detection did not record as rows.
+      /** @type {Array<number>} */
+      let edges = [];
+      if (rowBounds && detectionMethod !== 'text') {
+        edges = ['row-band', 'segmented-hline', 'header-underline'].includes(detectionMethod) ? rowBounds : [replacedBox.top, ...rowBounds];
+      }
+      const pageObj = edges.length > 0 || table.headerRows ? viewer.doc.pageStore.readOnlyPage(n) : null;
+      if (!pageObj) return table;
+      const { rowWordArr, rowBottomArr } = extractSingleTableContent(pageObj, table.boxes);
+      const middles = rowWordArr.map((row) => {
+        const words = row.flat();
+        return (Math.min(...words.map((w) => w.bbox.top)) + Math.max(...words.map((w) => w.bbox.bottom))) / 2;
+      });
+      const below = middles.map((y) => edges.findIndex((edge) => y <= edge));
+      const closesRow = below.map((k, r) => k < 1 || k !== below[r + 1]);
+      if (closesRow.includes(false)) table.rowBounds = rowBottomArr.filter((_, r) => closesRow[r]);
+      if (table.headerRows) {
+        const headerBottom = /** @type {number} */ ((rowBounds ?? extractSingleTableContent(pageObj, replaced.boxes).rowBottomArr).slice(0, table.headerRows).at(-1));
+        table.headerRows = middles.filter((y, r) => closesRow[r] && y <= headerBottom).length;
+      }
+      return table;
+    });
+  }).forEach((n) => viewer.layoutTablesEdited(n));
 }
 
 export class layout {
