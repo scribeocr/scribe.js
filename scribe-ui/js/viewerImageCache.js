@@ -215,7 +215,7 @@ export class ViewerImageCache {
     /**
      * Single-page full-width raster cached for area recognition when the display raster cannot be reused.
      * Kept outside `_srcRasters` so it is not constrained by the iOS limit.
-     * @type {?{n: number, seq: number, wrapper: ImageWrapper}}
+     * @type {?{n: number, metrics: PageMetrics, seq: number, wrapper: ImageWrapper}}
      */
     this._recognitionRaster = null;
     /**
@@ -729,20 +729,23 @@ export class ViewerImageCache {
     const viewer = this._viewer();
     const { doc } = viewer;
     if (!doc.images.inputModes?.pdf) return null;
-    const dims = doc.pageMetrics[n].dims;
+    const metrics = doc.pageMetrics[n];
+    const { dims } = metrics;
     const own = this._usesViewerRaster() && this._srcRasters[n] ? await this._srcRasters[n] : null;
     if (own && own !== SKIPPED && own.imageBitmap && !this._storedWrappers.has(own) && own.imageBitmap.width === dims.width && !doc.images.hasViewerOnlyEdits(n)) return own;
     const seq = this._contentSeq[n] || 0;
     const held = this._recognitionRaster;
-    if (held && held.n === n && held.seq === seq) return held.wrapper;
+    if (held && held.metrics === metrics && held.seq === seq) return held.wrapper;
     this.dropRecognitionRaster();
     const wrapper = await doc.images.renderViewerRaster(n, dims.width, 'background');
     if (!wrapper || wrapper === SKIPPED || !wrapper.imageBitmap) return null;
-    if (this._viewer().doc !== doc || (this._contentSeq[n] || 0) !== seq) {
+    if (this._viewer().doc !== doc || doc.pageMetrics[n] !== metrics || (this._contentSeq[n] || 0) !== seq) {
       wrapper.imageBitmap.close();
       return null;
     }
-    this._recognitionRaster = { n, seq, wrapper };
+    this._recognitionRaster = {
+      n, metrics, seq, wrapper,
+    };
     return wrapper;
   }
 

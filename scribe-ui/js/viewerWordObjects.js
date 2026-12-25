@@ -1174,6 +1174,7 @@ export class UiOcrWord extends UiText {
     if (!parent) throw new Error('Object must be added to a layer before drawing controls');
 
     const viewer = getViewer(itext);
+    const { doc } = viewer;
 
     // White fill, blue border, and rounding make the handle read as a draggable grip rather than a flat bar.
     // It extends a little above and below the word so it stands proud of the box edge instead of blending in.
@@ -1209,6 +1210,7 @@ export class UiOcrWord extends UiText {
       };
       positionHandle();
 
+      let pointerId = 0;
       // Edge positions captured at pointerdown, so each move sets the dragged edge to its start plus the cumulative pointer delta.
       // Adding the delta to the live bbox instead would re-apply the running total on every event, growing the box far beyond the pointer movement.
       let startX = 0;
@@ -1235,22 +1237,44 @@ export class UiOcrWord extends UiText {
 
       /** @param {PointerEvent} e */
       const onUp = (e) => {
-        handle.releasePointerCapture(e.pointerId);
+        if (e.pointerId !== pointerId) return;
         handle.removeEventListener('pointermove', onMove);
-        handle.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointerup', onUp, true);
+        window.removeEventListener('pointercancel', onUp, true);
+        const { bbox, line: { page } } = itext.word;
+        const { left, right } = bbox;
+        if (left === startBboxLeft && right === startBboxRight) return;
+        // Restore the pre-drag bbox so `editWords` snapshots the original bounds for undo.
+        bbox.left = startBboxLeft;
+        bbox.right = startBboxRight;
+        const replaced = doc.pageStore.readOnlyPage(page.n) !== page;
+        if (replaced) doc.warningHandler({ message: `Page ${page.n + 1}: the text was replaced while a word was being resized, so its width was not changed.` });
+        if (replaced || e.type === 'pointercancel') {
+          viewer.renderWords(page.n);
+          return;
+        }
+        doc.editWords([page], 'Resized word', () => {
+          bbox.left = left;
+          bbox.right = right;
+        });
       };
 
       /** @param {PointerEvent} e */
       handle.addEventListener('pointerdown', (e) => {
+        // A redraw earlier in the same pointerdown can remove the handle before this listener runs.
+        if (!handle.isConnected) return;
         e.preventDefault();
         e.stopPropagation();
         startX = e.clientX;
         startLeft = itext.x();
         startBboxLeft = itext.word.bbox.left;
         startBboxRight = itext.word.bbox.right;
-        handle.setPointerCapture(e.pointerId);
+        pointerId = e.pointerId;
+        handle.setPointerCapture(pointerId);
         handle.addEventListener('pointermove', onMove);
-        handle.addEventListener('pointerup', onUp);
+        // Listen on window so `onUp` still fires if a redraw or zoom removes the handle mid-drag.
+        window.addEventListener('pointerup', onUp, true);
+        window.addEventListener('pointercancel', onUp, true);
       });
 
       /** @type {any} */ (handle).destroy = () => { if (handle.parentNode) handle.parentNode.removeChild(handle); };

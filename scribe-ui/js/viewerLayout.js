@@ -309,6 +309,7 @@ export function setLayoutBoxInclusionLevelClick(viewer, level) {
   const selectedArr = selectedRegions.map((x) => x.layoutBox.id);
   selectedArr.push(...selectedDataColumns.map((x) => x.layoutBox.id));
 
+  const snap = viewer.doc.docHistory.snapshotLayout(viewer.doc, [...selectedRegions.map((x) => x.layoutBox.page.n), ...selectedDataColumns.map((x) => x.layoutBox.table.page.n)]);
   selectedRegions.forEach((x) => {
     if (x.layoutBox.inclusionLevel !== level) changedPages[x.layoutBox.page.n] = true;
     x.layoutBox.inclusionLevel = level;
@@ -318,6 +319,7 @@ export function setLayoutBoxInclusionLevelClick(viewer, level) {
     if (x.layoutBox.inclusionLevel !== level) changedPages[x.layoutBox.table.page.n] = true;
     x.layoutBox.inclusionLevel = level;
   });
+  viewer.doc.docHistory.recordLayout(snap, 'Changed inclusion level');
 
   Object.keys(changedPages).forEach((n) => {
     renderLayoutBoxes(viewer, Number(n));
@@ -338,6 +340,7 @@ export function setLayoutBoxInclusionRuleClick(viewer, rule) {
   const selectedArr = selectedRegions.map((x) => x.layoutBox.id);
   selectedArr.push(...selectedDataColumns.map((x) => x.layoutBox.id));
 
+  const snap = viewer.doc.docHistory.snapshotLayout(viewer.doc, [...selectedRegions.map((x) => x.layoutBox.page.n), ...selectedDataColumns.map((x) => x.layoutBox.table.page.n)]);
   selectedRegions.forEach((x) => {
     if (x.layoutBox.inclusionRule !== rule) changedPages[x.layoutBox.page.n] = true;
     x.layoutBox.inclusionRule = rule;
@@ -346,6 +349,7 @@ export function setLayoutBoxInclusionRuleClick(viewer, rule) {
     if (x.layoutBox.inclusionRule !== rule) changedPages[x.layoutBox.table.page.n] = true;
     x.layoutBox.inclusionRule = rule;
   });
+  viewer.doc.docHistory.recordLayout(snap, 'Changed inclusion rule');
 
   Object.keys(changedPages).forEach((n) => {
     renderLayoutBoxes(viewer, Number(n));

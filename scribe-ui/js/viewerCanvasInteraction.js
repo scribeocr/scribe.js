@@ -72,29 +72,39 @@ function marqueeBox(viewer) {
 async function recognizeArea(viewer, n, box, wordMode = false) {
   if (box.width < 4 || box.height < 4) return;
 
-  if (!viewer.doc.pageStore.hasPage(n, 'active')) {
+  const { doc } = viewer;
+  if (!doc.pageStore.hasPage(n, 'active')) {
     console.error('Base text layer must exist prior to recognizing area.');
     return;
   }
+  const metrics = doc.pageMetrics[n];
+  const { activeLayer } = doc;
 
   const legacy = true;
   const lstm = true;
 
   const psm = wordMode ? '8' : '6';
 
-  const upscale = viewer.doc.inputData.imageMode && scribe.ScribeDoc.defaults.enableUpscale;
+  const upscale = doc.inputData.imageMode && scribe.ScribeDoc.defaults.enableUpscale;
 
   const raster = await viewer.imageCache.recognitionRaster(n);
-  const res = await viewer.doc.recognizePageImp(n, legacy, lstm, true, {
+  if (!doc.pageMetrics.includes(metrics)) return;
+  const res = await doc.recognizePageImp(n, legacy, lstm, true, {
     rectangle: box, tessedit_pageseg_mode: psm, upscale, raster,
   });
 
   const pageNew = res.convert.page.pageObj;
+  if (!doc.pageMetrics.includes(metrics) || !pageNew.lines.some((line) => line.words.length > 0)) return;
+  if (doc.pageMetrics[n] !== metrics || doc.activeLayer !== activeLayer || !doc.pageStore.hasPage(n, 'active')) {
+    doc.warningHandler({ message: `Page ${n + 1}: the page was moved or its text was switched while an area was being recognized, so the recognized words were not added.` });
+    return;
+  }
 
-  // Load detail before merging words into the page, since decodeDetailRecord matches words by position.
-  scribe.combineOCRPage(pageNew, viewer.doc.getPage(n, { detail: true }), viewer.doc.pageMetrics[n]);
+  doc.editWords([n], wordMode ? 'Recognized word' : 'Recognized area', () => {
+    scribe.combineOCRPage(pageNew, doc.getPage(n), metrics);
+  });
 
-  if (viewer.textGroupsRenderIndices.includes(n)) viewer.displayPage(viewer.state.cp.n);
+  if (viewer.doc === doc && viewer.textGroupsRenderIndices.includes(n)) viewer.displayPage(viewer.state.cp.n);
 }
 
 /**
@@ -151,8 +161,9 @@ async function addWordManual(viewer, n, box) {
   wordObj.conf = 100;
   lineObjTemp.words = [wordObj];
 
-  // Load detail before merging words into the page, since decodeDetailRecord matches words by position.
-  scribe.combineOCRPage(pageObj, viewer.doc.getPage(n, { detail: true }), viewer.doc.pageMetrics[n], true, false);
+  viewer.doc.editWords([n], 'Added word', () => {
+    scribe.combineOCRPage(pageObj, viewer.doc.getPage(n), viewer.doc.pageMetrics[n], true, false);
+  });
 
   const wordObjNew = scribe.utils.ocr.getPageWord(viewer.doc.pageStore.readOnlyPage(n), wordIDNew);
 
