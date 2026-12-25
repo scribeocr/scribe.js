@@ -87,6 +87,9 @@ export function splitOcrWord(word, splitIndex, docFonts) {
   wordA.id = `${word.id}a`;
   wordB.id = `${word.id}b`;
 
+  wordA.readings = undefined;
+  wordB.readings = undefined;
+
   return { wordA, wordB };
 }
 
@@ -100,6 +103,7 @@ export function mergeOcrWords(words) {
   const wordA = ocr.cloneWord(words[0]);
   wordA.bbox.right = words[words.length - 1].bbox.right;
   wordA.text = words.map((x) => x.text).join('');
+  wordA.readings = undefined;
   if (wordA.chars) wordA.chars = words.flatMap((x) => x.chars || []);
 
   const runs = wordA.styleRuns ? wordA.styleRuns.map((run) => ({ i: run.i, style: { ...run.style } })) : [];
@@ -126,13 +130,9 @@ export function mergeOcrWords(words) {
  * @returns
  */
 export const checkOcrWordsAdjacent = (words) => {
-  const sortedWords = words.slice().sort((a, b) => a.bbox.left - b.bbox.left);
-  const lineWords = words[0].line.words;
-  lineWords.sort((a, b) => a.bbox.left - b.bbox.left);
-
-  const firstIndex = lineWords.findIndex((x) => x.id === sortedWords[0].id);
-  const lastIndex = lineWords.findIndex((x) => x.id === sortedWords[sortedWords.length - 1].id);
-  return lastIndex - firstIndex === sortedWords.length - 1;
+  const lineWords = words[0].line.words.slice().sort((a, b) => a.bbox.left - b.bbox.left);
+  const places = words.map((word) => lineWords.findIndex((x) => x.id === word.id));
+  return !places.includes(-1) && Math.max(...places) - Math.min(...places) === words.length - 1;
 };
 
 /**

@@ -3631,6 +3631,7 @@ class ScribePDFViewer {
     viewer.opt.enableForms = false;
     viewer.opt.enablePageEditing = this.scribe.opt.enablePageEditing;
     viewer.opt.enableRecognition = this.scribe.opt.enableRecognition;
+    viewer.opt.enableReadingsList = this.scribe.opt.enableReadingsList;
     viewer._editPagesGate = this.scribe._editPagesGate;
     viewer.opt.onDocAddress = (entry) => {
       this.openDocAddress(entry.uri, { from: viewer }).catch((err) => console.error('Failed to open the cited passage.', err));

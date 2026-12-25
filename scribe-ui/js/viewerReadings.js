@@ -34,9 +34,8 @@ const GRIP_SVG = '<svg viewBox="0 0 18 6" aria-hidden="true"><circle cx="4" cy="
 
 /** @param {OcrWord} word @param {ReadingGroup} group */
 const readingRun = (word, group) => {
-  const lineWords = word.line.words.slice().sort((a, b) => a.bbox.left - b.bbox.left);
-  const i = lineWords.indexOf(word);
-  return lineWords.slice(i, i + (group.span || 1));
+  const i = word.line.words.indexOf(word);
+  return word.line.words.slice(i, i + (group.span || 1));
 };
 
 const uiWordFor = (viewer, word) => viewer.getUiWords().find((w) => w.word === word) || null;
@@ -257,9 +256,7 @@ function applyReading(viewer, itext, group) {
         conf: Math.round(run.reduce((sum, w) => sum + (scribe.utils.ocr.groupReadings(w).find((g) => g.own)?.readings[0].conf ?? w.conf), 0) / run.length),
       }];
       mergedWord.styleRuns = undefined;
-      const lineWords = word.line.words;
-      lineWords.sort((a, b) => a.bbox.left - b.bbox.left);
-      lineWords.splice(lineWords.indexOf(word), run.length, mergedWord);
+      scribe.utils.ocr.replaceLineWords(word.line, run, [mergedWord]);
       return mergedWord;
     });
     viewer.displayPage(viewer.state.cp.n).then(() => {
@@ -303,7 +300,9 @@ export function readingsListSync(viewer) {
   const selected = viewer.CanvasSelection.getUiWords().filter((w) => w.selected);
   const itext = selected.length === 1 ? selected[0] : null;
   if (itext !== dismissedWord) dismissedWord = null;
-  if (!viewer.proofreadEditing || !itext || !itext.el || !scribe.utils.ocr.groupReadings(itext.word).some((g) => !g.own) || UiText.input || itext === dismissedWord) {
+  const groups = itext ? scribe.utils.ocr.groupReadings(itext.word) : [];
+  const settled = !groups[0]?.own || groups[0].readings.some((r) => r.source === 'user');
+  if (!viewer.opt.enableReadingsList || !viewer.proofreadEditing || !itext || !itext.el || settled || groups.length < 2 || UiText.input || itext === dismissedWord) {
     if (!listViewer || listViewer === viewer) readingsListHide();
     return;
   }

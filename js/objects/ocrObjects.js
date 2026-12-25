@@ -216,7 +216,7 @@ export function WordDebugInfo() {
 /**
  * One reading of a word by one source.
  * @typedef {Object} Reading
- * @property {string} source - The name of the engine or layer that read the word.
+ * @property {string} source - The name of the engine or layer that read the word, or `user` for text a person typed.
  * @property {string} text - The text the source read.
  * @property {number} conf - The source's own confidence in this reading, 0 to 100.
  * @property {number} [rank] - The source's own order when it offers several readings: 1 is what it output, 2 its next choice, and so on.
@@ -414,6 +414,32 @@ const getPageWord = (page, id) => {
 };
 
 /**
+ * Replace `oldWords` in `line` with `newWords`.
+ * Adjusts multi-word reading spans on earlier words, dropping readings that cover only part of `oldWords` when `newWords` is non-empty.
+ * @param {OcrLine} line
+ * @param {Array<OcrWord>} oldWords
+ * @param {Array<OcrWord>} [newWords] - Omit or pass an empty array to delete `oldWords`.
+ */
+const replaceLineWords = (line, oldWords, newWords = []) => {
+  line.words.forEach((word, i) => {
+    if (oldWords.includes(word) || !word.readings?.some((r) => r.span)) return;
+    word.readings = word.readings.flatMap((r) => {
+      const covered = line.words.slice(i, i + (r.span || 1));
+      const replacedN = covered.filter((w) => oldWords.includes(w)).length;
+      if (replacedN === 0) return [r];
+      if (newWords.length > 0 && replacedN < oldWords.length) return [];
+      /** @type {Reading} */
+      const kept = { ...r, span: covered.length - replacedN + newWords.length };
+      if (kept.span === 1) delete kept.span;
+      return [kept];
+    });
+  });
+  const at = line.words.findIndex((w) => oldWords.includes(w));
+  line.words = line.words.filter((w) => !oldWords.includes(w));
+  line.words.splice(at, 0, ...newWords);
+};
+
+/**
  * Delete word with id on a given page.
  * @param {OcrPage} page
  * @param {Array<string>} ids
@@ -425,7 +451,7 @@ const deletePageWords = (page, ids) => {
       if (idsIndex >= 0) {
         // Delete the ID from the list
         ids.splice(idsIndex, 1);
-        page.lines[i].words.splice(j, 1);
+        replaceLineWords(page.lines[i], [page.lines[i].words[j]]);
         // Subtract 1 from j to account for the fact that the array just got one element shorter
         j--;
         // If there are no words left in this line, delete the line
@@ -1646,6 +1672,7 @@ const ocr = {
   cloneChar,
   getWordStyleSegments,
   rotateLine,
+  replaceLineWords,
   deletePageWords,
   replaceLigatures,
   asciiPunctuation,

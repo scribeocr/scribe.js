@@ -390,10 +390,8 @@ const splitWordClick = () => {
   const splitIndex = UiOcrWord.getCursorIndex(uiWord);
   const { wordA, wordB } = scribe.utils.splitOcrWord(uiWord.word, splitIndex, viewer.doc.fonts);
 
-  const wordIndex = uiWord.word.line.words.findIndex((x) => x.id === uiWord.word.id);
-
   viewer.doc.editWords([uiWord.word.line.page], 'Split word', () => {
-    uiWord.word.line.words.splice(wordIndex, 1, wordA, wordB);
+    scribe.utils.ocr.replaceLineWords(uiWord.word.line, [uiWord.word], [wordA, wordB]);
   });
 
   viewer.displayPage(viewer.state.cp.n);
@@ -406,13 +404,8 @@ const mergeWordsClick = () => {
   const selectedUiWords = viewer.CanvasSelection.getUiWords();
   const selectedWords = selectedUiWords.map((x) => x.word);
   if (selectedUiWords.length < 2 || !scribe.utils.checkOcrWordsAdjacent(selectedWords)) return;
-  viewer.doc.editWords([selectedUiWords[0].word.line.page], 'Merged words', () => {
-    const newWord = scribe.utils.mergeOcrWords(selectedUiWords.map((x) => x.word));
-    const lineWords = selectedUiWords[0].word.line.words;
-    selectedUiWords.sort((a, b) => a.word.bbox.left - b.word.bbox.left);
-    lineWords.sort((a, b) => a.bbox.left - b.bbox.left);
-    const firstIndex = lineWords.findIndex((x) => x.id === selectedUiWords[0].word.id);
-    lineWords.splice(firstIndex, selectedUiWords.length, newWord);
+  viewer.doc.editWords([selectedWords[0].line.page], 'Merged words', () => {
+    scribe.utils.ocr.replaceLineWords(selectedWords[0].line, selectedWords, [scribe.utils.mergeOcrWords(selectedWords)]);
   });
 
   viewer.displayPage(viewer.state.cp.n);

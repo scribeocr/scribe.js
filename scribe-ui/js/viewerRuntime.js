@@ -1,6 +1,7 @@
 /* eslint-disable import/no-cycle */
 import { UiDataColumn, UiRegion } from './viewerLayout.js';
 import { handleKeyboardEvent } from './viewerShortcuts.js';
+import { readingsListSync } from './viewerReadings.js';
 
 /** Per-viewer transient UI state (page index, options). */
 export class ScribeViewerState {
@@ -114,6 +115,19 @@ export class ScribeViewerOpts {
      * When off, placed items and edited form values are still rendered read-only.
      */
     this.enableForms = false;
+    this._enableReadingsList = true;
+  }
+
+  /**
+   * Whether selecting a word that has other readings opens the list of them.
+   * When off, the right-click menu still offers each one.
+   * A change takes effect at once on the word selected now.
+   */
+  get enableReadingsList() { return this._enableReadingsList; }
+
+  set enableReadingsList(v) {
+    this._enableReadingsList = v;
+    for (const viewer of _allViewers) if (viewer.opt === this) readingsListSync(viewer);
   }
 }
 

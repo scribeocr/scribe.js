@@ -948,6 +948,7 @@ export class UiText {
             itext.word.conf = 100;
             // Style-run indices no longer match the edited text.
             itext.word.styleRuns = undefined;
+            if (itext.word.readings) itext.word.readings = [{ source: 'user', text: textNew, conf: 100 }, ...itext.word.readings.filter((r) => r.source !== 'user')];
           };
           // A word of the document's active layer records an undoable step.
           // A stand-in word, such as the table preview's, is edited outright.
