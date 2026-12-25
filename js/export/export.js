@@ -756,7 +756,7 @@ async function* exportChunks(doc, format, options) {
     // Skewed pages also need `chars[0].bbox` to place PDF text lines when deskewing.
     detail: (n) => (format === 'scribe' ? includeCharBoxesScribe
       : (format === 'pdf' || format === 'html') && (ocrLayerName !== 'pdf' || Math.abs(doc.pageMetrics[n]?.angle || 0) > 0.05)),
-    reorder: format !== 'hocr' && enableLayout,
+    reorder: format !== 'hocr' && format !== 'scribe' && enableLayout,
     applyMarks: format !== 'scribe',
     // Mirrors the routed PDF overlay skip condition, where pages without session OCR write no text overlay.
     wordsUnwritten: (n) => insertInputPDF && routeCategories && !convertDupSourceTextToPaths && !suppliedOcrLayer && !doc.inputData.ocrApplied?.[n],

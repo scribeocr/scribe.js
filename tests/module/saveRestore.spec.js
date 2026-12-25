@@ -184,7 +184,7 @@ describe('Check .scribe export function.', () => {
 
     const regionPage = doc.layoutRegions.pages[0];
     const excludeRegion = new scribe.layout.LayoutRegion(regionPage, 0, {
-      left: 100, top: 200, right: 500, bottom: 400,
+      left: 700, top: 290, right: 1850, bottom: 420,
     }, 'exclude');
     regionPage.boxes[excludeRegion.id] = excludeRegion;
     const imageRegion = new scribe.layout.LayoutImageRegion(regionPage, {
@@ -195,7 +195,7 @@ describe('Check .scribe export function.', () => {
     const ocrAllComp1 = standardizeOCRPages(docPages(doc));
 
     scribe.ScribeDoc.defaults.compressScribe = true;
-    const scribeData = await doc.exportData('scribe');
+    const scribeData = await doc.exportData('scribe', { enableLayout: true });
 
     const dataArray = new Uint8Array(scribeData);
     expect(dataArray[0], 'default .scribe export should be gzipped (magic bytes)').toBe(0x1F);
@@ -206,6 +206,7 @@ describe('Check .scribe export function.', () => {
 
     const ocrAllComp2 = standardizeOCRPages(docPages(doc));
 
+    expect(doc.getPage(0).lines.flatMap((line) => line.words).length, 'a .scribe file saved with enableLayout on lost the words inside an exclude region').toBe(227);
     expect(ocrAllComp1, 'OCR data changed on gzipped .scribe round-trip').toEqual(ocrAllComp2);
 
     const wordMixed = doc.getPage(0).lines[30].words[10];
@@ -216,7 +217,7 @@ describe('Check .scribe export function.', () => {
     expect(regionsRestored.length, 'user-drawn layout regions lost on .scribe round-trip').toBe(2);
     const excludeRestored = regionsRestored.find((b) => b.type === 'exclude');
     expect(excludeRestored?.coords, 'the exclude region changed coordinates on .scribe round-trip').toEqual({
-      left: 100, top: 200, right: 500, bottom: 400,
+      left: 700, top: 290, right: 1850, bottom: 420,
     });
     const imageRestored = /** @type {LayoutImageRegion} */ (regionsRestored.find((b) => b.type === 'image'));
     expect(imageRestored?.coords, 'the image region changed coordinates on .scribe round-trip').toEqual({
@@ -234,7 +235,7 @@ describe('Check .scribe export function.', () => {
     await thresholdOnlyHeadReader.cancel().catch(() => {});
     expect(thresholdOnlyHead.startsWith('{"ocr":'), 'without the scribeSegments opt-in a compressed export must stay a single JSON document even past scribeSegmentThreshold').toBe(true);
 
-    const scribeDataSeg = await doc.exportData('scribe', { scribeSegments: true, scribeSegmentThreshold: 1 });
+    const scribeDataSeg = await doc.exportData('scribe', { scribeSegments: true, scribeSegmentThreshold: 1, enableLayout: true });
     const segHeadReader = new Blob([scribeDataSeg]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
     const segHead = new TextDecoder().decode((await segHeadReader.read()).value).slice(0, 32);
     await segHeadReader.cancel().catch(() => {});
@@ -243,6 +244,7 @@ describe('Check .scribe export function.', () => {
     await scribe.terminate();
     doc = await scribe.openDocument({ scribeFiles: [scribeDataSeg] });
 
+    expect(doc.getPage(0).lines.flatMap((line) => line.words).length, 'a segmented .scribe file saved with enableLayout on lost the words inside an exclude region').toBe(227);
     expect(standardizeOCRPages(docPages(doc)), 'OCR data changed on segmented .scribe round-trip').toEqual(ocrAllComp1);
     expect(doc.getPage(0).textSource, 'textSource lost by the segmented reader’s per-page normalization').toBe('pdf');
     expect(doc.getPage(0).lines.filter((l) => l.par).length, 'paragraph references not restored by the segmented reader').toBe(39);
