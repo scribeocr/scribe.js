@@ -205,10 +205,31 @@ async function registerNonEmbeddedFont(fontObj, _familyName, targetMap, fontTag)
 }
 
 /**
+ * Return whether two values are deeply equal.
+ * @param {unknown} a
+ * @param {unknown} b
+ * @returns {boolean}
+ */
+function sameData(a, b) {
+  if (Object.is(a, b)) return true;
+  // Maps come before the class check, because a `ToUnicodeMap` and a plain copy of it hold the same data.
+  if (a instanceof Map && b instanceof Map) {
+    if (a.size !== b.size) return false;
+    for (const [k, v] of a) if (!b.has(k) || !sameData(v, b.get(k))) return false;
+    return true;
+  }
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null || a.constructor !== b.constructor) return false;
+  if (a instanceof Set && b instanceof Set) return a.size === b.size && [...a].every((v) => b.has(v));
+  if (a instanceof Uint8Array && b instanceof Uint8Array) return a.length === b.length && a.every((v, i) => v === b[i]);
+  const entries = Object.entries(a);
+  return entries.length === Object.keys(b).length && entries.every(([k, v]) => k in b && sameData(v, Reflect.get(b, k)));
+}
+
+/**
  * Convert an embedded font's binary data to OTF and register it.
  *
  * @param {string} fontTag
- * @param {Object} fontObj
+ * @param {import('./parsePdfDoc.js').PageFont} fontObj
  * @param {Map<string, string>} registeredFontNames - fontTag -> CSS familyName (mutated)
  * @param {Set<string>} symbolFontTags - (mutated)
  * @param {Set<string>} cidPUATags - (mutated)
@@ -227,9 +248,27 @@ async function convertAndRegisterFont(
     return;
   }
 
+  // Exclude `glyphVisualWidths` because text parsing fills it in after font parsing.
+  // Copy `type1` because conversion writes `fontMatrix` onto `fontObj.type1` below.
+  const parsed = {
+    ...fontObj, fontObjNum: null, glyphVisualWidths: null, type1: fontObj.type1 && { ...fontObj.type1 },
+  };
+
   // Cache hit: font already converted and registered in a prior page/context.
   const cacheKey = fontObj.fontObjNum;
   if (cacheKey != null) {
+    if (!objCache.fontConversionCache.has(cacheKey)) {
+      const match = objCache.convertedFonts.get(fontData.fontFile)?.find((f) => sameData(f.parsed, parsed));
+      if (match) {
+        const conversion = objCache.fontConversionCache.get(match.objNum);
+        if (conversion) objCache.fontConversionCache.set(cacheKey, conversion);
+        // Text editing looks up converted font bytes by this font's object number.
+        const bytes = objCache.fontBytesCache.get(match.objNum);
+        if (bytes) objCache.fontBytesCache.set(cacheKey, bytes);
+        fontObj.toUnicode = match.fontObj.toUnicode;
+        fontObj.encodingUnicode = match.fontObj.encodingUnicode;
+      }
+    }
     const cached = objCache.fontConversionCache.get(cacheKey);
     if (cached) {
       registeredFontNames.set(fontTag, cached.familyName);
@@ -358,6 +397,9 @@ async function convertAndRegisterFont(
 
   // Type1 PFA/PFB
   if (!registered && isPFA) {
+    // Snapshot both maps before convertType1ToOTFNew mutates them on fontObj in place.
+    parsed.toUnicode = new Map(parsed.toUnicode);
+    parsed.encodingUnicode = new Map(parsed.encodingUnicode);
     const type1Result = convertType1ToOTFNew(fontBytes, fontObj);
     if (type1Result) {
       try {
@@ -438,6 +480,9 @@ async function convertAndRegisterFont(
       allGlyphsEmpty: fontObj.allGlyphsEmpty,
       drawnKeys: fontObj.drawnKeys,
     });
+    const converted = objCache.convertedFonts.get(fontData.fontFile);
+    if (!converted) objCache.convertedFonts.set(fontData.fontFile, [{ objNum: cacheKey, parsed, fontObj }]);
+    else if (converted.length < 16) converted.push({ objNum: cacheKey, parsed, fontObj });
   }
 }
 
@@ -6270,35 +6315,6 @@ export async function renderPdfPageAsImage(
     }
 
     /**
-     * Draw text clip characters as filled shapes on a canvas (for compositing mask).
-     * @param {OffscreenCanvas} maskCanvas
-     * @param {Array<{text: string, fontFamily: string, fontSize: number, a: number, b: number, c: number, d: number, x: number, y: number}>} chars
-     */
-    function drawTextClipMask(maskCanvas, chars) {
-      const mCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (maskCanvas.getContext('2d', { willReadFrequently: true }));
-      mCtx.fillStyle = 'white';
-      for (const ch of chars) {
-        mCtx.save();
-        // Mirrors the type0text path's transform, sign flips included, so the mask lands on the same pixels as the rendered glyphs.
-        mCtx.setTransform(
-          ch.a * scale,
-          -ch.b * scale,
-          -ch.c * scale,
-          ch.d * scale,
-          (ch.x - boxOriginX) * scale,
-          (pageHeightPts + boxOriginY - ch.y) * scale,
-        );
-        // fontFamily may already be a full CSS family list with embedded quotes, e.g. '"Courier New", Courier, monospace'.
-        // Size is 1px because the transform above already carries the font size through the text rendering matrix.
-        mCtx.font = /[",]/.test(ch.fontFamily)
-          ? `1px ${ch.fontFamily}`
-          : `1px "${ch.fontFamily}"`;
-        mCtx.fillText(ch.text, 0, 0);
-        mCtx.restore();
-      }
-    }
-
-    /**
      * Translate every position component of a draw op by (dxPdf, dyPdf) in PDF user space.
      * Lets an op render into a tight bbox-sized canvas placed at the bbox origin.
      * @param {any} op
@@ -6332,6 +6348,36 @@ export async function renderPdfPageAsImage(
         out.y = op.y + dyPdf;
       }
       return out;
+    }
+
+    /**
+     * Return the device-pixel bounding box of a clip path, or null when it has no path, transform, or points.
+     * @param {ClipEntry} clip
+     * @returns {{minX:number,minY:number,maxX:number,maxY:number}|null}
+     */
+    function clipPathDeviceBBox(clip) {
+      if (!clip.path || !clip.ctm) return null;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const cmd of clip.path) {
+        const pts = cmd.x1 != null
+          ? [[cmd.x1, cmd.y1], [cmd.x2, cmd.y2], [cmd.x, cmd.y]]
+          : (cmd.x != null ? [[cmd.x, cmd.y]] : []);
+        for (const [ux, uy] of pts) {
+          const px = (clip.ctm[0] * ux + clip.ctm[2] * uy + clip.ctm[4] - boxOriginX) * scale;
+          const py = (pageHeightPts + boxOriginY - (clip.ctm[1] * ux + clip.ctm[3] * uy + clip.ctm[5])) * scale;
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+        }
+      }
+      if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
+      return {
+        minX, minY, maxX, maxY,
+      };
     }
 
     /**
@@ -6399,36 +6445,18 @@ export async function renderPdfPageAsImage(
         }
       } else if (op.type === 'shading' && op.clips && op.clips.length) {
         // A standalone shading paints fillRect(-1e9..) clipped to op.clips, so its extent is the intersection of the clip paths.
-        // Curve control points over-bound the curve, which is safe.
         // Unclipped shadings fill the page -> null.
         let ix0 = -Infinity;
         let iy0 = -Infinity;
         let ix1 = Infinity;
         let iy1 = Infinity;
         for (const clip of op.clips) {
-          if (!clip.path || !clip.ctm) return null;
-          let c0x = Infinity;
-          let c0y = Infinity;
-          let c1x = -Infinity;
-          let c1y = -Infinity;
-          for (const cmd of clip.path) {
-            const pts = cmd.x1 != null
-              ? [[cmd.x1, cmd.y1], [cmd.x2, cmd.y2], [cmd.x, cmd.y]]
-              : (cmd.x != null ? [[cmd.x, cmd.y]] : []);
-            for (const [ux, uy] of pts) {
-              const px = (clip.ctm[0] * ux + clip.ctm[2] * uy + clip.ctm[4] - boxOriginX) * scale;
-              const py = (pageHeightPts + boxOriginY - (clip.ctm[1] * ux + clip.ctm[3] * uy + clip.ctm[5])) * scale;
-              if (px < c0x) c0x = px;
-              if (px > c1x) c1x = px;
-              if (py < c0y) c0y = py;
-              if (py > c1y) c1y = py;
-            }
-          }
-          if (!Number.isFinite(c0x)) return null;
-          if (c0x > ix0) ix0 = c0x;
-          if (c0y > iy0) iy0 = c0y;
-          if (c1x < ix1) ix1 = c1x;
-          if (c1y < iy1) iy1 = c1y;
+          const bb = clipPathDeviceBBox(clip);
+          if (!bb) return null;
+          if (bb.minX > ix0) ix0 = bb.minX;
+          if (bb.minY > iy0) iy0 = bb.minY;
+          if (bb.maxX < ix1) ix1 = bb.maxX;
+          if (bb.maxY < iy1) iy1 = bb.maxY;
         }
         if (ix1 <= ix0 || iy1 <= iy0) return null;
         minX = ix0; minY = iy0; maxX = ix1; maxY = iy1;
@@ -6442,12 +6470,16 @@ export async function renderPdfPageAsImage(
     }
 
     /**
-     * Device-pixel bounding box enclosing a text-clip's glyphs, padded and clamped to the page.
-     * @param {Array<{text:string,fontFamily:string,a:number,b:number,c:number,d:number,x:number,y:number}>} chars
-     * @returns {{x:number,y:number,w:number,h:number}|null}
+     * Draw an op clipped to text glyphs into a buffer of `bufW` by `bufH` pixels.
+     * @param {OffscreenCanvasRenderingContext2D} targetCtx
+     * @param {number} bufW
+     * @param {number} bufH
+     * @param {DrawOp} op - Draw op positioned relative to the target buffer origin.
+     * @param {Array<{text:string,fontFamily:string,a:number,b:number,c:number,d:number,x:number,y:number}>} chars - Clip glyphs positioned relative to the target buffer origin.
+     * @param {boolean} fromTextBox - Allow using the text box origin instead of the buffer origin for small clips.
+     * @returns {Promise<boolean>} False when the clipped region inside the buffer is empty.
      */
-    function textClipDeviceBBox(chars) {
-      if (!chars || chars.length === 0) return null;
+    async function drawThroughTextClip(targetCtx, bufW, bufH, op, chars, fromTextBox) {
       if (!textMeasureCanvas) textMeasureCanvas = ca.makeCanvas(8, 8);
       const mctx = /** @type {OffscreenCanvasRenderingContext2D} */ (textMeasureCanvas.getContext('2d'));
       let minX = Infinity;
@@ -6464,7 +6496,7 @@ export async function renderPdfPageAsImage(
         for (let ci = 0; ci < 4; ci++) {
           const lx = corners[ci][0];
           const ly = corners[ci][1];
-          // This must stay in lockstep with drawTextClipMask's transform or the measured box will not enclose what gets drawn.
+          // This must stay in lockstep with the mask's transform below or the measured box will not enclose what gets drawn.
           const dx = ch.a * scale * lx - ch.c * scale * ly + (ch.x - boxOriginX) * scale;
           const dy = -ch.b * scale * lx + ch.d * scale * ly + (pageHeightPts + boxOriginY - ch.y) * scale;
           if (dx < minX) minX = dx;
@@ -6473,17 +6505,70 @@ export async function renderPdfPageAsImage(
           if (dy > maxY) maxY = dy;
         }
       }
-      if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
-      const x = Math.max(0, Math.floor(minX) - 3);
-      const y = Math.max(0, Math.floor(minY) - 3);
-      const right = Math.min(canvasWidth, Math.ceil(maxX) + 3);
-      const bottom = Math.min(canvasHeight, Math.ceil(maxY) + 3);
-      return {
-        x,
-        y,
-        w: right - x,
-        h: bottom - y,
-      };
+      const measured = Number.isFinite(minX) && Number.isFinite(minY);
+      const textLeft = measured ? Math.max(0, Math.floor(minX) - 3) : 0;
+      const textTop = measured ? Math.max(0, Math.floor(minY) - 3) : 0;
+      const textRight = measured ? Math.min(canvasWidth, Math.ceil(maxX) + 3) : canvasWidth;
+      const textBottom = measured ? Math.min(canvasHeight, Math.ceil(maxY) + 3) : canvasHeight;
+
+      let left = textLeft;
+      let top = textTop;
+      let right = Math.min(textRight, bufW);
+      let bottom = Math.min(textBottom, bufH);
+      for (const clip of op.clips || []) {
+        const bb = clipPathDeviceBBox(clip);
+        if (!bb) continue;
+        left = Math.max(left, Math.floor(bb.minX) - 1);
+        top = Math.max(top, Math.floor(bb.minY) - 1);
+        right = Math.min(right, Math.ceil(bb.maxX) + 1);
+        bottom = Math.min(bottom, Math.ceil(bb.maxY) + 1);
+      }
+      if (right <= left || bottom <= top) return false;
+
+      const small = fromTextBox && (textRight - textLeft) * (textBottom - textTop) < canvasWidth * canvasHeight / 4;
+      // shiftOpBy does not shift pattern fill or stroke matrices.
+      const shifted = small && !op.patternShading && !op.tilingPattern
+        && !(op.type === 'path' && (op.strokePatternShading || op.strokeTilingPattern));
+      // Keep originX and originY at (textLeft, textTop) instead of the clipped (left, top), because a different offset changes rounding when images are resampled.
+      const originX = shifted ? textLeft : 0;
+      const originY = shifted ? textTop : 0;
+      const dxPdf = -originX / scale;
+      const dyPdf = originY / scale;
+
+      const opCanvas = ca.makeCanvas(small ? textRight - originX : bufW, small ? textBottom - originY : bufH);
+      const opCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (opCanvas.getContext('2d', { willReadFrequently: true }));
+      const pending = renderSingleOp(opCtx, shifted ? shiftOpBy(op, dxPdf, dyPdf) : op);
+      if (pending) await pending;
+
+      const maskCanvas = ca.makeCanvas(textRight - originX, textBottom - originY);
+      const maskCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (maskCanvas.getContext('2d', { willReadFrequently: true }));
+      maskCtx.fillStyle = 'white';
+      for (const ch of chars) {
+        maskCtx.save();
+        maskCtx.setTransform(
+          ch.a * scale,
+          -ch.b * scale,
+          -ch.c * scale,
+          ch.d * scale,
+          (ch.x + dxPdf - boxOriginX) * scale,
+          (pageHeightPts + boxOriginY - (ch.y + dyPdf)) * scale,
+        );
+        maskCtx.font = /[",]/.test(ch.fontFamily)
+          ? `1px ${ch.fontFamily}`
+          : `1px "${ch.fontFamily}"`;
+        maskCtx.fillText(ch.text, 0, 0);
+        maskCtx.restore();
+      }
+      // The Node canvas filters even a 1:1 copy, so the mask reaches past the copied box to keep unmasked pixels out of its edges.
+      opCtx.beginPath();
+      opCtx.rect(left - originX - 2, top - originY - 2, right - left + 4, bottom - top + 4);
+      opCtx.clip();
+      opCtx.globalCompositeOperation = 'destination-in';
+      opCtx.drawImage(maskCanvas, 0, 0);
+      ca.closeDrawable(maskCanvas);
+      targetCtx.drawImage(opCanvas, left - originX, top - originY, right - left, bottom - top, left, top, right - left, bottom - top);
+      ca.closeDrawable(opCanvas);
+      return true;
     }
 
     /**
@@ -7491,6 +7576,7 @@ export async function renderPdfPageAsImage(
      * @param {number} [runStep] - 1 to draw the first glyph of a shared-state run without restoring, or 2 to draw a subsequent glyph inside that run.
      */
     function renderTextOp(rCtx, op, runStep) {
+      if (op.textRenderMode === 7) return;
       if (runStep !== 2) {
         rCtx.save();
         if (op.fillAlpha < 1) rCtx.globalAlpha = op.fillAlpha;
@@ -8043,29 +8129,12 @@ export async function renderPdfPageAsImage(
 
         for (const op of sub.ops) {
           const textClipCharsForOp = getTextClip(op);
-          const savedCtx = subCtx;
-          let textClipCanvas = null;
           if (textClipCharsForOp) {
-            textClipCanvas = ca.makeCanvas(canvasWidth, canvasHeight);
-            subCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (textClipCanvas.getContext('2d', { willReadFrequently: true }));
+            await drawThroughTextClip(subCtx, canvasWidth, canvasHeight, op, textClipCharsForOp, false);
+            continue;
           }
-
           const pending = renderSingleOp(subCtx, op);
           if (pending) await pending;
-
-          if (textClipCanvas && textClipCharsForOp) {
-            const mCanvas = ca.makeCanvas(canvasWidth, canvasHeight);
-            drawTextClipMask(mCanvas, textClipCharsForOp);
-            subCtx.globalCompositeOperation = 'destination-in';
-            subCtx.drawImage(mCanvas, 0, 0);
-            ca.closeDrawable(mCanvas);
-            subCtx.globalCompositeOperation = 'source-over';
-            subCtx = savedCtx;
-            subCtx.drawImage(textClipCanvas, 0, 0);
-            ca.closeDrawable(textClipCanvas);
-          } else if (textClipCharsForOp) {
-            subCtx = savedCtx;
-          }
         }
 
         if (sub.smask && subCanvas) {
@@ -8597,26 +8666,12 @@ export async function renderPdfPageAsImage(
 
         for (const op of group.ops) {
           const textClipCharsForOp = getTextClip(op);
-          let opCtx = renderCtx;
-          let textClipCanvas = null;
           if (textClipCharsForOp) {
-            textClipCanvas = ca.makeCanvas(canvasWidth, canvasHeight);
-            opCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (textClipCanvas.getContext('2d', { willReadFrequently: true }));
+            await drawThroughTextClip(renderCtx, canvasWidth, canvasHeight, op, textClipCharsForOp, false);
+            continue;
           }
-
-          const pending = renderSingleOp(opCtx, op);
+          const pending = renderSingleOp(renderCtx, op);
           if (pending) await pending;
-
-          if (textClipCanvas && textClipCharsForOp) {
-            const mCanvas = ca.makeCanvas(canvasWidth, canvasHeight);
-            drawTextClipMask(mCanvas, textClipCharsForOp);
-            opCtx.globalCompositeOperation = 'destination-in';
-            opCtx.drawImage(mCanvas, 0, 0);
-            ca.closeDrawable(mCanvas);
-            opCtx.globalCompositeOperation = 'source-over';
-            renderCtx.drawImage(textClipCanvas, 0, 0);
-            ca.closeDrawable(textClipCanvas);
-          }
         }
 
         const cacheKey = `${group.smask.formObjNum}:${group.smask.parentCtm ? group.smask.parentCtm.join(',') : ''}`;
@@ -8698,50 +8753,12 @@ export async function renderPdfPageAsImage(
           }
 
           if (textClipCharsForOp) {
-            const tb = textClipDeviceBBox(textClipCharsForOp);
-            if (tb && tb.w > 0 && tb.h > 0 && tb.w * tb.h < canvasWidth * canvasHeight / 4) {
-              const dxPdf = -tb.x / scale;
-              const dyPdf = tb.y / scale;
-              const tightCanvas = ca.makeCanvas(tb.w, tb.h);
-              const tightCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (tightCanvas.getContext('2d', { willReadFrequently: true }));
-              const shiftedOp = shiftOpBy(op, dxPdf, dyPdf);
-              const pending = renderSingleOp(tightCtx, shiftedOp);
-              if (pending) await pending;
-              const shiftedChars = textClipCharsForOp.map((/** @type {any} */ ch) => ({ ...ch, x: ch.x + dxPdf, y: ch.y + dyPdf }));
-              const mCanvas = ca.makeCanvas(tb.w, tb.h);
-              drawTextClipMask(mCanvas, shiftedChars);
-              tightCtx.globalCompositeOperation = 'destination-in';
-              tightCtx.drawImage(mCanvas, 0, 0);
-              ca.closeDrawable(mCanvas);
-              tightCtx.globalCompositeOperation = 'source-over';
-              currentCtx.drawImage(tightCanvas, tb.x, tb.y);
-              ca.closeDrawable(tightCanvas);
-              flushComposites();
-              continue;
-            }
+            if (await drawThroughTextClip(currentCtx, tgtEntry.w, tgtEntry.h, op, textClipCharsForOp, true)) flushComposites();
+            continue;
           }
 
-          let opCtx = currentCtx;
-          let textClipCanvas = null;
-          if (textClipCharsForOp) {
-            textClipCanvas = ca.makeCanvas(canvasWidth, canvasHeight);
-            opCtx = /** @type {OffscreenCanvasRenderingContext2D} */ (textClipCanvas.getContext('2d', { willReadFrequently: true }));
-          }
-
-          const pending = renderSingleOp(opCtx, op);
+          const pending = renderSingleOp(currentCtx, op);
           if (pending) await pending;
-
-          if (textClipCanvas && textClipCharsForOp) {
-            const mCanvas = ca.makeCanvas(canvasWidth, canvasHeight);
-            drawTextClipMask(mCanvas, textClipCharsForOp);
-            opCtx.globalCompositeOperation = 'destination-in';
-            opCtx.drawImage(mCanvas, 0, 0);
-            ca.closeDrawable(mCanvas);
-            opCtx.globalCompositeOperation = 'source-over';
-            currentCtx.drawImage(textClipCanvas, 0, 0);
-            ca.closeDrawable(textClipCanvas);
-            flushComposites();
-          }
         }
         if (runFirst) currentCtx.restore();
         if (clipRunFirst) {

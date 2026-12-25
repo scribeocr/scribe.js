@@ -2542,7 +2542,7 @@ export function parseDrawOps(
     // The clip from W/W* applies to all subsequent drawing operations until Q restores state.
     if (clipStack.length > 0) {
       for (let j = opsLenBeforeOp; j < ops.length; j++) {
-        if (!ops[j].clips) {
+        if (!ops[j].clips && !(textRenderMode === 7 && ops[j].type === 'type0text')) {
           ops[j].clips = clipStack.map((c) => {
             /** @type {ClipEntry} */
             const entry = {

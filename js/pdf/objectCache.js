@@ -42,6 +42,11 @@ export class ObjectCache {
     /** @type {Map<number, { familyName: string, usesPUA: boolean, cmapType: string|null, cidCollisions: Set<number>|null, fontMatrix: number[]|null, allGlyphsEmpty?: boolean,
      *   drawnKeys?: Set<number> }>} */
     this.fontConversionCache = new Map();
+    /**
+     * Converted font entries keyed by font program bytes, recording each font before and after conversion.
+     * @type {Map<Uint8Array, Array<{ objNum: number, parsed: import('./parsePdfDoc.js').PageFont, fontObj: import('./parsePdfDoc.js').PageFont }>>}
+     */
+    this.convertedFonts = new Map();
     /** @type {Map<string, import('./fonts/parsePdfFonts.js').ToUnicodeMap>} */
     this.toUnicodeCMapCache = new Map();
     /** @type {Map<number, { bytes: ArrayBuffer, kind: 'original'|'rebuilt'|'type3', glyphs?: Array<{ name: string, codes: number[], text: ?string, pathHash: ?string, hasOutline: boolean }> }>} */
