@@ -2,7 +2,6 @@ import { scribeDocDefaults } from './containers/scribeDocDefaults.js';
 import { loadBuiltInFontsRaw, loadChiSimFont } from './fontContainerMain.js';
 import { addCircularRefsDataTables } from './objects/layoutObjects.js';
 import ocr from './objects/ocrObjects.js';
-import { liftedMarkupSources } from './addHighlights.js';
 import { determinePdfType, pageFillShapes, wordSignalsOf } from './pdf/parsePdfDoc.js';
 import { computeRequiresOCR, hasBrokenFontRun } from './pdf/ocrPageSelection.js';
 import { PdfSchedulerInProcess } from './pdfWorkerMain.js';
@@ -18,7 +17,8 @@ import { PageStore, detailOrderAfter, pageRuns } from './containers/pageStore.js
  * @param {boolean} [options.keepPDFTextAlways]
  * @param {boolean} [options.supplemental] - Store the parsed `'pdf'` layer without making it active.
  * @param {() => void} [options.onProgress] - Called each time a page is parsed or a run of pages is laid out.
- * @returns {Promise<?{ type: 'image' | 'text' | 'ocr' }>} Detected PDF type, or `null` if `doc` closed mid-extraction.
+ * @returns {Promise<?{ type: 'image' | 'text' | 'ocr', annotations: Array<Array<Annotation>> }>} Detected PDF type and per-page PDF annotations, or `null` if `doc` closed mid-extraction.
+ *   Returned annotations are not stored on `doc`.
  */
 export async function extractInternalPDFText(doc, options = {}) {
   if (!doc.images.pdfData) throw new Error('No PDF data loaded');
@@ -159,29 +159,7 @@ export async function extractInternalPDFText(doc, options = {}) {
 
     doc.inputData.pdfType = type;
 
-    // Restored .scribe annotations may embed page-edit remaps and user deletions a fresh lift cannot reflect, so re-merging would duplicate kept entries and resurrect deleted ones.
-    if (!doc.annotations.restored) {
-      const seenFieldRefs = new Set();
-      for (let i = 0; i < pageCount; i++) {
-        const lifted = (parsed[i].annotations || []).filter((a) => {
-          if (a.type !== 'field' || a.srcRef == null) return true;
-          if (seenFieldRefs.has(a.srcRef)) return false;
-          seenFieldRefs.add(a.srcRef);
-          return true;
-        });
-        doc.stampSources.pages[i] = lifted.filter((a) => a.type === 'stamp').map((a) => ({ srcRef: a.srcRef, bbox: { ...a.bbox } }));
-        doc.markupSources.pages[i] = liftedMarkupSources(lifted);
-        const existing = doc.annotations.pages[i];
-        if (existing && existing.length) {
-          doc.annotations.pages[i] = [...lifted, ...existing];
-          doc.docHistory.prependAnnotRows(doc.annotations, i, lifted);
-        } else {
-          doc.annotations.pages[i] = lifted;
-        }
-      }
-    }
-
-    const res = { type };
+    const res = { type, annotations: parsed.map((r) => r.annotations || []) };
 
     if (!keepText) return res;
 

@@ -60,6 +60,8 @@ import { substituteFaceOutputObjects, recordFaceTag } from '../../pdf/substitute
  * @param {number} [params.proofOpacity=0.8]
  * @param {boolean} [params.humanReadable=false]
  * @param {Array<Array<Annotation>>} [params.annotationsPages=[]]
+ * @param {Array<Set<string>>} [params.liftedAnnotTypesPages=[]] - Per page, the annotation types lifted from the source PDF so export drops their original objects.
+ *   A page without an entry is treated as having lifted every type.
  * @param {Array<?Array<{srcRef: number, bbox: bbox}>>} [params.stampSourcesPages=[]] - Per page, the stamp annotations lifted at import with their original boxes, used to detect deletions.
  * @param {Array<?Array<{srcRef: number, row: AnnotationHighlight}>>} [params.markupSourcesPages=[]] - Per page, the text markup lifted at import with the rows as read.
  * @param {Array<Array<ContentEdit>>} [params.contentEditsPages=[]] - Text, image, and path edit records, applied destructively to the page content streams.
@@ -99,6 +101,7 @@ export async function overlayPdfText({
   proofOpacity = 0.8,
   humanReadable = false,
   annotationsPages = [],
+  liftedAnnotTypesPages = [],
   stampSourcesPages = [],
   markupSourcesPages = [],
   contentEditsPages = [],
@@ -296,6 +299,7 @@ export async function overlayPdfText({
     startingNextObjNum: nextObjNum,
     humanReadable,
     annotationsPages,
+    liftedAnnotTypesPages,
     stampSourcesPages,
     markupSourcesPages,
     docFonts,
@@ -441,7 +445,7 @@ export async function overlayPdfText({
     const hasTextEdits = textPatchesByPage.has(i);
     // Deleting a page's last annotation leaves nothing to re-emit, so no condition above marks the page as changed.
     // Its source /Annots still holds the lifted copies, which a skip here would pass through and resurrect.
-    const hasSourceAnnotsToDrop = annotationsPages.length > 0 && pageHasSourceAnnotsToDrop(pageInfo.objText, objCache, linkDestInfo, keptMarkupObjNums);
+    const hasSourceAnnotsToDrop = annotationsPages.length > 0 && pageHasSourceAnnotsToDrop(pageInfo.objText, objCache, linkDestInfo, keptMarkupObjNums, liftedAnnotTypesPages[i] ?? null);
     const hasImageDeletes = imageDeleteByPage.has(i);
     const hasPathDeletes = pathDeleteByPage.has(i);
     if (!hasText && !hasAnnots && !hasConvert && !hasTextEdits && !hasImageDeletes && !hasPathDeletes && !hasFill && !hasSourceAnnotsToDrop && !hasStampDrops) continue;
@@ -586,7 +590,7 @@ export async function overlayPdfText({
     }
 
     const newPageObj = buildReplacementPageDict(pageInfo.objNum, pageInfo.objText, newContentsArray, resourcesObjNum, null, extraAnnotRefs, objCache,
-      null, 0, null, linkDestInfo, hasStampDrops ? stampEdits.dropObjNums : null, keptMarkupObjNums);
+      null, 0, null, linkDestInfo, hasStampDrops ? stampEdits.dropObjNums : null, keptMarkupObjNums, liftedAnnotTypesPages[i] ?? null);
     newObjects.push({ objNum: pageInfo.objNum, content: newPageObj });
   }
 

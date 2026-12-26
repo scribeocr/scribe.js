@@ -7,7 +7,7 @@ import {
   addHighlights as addHighlightsImpl, addFreeText as addFreeTextImpl, clearHighlights as clearHighlightsImpl,
   addShapes as addShapesImpl, clearShapes as clearShapesImpl, addTextAnnots as addTextAnnotsImpl, clearTextAnnots as clearTextAnnotsImpl,
   addRedactions as addRedactionsImpl, removeRedactions as removeRedactionsImpl,
-  addLinks as addLinksImpl, removeLinks as removeLinksImpl, liftedMarkupSources,
+  addLinks as addLinksImpl, removeLinks as removeLinksImpl,
 } from '../addHighlights.js';
 import { resolveCitation as resolveCitationImpl } from '../resolveCitation.js';
 import { parseDocAddress, resolveDocAddress as resolveDocAddressImpl } from '../docAddress.js';
@@ -122,7 +122,7 @@ function densePageArrays(doc) {
   const arrs = [...uniqueLayers(doc.ocrRaw)];
   arrs.push(doc.pageMetrics, doc.layoutRegions.pages, doc.layoutDataTables.pages, doc.annotations.pages, doc.contentEdits.pages);
   arrs.push(/** @type {Array<unknown>} */ (looseOf.get(doc.nativeText.pages)), /** @type {Array<unknown>} */ (looseOf.get(doc.fillShapes.pages)));
-  arrs.push(doc.truth.pages, doc.hocrSource.pages, doc.stampSources.pages, doc.markupSources.pages);
+  arrs.push(doc.truth.pages, doc.hocrSource.pages, doc.stampSources.pages, doc.markupSources.pages, doc._liftedAnnotTypes.pages);
   if (Array.isArray(doc.vis)) arrs.push(doc.vis);
   if (Array.isArray(doc.ocrTiming)) arrs.push(doc.ocrTiming);
   if (Array.isArray(doc.convertPageWarn)) arrs.push(doc.convertPageWarn);
@@ -295,6 +295,7 @@ function snapshotPage(doc, i) {
     fillShapes: slots.pdf ? null : (fillShapes ?? null),
     stampSources: cloneAt(doc.stampSources.pages) ?? null,
     markupSources,
+    liftedAnnotTypes: refAt(doc._liftedAnnotTypes.pages) ?? null,
     truth,
     // A copy gets fresh line and paragraph ids, which the source markup's placeholders would no longer name.
     hocrSource: null,
@@ -1058,6 +1059,15 @@ export class ScribeDoc {
     this.markupSources = { pages: [] };
 
     /**
+     * Per-page sets of annotation types lifted from the source PDF, or null for pages whose PDF annotations were not read.
+     * Import lifts each type from a PDF once per page.
+     * PDF export drops source annotations only for types present in the page's set.
+     * Pages share Set instances, so replace a page's entry instead of mutating the set in place.
+     * @type {{pages: Array<?Set<string>>}}
+     */
+    this._liftedAnnotTypes = { pages: [] };
+
+    /**
      * Cross-page table links the automatic pass found plausible but would not make on its own.
      * In-memory only, recomputed at import and never serialized.
      * @type {Array<{n: number, prevN: number, tableId: string, prevTableId: string, reason: string}>}
@@ -1111,10 +1121,10 @@ export class ScribeDoc {
     this.attachments = { collection: null, files: [] };
 
     /**
-     * Resolves once this document's text extraction has completed.
-     * Already resolved except during a `deferText` import, where extraction continues in the background after `importFiles` returns.
+     * Resolves once this document's text extraction has completed and its PDF's own annotations are stored.
+     * Already resolved except during a `deferText` import, where both continue in the background after `importFiles` returns.
      * Resolves rather than rejects on `terminate()`, so waiters cannot hang on a dead worker pool.
-     * @type {Promise<?Awaited<ReturnType<typeof import('../extractPDFText.js').extractInternalPDFText>>>}
+     * @type {Promise<?{type: ?('image'|'text'|'ocr')}>}
      */
     this.textReady = Promise.resolve(null);
 
@@ -1368,6 +1378,7 @@ export class ScribeDoc {
         values.set(this.hocrSource.pages, b.hocrSource ?? null);
         values.set(this.stampSources.pages, b.stampSources ?? null);
         values.set(this.markupSources.pages, b.markupSources ?? null);
+        values.set(this._liftedAnnotTypes.pages, b.liftedAnnotTypes ?? null);
         values.set(this.truth.pages, b.truth ?? null);
         if (Array.isArray(this.vis)) values.set(this.vis, b.vis);
         if (Array.isArray(this.ocrTiming)) values.set(this.ocrTiming, b.ocrTiming);
@@ -1609,6 +1620,7 @@ export class ScribeDoc {
     this.fillShapes.pages.length = 0;
     this.stampSources.pages.length = 0;
     this.markupSources.pages.length = 0;
+    this._liftedAnnotTypes.pages.length = 0;
     this.truth.pages.length = 0;
     this.assistantChats.chats.length = 0;
     this.redactions.terms.length = 0;
@@ -2150,10 +2162,10 @@ export class ScribeDoc {
   }
 
   /**
-   * The PDF's own annotations on page `n`, lifted from the file without a text parse.
-   * Coordinates are in the page's pixel space at the dpi the text parse uses.
-   * A page not backed by a PDF has none.
-   * The page's stamp annotations are also recorded in `stampSources`, and its text markup in `markupSources`.
+   * Read the source PDF's annotations for page `n` without running a text parse.
+   * Returned coordinates are in the PDF page's pixel space at the text-parse DPI, regardless of any OCR page dimensions.
+   * Returns an empty array if the page is not backed by a PDF or if the document closes before the read finishes.
+   * Does not store the annotations on this document.
    * @param {number} n
    * @returns {Promise<Array<Annotation>>}
    */
@@ -2163,9 +2175,8 @@ export class ScribeDoc {
     if (!dims || !pm) return [];
     const scheduler = await this.images.resolveSource(pm).getScheduler();
     const annotations = await scheduler.parsePdfPageAnnotations({ pageIndex: pm.sourcePageN ?? n, dpi: 300 * Math.min(dims.width, 3500) / dims.width });
-    this.stampSources.pages[n] = annotations.filter((a) => a.type === 'stamp').map((a) => ({ srcRef: a.srcRef, bbox: { ...a.bbox } }));
-    this.markupSources.pages[n] = liftedMarkupSources(annotations);
-    return annotations;
+    // A closing scheduler resolves dropped jobs with a marker value instead of an array.
+    return Array.isArray(annotations) ? annotations : [];
   }
 
   /**

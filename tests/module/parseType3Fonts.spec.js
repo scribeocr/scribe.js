@@ -395,11 +395,32 @@ describe('correctType3CharBBoxes restores OcrPage character dimensions.', () => 
     let afterLegacyEdit;
     /** @type {{ line: string[], nextPage: string, lines: number, words: number }} */
     let fromPdf;
+    /** @type {{ word: string, squares: number }} */
+    let correctedBytes;
 
     beforeAll(async () => {
       const entry = doc.nativeText.pages[0][doc.getPage(0, { layer: 'pdf' }).lines[1].words[0].id];
       const hashes = await doc.images.getType3GlyphHashes(0);
       const outlines = entry.codes.map((code) => hashes.fonts.get(entry.fontObjNum).byCode.get(code).hash);
+
+      // Export before setType3GlyphMappings below, because exporting after it leaves no uncorrected Type 3 font for replaceType3FontsWithCorrected to rewrite.
+      doc.addShapes([{
+        page: 0,
+        type: 'square',
+        bbox: {
+          left: 300, top: 300, right: 700, bottom: 500,
+        },
+      }]);
+      const withRectangle = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { displayMode: 'annot', addOverlay: true }));
+      doc.clearShapes();
+      const corrected = await scribe.utils.replaceType3FontsWithCorrected({ basePdfData: withRectangle, type3GlyphMappings: new Map(outlines.map((hash, i) => [hash, 'Iris'[i]])) });
+      const correctedDoc = await scribe.openDocument({ pdfFiles: [corrected] });
+      correctedBytes = {
+        word: correctedDoc.getPage(0, { layer: 'pdf' }).lines[1].words[0].text,
+        squares: correctedDoc.annotations.pages[0].filter((a) => a.type === 'square').length,
+      };
+      await correctedDoc.close();
+
       const read = () => {
         const page = doc.getPage(0, { layer: 'pdf', detail: true });
         const word = page.lines[1].words[0];
@@ -471,6 +492,11 @@ describe('correctType3CharBBoxes restores OcrPage character dimensions.', () => 
       expect(editPages, 'a character recorded on the restored session reaches every page that draws the outline').toEqual([0, 1]);
       expect(afterEdit, 'a character recorded on the restored session repairs its words').toBe('sibiri');
       expect(afterLegacyEdit, 'a session restored without glyph codes is still repaired').toBe('sibiric');
+    });
+
+    test('The font correction of a file\'s bytes keeps the annotations of the pages it rewrites', () => {
+      expect(correctedBytes.word, 'the correction did not reach page 0, so nothing on it was at risk').toBe('Iris');
+      expect(correctedBytes.squares, 'a rectangle of the file\'s own is gone from a page the font correction rewrote').toBe(1);
     });
 
     test('A PDF exported from the restored session carries the text in its fonts, each word once', () => {

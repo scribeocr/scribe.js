@@ -60,6 +60,22 @@ declare global {
         layoutDataTables: LayoutDataTablePage[];
         annotations: Annotation[][];
         pageRotations?: number[];
+        /**
+         * Source PDF properties and import state recorded when opening the file.
+         * Absent from files saved by v0.12.6 and earlier.
+         */
+        inputData?: {
+            pdfType: 'text' | 'ocr' | 'image' | null;
+            pageStats: Array<import('./pdf/ocrPageSelection.js').PageStats | null> | null;
+            requiresOCR: boolean;
+            ocrApplied: boolean[] | null;
+            /**
+             * Annotation types lifted from the source PDF into `annotations`.
+             * Types not listed are read from the source PDF, so an empty array means no types were lifted.
+             * Absent from older files, where import infers the lifted types from what earlier releases wrote.
+             */
+            liftedAnnotationTypes?: string[];
+        };
         session?: ScribeSessionData;
     }
 

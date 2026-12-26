@@ -446,6 +446,9 @@ export function unchangedMarkupSources(rows, sources) {
 /** Annotation type tags emitted as vector shapes. */
 export const SHAPE_ANNOT_TYPES = new Set(['square', 'circle', 'line', 'polygon', 'polyline']);
 
+/** Annotation types lifted from a source PDF during import. */
+export const LIFTED_ANNOT_TYPES = [...TEXT_MARKUP_ANNOT_TYPES, 'freetext', 'text', ...SHAPE_ANNOT_TYPES, 'redact', 'link', 'stamp', 'field'];
+
 /**
  * @typedef {Object} ShapeSpec
  * @property {number} page - Page index (0-based).

@@ -1,7 +1,8 @@
 import { opt } from '../containers/app.js';
 import { scribeDocDefaults } from '../containers/scribeDocDefaults.js';
 import { markFillTextRefs, syncFillText } from '../fillSign.js';
-import { upgradeTextMarkupRows } from '../addHighlights.js';
+import { upgradeTextMarkupRows, liftedMarkupSources, LIFTED_ANNOT_TYPES } from '../addHighlights.js';
+import { TEXT_ANNOT_ICON_PX } from '../pdf/parsePdfAnnots.js';
 import { setFormValue } from '../formFields.js';
 import {
   loadBuiltInFontsRaw,
@@ -400,7 +401,8 @@ async function readScribeFile(scribeFile) {
  * @param {?{layer: ?string, pages: Array<?import('../containers/savedDoc.js').SavedPage>}} [records] - Pre-encoded saved-file pages to load into `layer`.
  *   `layer` is `null` when the document has no text.
  * @returns {Promise<{rotations: ?Array<number>, sourceIndices: ?Array<?number>, origins: ?ScribeSessionData['origins'], pageOrigins: ?ScribeSessionData['pageOrigins'],
- *   outline: ?Array<import('../objects/outlineObjects.js').OutlineNode>}>}
+ *   outline: ?Array<import('../objects/outlineObjects.js').OutlineNode>, heldAnnotTypes: ?Array<string>}>}
+ *   `heldAnnotTypes` lists the PDF annotation types already lifted into the restored annotations, or `null` when `part` is `'pageRecords'`.
  */
 async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized }, part = 'whole', records = null) {
   const docBlocks = part !== 'pageRecords';
@@ -431,6 +433,42 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
     // Page words are not loaded yet during `docBlocks` restore, so upright `quads` convert here and per-word rows convert when read.
     doc.annotations.pages = scribeRestoreObj.annotations.map((/** @type {?Array<Annotation>} */ rows) => (rows ? upgradeTextMarkupRows(rows, null, doc.fonts) : rows));
     doc.annotations.restored = true;
+  }
+  /** @type {?Array<string>} PDF annotation types already lifted into the restored annotations. */
+  let heldAnnotTypes = null;
+  if (docBlocks) {
+    const listed = scribeRestoreObj.inputData?.liftedAnnotationTypes;
+    if (Array.isArray(listed)) {
+      heldAnnotTypes = listed;
+    } else if (!scribeRestoreObj.annotations || (scribeRestoreObj.inputData && scribeRestoreObj.inputData.pageStats == null)) {
+      // Older files without `annotations`, or with `inputData` lacking `pageStats`, had no PDF annotations lifted.
+      heldAnnotTypes = [];
+    } else {
+      // Inspect `ocr` pages before restoring them below, because page restoration drops the legacy `poly` field used to tell older releases apart.
+      const rows = scribeRestoreObj.annotations.flatMap((page) => page || []);
+      const pages = segmentedNormalized ? [] : scribeRestoreObj.ocr.filter(Boolean);
+      /** @type {OcrWord|undefined} */
+      let word;
+      for (const page of pages) {
+        word = (page.lines || []).find((line) => line.words && line.words.length)?.words[0];
+        if (word) break;
+      }
+      if (!scribeRestoreObj.inputData) {
+        // v0.11.0 to v0.12.6 lifted only highlights, and identified PDF-lifted ones by their `groupId` format.
+        heldAnnotTypes = rows.some((a) => 'groupId' in a && /^_pdf_p\d+_a\d+$/.test(a.groupId || '')) ? ['highlight'] : [];
+      } else if (!('outline' in scribeRestoreObj) || (pages[0] && !('tableBoxes' in pages[0]))) {
+        // v0.13.0 wrote no `outline`, and pages gained `tableBoxes` in v0.14.0.
+        heldAnnotTypes = ['highlight', 'freetext'];
+      } else if (word && 'poly' in word) {
+        // Words lost `poly` in v0.14.3, the first release to read shapes and form fields.
+        heldAnnotTypes = ['highlight', 'underline', 'strikeout', 'freetext', 'text', 'link', 'redact'];
+      } else if (!Array.isArray(scribeRestoreObj.session?.stampSources) && !rows.some((a) => a.type === 'stamp' && a.srcRef != null)) {
+        // v0.19.0 was the first release to lift stamp annotations and write `stampSources`.
+        heldAnnotTypes = LIFTED_ANNOT_TYPES.filter((t) => t !== 'stamp');
+      } else {
+        heldAnnotTypes = LIFTED_ANNOT_TYPES;
+      }
+    }
   }
   if (docBlocks && scribeRestoreObj.session) {
     if (scribeRestoreObj.session.contentEdits) doc.contentEdits.pages = scribeRestoreObj.session.contentEdits;
@@ -577,6 +615,7 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
     origins: scribeRestoreObj.session?.origins ?? null,
     pageOrigins: scribeRestoreObj.session?.pageOrigins ?? null,
     outline: 'outline' in scribeRestoreObj ? (scribeRestoreObj.outline || []) : null,
+    heldAnnotTypes,
   };
 }
 
@@ -609,6 +648,7 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
  * @param {boolean} [options.deferText] - For PDF inputs, resolve once renderable and run text extraction in the background behind `doc.textReady`.
  * @param {Promise<unknown>} [options.textStart] - With `deferText`, wait for this promise to settle before starting background text extraction.
  * @param {() => void} [options.onProgress] - Internal callback fired after each page parse, OCR conversion, or layout chunk.
+ * @param {boolean} [options.skipAnnotations] - Internal option for render-only opens that skips lifting PDF annotations, leaving them unchanged on PDF export.
  * @param {SavedOpen} [options.saved] - Internal option to open a single PDF from document-library saved files.
  *   Restores page order, annotations, and bookmarks before resolving, then loads page text in the background behind `doc.textReady`.
  */
@@ -732,6 +772,8 @@ export async function importFiles(doc, files, options = {}) {
   let restoredPageOrigins = null;
   /** @type {Array<import('../objects/outlineObjects.js').OutlineNode>|null} */
   let restoredOutline = null;
+  /** @type {?Set<string>} */
+  let restoredAnnotTypes = null;
   if (options.saved && (pdfFiles.length !== 1 || imageFiles.length > 0 || ocrFiles.length > 0 || scribeFiles.length > 0)) {
     throw new Error('A document opens from its saved files with its PDF alone.');
   }
@@ -746,6 +788,7 @@ export async function importFiles(doc, files, options = {}) {
     restoredOrigins = restoreRes.origins;
     restoredPageOrigins = restoreRes.pageOrigins;
     restoredOutline = restoreRes.outline;
+    restoredAnnotTypes = restoreRes.heldAnnotTypes ? new Set(restoreRes.heldAnnotTypes) : null;
   }
 
   const xmlModeImport = ocrFiles.length > 0;
@@ -765,6 +808,8 @@ export async function importFiles(doc, files, options = {}) {
 
   const oemName = 'User Upload';
   let pdfTextExtracted = false;
+  /** @type {?Array<Array<Annotation>>} PDF annotations lifted during text extraction, in source PDF page order. */
+  let parsedAnnots = null;
   if (xmlModeImport) {
     doc.pageStore.add(oemName, doc.inputData.pageCount);
     doc.pageStore.active = oemName;
@@ -796,9 +841,9 @@ export async function importFiles(doc, files, options = {}) {
       /** @type {string[]} */
       let ocrTexts = [];
       if (!reason) {
-        await extractInternalPDFText(doc, {
+        parsedAnnots = (await extractInternalPDFText(doc, {
           usePDFText, keepPDFTextAlways, supplemental: true, onProgress: options.onProgress,
-        });
+        }))?.annotations ?? null;
         pdfTextExtracted = true;
         const normText = (/** @type {string} */ s) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
         const pdfTexts = Array.from({ length: pageCountImage }, (_, i) => {
@@ -980,6 +1025,7 @@ export async function importFiles(doc, files, options = {}) {
     if (!doc.annotations.pages[i]) {
       doc.annotations.pages[i] = [];
     }
+    doc._liftedAnnotTypes.pages[i] = restoredAnnotTypes;
   }
 
   // Full-length so page insert/delete splice these arrays in lockstep (spliceFull skips short arrays).
@@ -1224,35 +1270,147 @@ export async function importFiles(doc, files, options = {}) {
   }
 
   // A PDF still needs parsing when an OCR file accompanies it.
-  if (!scribeFiles[0] && !pdfTextExtracted && doc.inputData.pdfMode && (usePDFText.native.main || usePDFText.native.supp || usePDFText.ocr.main || usePDFText.ocr.supp || keepPDFTextAlways)) {
-    const extractOptions = {
-      usePDFText, keepPDFTextAlways, supplemental: xmlModeImport, onProgress: options.onProgress,
-    };
+  const parseText = !scribeFiles[0] && !pdfTextExtracted && doc.inputData.pdfMode
+    && (usePDFText.native.main || usePDFText.native.supp || usePDFText.ocr.main || usePDFText.ocr.supp || keepPDFTextAlways);
+  const extractOptions = {
+    usePDFText, keepPDFTextAlways, supplemental: xmlModeImport, onProgress: options.onProgress,
+  };
+  const owesAnnots = doc.inputData.pdfMode && !options.skipAnnotations
+    && doc.images.pdfDims300.some((dims300, n) => dims300 && LIFTED_ANNOT_TYPES.some((t) => !doc._liftedAnnotTypes.pages[n]?.has(t)));
+  const docId = doc.id;
+
+  const storePdfAnnots = async () => {
+    if (!owesAnnots || doc.id !== docId || !doc.images.inputModes.pdf) return;
+    const pageCountDoc = doc.inputData.pageCount;
+    // parsedAnnots is indexed by raw PDF page order, which may not match the pages in a saved project.
+    let read = scribeFiles[0] ? null : parsedAnnots;
+    if (!read) {
+      /** @type {Array<Array<Annotation>>} */
+      const lifted = new Array(pageCountDoc);
+      let next = 0;
+      try {
+        // Limit in-flight page reads so a concurrent page render does not queue behind the entire document.
+        const scheduler = await doc.images.getPdfScheduler();
+        const workerCount = 'workers' in scheduler ? scheduler.workers.length || 1 : 1;
+        const pump = async () => {
+          while (next < pageCountDoc) {
+            const n = next++;
+            lifted[n] = await doc.liftPdfAnnotations(n);
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(Math.max(workerCount * 2, 4), pageCountDoc || 1) }, pump));
+      } catch (err) {
+        next = pageCountDoc;
+        if (err instanceof Error && err.name === 'WorkerTerminatedError') throw err;
+        doc.warningHandler({ message: `The PDF's own annotations could not be read, so they stay as the file has them and cannot be edited: ${err instanceof Error ? err.message : err}` });
+        return;
+      }
+      if (doc.id !== docId || !doc.images.inputModes.pdf) return;
+      read = lifted;
+    }
+
+    /** @type {Map<number, number>} */
+    const pageOfSource = new Map();
+    doc.pageMetrics.forEach((pm, i) => {
+      const sourcePage = pm?.sourcePageN ?? i;
+      if ((pm?.sourceId ?? doc.images.primarySourceId) === doc.images.primarySourceId && !pageOfSource.has(sourcePage)) pageOfSource.set(sourcePage, i);
+    });
+    const everyType = new Set(LIFTED_ANNOT_TYPES);
+    const seenFieldRefs = new Set();
+    for (let n = 0; n < pageCountDoc; n++) {
+      const dims300 = doc.images.pdfDims300[n];
+      const pm = doc.pageMetrics[n];
+      if (!dims300 || !pm) continue;
+      const sourceId = pm.sourceId ?? doc.images.primarySourceId;
+      const readWidth = Math.min(dims300.width, 3500);
+      const sx = pm.dims.width / readWidth;
+      const sy = pm.dims.height / (dims300.height * readWidth / dims300.width);
+      const rescale = Math.abs(sx - 1) > 1e-3 || Math.abs(sy - 1) > 1e-3;
+      const held = doc._liftedAnnotTypes.pages[n];
+      /** @type {Array<Annotation>} */
+      const rows = [];
+      for (const a of read[n] || []) {
+        if (held && held.has(a.type ?? 'highlight')) continue;
+        if (a.type === 'field' && a.srcRef != null) {
+          const fieldRef = `${sourceId}:${a.srcRef}`;
+          if (seenFieldRefs.has(fieldRef)) continue;
+          seenFieldRefs.add(fieldRef);
+        }
+        let row = a;
+        if (a.type === 'link' && a.dest) {
+          const target = sourceId === doc.images.primarySourceId ? pageOfSource.get(a.dest.pageIndex) : undefined;
+          if (target === undefined) continue;
+          if (target !== a.dest.pageIndex) row = { ...a, dest: { ...a.dest, pageIndex: target } };
+        }
+        if (rescale) {
+          const scaled = structuredClone(row);
+          if ('bbox' in scaled) {
+            scaled.bbox.left *= sx;
+            scaled.bbox.top *= sy;
+            scaled.bbox.right = scaled.type === 'text' ? scaled.bbox.left + TEXT_ANNOT_ICON_PX : scaled.bbox.right * sx;
+            scaled.bbox.bottom = scaled.type === 'text' ? scaled.bbox.top + TEXT_ANNOT_ICON_PX : scaled.bbox.bottom * sy;
+          }
+          if ('quadCorners' in scaled && scaled.quadCorners) {
+            for (const quad of scaled.quadCorners) {
+              for (let k = 0; k < quad.length; k++) quad[k] *= k % 2 ? sy : sx;
+            }
+          }
+          if ('points' in scaled) for (let k = 0; k < scaled.points.length; k++) scaled.points[k] *= k % 2 ? sy : sx;
+          if ('vertices' in scaled) for (let k = 0; k < scaled.vertices.length; k++) scaled.vertices[k] *= k % 2 ? sy : sx;
+          // The PDF export converts a font size and a stroke width back by the vertical scale.
+          if ('fontSize' in scaled) scaled.fontSize *= sy;
+          if ('borderWidth' in scaled && scaled.borderWidth) scaled.borderWidth *= sy;
+          row = scaled;
+        }
+        rows.push(row);
+      }
+
+      if (!held?.has('stamp')) doc.stampSources.pages[n] = rows.flatMap((a) => (a.type === 'stamp' ? [{ srcRef: a.srcRef, bbox: { ...a.bbox } }] : []));
+      const markup = liftedMarkupSources(rows);
+      if (markup.length || !doc.markupSources.pages[n]) doc.markupSources.pages[n] = [...(doc.markupSources.pages[n] || []), ...markup];
+      const existing = doc.annotations.pages[n];
+      if (existing && existing.length) {
+        doc.annotations.pages[n] = [...rows, ...existing];
+        doc.docHistory.prependAnnotRows(doc.annotations, n, rows);
+      } else {
+        doc.annotations.pages[n] = rows;
+      }
+      // Preserve annotation types unknown to this release so re-saving a project from a newer version keeps them.
+      doc._liftedAnnotTypes.pages[n] = held && [...held].some((t) => !everyType.has(t)) ? new Set([...held, ...everyType]) : everyType;
+    }
+  };
+
+  if (parseText || owesAnnots) {
     if (deferText) {
       doc.textReady = new Promise((resolve) => {
         const settle = () => resolve(null);
         doc._textReadySettle = settle;
         doc._textStartPending = !!options.textStart;
         const begin = options.textStart ? Promise.resolve(options.textStart).catch(() => {}) : Promise.resolve();
-        begin.then(() => {
+        begin.then(async () => {
           doc._textStartPending = false;
           // A clear or terminate settled this import while the host still held extraction back, so nothing runs on the cleared document.
           if (doc._textReadySettle !== settle) return;
-          extractInternalPDFText(doc, extractOptions).then(
-            (res) => {
-              doc._textReadySettle = null;
-              resolve(res);
-            },
-            (err) => {
-              doc._textReadySettle = null;
-              console.error('Deferred PDF text extraction failed:', err);
-              resolve(null);
-            },
-          );
+          /** @type {Awaited<ReturnType<typeof extractInternalPDFText>>} */
+          let parsed = null;
+          try {
+            if (parseText) parsed = await extractInternalPDFText(doc, extractOptions);
+          } catch (err) {
+            console.error('Deferred PDF text extraction failed:', err);
+          }
+          if (doc._textReadySettle !== settle) return;
+          if (parsed) parsedAnnots = parsed.annotations;
+          await storePdfAnnots().catch((err) => {
+            if (err?.name !== 'WorkerTerminatedError') console.error('Deferred read of the PDF\'s own annotations failed:', err);
+          });
+          if (doc._textReadySettle !== settle) return;
+          doc._textReadySettle = null;
+          resolve(parsed && { type: parsed.type });
         });
       });
     } else {
-      await extractInternalPDFText(doc, extractOptions);
+      if (parseText) parsedAnnots = (await extractInternalPDFText(doc, extractOptions))?.annotations ?? null;
+      await storePdfAnnots();
     }
   }
 }

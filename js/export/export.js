@@ -493,6 +493,8 @@ export function scribeEnvelope(doc, session, layerName, taken = null) {
       pageStats: doc.inputData.pageStats,
       requiresOCR: doc.inputData.requiresOCR,
       ocrApplied: doc.inputData.ocrApplied,
+      // Record only types lifted on every page, since this single list applies to all pages on reopen and over-reporting drops unread source annotations.
+      liftedAnnotationTypes: [...(doc._liftedAnnotTypes.pages[0] || [])].filter((t) => doc._liftedAnnotTypes.pages.every((held) => !!held && held.has(t))),
     },
     /** @type {ScribeSessionData|undefined} */
     session: undefined,
@@ -880,6 +882,10 @@ async function* exportChunks(doc, format, options) {
           let overlayOcrArr = ocrDownload;
           let overlayPageMetricsArr = doc.pageMetrics;
           let overlayAnnotationsPages = annotationsPagesExport;
+          // Missing entries in liftedAnnotTypesPages tell overlayPdfText that every type was lifted, so replace unread pages with an empty set to keep their source annotations.
+          /** @type {Set<string>} */
+          const noTypes = new Set();
+          let overlayLiftedTypesPages = doc._liftedAnnotTypes.pages.map((held) => held || noTypes);
           let overlayContentEditsPages = doc.contentEdits.pages;
           let pageStats = doc.inputData.pageStats;
           let ocrAppliedArr = doc.inputData.ocrApplied;
@@ -958,6 +964,7 @@ async function* exportChunks(doc, format, options) {
               return lifted && remap ? lifted.map((e) => ({ ...e, srcRef: remap(e.srcRef, k) })) : lifted;
             });
             overlayContentEditsPages = pageArr.map((i) => doc.contentEdits.pages[i] || []);
+            overlayLiftedTypesPages = pageArr.map((i) => doc._liftedAnnotTypes.pages[i] || noTypes);
             pageStats = fullStats ? pageArr.map((i) => fullStats[i]) : null;
             ocrAppliedArr = fullOcrApplied ? pageArr.map((i) => fullOcrApplied[i]) : null;
           }
@@ -1021,6 +1028,7 @@ async function* exportChunks(doc, format, options) {
             proofOpacity: overlayOpacity / 100,
             humanReadable: humanReadablePDF,
             annotationsPages: overlayAnnotationsPages,
+            liftedAnnotTypesPages: overlayLiftedTypesPages,
             stampSourcesPages: overlayStampSourcesPages,
             markupSourcesPages: overlayMarkupSourcesPages,
             contentEditsPages: overlayContentEditsPages,

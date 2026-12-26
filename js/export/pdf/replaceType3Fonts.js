@@ -452,8 +452,10 @@ export async function replaceType3FontsWithCorrected({
       content: `${newResourcesObjNum} 0 obj\n${mergedResourcesStr}\nendobj\n\n`,
     });
 
+    // Pass an empty lifted-types set instead of omitting the argument or passing null, which makes buildReplacementPageDict treat every type as lifted and drop source annotations.
     const newPageObj = buildReplacementPageDict(
       page.objNum, pageObjText, [`${newContentObjNum} 0 R`], newResourcesObjNum, null, [], objCache,
+      null, 0, null, null, null, null, new Set(),
     );
     newObjects.push({ objNum: page.objNum, content: newPageObj });
   }

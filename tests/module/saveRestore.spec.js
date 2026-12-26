@@ -892,8 +892,13 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     expect(Object.keys(filledFile).sort(), grew).toEqual([
       'annotations', 'fontState', 'inputData', 'layoutDataTables', 'layoutRegions', 'ocr', 'outline', 'pageRotations',
     ]);
-    expect(Object.keys(filledFile.inputData).sort(), grew).toEqual(['ocrApplied', 'pageStats', 'pdfType', 'requiresOCR']);
+    expect(Object.keys(filledFile.inputData).sort(), grew).toEqual(['liftedAnnotationTypes', 'ocrApplied', 'pageStats', 'pdfType', 'requiresOCR']);
     expect([...emptyStores(filledFile), ...emptyStores(filledFile.inputData, 'inputData.')], 'a store holds nothing in the filled state, so its round trip goes untested').toEqual([]);
+  });
+
+  test('A file saved from a PDF read in full lists every annotation type the import reads from a PDF', () => {
+    expect(filledFile.inputData.liftedAnnotationTypes?.slice().sort(), 'the file does not say that its annotations stand in for every type of the PDF\'s own')
+      .toEqual(['circle', 'field', 'freetext', 'highlight', 'line', 'link', 'polygon', 'polyline', 'redact', 'square', 'stamp', 'strikeout', 'text', 'underline']);
   });
 
   afterAll(async () => {

@@ -459,23 +459,29 @@ export function rowsLeftToSource(pageAnnotations, markupSources, pageObjText, ob
 }
 
 /**
- * True when the importer lifted this annotation into the editable model.
- * Export re-emits the lifted copy from there, so the source object must be dropped.
+ * True when the importer lifted this annotation into the document's annotations.
+ * Export re-emits the lifted copy, so the source object must be dropped.
  * @param {number} annotNum
  * @param {string} annotText
  * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
  * @param {?{ nameDests: Map<string, string>, objNumToIndex: Map<number, number> }} linkDestInfo - Null keeps every source /Link, for a caller with no lifted links to re-emit.
  * @param {?Set<number>} keptMarkupObjNums - Source text-markup object numbers kept in place with their replies.
+ * @param {?Set<string>} heldTypes - Annotation types lifted from the source PDF on this page, or null to treat every type as lifted.
  * @returns {boolean}
  */
-function annotIsLifted(annotNum, annotText, objCache, linkDestInfo, keptMarkupObjNums) {
+function annotIsLifted(annotNum, annotText, objCache, linkDestInfo, keptMarkupObjNums, heldTypes) {
   if (keptMarkupObjNums && keptMarkupObjNums.size > 0) {
     if (keptMarkupObjNums.has(annotNum)) return false;
     const root = resolveReplyRoot(annotText, objCache);
     if (root && keptMarkupObjNums.has(root.rootRef)) return false;
   }
-  return annotIsModelManaged(annotText, objCache) || annotIsLiftedReply(annotText, objCache)
-    || (!!linkDestInfo && linkAnnotIsLifted(annotText, objCache, linkDestInfo));
+  const managed = annotIsModelManaged(annotText, objCache);
+  if (!managed && !annotIsLiftedReply(annotText, objCache) && !(!!linkDestInfo && linkAnnotIsLifted(annotText, objCache, linkDestInfo))) return false;
+  if (!heldTypes) return true;
+  // Replies are stored on their thread root's annotation, so whether a reply was lifted follows the root's subtype.
+  const typed = managed ? annotText : (resolveReplyRoot(annotText, objCache)?.rootText ?? annotText);
+  const subtype = /\/Subtype\s*\/(\w+)/.exec(scopeDictKeys(typed).keyText('Subtype'));
+  return !!subtype && heldTypes.has(subtype[1].toLowerCase());
 }
 
 /**
@@ -484,13 +490,14 @@ function annotIsLifted(annotNum, annotText, objCache, linkDestInfo, keptMarkupOb
  * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
  * @param {?{ nameDests: Map<string, string>, objNumToIndex: Map<number, number> }} linkDestInfo
  * @param {?Set<number>} [keptMarkupObjNums=null] - Source text-markup annotations that stay in place.
+ * @param {?Set<string>} [heldTypes=null] - Annotation types lifted from the source PDF on this page, or null to treat every type as lifted.
  * @returns {boolean}
  */
-export function pageHasSourceAnnotsToDrop(pageObjText, objCache, linkDestInfo, keptMarkupObjNums = null) {
+export function pageHasSourceAnnotsToDrop(pageObjText, objCache, linkDestInfo, keptMarkupObjNums = null, heldTypes = null) {
   const annotNums = collectSourceAnnotRefs(pageObjText, objCache).map((ref) => parseInt(ref, 10));
   const hasLifted = annotNums.some((num) => {
     const annotText = objCache.getObjectText(num);
-    return !!annotText && annotIsLifted(num, annotText, objCache, linkDestInfo, keptMarkupObjNums);
+    return !!annotText && annotIsLifted(num, annotText, objCache, linkDestInfo, keptMarkupObjNums, heldTypes);
   });
   return hasLifted || popupRefsWithoutParent(annotNums, objCache).size > 0;
 }
@@ -500,33 +507,30 @@ export function pageHasSourceAnnotsToDrop(pageObjText, objCache, linkDestInfo, k
  *
  * @param {number} objNum
  * @param {string} originalObjText
- * @param {string[]|null} newContentsArray - New /Contents refs. If null,
- *   preserve the original /Contents (used for the annotation-only path
- *   where no overlay content stream is being added).
- * @param {number|null} resourcesObjNum - New /Resources object number. If
- *   null, preserve the original /Resources entry verbatim.
+ * @param {string[]|null} newContentsArray - New /Contents refs.
+ *   If null, preserves the original /Contents for annotation-only updates.
+ * @param {number|null} resourcesObjNum - New /Resources object number.
+ *   If null, preserves the original /Resources entry verbatim.
  * @param {number|null} [parentObjNum=null]
- * @param {string[]} [extraAnnotRefs=[]] - Additional `N 0 R` refs to
- *   append to the merged /Annots array.
- * @param {import('../../pdf/objectCache.js').ObjectCache|null} [objCache=null]
- *   Used to resolve an indirect /Annots array so source refs can be
- *   inlined alongside new user-added refs.
- * @param {?Set<number>} [keptPageObjNums=null] - When non-null (subset rebuild),
- *   filter out source link annotations whose destination page is not in this set.
+ * @param {string[]} [extraAnnotRefs=[]] - Additional `N 0 R` refs to append to the merged /Annots array.
+ * @param {import('../../pdf/objectCache.js').ObjectCache|null} [objCache=null] - Used to resolve an indirect /Annots array so source refs can be inlined alongside new refs.
+ * @param {?Set<number>} [keptPageObjNums=null] - When non-null during a subset rebuild, filters out source link annotations whose destination page is not in this set.
  * @param {number} [userRotation=0] - User-applied rotation (multiple of 90) composed onto the page's /Rotate.
  * @param {?Array<[number, number, number, number]>} [redactRects=null] - User-space redaction rects for this page.
  *   Source annotations overlapping any rect, or whose geometry cannot be read, are dropped to avoid leaking redacted content.
- * @param {?{ nameDests: Map<string, string>, objNumToIndex: Map<number, number> }} [linkDestInfo=null] - When non-null, source /Link annotations the importer lifted are dropped,
- *   since export re-emits them from the document's annotations through `extraAnnotRefs`.
- *   Null (a raw-bytes utility call with no lifted annotations to re-emit) keeps every source link verbatim.
+ * @param {?{ nameDests: Map<string, string>, objNumToIndex: Map<number, number> }} [linkDestInfo=null]
+ *   When non-null, drops lifted source /Link annotations because export re-emits them through `extraAnnotRefs`.
+ *   When null, keeps every source link verbatim.
  * @param {?Set<number>} [dropAnnotObjNums=null] - Source annotation object numbers to omit from /Annots (flattened form widgets).
  * @param {?Set<number>} [keptMarkupObjNums=null] - Source text-markup annotations that stay in /Annots with the replies under them.
  *   The caller leaves their rows out of `extraAnnotRefs`.
+ * @param {?Set<string>} [heldTypes=null] - Annotation types lifted from the source PDF on this page, or null to treat every type as lifted.
+ *   Source annotations of any other type stay in /Annots because `extraAnnotRefs` has no copy of them.
  */
 export function buildReplacementPageDict(
   objNum, originalObjText, newContentsArray, resourcesObjNum, parentObjNum = null,
   extraAnnotRefs = [], objCache = null, keptPageObjNums = null, userRotation = 0,
-  redactRects = null, linkDestInfo = null, dropAnnotObjNums = null, keptMarkupObjNums = null,
+  redactRects = null, linkDestInfo = null, dropAnnotObjNums = null, keptMarkupObjNums = null, heldTypes = null,
 ) {
   let dictStr = `${objNum} 0 obj\n<<`;
   dictStr += '/Type/Page';
@@ -599,7 +603,7 @@ export function buildReplacementPageDict(
       const m = /^(\d+)\s+\d+\s+R$/.exec(ref);
       if (!m) return true;
       const annotText = objCache.getObjectText(Number(m[1]));
-      return !annotText || !annotIsLifted(Number(m[1]), annotText, objCache, linkDestInfo, keptMarkupObjNums);
+      return !annotText || !annotIsLifted(Number(m[1]), annotText, objCache, linkDestInfo, keptMarkupObjNums, heldTypes);
     });
     // Run after every /Annots filter above so popups whose parent was redacted, flattened, or lifted are dropped too.
     const orphanPopups = popupRefsWithoutParent(sourceAnnotRefs.map((ref) => parseInt(ref, 10)), objCache);

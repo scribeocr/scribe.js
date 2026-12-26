@@ -627,6 +627,37 @@ describe('Check export for .pdf files.', () => {
     expect(noteReplies.length, 'the note thread round-trips').toBe(1);
     expect(noteReplies[0].text, 'note reply text survives').toBe('The exhibits use the 2019 template.');
 
+    const besideOcr = await scribe.openDocument({
+      pdfFiles: [new Uint8Array(/** @type {ArrayBuffer} */ (pdfBytes)).buffer], ocrFiles: [`${ASSETS_PATH}/scribe_test_pdf1.abbyy.xml`],
+    }, { skipFontOpt: true });
+    expect(besideOcr.pageMetrics[0].dims, 'a PDF page did not take the size of the OCR file\'s page, so the checks below see no rescaling').toEqual({ width: 1181, height: 2046 });
+    /** @type {Record<string, Array<number>>} */
+    const besideOcrCorners = {};
+    for (const a of besideOcr.annotations.pages[0]) {
+      let corners;
+      if ('points' in a) corners = a.points;
+      else if ('vertices' in a) corners = a.vertices;
+      else if ('quadCorners' in a && a.quadCorners) [corners] = a.quadCorners;
+      else corners = [a.bbox.left, a.bbox.top, a.bbox.right, a.bbox.bottom];
+      besideOcrCorners[a.type ?? 'highlight'] = corners.map((v) => Math.round(v * 10) / 10);
+    }
+    expect(besideOcrCorners, 'an annotation of the PDF is not where the PDF has it on a page that takes an OCR file\'s size, or the note\'s box is not 24 px square').toEqual({
+      highlight: [183.4, 36.9, 997.6, 36.9, 183.4, 61.9, 997.6, 61.9],
+      underline: [138.9, 336.3, 1041.6, 336.3, 138.9, 361.3, 1041.6, 361.3],
+      strikeout: [138.9, 478, 577.1, 478, 138.9, 504.1, 577.1, 504.1],
+      freetext: [46.3, 31, 185.3, 49.6],
+      text: [231.6, 310, 255.6, 334],
+      square: [92.6, 155, 555.8, 403],
+      circle: [648.4, 155, 972.6, 589],
+      line: [92.6, 682, 1065.2, 682],
+      polygon: [208.4, 868, 625.2, 868, 416.8, 1333],
+    });
+    const besideOcrText = /** @type {AnnotationFreeText} */ (besideOcr.annotations.pages[0].find((a) => a.type === 'freetext'));
+    const besideOcrSquare = /** @type {AnnotationShapeStyle} */ (besideOcr.annotations.pages[0].find((a) => a.type === 'square'));
+    expect([besideOcrText.fontSize, besideOcrSquare.borderWidth ?? 0].map((v) => Math.round(v * 100) / 100),
+      'the text box\'s font size or the rectangle\'s stroke did not follow the page\'s height from 3300 px to 2046').toEqual([5.58, 3.72]);
+    await besideOcr.close();
+
     // Acrobat writes a follow-up as a reply to a reply, a nesting our own export never emits.
     const hlObjMatch = /(\d+) 0 obj\s*<<\/Type \/Annot \/Subtype \/Highlight/.exec(shapeText);
     expect(hlObjMatch, 'the exported highlight annotation object was found').toBeTruthy();
@@ -970,6 +1001,34 @@ describe('Check export for .pdf files.', () => {
     expect(doc.getPage(3).lines[0].words[0].text).toBe('Iris');
 
     await doc.clear();
+  });
+
+  test('A PDF opened with the text options off reads its web links behind textReady and exports them in place', async () => {
+    const textOff = { usePDFText: { native: { main: false, supp: false }, ocr: { main: false, supp: false } }, keepPDFTextAlways: false };
+    const webLinks = (/** @type {typeof doc} */ shown) => shown.annotations.pages.map((rows) => rows.filter((a) => a.type === 'link' && a.uri).length);
+
+    let startText = () => {};
+    const textStart = new Promise((resolve) => { startText = () => resolve(null); });
+    const unread = await scribe.openDocument([`${ASSETS_PATH}/Iris (plant) - Wikipedia_123.pdf`], { ...textOff, deferText: true, textStart });
+    expect(webLinks(unread), 'a PDF\'s annotations were read before textStart settled').toEqual([0, 0, 0]);
+    startText();
+    await unread.textReady;
+    expect(webLinks(unread), 'a PDF opened with the text options off holds no row for its web links once textReady resolves').toEqual([43, 25, 29]);
+
+    const project = JSON.parse(/** @type {string} */ (await unread.exportData('scribe', { compressScribe: false })));
+    expect(project.inputData.liftedAnnotationTypes?.includes('link'), 'a project saved with the text options off does not say that it holds the PDF\'s links, so a reopen beside the PDF doubles them')
+      .toBe(true);
+    const exportedPdf = /** @type {ArrayBuffer} */ (await unread.exportData('pdf', { displayMode: 'invis', addOverlay: true }));
+    await unread.close();
+
+    const exported = await scribe.openDocument({ pdfFiles: [exportedPdf] }, textOff);
+    expect(webLinks(exported), 'a PDF export lost or doubled the web links of a PDF opened with the text options off').toEqual([43, 25, 29]);
+    const firstLink = /** @type {AnnotationLink|undefined} */ (exported.annotations.pages[0].find((a) => a.type === 'link' && a.uri));
+    expect(firstLink?.uri, 'the first web link of page 0 changed its address in the export').toBe('https://en.wikipedia.org/wiki/Template:Taxonomy/Iris');
+    const box = firstLink?.bbox;
+    expect(box && [box.left, box.top, box.right, box.bottom].map((v) => Math.round(v * 8) / 8), 'the first web link of page 0 is not where a default open puts it')
+      .toEqual([2312.5, 1768.75, 2359.375, 1818.75]);
+    await exported.close();
   });
 
   test('PDF overlay (annot mode): all pages retained, text not duplicated, and a multi-line highlight round-trips as one consolidated annotation, un-duplicated on re-export', async () => {
@@ -2182,7 +2241,16 @@ describe('Check native text line deletion and replacement survive .scribe persis
     // The library writes its sidecars without char boxes, so words restored from them carry no `chars`.
     const lineA = srcDoc.getPage(0).lines.find((line) => lineText(line).includes('junos'));
     await srcDoc.deleteTextLines([lineA]);
-    const noCharsScribeData = await srcDoc.exportData('scribe', { scribeSession: true, includeCharBoxesScribe: false });
+    srcDoc.removeLinks();
+    const olderProject = JSON.parse(/** @type {string} */ (await srcDoc.exportData('scribe', { compressScribe: false, scribeSession: true, includeCharBoxesScribe: false })));
+    delete olderProject.outline;
+    delete olderProject.pageRotations;
+    delete olderProject.inputData.liftedAnnotationTypes;
+    for (const page of olderProject.ocr) {
+      delete page.tableBoxes;
+      delete page.graphicLines;
+    }
+    const noCharsScribeData = new TextEncoder().encode(JSON.stringify(olderProject)).buffer;
     const fillPageLine = srcDoc.getPage(2).lines.find((line) => lineText(line) === 'aril. [12]');
     fillPageEdit = await srcDoc.replaceTextLine(fillPageLine, 'aril. [12] X').then((res) => (res && !('refused' in res) ? 'applied' : JSON.stringify(res)), (err) => err.message);
     await srcDoc.close();
@@ -2359,6 +2427,15 @@ describe('Check native text line deletion and replacement survive .scribe persis
     const page = noCharsReDoc.getPage(0);
     expect(page.lines.some((line) => lineText(line).includes('known as junos')),
       'the saved deletion\'s line is still in the exported PDF').toBe(false);
+  });
+
+  test('A v0.13.0 project beside its PDF gets the web links it never held, and keeps them through a PDF export and a save', async () => {
+    const webLinks = (/** @type {typeof noCharsDoc} */ shown) => shown.annotations.pages.map((rows) => rows.filter((a) => a.type === 'link' && a.uri).length);
+    expect(webLinks(noCharsDoc), 'the web links a v0.13.0 project never held were not read from its PDF').toEqual([43, 25, 29]);
+    expect(webLinks(noCharsReDoc), 'a PDF export lost or doubled the web links of a PDF opened with a v0.13.0 project').toEqual([43, 25, 29]);
+    const savedAgain = JSON.parse(/** @type {string} */ (await noCharsDoc.exportData('scribe', { compressScribe: false })));
+    expect(savedAgain.inputData.liftedAnnotationTypes?.includes('link'), 'a v0.13.0 project saved again does not say that it now holds the PDF\'s links, so a reopen beside the PDF doubles them')
+      .toBe(true);
   });
 
   afterAll(async () => {

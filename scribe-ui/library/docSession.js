@@ -233,7 +233,7 @@ export class DocSessions {
         records, work, pageDims: dims ? dims.map(([width, height]) => [width, height]) : undefined, text, onError, origin: (key) => store.originBlob(ref.hash, key),
       },
     } : {
-      pdfWorkerN: 1, usePDFText: { native: { main: false, supp: false }, ocr: { main: false, supp: false } },
+      pdfWorkerN: 1, usePDFText: { native: { main: false, supp: false }, ocr: { main: false, supp: false } }, skipAnnotations: true,
     });
     const cache = await this.thumbCache(ref, file);
     s.fileAsIndexed = Promise.resolve(cache !== null);
