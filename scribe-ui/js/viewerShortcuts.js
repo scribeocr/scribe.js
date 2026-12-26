@@ -576,6 +576,7 @@ export function handleKeyboardEvent(viewer, event) {
   if (event.key === 'Enter' && !UiText.input) {
     if (selectedWords.length !== 1) return;
     const selectedWord = selectedWords[0];
+    if (!_viewer.proofreadEditing || nativeTextForPage(_viewer.doc, selectedWord.word.line.page)[selectedWord.word.id]) return;
     const pos = event.altKey ? -1 : 0;
     UiText.addTextInput(selectedWord, pos);
     event.preventDefault();
