@@ -3259,10 +3259,13 @@ describe('Check invisible text layer orientation on source pages with /Rotate.',
       .toEqual([{ width: 2550, height: 3300 }, { width: 3300, height: 2550 }]);
     expect(docPages(noOverlayDoc).map((page) => page.lines.reduce((n, line) => n + line.words.length, 0)),
       'the invisible text layer of a fresh PDF carries every word of both pages').toEqual([211, 208]);
+    expect([21, 27].map((i) => lineText(noOverlayDoc.getPage(0).lines[i])), 'a doubled letter in sideways text is lost on re-import')
+      .toEqual(['Controller', 'Tax Collector']);
     const mayor = noOverlayDoc.getPage(1).lines.filter((line) => lineText(line) === 'Mayor');
     expect(mayor.length, 'the body line "Mayor" survives the point-frame round-trip as one line').toBe(1);
+    expect(mayor[0].words[0].style.size, 'text in a PDF written without its source pages changes size').toBe(53);
     expect(mayor[0].bbox, 'the text layer is scaled with the page, so the word returns to its source position').toEqual({
-      left: 1501, top: 332, right: 1639, bottom: 406,
+      left: 1501, top: 336, right: 1639, bottom: 409,
     });
     const freshNote = noOverlayDoc.annotations.pages[1].find((a) => a.type === 'text');
     expect([Math.round(freshNote.bbox.left), Math.round(freshNote.bbox.top)], 'a note on the rotated page returns to the point it was placed at through a fresh build')

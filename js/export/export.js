@@ -808,23 +808,9 @@ async function* exportChunks(doc, format, options) {
       }
     }
 
-    let ocrExport = ocrDownload;
     let pageMetricsExport = doc.pageMetrics;
     let annotationsExport = annotationsPagesExport;
     if (pointScales.size > 0) {
-      ocrExport = lazyArray(ocrDownload.length, (n) => n in ocrDownload, (n) => {
-        const page = ocrDownload[n];
-        const scale = pointScales.get(n);
-        if (!page || !scale) return page;
-        const clone = clonePage(page);
-        ocr.scalePage(clone, scale);
-        for (const line of clone.lines) {
-          for (const word of line.words) {
-            if (word.style.size) word.style.size *= scale;
-          }
-        }
-        return clone;
-      });
       pageMetricsExport = [...doc.pageMetrics];
       annotationsExport = [...annotationsPagesExport];
       for (const [i, scale] of pointScales) {
@@ -835,7 +821,9 @@ async function* exportChunks(doc, format, options) {
             height: Math.round(pageMetricsExport[i].dims.height * scale * 100) / 100,
           },
         };
-        annotationsExport[i] = (annotationsExport[i] || []).map((annot) => {
+        // `upgradeTextMarkupRows` finds an older row's words by their pixel boxes, so run it before the boxes are scaled.
+        const rows = annotationsExport[i]?.length ? upgradeTextMarkupRows(annotationsExport[i], ocrDownload[i], doc.fonts) : [];
+        annotationsExport[i] = rows.map((annot) => {
           const scaled = structuredClone(annot);
           if ('bbox' in scaled) {
             scaled.bbox.left *= scale;
@@ -1087,8 +1075,9 @@ async function* exportChunks(doc, format, options) {
         }
 
         yield await writePdf({
-          ocrArr: ocrExport,
+          ocrArr: ocrDownload,
           pageMetricsArr: pageMetricsExport,
+          pointScales,
           pageArr,
           textMode: displayMode,
           rotateText,
@@ -1111,8 +1100,9 @@ async function* exportChunks(doc, format, options) {
       }
     } else {
       yield await writePdf({
-        ocrArr: ocrExport,
+        ocrArr: ocrDownload,
         pageMetricsArr: pageMetricsExport,
+        pointScales,
         pageArr,
         textMode: displayMode,
         rotateText: false,

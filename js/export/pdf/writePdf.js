@@ -18,6 +18,8 @@ import { buildInfoDictBody, patchFileId, FILE_ID_PLACEHOLDER } from './pdfObject
  * @param {Object} params
  * @param {PageMetrics[]} params.pageMetricsArr
  * @param {?Array<OcrPage>} [params.ocrArr]
+ * @param {Map<number, number>} [params.pointScales] - Points per unit of each page's coordinates in `ocrArr`, by document page index.
+ *   A page without an entry shares the units of its `pageMetricsArr` dims.
  * @param {?Array<number>} [params.pageArr=null] - Array of 0-based page indices to include.
  *   Overrides `minpage` and `maxpage` when provided.
  * @param {number} [params.minpage=0]
@@ -48,6 +50,7 @@ import { buildInfoDictBody, patchFileId, FILE_ID_PLACEHOLDER } from './pdfObject
 export async function writePdf({
   pageMetricsArr,
   ocrArr = null,
+  pointScales = new Map(),
   pageArr = null,
   minpage = 0,
   maxpage = -1,
@@ -159,6 +162,7 @@ export async function writePdf({
 
     const { pdfObj, pdfFontsUsed: pdfFontsUsedI } = (await ocrPageToPDF({
       pageObj: ocrArr?.[i],
+      textScale: pointScales.get(i) ?? 1,
       inputDims: dims,
       outputDims: dimsLimit,
       firstObjIndex: objectI,
@@ -368,6 +372,7 @@ ${xrefOffset}
  * Generates PDF objects for a single page of OCR data.
  * @param {Object} params
  * @param {OcrPage} [params.pageObj]
+ * @param {number} [params.textScale=1] - Points per unit of `pageObj`'s coordinates.
  * @param {dims} params.inputDims
  * @param {dims} params.outputDims
  * @param {number} params.firstObjIndex
@@ -396,6 +401,7 @@ ${xrefOffset}
  */
 async function ocrPageToPDF({
   pageObj,
+  textScale = 1,
   inputDims,
   outputDims,
   firstObjIndex,
@@ -490,9 +496,14 @@ async function ocrPageToPDF({
       pdfObj.push(resourceDictObjStr);
       pdfObj.push(await encodeStreamObject(firstObjIndex + 2, imageContentObjStr, { humanReadable }));
     } else {
-      const textResult = await ocrPageToPDFStream(pageObj, outputDims, pdfFonts, textMode, angle, docFonts,
+      const textDims = { width: outputDims.width / textScale, height: outputDims.height / textScale };
+      const textResult = await ocrPageToPDFStream(pageObj, textDims, pdfFonts, textMode, angle, docFonts,
         rotateText, rotateBackground, confThreshHigh, confThreshMed, { ligatures, kerning });
       pdfFontsUsed = textResult.pdfFontsUsed;
+      let textStr = textResult.textContentObjStr;
+      // `ocrPageToPDFStream` rounds font sizes to whole units of `pageObj`.
+      // Scaling the emitted stream with `cm` keeps `pageObj` in its finer units so font sizes do not round to whole points.
+      if (textScale !== 1 && textStr) textStr = `q ${textScale} 0 0 ${textScale} 0 0 cm\n${textStr}Q\n`;
 
       let pdfFontsStr = '';
       for (const font of pdfFontsUsed) {
@@ -510,7 +521,7 @@ async function ocrPageToPDF({
       resourceDictObjStr += '>>\nendobj\n\n';
 
       pdfObj.push(resourceDictObjStr);
-      pdfObj.push(await encodeStreamObject(firstObjIndex + 2, `${imageContentObjStr}${textResult.textContentObjStr}`, { humanReadable }));
+      pdfObj.push(await encodeStreamObject(firstObjIndex + 2, `${imageContentObjStr}${textStr}`, { humanReadable }));
     }
   }
 

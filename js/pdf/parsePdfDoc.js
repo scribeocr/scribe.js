@@ -3733,10 +3733,13 @@ export function groupCharsIntoPage(
           if (g.text === ch.text && g.fontInfo.baseName === ch.fontInfo.baseName) { dupeIdx = idx; dupeKind = 'sameTm'; break; }
         }
       }
+      // `remapCharCoords` runs after this pass, so a quarter-turned line still runs along y here.
+      const sideways = ch.orientation % 2 === 1;
+      const chLeft = sideways ? ch.y : ch.x;
+      const chRight = chLeft + ch.width;
       if (dupeIdx < 0) {
-        const chRight = ch.x + ch.width;
         for (let j = result.length - 1; j >= Math.max(0, result.length - 8); j--) {
-          if (ringRight[j & 7] <= ch.x || ringLeft[j & 7] >= chRight) continue;
+          if (ringRight[j & 7] <= chLeft || ringLeft[j & 7] >= chRight) continue;
           const prev = result[j];
           if (prev.text !== ch.text
               || prev.fontInfo.baseName !== ch.fontInfo.baseName
@@ -3744,11 +3747,10 @@ export function groupCharsIntoPage(
               // The box of a vertical glyph is its cell, which reaches past the next character in a tightly set column.
               || ch._font?.verticalMode) continue;
           if (Math.abs(prev.fontSize - ch.fontSize) < ch.fontSize * 0.05
-              && Math.abs(prev.y - ch.y) < ch.fontSize * 0.2) {
-            const xOverlap = Math.min(prev.x + prev.width, ch.x + ch.width)
-                           - Math.max(prev.x, ch.x);
+              && Math.abs(sideways ? prev.x - ch.x : prev.y - ch.y) < ch.fontSize * 0.2) {
+            const overlap = Math.min(ringRight[j & 7], chRight) - Math.max(ringLeft[j & 7], chLeft);
             const minWidth = Math.min(prev.width, ch.width);
-            if (xOverlap > 0 && minWidth > 0 && xOverlap / minWidth > 0.5) {
+            if (overlap > 0 && minWidth > 0 && overlap / minWidth > 0.5) {
               dupeIdx = j; dupeKind = 'overlap'; break;
             }
           }
@@ -3769,15 +3771,15 @@ export function groupCharsIntoPage(
           prev.inkRight = ch.inkRight;
           prev.zeroAdv = ch.zeroAdv;
           prev.fontSize = ch.fontSize;
-          ringLeft[dupeIdx & 7] = ch.x;
-          ringRight[dupeIdx & 7] = ch.x + ch.width;
+          ringLeft[dupeIdx & 7] = chLeft;
+          ringRight[dupeIdx & 7] = chRight;
         }
         continue;
       }
       sameTmRing[result.length % SAME_TM_LOOKBACK] = posNum;
       tmFilter.add(tmHash);
-      ringLeft[result.length & 7] = ch.x;
-      ringRight[result.length & 7] = ch.x + ch.width;
+      ringLeft[result.length & 7] = chLeft;
+      ringRight[result.length & 7] = chRight;
       result.push(ch);
     }
     return result;
