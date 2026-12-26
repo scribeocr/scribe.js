@@ -1175,7 +1175,18 @@ describe('Check export for .pdf files.', () => {
   });
 
   test('Human-readable text-only PDF has uncompressed content streams and hex-encoded fonts', async () => {
-    doc = await scribe.openDocument([`${ASSETS_PATH}/text_simple.txt`]);
+    // scribeocr adds a font before it opens a file, so the font has to outlast the clear() that importFiles starts with.
+    doc = new scribe.ScribeDoc();
+    const fontDoc = doc;
+    const pageFaces = () => [...document.fonts].filter((face) => face.family.includes('Hebrew')).length;
+    const pageFacesBefore = isNode ? 0 : pageFaces();
+    const fontBytes = await readAssetBytes(`${ASSETS_PATH}/../../fonts/fallback/NotoSansHebrew-Regular.ttf`);
+    expect(await doc.addFont(fontBytes.buffer), 'doc.addFont must name the family and the style its file fills').toEqual({ family: 'Noto Sans Hebrew', style: 'normal' });
+    if (!isNode) expect(pageFaces(), 'a font a document added is not registered with the page').toBe(pageFacesBefore + 1);
+    await doc.importFiles([`${ASSETS_PATH}/text_simple.txt`]);
+    const fontWord = doc.getPage(0).lines[0].words[0];
+    fontWord.style.font = 'Noto Sans Hebrew';
+    fontWord.styleRuns = [{ i: 9, style: { bold: true } }];
 
     scribe.ScribeDoc.defaults.displayMode = 'ebook';
     scribe.ScribeDoc.defaults.humanReadablePDF = true;
@@ -1200,6 +1211,18 @@ describe('Check export for .pdf files.', () => {
     }
     expect(allAsciiBody).toBe(true);
 
+    const drawInC059 = async (bold) => {
+      Object.assign(fontWord.style, { font: 'C059', bold });
+      return doc.renderPageStatic(doc.getPage(0));
+    };
+    const drawnBefore = [await drawInC059(false), await drawInC059(true)];
+    for (const file of ['Century-Regular', 'Century-Bold']) {
+      await doc.addFont((await readAssetBytes(`${ASSETS_PATH}/../../fonts/latin/${file}.woff`)).buffer);
+    }
+    const drawnAfter = [await drawInC059(false), await drawInC059(true)];
+    const lostStyles = ['regular', 'bold'].filter((_, i) => drawnAfter[i].length === drawnBefore[i].length && drawnAfter[i].every((v, k) => v === drawnBefore[i][k]));
+    expect(lostStyles, 'the workers draw a style of an added family in a built-in font once another style of that family is added').toEqual([]);
+
     await doc.clear();
     scribe.ScribeDoc.defaults.usePDFText.native.main = true;
     scribe.ScribeDoc.defaults.keepPDFTextAlways = true;
@@ -1207,6 +1230,14 @@ describe('Check export for .pdf files.', () => {
     doc.activeLayer = 'pdf';
     const reExportedText = await doc.exportData('text');
     expect(reExportedText).toBe('Tesseract.js');
+
+    const fontWordRead = doc.getPage(0).lines[0].words[0];
+    expect(fontWordRead.style.font, 'a word set in a font the document added before importing was written to the PDF in another font').toBe('NotoSansHebrew');
+    expect(fontWordRead.styleRuns, 'a bold run in a family added without a bold file was not written in a built-in bold font').toEqual([{ i: 9, style: { bold: true } }]);
+    expect(doc.fonts.getFont({ font: 'Noto Sans Hebrew' }).family, 'a font one document added is used by another document').toBe('NimbusSans');
+    await fontDoc.close();
+    expect(fontDoc.fonts.getFont({ font: 'Noto Sans Hebrew' }).family, 'doc.close() left a font the document added in use').toBe('NimbusSans');
+    if (!isNode) expect(pageFaces(), 'doc.close() left the added font registered with the page').toBe(pageFacesBefore);
 
     scribe.ScribeDoc.defaults.displayMode = 'invis';
     await doc.clear();

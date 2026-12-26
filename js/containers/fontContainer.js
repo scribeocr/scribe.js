@@ -183,10 +183,13 @@ export async function loadFont(family, styleLookup, type, src, opt) {
  * Second, it results in errors being thrown when used in Node.js, as `FontFace` will be undefined in this case.
  */
 export function FontContainerFont(family, styleLookup, src, opt, opentypeObj, docId = 0) {
-  // FontFace objects share one process-wide FontFaceSet, so names must be unique across documents.
-  // Optimized fonts differ per document, so their names carry the owning document id.
-  let fontFaceName = family;
-  if (opt) fontFaceName += ` Opt d${docId}`;
+  // Callers interpolate fontFaceName unquoted into canvas and CSS font strings, so family names are escaped to safe CSS identifier tokens.
+  let fontFaceName = family.replace(/[^A-Za-z0-9]/gu, (c) => `_${c.codePointAt(0).toString(16)}_`).replace(/^(?=\d)/, '_');
+  if (opt) {
+    fontFaceName += ` Opt d${docId}`;
+  } else if (docId) {
+    fontFaceName += ` d${docId}`;
+  }
 
   /** @type {string} */
   this.family = family;
@@ -228,7 +231,7 @@ export function FontContainerFont(family, styleLookup, src, opt, opentypeObj, do
  * @param {string} family
  * @param {fontSrcBuiltIn} src
  * @param {boolean} opt
- * @param {number} [docId=0] - Owning document id, used to scope optimized-font names.
+ * @param {number} [docId=0] - Owning document id, used to scope the names of optimized and added fonts.
  * @returns {Promise<FontContainerFamily>}
  */
 export async function loadFontContainerFamily(family, src, opt = false, docId = 0) {
@@ -260,7 +263,7 @@ export async function loadFontContainerFamily(family, src, opt = false, docId = 
 /**
  * @param {Object<string, fontSrcBuiltIn>} srcObj
  * @param {boolean} opt
- * @param {number} [docId=0] - Owning document id, used to scope optimized-font names.
+ * @param {number} [docId=0] - Owning document id, used to scope the names of optimized and added fonts.
  * @returns
  */
 export async function loadFontsFromSource(srcObj, opt = false, docId = 0) {
@@ -350,6 +353,9 @@ export class GlobalFonts {
     }
 
     if (!GlobalFonts.raw) throw new Error('Raw fonts not yet initialized.');
+
+    const added = docFonts.added?.[family]?.[styleLookup];
+    if (added) return added;
 
     // Option 1: If we have access to the font, use it.
     // Option 2: If we do not have access to the font, but it closely resembles a built-in font, use the built-in font.
@@ -461,6 +467,13 @@ export class DocFonts {
     /** @type {Object.<string, CharMetricsFamily>} */
     charMetrics: {},
   };
+
+  /**
+   * Font families added to this document with `addFont`, keyed by family name.
+   * Preserved across `clear()` and released when the document is closed.
+   * @type {?Object<string, FontContainerFamily>}
+   */
+  added = null;
 
   /**
    * @param {Partial<Style>} style

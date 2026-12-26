@@ -299,6 +299,8 @@ export function* writeHtmlChunks({
         }
 
         fontSrc = `url('data:${fontMime};base64,${fontBase64}')`;
+      } else if (docFonts.added?.[fontI.family]) {
+        continue;
       } else {
         const cdnPath = 'https://cdn.jsdelivr.net/npm/scribe.js-ocr@0.8.0/fonts/all/';
         let styleTitleCase = 'Regular';

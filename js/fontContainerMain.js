@@ -5,8 +5,10 @@ import {
   loadFont,
   loadFontsFromSource,
   loadOpentype,
+  unregisterFontFacesMatching,
 } from './containers/fontContainer.js';
 import { opt } from './containers/app.js';
+import { ca } from './canvasAdapter.js';
 import { gs } from './generalWorkerMain.js';
 
 /** @typedef {import('./containers/fontContainer.js').DocFonts} DocFonts */
@@ -279,6 +281,8 @@ export function syncBuiltInFontsToWorkers() {
     await gs.schedulerReady;
     if (!gs.schedulerInner) return;
 
+    if (!gs.loadedBuiltInFontsRawWorker) await Promise.all([...addedFontDocs].map((docFonts) => sendAddedToWorkers(docFonts, docFonts.added)));
+
     const input = { opt: false, src: {} };
     for (const [key, value] of Object.entries(fonts)) {
       if (!value || !value.normal) continue;
@@ -448,6 +452,116 @@ export async function dropFromWorkers(docFonts) {
   if (!gs.schedulerInner || !docFonts.inWorkers) return;
   docFonts.inWorkers = false;
   await Promise.all(gs.schedulerInner.workers.map((worker) => worker.dropFontsWorker({ docId: docFonts.id })));
+}
+
+/**
+ * The documents that hold fonts added with `addFont`.
+ * @type {Set<DocFonts>}
+ */
+const addedFontDocs = new Set();
+
+/**
+ * Add a font to a document from the bytes of a `.ttf`, `.otf`, or `.woff` file.
+ * Files with the same family name are grouped as styles under that family.
+ * @param {DocFonts} docFonts
+ * @param {ArrayBuffer} src
+ * @returns {Promise<{family: string, style: StyleLookup}>} The family name to assign to `word.style.font` and the detected style.
+ */
+export async function addFont(docFonts, src) {
+  // Start the worker pool first so `loadBuiltInFontsRaw` can sync built-in fonts right away without warning that workers are uninitialized.
+  if (!opt.inProcess) gs.getGeneralScheduler();
+  await loadBuiltInFontsRaw();
+  const fontObj = await loadOpentype(src);
+  const names = /** @type {Object<string, Object<string, string>>} */ (fontObj.names);
+  /** @param {Object<string, string>} [entry] */
+  const anyLanguage = (entry) => entry?.en || entry?.und || Object.values(entry || {})[0];
+  const family = anyLanguage(names.fontFamily);
+  if (!family) throw new Error('The font has no family name.');
+  if (GlobalFonts.raw?.[family]) throw new Error(`A built-in font is already named ${family}.`);
+
+  const os2 = fontObj.tables.os2;
+  const bold = os2 ? (os2.fsSelection & 32) !== 0 : (fontObj.tables.head.macStyle & 1) !== 0;
+  const italic = os2 ? (os2.fsSelection & 1) !== 0 : (fontObj.tables.head.macStyle & 2) !== 0;
+  /** @type {StyleLookup} */
+  let style = 'normal';
+  if (bold && italic) style = 'boldItalic';
+  else if (bold) style = 'bold';
+  else if (italic) style = 'italic';
+
+  // Both `fontObj.toArrayBuffer()` and the PDF writer read the family, style, and PostScript names from `en`.
+  const styleName = anyLanguage(names.fontSubfamily) || {
+    normal: 'Regular', italic: 'Italic', bold: 'Bold', boldItalic: 'Bold Italic',
+  }[style];
+  names.fontFamily = { ...names.fontFamily, en: family };
+  names.fontSubfamily = { ...names.fontSubfamily, en: styleName };
+  names.postScriptName = { ...names.postScriptName, en: (anyLanguage(names.postScriptName) || `${family}-${styleName}`).replace(/[^A-Za-z0-9+_.-]/g, '') || 'Font' };
+
+  if (!docFonts.added) docFonts.added = {};
+  if (!docFonts.added[family]) {
+    docFonts.added[family] = {
+      normal: null, italic: null, bold: null, boldItalic: null,
+    };
+  }
+  if (!docFonts.added[family][style]) {
+    // The page draws from the same rewritten font the PDF writer embeds, so the two cannot differ.
+    const font = new FontContainerFont(family, style, fontObj.toArrayBuffer(), false, fontObj, docFonts.id);
+    await font.registered;
+    docFonts.added[family][style] = font;
+    addedFontDocs.add(docFonts);
+    await syncAddedToWorkers(docFonts, { [family]: { [style]: font } });
+  }
+  return { family, style };
+}
+
+/**
+ * Send every worker fonts that a document added, under the document's id.
+ * @param {DocFonts} docFonts
+ * @param {?Object<string, Partial<FontContainerFamily>>} families - The fonts to send, keyed by family name.
+ */
+async function sendAddedToWorkers(docFonts, families) {
+  const { workers } = gs.schedulerInner;
+  const { id } = docFonts;
+  docFonts.inWorkers = true;
+  /** @type {Object<string, Object<string, ArrayBuffer>>} */
+  const src = {};
+  for (const [family, styles] of Object.entries(families || {})) {
+    src[family] = {};
+    for (const [style, font] of Object.entries(styles)) {
+      if (font) src[family][style] = font.src;
+    }
+  }
+  await Promise.all(workers.map((worker) => worker.loadFontsWorker({
+    opt: false, added: true, docId: id, src,
+  })));
+  // If the document was cleared or closed during the await, the worker drop may have run before these fonts landed.
+  if (docFonts.id !== id || !docFonts.added) await Promise.all(workers.map((worker) => worker.dropFontsWorker({ docId: id })));
+}
+
+/**
+ * Send a document's added fonts to the workers.
+ * Does nothing if workers have not loaded the built-in fonts yet, because that load sends all added fonts.
+ * @param {DocFonts} docFonts
+ * @param {?Object<string, Partial<FontContainerFamily>>} [families] - Fonts to send, keyed by family name, defaulting to all added fonts.
+ */
+export async function syncAddedToWorkers(docFonts, families = docFonts.added) {
+  // Wait for an in-flight built-in font sync to workers so fonts added or assigned a new doc id after it started are sent afterward.
+  await syncInFlight?.promise;
+  if (gs.loadedBuiltInFontsRawWorker) await sendAddedToWorkers(docFonts, families);
+}
+
+/**
+ * Release a document's added fonts on the main thread.
+ * Does not remove them from workers.
+ * @param {DocFonts} docFonts
+ */
+export function dropAdded(docFonts) {
+  if (!docFonts.added) return;
+  // Match by full fontFaceName rather than the current docFonts.id, since fonts kept across doc.clear() were registered under an earlier id.
+  const faces = new Set(Object.values(docFonts.added).flatMap((styles) => Object.values(styles)).map((font) => font?.fontFaceName));
+  ca.unregisterFontsMatching((name) => faces.has(name));
+  unregisterFontFacesMatching((name) => faces.has(name));
+  docFonts.added = null;
+  addedFontDocs.delete(docFonts);
 }
 
 /**

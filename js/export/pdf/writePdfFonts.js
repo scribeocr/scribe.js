@@ -2,7 +2,7 @@
 // Taken from https://stackoverflow.com/questions/40031688/javascript-arraybuffer-to-hex
 
 import { win1252Chars } from '../../../fonts/encoding.js';
-import { determineSansSerif, getStyleLookup } from '../../utils/miscUtils.js';
+import { determineSansSerif } from '../../utils/miscUtils.js';
 import { GlobalFonts } from '../../containers/fontContainer.js';
 import { addLigatures, subsetFont } from '../../utils/fontUtils.js';
 import { getWordStyleSegments } from '../../objects/ocrObjects.js';
@@ -427,8 +427,9 @@ export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts, settings
           for (const { start, end, style } of segments || [{ start: 0, end: charArr.length, style: ocrWord.style }]) {
             let text = charArr.slice(start, end).join('');
             if (style.smallCaps) text += text.toUpperCase();
-            addChars(`${wordFont.family}|`, text);
-            for (const face of !segments && wordFont.style === 'normal' ? ['normal', 'italic', 'bold', 'boldItalic'] : [getStyleLookup(style)]) addChars(`${wordFont.family}|${face}`, text);
+            const runFont = segments ? docFonts.getFont(style, ocrWord.lang) : wordFont;
+            addChars(`${runFont.family}|`, text);
+            for (const face of !segments && wordFont.style === 'normal' ? ['normal', 'italic', 'bold', 'boldItalic'] : [runFont.style]) addChars(`${runFont.family}|${face}`, text);
           }
         }
       }
@@ -519,6 +520,10 @@ export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts, settings
       bold: useOpt && fonts.opt?.[familyKeyI]?.bold ? fonts.opt[familyKeyI].bold : GlobalFonts.raw[familyKeyI].bold,
       boldItalic: useOpt && fonts.opt?.[familyKeyI]?.boldItalic ? fonts.opt[familyKeyI].boldItalic : GlobalFonts.raw[familyKeyI].boldItalic,
     };
+    await addFontFamilyRef(familyKeyI, familyObjI);
+  }
+
+  for (const [familyKeyI, familyObjI] of Object.entries(fonts.added || {})) {
     await addFontFamilyRef(familyKeyI, familyObjI);
   }
 

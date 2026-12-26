@@ -260,15 +260,30 @@ export const recognize = async ({ image, options, output }) => {
 
 /**
  * Set font data in this worker.
- * Built-in raw fonts (`opt` false) are stored globally; optimized fonts are stored per document under `docId`.
+ * Built-in raw fonts are stored globally.
+ * Optimized and added fonts are stored per document under `docId`.
  * @param {Object} args
  * @param {Parameters<loadFontsFromSource>[0]} args.src
  * @param {Parameters<loadFontsFromSource>[1]} args.opt
  * @param {number} [args.docId]
+ * @param {boolean} [args.added] - Whether these fonts were added to the document.
  */
-async function loadFontsWorker({ src, opt, docId }) {
+async function loadFontsWorker({
+  src, opt, docId, added,
+}) {
   const fonts = await loadFontsFromSource(src, opt, docId);
-  if (opt) {
+  if (added) {
+    const docFonts = getWorkerFonts(docId);
+    if (!docFonts.added) docFonts.added = {};
+    for (const [family, styles] of Object.entries(fonts)) {
+      docFonts.added[family] ??= styles;
+      // `addFont` sends one style per call, and `loadFontsFromSource` fills missing style slots with null.
+      // Using `Object.assign` here would overwrite earlier styles of the same family.
+      for (const style of /** @type {Array<StyleLookup>} */ (Object.keys(styles))) {
+        if (styles[style]) docFonts.added[family][style] = styles[style];
+      }
+    }
+  } else if (opt) {
     const docFonts = getWorkerFonts(docId);
     docFonts.opt = docFonts.opt ? Object.assign(docFonts.opt, fonts) : fonts;
   } else {
@@ -302,7 +317,7 @@ async function updateFontContWorker({
 }
 
 /**
- * Drop a document's per-document fonts from this worker and unregister its optimized FontFaces.
+ * Drop a document's per-document fonts from this worker and unregister its optimized and added FontFaces.
  * The process-wide raw fonts (shared across all documents) are left intact.
  * @param {Object} args
  * @param {number} [args.docId]
@@ -310,8 +325,8 @@ async function updateFontContWorker({
 async function dropFontsWorker({ docId }) {
   const key = docId ?? 0;
   workerFonts.delete(key);
-  ca.unregisterFontsMatching((name) => name.endsWith(` Opt d${key}`));
-  unregisterFontFacesMatching((family) => family.endsWith(` Opt d${key}`));
+  ca.unregisterFontsMatching((name) => name.endsWith(` d${key}`));
+  unregisterFontFacesMatching((family) => family.endsWith(` d${key}`));
   return true;
 }
 

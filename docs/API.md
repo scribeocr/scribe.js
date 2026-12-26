@@ -430,6 +430,16 @@ Returns `Promise<{ bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, failRe
 
 ### Font methods
 
+#### `doc.addFont(src)`
+
+Register a custom `.ttf`, `.otf`, or `.woff` font file on this document under its OpenType `family` and detected `style`. Set `word.style.font` to `family` to render pages and export PDFs in that font for words matching an added `style`. Words in unadded styles fall back to a built-in font, and later files with the same `family` and `style` are ignored.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `src` | `ArrayBuffer` | — | Raw font file bytes (`.ttf`, `.otf`, or `.woff`). |
+
+Returns `Promise<{ family: string, style: 'normal' | 'italic' | 'bold' | 'boldItalic' }>`. (Async)
+
 #### `doc.runOptimization(layer?, pages?)`
 
 Build the document's optimized fonts and choose its default fonts by scoring the candidates against its page images.
@@ -458,7 +468,7 @@ import multiple PDFs in sequence. Returns `Promise<void>`. (Async)
 
 #### `doc.clear()`
 
-Reset all of this document's OCR text, layout, image caches, and font registrations. Keeps the
+Reset all of this document's OCR text, layout, image caches, and optimized fonts. Keeps the
 PDF worker pool alive so the document can be re-used for another file via
 [`importFiles`](#docimportfilesfiles). Use [`close`](#docclose) instead to also release the
 workers.
@@ -466,7 +476,7 @@ workers.
 #### `doc.close()`
 
 Release this document's resources: terminate its PDF worker pool, clear its image cache, and drop
-its optimized fonts. Does not touch the shared OCR pool, the built-in fonts, or any other document
+its optimized and added fonts. Does not touch the shared OCR pool, the built-in fonts, or any other document
 (use [`scribe.terminate`](#scribeterminate) for those). The document itself stays usable — a later
 [`importFiles`](#docimportfilesfiles) spawns a fresh pool. Returns `Promise<void>`. (Async)
 

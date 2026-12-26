@@ -1,6 +1,5 @@
 import ocr from '../../objects/ocrObjects.js';
 import { calcWordMetrics } from '../../utils/fontUtils.js';
-import { getStyleLookup } from '../../utils/miscUtils.js';
 
 /** @typedef {import('../../containers/fontContainer.js').DocFonts} DocFonts */
 
@@ -91,7 +90,7 @@ export async function ocrPageToPDFStream(pageObj, outputDims, pdfFonts, textMode
     let wordFontSize = word0Metrics.fontSize;
 
     // Set font and font size
-    const pdfFontCurrent = wordJ.lang === 'chi_sim' ? pdfFonts.NotoSansSC.normal : pdfFonts[wordFont.family][getStyleLookup(wordJ.style)];
+    const pdfFontCurrent = wordJ.lang === 'chi_sim' ? pdfFonts.NotoSansSC.normal : pdfFonts[wordFont.family][wordFont.style];
     pdfFontNameCurrent = pdfFontCurrent.name;
     pdfFontTypeCurrent = pdfFontCurrent.type;
     // The subset font will have a different glyph index mapping than the un-subset opentype font,
@@ -199,7 +198,7 @@ export async function ocrPageToPDFStream(pageObj, outputDims, pdfFonts, textMode
         tz = (wordWidthActual / wordMetrics.visualWidth) * 100;
       }
 
-      let pdfFont = wordJ.lang === 'chi_sim' ? pdfFonts.NotoSansSC.normal : pdfFonts[wordFont.family][getStyleLookup(wordJ.style)];
+      let pdfFont = wordJ.lang === 'chi_sim' ? pdfFonts.NotoSansSC.normal : pdfFonts[wordFont.family][wordFont.style];
 
       // Style runs resolve to per-segment fonts inside the glyph loop below.
       const styleSegments = wordJ.lang === 'chi_sim' ? null : ocr.getWordStyleSegments(wordJ);
@@ -325,7 +324,8 @@ export async function ocrPageToPDFStream(pageObj, outputDims, pdfFonts, textMode
           // The segment ends are text indices, which match k because ligature formation is skipped for words with style runs.
           while (segmentIdx < styleSegments.length - 1 && k >= styleSegments[segmentIdx].end) segmentIdx++;
           styleLetter = styleSegments[segmentIdx].style;
-          pdfFontLetter = pdfFonts[wordFont.family][getStyleLookup(styleLetter)];
+          const runFont = docFonts.getFont(styleLetter, wordJ.lang);
+          pdfFontLetter = pdfFonts[runFont.family][runFont.style];
           if (pdfFontLetter !== pdfFont) pdfFontsUsed.add(pdfFontLetter);
         }
         const capital = styleLetter.smallCaps ? letterSrc.toUpperCase() : letterSrc;

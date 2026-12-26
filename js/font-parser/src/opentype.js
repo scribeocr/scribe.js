@@ -2626,7 +2626,8 @@ const windowsLanguages = {
 function getLanguageCode(platformID, languageID, ltag) {
   switch (platformID) {
     case 0: // Unicode
-      if (languageID === 0xFFFF) {
+      // Without an 'ltag' table, language 0 names no particular language.
+      if (languageID === 0xFFFF || (languageID === 0 && !ltag)) {
         return 'und';
       } if (ltag) {
         return ltag[languageID];

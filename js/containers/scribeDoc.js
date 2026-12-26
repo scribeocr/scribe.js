@@ -28,7 +28,9 @@ import { defaultSanitizeOpts } from '../pdf/metadata/sanitizeMetadata.js';
 import { getMetadataImpl } from '../pdf/metadata/metadataInspect.js';
 import { getResourceInventoryImpl } from '../pdf/resourceInventory.js';
 import { diffDocText } from '../textDiff.js';
-import { dropFromWorkers, enableOpt as enableFontOptImpl } from '../fontContainerMain.js';
+import {
+  addFont as addFontImpl, dropAdded, dropFromWorkers, enableOpt as enableFontOptImpl, syncAddedToWorkers,
+} from '../fontContainerMain.js';
 import {
   recognize as recognizeImpl,
   compareOCR as compareOCRImpl,
@@ -1593,8 +1595,8 @@ export class ScribeDoc {
   }
 
   /**
-   * Reset all of this document's data and issue it a new id.
-   * The returned promise waits only for the previous file's fonts to leave the workers.
+   * Reset this document's data except added fonts and assign a new id.
+   * The returned promise waits only for workers to drop the previous fonts and receive the added fonts under the new id.
    */
   async clear() {
     // Settle any pending deferred extraction so its waiters resolve rather than hang.
@@ -1646,11 +1648,12 @@ export class ScribeDoc {
     this.id = ++docIdCounter;
     this.fonts.id = this.id;
     await dropped;
+    if (this.fonts.added) await syncAddedToWorkers(this.fonts).catch((err) => opt.warningHandler(`Could not send the added fonts to the workers: ${err}`));
   }
 
   /**
    * Release this document's resources.
-   * Terminates its PDF worker pool, clears its image cache, and drops its optimized fonts from the main thread and the shared general-pool workers.
+   * Terminates its PDF worker pool, clears its image cache, and drops its optimized and added fonts from the main thread and the shared general-pool workers.
    * Does not touch the shared general/OCR pool or the process-wide built-in fonts.
    * The document remains usable, and a later `importFiles` spawns a fresh pool.
    */
@@ -1660,6 +1663,7 @@ export class ScribeDoc {
     this._textReadySettle = null;
     this._savedTable = null;
     await this.images.terminate();
+    dropAdded(this.fonts);
     this.fonts.clear();
     this.pageStore.stopCounting();
     await dropFromWorkers(this.fonts);
@@ -2150,6 +2154,15 @@ export class ScribeDoc {
    */
   enableFontOpt(enable, force) {
     return enableFontOptImpl(this.fonts, enable, force);
+  }
+
+  /**
+   * Add a font to this document from the bytes of a `.ttf`, `.otf` or `.woff` file.
+   * @param {Parameters<typeof addFontImpl>[1]} src
+   * @returns {ReturnType<typeof addFontImpl>}
+   */
+  addFont(src) {
+    return addFontImpl(this.fonts, src);
   }
 
   /**
