@@ -4943,8 +4943,8 @@ export function createLibraryInstance(viewer, opts) {
       addItem(split ? `Open on the ${sideName(targetGroup())}` : 'Open', false, () => openHit(targetGroup()));
       if (split) addItem(`Open on the ${sideName(sideGroup())}`, false, () => openHit(sideGroup()));
       addItem('Copy name', false, () => navigator.clipboard?.writeText(titleOf(relPath)).catch(() => { }));
-      addFileManagerItem(relPath);
       if (isLibrary) addItem('Show in Folder', false, () => showInLibrary([relPath]));
+      addFileManagerItem(relPath);
     } else if (relPath.endsWith('/')) {
       addItem('Open', false, () => openDir(relPath.slice(0, -1)));
       if (!readOnly) addItem('Rename', false, () => startFolderRename(relPath.slice(0, -1), card));
@@ -8277,7 +8277,6 @@ export function createLibraryInstance(viewer, opts) {
     selectedPaths.clear();
     for (const p of listed) if (dirOf(p) === dir) selectedPaths.add(p);
     selAnchor = first;
-    render({ revealSelection: true });
     const groupBy = groupField ? store.details?.fields.find((f) => f.key === groupField) : null;
     if (groupBy) {
       for (const p of selectedPaths) {
@@ -8285,6 +8284,7 @@ export function createLibraryInstance(viewer, opts) {
         for (const v of values.length ? values : [NO_VALUE]) foldedGroups.delete(v);
       }
     }
+    render({ revealSelection: true });
   };
   /** Whether a walk of the store is under way. */
   let walkRunning = false;
