@@ -809,60 +809,133 @@ const BYTE_BIT_COUNTS = new Uint8Array(256);
 for (let i = 1; i < 256; i++) BYTE_BIT_COUNTS[i] = (i & 1) + BYTE_BIT_COUNTS[i >> 1];
 
 /**
- * Box-average a packed 1-bit raster (rows byte-aligned, most significant bit first) down to outW x outH.
- * Each output byte is the share of set bits in its box, scaled to 0-255.
+ * Lookup table of set-bit counts for every 16-bit value.
+ * @type {?Uint8Array}
+ */
+let wordBitCounts = null;
+
+/**
+ * Box-average a packed 1-bit raster down to outW x outH RGBA pixels.
  *
- * @param {Uint8Array} data
+ * @param {Uint8Array} data - Byte-aligned 1-bit rows, most significant bit first.
  * @param {number} width
  * @param {number} height
  * @param {number} outW
  * @param {number} outH
- * @returns {Uint8Array} length outW*outH
+ * @param {Uint32Array} pixelOf - 256 little-endian packed RGBA values (0xAABBGGRR), indexed by the fraction of set bits in a box scaled to 0-255.
+ * @returns {Uint8ClampedArray} length outW*outH*4
  */
-function boxDownsampleBits(data, width, height, outW, outH) {
+function boxDownsampleBits(data, width, height, outW, outH, pixelOf) {
   const rowBytes = Math.ceil(width / 8);
   let bits = data;
   if (data.length < rowBytes * height) {
     bits = new Uint8Array(rowBytes * height);
     bits.set(data);
   }
-  const out = new Uint8Array(outW * outH);
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  const out32 = new Uint32Array(out.buffer);
+  const minColW = Math.max(1, Math.floor(width / outW));
+  const minRowH = Math.max(1, Math.floor(height / outH));
+  const tableSize = (minColW + 1) * (minRowH + 1) + 1;
+  const pixelOfCount = 4 * tableSize <= outW * outH ? new Uint32Array(4 * tableSize) : null;
+  if (pixelOfCount) {
+    for (let t = 0; t < 4; t++) {
+      const area = (minRowH + (t >> 1)) * (minColW + (t & 1));
+      for (let count = 0; count <= area; count++) pixelOfCount[t * tableSize + count] = pixelOf[(((count / area) * 255) + 0.5) | 0];
+    }
+  }
+  if (!wordBitCounts) {
+    wordBitCounts = new Uint8Array(65536);
+    for (let i = 1; i < 65536; i++) wordBitCounts[i] = (i & 1) + wordBitCounts[i >> 1];
+  }
+  const bitCounts = wordBitCounts;
   const firstByte = new Int32Array(outW);
   const lastByte = new Int32Array(outW);
-  const firstMask = new Uint8Array(outW);
-  const lastMask = new Uint8Array(outW);
+  const colMask = new Int32Array(outW);
   const colW = new Int32Array(outW);
+  const colTable = new Int32Array(outW);
+  const firstColIn = new Int32Array(rowBytes + 1).fill(outW);
+  const firstColPast = new Int32Array(rowBytes + 1).fill(outW);
+  let nextIn = 0;
+  let nextPast = 0;
+  let wideCols = false;
   for (let ox = 0; ox < outW; ox++) {
     const sx0 = Math.floor((ox * width) / outW);
     const sx1 = Math.max(sx0 + 1, Math.floor(((ox + 1) * width) / outW));
     colW[ox] = sx1 - sx0;
+    colTable[ox] = (sx1 - sx0 - minColW) * tableSize;
     firstByte[ox] = sx0 >> 3;
     lastByte[ox] = (sx1 - 1) >> 3;
-    firstMask[ox] = 0xFF >> (sx0 & 7);
-    lastMask[ox] = 0xFF << (7 - ((sx1 - 1) & 7));
+    const firstMask = 0xFF >> (sx0 & 7);
+    const lastMask = (0xFF << (7 - ((sx1 - 1) & 7))) & 0xFF;
+    colMask[ox] = firstByte[ox] === lastByte[ox] ? (firstMask & lastMask) << 8 : (firstMask << 8) | lastMask;
+    if (lastByte[ox] > firstByte[ox] + 1) wideCols = true;
+    while (nextIn <= rowBytes && nextIn * 8 <= sx0) firstColIn[nextIn++] = ox;
+    while (nextPast <= rowBytes && nextPast * 8 < sx1) firstColPast[nextPast++] = ox;
   }
+  const byRuns = minColW < 4;
+  const lastByteBits = (0xFF << (7 - ((width - 1) & 7))) & 0xFF;
   const sums = new Uint32Array(outW);
+  const countedRows = new Int32Array(minRowH + 1);
   let di = 0;
   for (let oy = 0; oy < outH; oy++) {
     const sy0 = Math.floor((oy * height) / outH);
     const sy1 = Math.max(sy0 + 1, Math.floor(((oy + 1) * height) / outH));
     sums.fill(0);
+    let setRows = 0;
+    let counted = 0;
     for (let sy = sy0; sy < sy1; sy++) {
       const rowStart = sy * rowBytes;
-      for (let ox = 0; ox < outW; ox++) {
-        const first = rowStart + firstByte[ox];
-        const last = rowStart + lastByte[ox];
-        if (first === last) {
-          sums[ox] += BYTE_BIT_COUNTS[bits[first] & firstMask[ox] & lastMask[ox]];
-        } else {
-          let sum = BYTE_BIT_COUNTS[bits[first] & firstMask[ox]] + BYTE_BIT_COUNTS[bits[last] & lastMask[ox]];
-          for (let b = first + 1; b < last; b++) sum += BYTE_BIT_COUNTS[bits[b]];
-          sums[ox] += sum;
+      const fill = bits[rowStart];
+      if (fill === 0 || fill === 0xFF) {
+        const rowLast = rowStart + rowBytes - 1;
+        let i = rowStart + 1;
+        while (i < rowLast && bits[i] === fill) i++;
+        if (i >= rowLast && ((bits[rowLast] ^ fill) & lastByteBits) === 0) {
+          if (fill) setRows++;
+          continue;
+        }
+      }
+      if (wideCols) {
+        countedRows[counted++] = rowStart;
+      } else {
+        let ox = 0;
+        let nextByte = 0;
+        while (ox < outW) {
+          let runStart = byRuns ? nextByte : rowBytes;
+          while (runStart < rowBytes && bits[rowStart + runStart] !== 0 && bits[rowStart + runStart] !== 0xFF) runStart++;
+          const runByte = runStart < rowBytes ? bits[rowStart + runStart] : 0;
+          let runEnd = runStart;
+          while (runEnd < rowBytes && bits[rowStart + runEnd] === runByte) runEnd++;
+          const inside = Math.max(ox, firstColIn[runStart]);
+          const past = Math.max(inside, firstColPast[runEnd]);
+          for (; ox < inside; ox++) sums[ox] += bitCounts[((bits[rowStart + firstByte[ox]] << 8) | bits[rowStart + lastByte[ox]]) & colMask[ox]];
+          if (runByte) for (; ox < past; ox++) sums[ox] += colW[ox];
+          ox = past;
+          nextByte = runEnd;
         }
       }
     }
+    for (let ox = 0; counted && ox < outW; ox++) {
+      const first = firstByte[ox];
+      const last = lastByte[ox];
+      const mask = colMask[ox];
+      let sum = 0;
+      for (let k = 0; k < counted; k++) {
+        const rowStart = countedRows[k];
+        sum += bitCounts[((bits[rowStart + first] << 8) | bits[rowStart + last]) & mask];
+        for (let b = rowStart + first + 1; b < rowStart + last; b++) sum += BYTE_BIT_COUNTS[bits[b]];
+      }
+      sums[ox] = sum;
+    }
+    if (setRows) for (let ox = 0; ox < outW; ox++) sums[ox] += setRows * colW[ox];
     const rowH = sy1 - sy0;
-    for (let ox = 0; ox < outW; ox++) out[di++] = (((sums[ox] / (rowH * colW[ox])) * 255) + 0.5) | 0;
+    if (pixelOfCount) {
+      const rowTable = (rowH - minRowH) * 2 * tableSize;
+      for (let ox = 0; ox < outW; ox++) out32[di++] = pixelOfCount[rowTable + colTable[ox] + sums[ox]];
+    } else {
+      for (let ox = 0; ox < outW; ox++) out32[di++] = pixelOf[(((sums[ox] / (rowH * colW[ox])) * 255) + 0.5) | 0];
+    }
   }
   return out;
 }
@@ -1370,15 +1443,12 @@ async function imageInfoToBitmap(imageInfo, objCache, maxW = 0, maxH = 0, roi = 
     const outW = strongReduction ? Math.min(width, drawnW * REDUCED_DECODE_MARGIN) : drawnW;
     const outH = strongReduction ? Math.min(height, drawnH * REDUCED_DECODE_MARGIN) : drawnH;
     if (strongReduction || (width * height >= 40e6 && width * height >= outW * outH * 2)) {
-      const setShare = boxDownsampleBits(imageData, width, height, outW, outH);
-      const alpha = mask11 ? boxDownsampleMask(sMask, width, height, outW, outH) : null;
-      const out = new Uint8ClampedArray(outW * outH * 4);
-      for (let i = 0, di = 0; i < setShare.length; i++, di += 4) {
-        const v = decodeInvert ? 255 - setShare[i] : setShare[i];
-        out[di] = v;
-        out[di + 1] = v;
-        out[di + 2] = v;
-        out[di + 3] = alpha ? alpha[i] : 255;
+      const pixelOf = new Uint32Array(256);
+      for (let share = 0; share < 256; share++) pixelOf[share] = 0xFF000000 | ((decodeInvert ? 255 - share : share) * 0x010101);
+      const out = boxDownsampleBits(imageData, width, height, outW, outH, pixelOf);
+      if (mask11) {
+        const alpha = boxDownsampleMask(sMask, width, height, outW, outH);
+        for (let i = 0; i < alpha.length; i++) out[i * 4 + 3] = alpha[i];
       }
       return ca.createImageBitmapFromImageData(new ImageData(out, outW, outH));
     }
@@ -1889,14 +1959,11 @@ async function imageMaskToBitmap(imageInfo, fillColor, objCache, maxW = 0, maxH 
     if (width * height >= drawnW * drawnH * 16) {
       const outW = Math.min(width, drawnW * REDUCED_DECODE_MARGIN);
       const outH = Math.min(height, drawnH * REDUCED_DECODE_MARGIN);
-      const setShare = boxDownsampleBits(imageData, width, height, outW, outH);
-      const out = new Uint8ClampedArray(outW * outH * 4);
-      for (let i = 0, di = 0; i < setShare.length; i++, di += 4) {
-        out[di] = r;
-        out[di + 1] = g;
-        out[di + 2] = b;
-        out[di + 3] = paintBit ? setShare[i] : 255 - setShare[i];
-      }
+      // Out-of-range PDF color operands can produce fillColor channels above 255, which would overflow into adjacent channels when packed.
+      const rgb = (Math.min(b, 255) << 16) | (Math.min(g, 255) << 8) | Math.min(r, 255);
+      const pixelOf = new Uint32Array(256);
+      for (let share = 0; share < 256; share++) pixelOf[share] = ((paintBit ? share : 255 - share) << 24) | rgb;
+      const out = boxDownsampleBits(imageData, width, height, outW, outH, pixelOf);
       return ca.createImageBitmapFromImageData(new ImageData(out, outW, outH));
     }
   }

@@ -87,11 +87,11 @@ export class ca {
    * @param {ImageData} imgData
    */
   static createImageBitmapFromImageData = async (imgData) => {
-    // Chrome's createImageBitmap(imgData) is slower than wrapping the ImageData through a canvas first,
-    // so never call it on the ImageData directly.
+    // Chrome's createImageBitmap(imgData) is slower than copying into a canvas first.
+    // Use willReadFrequently so this canvas stays in software memory like the page canvas and avoids a GPU readback when drawn.
     const canvas = ca.makeCanvas(imgData.width, imgData.height);
-    canvas.getContext('2d').putImageData(imgData, 0, 0);
-    return typeof process !== 'undefined' ? canvas : createImageBitmap(canvas);
+    canvas.getContext('2d', { willReadFrequently: true }).putImageData(imgData, 0, 0);
+    return typeof process !== 'undefined' ? canvas : /** @type {OffscreenCanvas} */ (canvas).transferToImageBitmap();
   };
 
   /**
