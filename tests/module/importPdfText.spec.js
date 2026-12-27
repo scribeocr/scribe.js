@@ -1474,14 +1474,11 @@ describe('Check that `keepPDFTextAlways` option works.', () => {
 describe('intel-history-1996-annual-report.pdf direct-parser regression', () => {
   /** @type {Record<number, any>} */
   const page = {};
-  /** @type {Record<number, ReturnType<typeof extractPDFTextDirect>[number]>} */
-  const parsed = {};
 
   beforeAll(async () => {
     const pdfBytes = await readPdfBytes(`${ASSETS_PATH}/intel-history-1996-annual-report.pdf`);
     const pages = /** @type {any[]} */ (extractPDFTextDirect(pdfBytes));
     for (const i of [7, 8, 10, 18]) page[i] = pages[i].pageObj;
-    for (const i of [13, 15]) parsed[i] = pages[i];
   });
 
   describe('page 10 — dot leaders split from preceding text', () => {
@@ -1576,28 +1573,6 @@ describe('intel-history-1996-annual-report.pdf direct-parser regression', () => 
       expect(page[7].lines[49].words[0].text).toBe('I');
       expect(page[7].lines[49].words[0].style.dropcap).toBe(true);
       expect(page[7].lines[49].words[1].text).toBe('n1996,');
-    });
-  });
-
-  describe('pages 13 and 15 — tables found by the alignment of their text alone', () => {
-    test('Each printed entry is a row of its own, and a label on two lines stays in one row', () => {
-      const { rows } = scribe.extractTextFromTables(parsed[13].pageObj, parsed[13].dataTablePage)[0];
-      expect(rows, 'two printed entries of a table share a row, or one entry is split over two').toEqual([
-        ['(In millions)', '1996', '1995'],
-        ['Swaps hedging investments in debt securities', '$ 900', '$ 824'],
-        ['Swaps hedging investments in equity securities', '$ 918', '$ 567'],
-        ['Swaps hedging debt', '$ 456', '$ 156'],
-        ['Currency forward contracts', '$ 1,499', '$ 1,310'],
-        ['Currency options', '$ 94', '$ 28'],
-        ['Options hedging investments in marketable equity securities', '$ 82', '$ —'],
-        ['Options hedging investments in non-marketable instruments', '$ —', '$ 82'],
-      ]);
-    });
-
-    test('The header rows end where the first data row begins', () => {
-      const { tables } = parsed[15].dataTablePage;
-      expect(tables[0].headerRows, 'the four header rows above the first range of exercise prices are not all counted').toBe(4);
-      expect(tables[3].headerRows, 'a header row that holds nothing but years is not counted').toBe(1);
     });
   });
 

@@ -129,26 +129,28 @@ export class UiDataTableControl extends UiControlLine {
         const pageObj = this.uiTable.pageObj;
         const boxes = this.uiTable.layoutBoxesArr;
         if (table.rowBounds) {
-          const stripRows = (/** @type {number} */ from, /** @type {number} */ to) => (pageObj
-            ? scribe.utils.extractSingleTableContent(pageObj, boxes.map((box) => ({ ...box, coords: { ...box.coords, top: from, bottom: to } })), null).rowBottomArr
-            : []);
           let rows;
           if (top) {
             rows = table.rowBounds.filter((b) => b > tc.top + 2);
-            const added = tc.top < topBefore - 2 ? stripRows(tc.top, topBefore) : [];
-            if (added.length > 0) rows.unshift(...added.slice(0, -1), topBefore);
+            if (tc.top < topBefore - 2) {
+              rows.unshift(topBefore);
+              if (pageObj && scribe.utils.extractSingleTableContent(pageObj, boxes, rows).rowWordArr[0].every((cell) => cell.length === 0)) rows.shift();
+            }
           } else {
             rows = table.rowBounds.filter((b) => b < tc.bottom - 2);
-            const added = tc.bottom > bottomBefore + 2 ? stripRows(bottomBefore, tc.bottom) : [];
-            if (added.length > 0) {
-              // Extraction gives the last row all words down to the table bottom, so raise its bound to at least bottomBefore before appending rows.
-              if (rows.length > 0) rows[rows.length - 1] = Math.max(rows[rows.length - 1], bottomBefore);
-              rows.push(...added.slice(0, -1), tc.bottom);
-            } else if (rows.length < table.rowBounds.length) {
+            const lowered = tc.bottom > bottomBefore + 2;
+            const lastKept = rows.length > 0 ? rows[rows.length - 1] : null;
+            // Before the drag, the last row includes every word down to `bottomBefore` even when `lastKept` sits above it.
+            // Move that bound to `bottomBefore` so appending `tc.bottom` does not shift those words into the new row.
+            if (lowered && lastKept !== null && lastKept < bottomBefore) rows[rows.length - 1] = bottomBefore;
+            if (lowered || rows.length < table.rowBounds.length) {
               rows.push(tc.bottom);
               if (rows.length > 1 && pageObj) {
                 const lastRow = scribe.utils.extractSingleTableContent(pageObj, boxes, rows).rowWordArr[rows.length - 1];
-                if (lastRow.every((cell) => cell.length === 0)) rows.pop();
+                if (lastRow.every((cell) => cell.length === 0)) {
+                  rows.pop();
+                  if (lastKept !== null) rows[rows.length - 1] = lastKept;
+                }
               }
             }
           }

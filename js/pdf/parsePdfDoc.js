@@ -3621,17 +3621,9 @@ function convertDetectedTable(dt, dataTablePage, pageObj) {
     const rowSpan = deduped.length > 0 && tops.length > 0 ? deduped[deduped.length - 1] - Math.min(...tops) : 0;
     if (deduped.length > 0 && (usedExact || rowSpan >= (dt.bbox.bottom - dt.bbox.top) * 0.8)) dataTable.rowBounds = deduped;
   }
-  const sortedRows = [...dt.rows].sort((a, b) => a.y - b.y);
-  const rowTokens = (row) => row.lineIndices.flatMap((li) => pageObj.lines[li].words.map((w) => w.text));
-  const isDataTok = (t) => NUM_TOKEN_RE.test(t) && /\d/.test(t) && !/^(?:19|20)\d\d$/.test(t);
-  // For 'text' tables, dt.rows includes header lines, so leading non-data rows can be counted directly before the header-band check.
-  if (dataTable.detectionMethod === 'text' && sortedRows.length >= 2) {
-    const lead = sortedRows.findIndex((row) => rowTokens(row).some(isDataTok));
-    if (lead >= 0 && lead <= 5) dataTable.headerRows = lead;
-  }
   // A weak band frequently lands on a title line above the real header row, so deriving from one would wrongly zero the header.
   // The band's own lines are usually absent from dt.rows, which is why they are counted off pageObj.lines here.
-  if (dataTable.headerRows === null && dt.headers && dt.headers.confidence === 'strong'
+  if (dt.headers && dt.headers.confidence === 'strong'
       && Number.isFinite(dt.headers.bandTop) && Number.isFinite(dt.headers.bandBottom)) {
     /** @type {number[]} */
     const bandLineTops = [];
@@ -3645,7 +3637,7 @@ function convertDetectedTable(dt, dataTablePage, pageObj) {
       if (dataTable.rowBounds) {
         // A malformed candidate can carry row bounds above its own top, which would count phantom header rows.
         const boundsInBand = dataTable.rowBounds.filter((b) => b > dt.bbox.top && b <= dt.headers.bandBottom + 2).length;
-        dataTable.headerRows = boundsInBand > 0 ? Math.min(boundsInBand, dataTable.detectionMethod === 'text' ? 5 : Infinity) : 1;
+        dataTable.headerRows = boundsInBand > 0 ? boundsInBand : 1;
       } else {
         dataTable.headerRows = Math.min(bandLineTops.length, 5);
       }
@@ -3656,7 +3648,10 @@ function convertDetectedTable(dt, dataTablePage, pageObj) {
   }
   // The band scan only looks above the rows, so it never classifies row 0 itself, and its content has to decide.
   // A first row carrying data values is the shape of a table continuing from a prior page, which has no header row at all.
-  if (dataTable.headerRows === null && sortedRows.length >= 2) {
+  if (dataTable.headerRows === null && dt.rows && dt.rows.length >= 2) {
+    const sortedRows = [...dt.rows].sort((a, b) => a.y - b.y);
+    const rowTokens = (row) => row.lineIndices.flatMap((li) => pageObj.lines[li].words.map((w) => w.text));
+    const isDataTok = (t) => NUM_TOKEN_RE.test(t) && /\d/.test(t) && !/^(?:19|20)\d\d$/.test(t);
     const firstToks = rowTokens(sortedRows[0]);
     const firstData = firstToks.filter(isDataTok).length;
     const bodyRows = sortedRows.slice(1);
