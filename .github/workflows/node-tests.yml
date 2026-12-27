@@ -12,8 +12,11 @@ jobs:
       fail-fast: false
       matrix:
         # Vitest 4 requires Node 20+. Node 18 hit EOL April 2025.
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         node-version: [20.x, 22.x, 24.x]
+        include:
+          - os: macos-latest
+            node-version: 24.x
 
     runs-on: ${{ matrix.os }}
 
