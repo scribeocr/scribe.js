@@ -32,6 +32,7 @@ import { nativeTextForPage } from '../textEdits.js';
 import { splitOcrWord } from '../utils/ocrUtils.js';
 import { ImageWrapper, imageUtils } from '../objects/imageObjects.js';
 import { ca } from '../canvasAdapter.js';
+import { ensureGlyphSetForText } from '../fontContainerMain.js';
 import { _buildPngBytes } from '../pdf/renderPdfPage.js';
 import { bytesToBase64 } from '../utils/imageUtils.js';
 
@@ -748,6 +749,22 @@ async function* exportChunks(doc, format, options) {
   // Category routing drops overlays on clean pages assuming their text is already embedded in the PDF, which is false when 'User Upload' came from an external OCR file.
   // Require the 'pdf' layer alongside 'User Upload' so a .scribe restore (which also uses 'User Upload' without parsing the PDF) still routes normally.
   const suppliedOcrLayer = doc.pageStore.has('pdf') && ocrLayerName === 'User Upload';
+  // Mirrors the routed PDF overlay skip condition, where pages without session OCR write no text overlay.
+  const wordsUnwritten = (/** @type {number} */ n) => insertInputPDF && routeCategories && !convertDupSourceTextToPaths && !suppliedOcrLayer && !doc.inputData.ocrApplied?.[n];
+
+  if ((format === 'pdf' && displayMode !== 'annot') || (format === 'html' && !options.reflow)) {
+    /** @type {Set<string>} */
+    const letters = new Set();
+    for (const n of pageArr) {
+      for (const line of doc.pageStore.readOnlyPage(n, ocrLayerName ?? 'active')?.lines || []) {
+        if (wordsUnwritten(n) && !isFillTextLine(line)) continue;
+        for (const word of line.words) {
+          for (const letter of word.text) letters.add(letter);
+        }
+      }
+    }
+    await ensureGlyphSetForText(letters, doc);
+  }
 
   const {
     rectsByPage: redactRectsByPage, pages: ocrDownload, annotations: annotationsPagesExport,
@@ -760,8 +777,7 @@ async function* exportChunks(doc, format, options) {
       : (format === 'pdf' || format === 'html') && (ocrLayerName !== 'pdf' || Math.abs(doc.pageMetrics[n]?.angle || 0) > 0.05)),
     reorder: format !== 'hocr' && format !== 'scribe' && enableLayout,
     applyMarks: format !== 'scribe',
-    // Mirrors the routed PDF overlay skip condition, where pages without session OCR write no text overlay.
-    wordsUnwritten: (n) => insertInputPDF && routeCategories && !convertDupSourceTextToPaths && !suppliedOcrLayer && !doc.inputData.ocrApplied?.[n],
+    wordsUnwritten,
   });
 
   if (format === 'pdf') {

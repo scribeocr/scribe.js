@@ -62,10 +62,11 @@ export function splitOcrWord(word, splitIndex, docFonts) {
     }
   }
 
-  // TODO: This is a quick fix; figure out how to get this math correct.
   if (!validCharData) {
-    const metrics = calcWordMetrics(wordA, docFonts);
-    wordA.bbox.right -= metrics.advanceArr.slice(splitIndex).reduce((a, b) => a + b, 0);
+    const { advanceArr } = calcWordMetrics(wordA, docFonts);
+    const total = advanceArr.reduce((a, b) => a + b, 0);
+    const cut = advanceArr.slice(splitIndex).reduce((a, b) => a + b, 0);
+    if (total > 0) wordA.bbox.right -= (wordA.bbox.right - wordA.bbox.left) * (cut / total);
     wordB.bbox.left = wordA.bbox.right;
   }
 

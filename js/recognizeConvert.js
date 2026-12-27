@@ -1,4 +1,5 @@
 import { opt } from './containers/app.js';
+import { GlobalFonts } from './containers/fontContainer.js';
 import { PageStore, holdJson } from './containers/pageStore.js';
 import { scribeDocDefaults } from './containers/scribeDocDefaults.js';
 import { ca } from './canvasAdapter.js';
@@ -196,6 +197,7 @@ const abortableDelay = (ms, signal) => new Promise((resolve) => {
  */
 export async function evalOCRPage(doc, params) {
   const n = 'page' in params.page ? params.page.page.n : params.page.n;
+  await ensureGlyphSetForText('page' in params.page ? ocr.getLineText(params.page) : ocr.getPageText(params.page), doc);
   const binaryImage = await doc.images.getBinary(n);
   const pageMetricsObj = doc.pageMetrics[n];
   return gs.evalPageBase({
@@ -246,6 +248,7 @@ export async function compareOCR(doc, layerA, layerB, options, progressCallback 
     const evalConflicts = compOptions.evalConflicts ?? true;
     const supplementComp = compOptions.supplementComp ?? false;
     const skipImage = (mode === 'stats' && !supplementComp) || (mode === 'comb' && !evalConflicts && !supplementComp);
+    if (!skipImage) await ensureGlyphSetForText(ocr.getPageText(pageA) + ocr.getPageText(pageB), doc);
     const binaryImage = skipImage ? null : await doc.images.getBinary(pageA.n);
     const res = await gs.compareOCRPageImp({
       pageA,
@@ -521,11 +524,7 @@ async function convertPageCallback(doc, {
 }, n, mainData, engineName) {
   const fontPromiseArr = [];
   if (langSet && langSet.has('chi_sim')) fontPromiseArr.push(loadChiSimFont());
-  if (langSet && (langSet.has('rus') || langSet.has('ukr') || langSet.has('ell'))) {
-    fontPromiseArr.push(loadBuiltInFontsRaw('all'));
-  } else {
-    fontPromiseArr.push(loadBuiltInFontsRaw());
-  }
+  fontPromiseArr.push(loadBuiltInFontsRaw());
   await Promise.all(fontPromiseArr);
 
   insertParsedPage(doc, n, pageObj, {
@@ -612,12 +611,15 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
       if (format === 'docx') return gs.convertDocDocx({ docxData: ocrRawArr[0], lineSplitMode: docxLineSplitMode, docId: doc.id });
       return gs.convertDocMd({ mdStr: ocrRawArr[0] });
     };
+    // Snapshot `GlobalFonts.raw` before converting, since another document can load a wider glyph set while `convert()` runs.
+    const fontsMeasuredWith = GlobalFonts.raw;
     let res = await convert();
     // The converter measures text with the built-in glyphs loaded at the time, so text they do not cover is converted again once a wider set has loaded.
     let text = '';
     // A text of blank lines comes back as one page record, not a list.
     for (const { pageObj } of Array.isArray(res) ? res : []) for (const line of pageObj.lines) for (const word of line.words) text += word.text;
-    if (await ensureGlyphSetForText(text)) res = await convert();
+    await ensureGlyphSetForText(text, doc);
+    if (GlobalFonts.raw !== fontsMeasuredWith) res = await convert();
 
     if (res.length > doc.inputData.pageCount) doc.inputData.pageCount = res.length;
 
@@ -1325,12 +1327,8 @@ export async function recognize(doc, options = {}) {
       oemMode = 'lstm';
     }
 
-    const fontPromiseArr = [];
     // Chinese requires loading a separate font.
-    if (langs.includes('chi_sim')) fontPromiseArr.push(loadChiSimFont());
-    // Greek and Cyrillic require loading a version of the base fonts that include these characters.
-    if (langs.includes('rus') || langs.includes('ukr') || langs.includes('ell')) fontPromiseArr.push(loadBuiltInFontsRaw('all'));
-    await Promise.all(fontPromiseArr);
+    if (langs.includes('chi_sim')) await loadChiSimFont();
 
     let forceMainData = false;
     let existingOCR;

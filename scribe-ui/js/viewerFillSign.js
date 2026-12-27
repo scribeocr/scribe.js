@@ -1,4 +1,5 @@
 // Fill & Sign: rendering and editing of items placed on the page, the floating tool palette, the signature creation dialog, and the saved-signature store.
+import { ensureGlyphSetForText } from '../../js/fontContainerMain.js';
 import { isFillTextRow } from '../../js/fillSign.js';
 
 // Importing makeIconButton from toolbar.js would close an import cycle, since toolbar.js imports viewer.js and viewer.js imports this module.
@@ -345,6 +346,12 @@ function refreshItems(viewer, n, wordsChanged = false) {
       // Clear any selection on the page instead of redrawing it, since changing lifted words shifts character offsets onto different text.
       if (viewer.textSel.pages().has(n)) viewer.textSel.clear();
     }
+    // Loading a wider glyph set re-runs `syncFillText` on typed items, leaving the rendered items and words above out of date.
+    const { doc } = viewer;
+    const typed = (doc.annotations.pages[n] || []).filter(isFillTextRow).map((row) => row.contents).join('');
+    ensureGlyphSetForText(typed, doc).then((changed) => {
+      if (changed && viewer.doc === doc) refreshItems(viewer, n, true);
+    }, (err) => console.error(err));
   }
   if (viewer._rebuildCommentsPanel) viewer._rebuildCommentsPanel();
   viewer.annotationsEdited(n);
@@ -531,6 +538,9 @@ export function openFillTextEditor(viewer, n, row, added = null) {
   ed.style.minWidth = `${row.fontSize}px`;
   ed.style.minHeight = `${row.fontSize * 1.2}px`;
   ed.innerText = row.contents || '';
+  ed.addEventListener('input', () => {
+    ensureGlyphSetForText(ed.innerText, viewer.doc).catch((err) => console.error(err));
+  });
   ed.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       e.stopPropagation();
@@ -565,6 +575,9 @@ export function openFillTextEditor(viewer, n, row, added = null) {
  * @param {number} n
  */
 export function renderPageFillItems(viewer, n) {
+  const editing = editingByViewer.get(viewer);
+  // A redraw would take an open editor and its unsaved text off the page, and closing the editor redraws the items.
+  if (editing?.n === n && editing.el.isConnected) return;
   const live = viewer.opt.enableForms;
   const drawn = document.createDocumentFragment();
   // Shapes and text boxes use as-scanned page coordinates, so rotate this container by the same deskew angle as the page raster.
@@ -577,7 +590,6 @@ export function renderPageFillItems(viewer, n) {
   const sel = selectionByViewer.get(viewer);
   const svgNS = 'http://www.w3.org/2000/svg';
 
-  const editing = editingByViewer.get(viewer);
   for (const row of rows) {
     // A typed-text row whose editor is open is represented by the editor, not the item.
     if (editing && editing.row === row) continue;

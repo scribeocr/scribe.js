@@ -1,3 +1,4 @@
+import { ensureGlyphSetForText } from '../../js/fontContainerMain.js';
 import scribe from '../../scribe.js';
 import { nativeTextForPage } from '../../js/textEdits.js';
 import { resolveReplacementChar } from '../../js/pdf/glyphResolve.js';
@@ -979,6 +980,9 @@ export class UiText {
         }
       }
       UiText.updateWordCanvas(itext);
+      ensureGlyphSetForText(itext.word.text, getViewer(itext).doc).then((changed) => {
+        if (changed && itext.el?.isConnected && itext !== UiText.inputWord) UiText.updateWordCanvas(itext);
+      }, (err) => console.error(err));
       // Clear the editor statics before removing the input, since Chrome fires blur synchronously on removal and the blur listener calls UiText.inputRemove.
       UiText.input = null;
       UiText.inputRemove = null;

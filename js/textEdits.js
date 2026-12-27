@@ -296,7 +296,7 @@ export async function replaceTextLine(doc, lineIn, newText, opts) {
       const deleted = await deleteTextLines(doc, [line]);
       return deleted.refused ? { refused: deleted.refused[0].reason } : { pages: deleted.pages, groupId: deleted.groupId };
     }
-    await ensureGlyphSetForText(newText);
+    await ensureGlyphSetForText(newText, doc);
     const wordStylesIn = opts?.wordStyles || null;
     const styles = newTexts.map((t, m) => {
       const ov = wordStylesIn?.[m];

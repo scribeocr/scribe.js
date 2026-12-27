@@ -99,6 +99,8 @@ describe('Check markdown import.', () => {
     edited[10].text = 'Garður';
     edited[10].style.smallCaps = true;
     edited[10].style.font = 'Garamond';
+    edited[2].text = 'Жук';
+    edited[3].text = '±5½';
 
     plainText = /** @type {string} */ (await doc.exportData('text'));
     const markdown = /** @type {string} */ (await doc.exportData('md'));
@@ -411,6 +413,15 @@ describe('Check markdown import.', () => {
     expect(page.lines[28].words[5].text, 'a word partly in small capitals lost a letter').toBe('Every');
     expect(words[1].chars.map((char) => char.text), 'the `ligatures` option passed to the export drew no joined letter')
       .toEqual(['ﬁ', 'e', 'l', 'd']);
+  });
+
+  test('Letters and signs outside the fonts a browser starts with are kept in an exported PDF and measured with their own widths', () => {
+    const pdfWords = docPages(docPdfReimport)[1].lines[3].words;
+    expect(pdfWords[2].text, 'Cyrillic letters were dropped from an exported PDF').toBe('Жук');
+    expect(pdfWords[3].text, 'signs were dropped from an exported PDF').toBe('±5½');
+    const { text, bbox } = docPages(docMdReimport)[1].lines[3].words[2];
+    expect(text, 'precondition: the Cyrillic word came back from the exported Markdown').toBe('Жук');
+    expect(bbox.right - bbox.left, 'a Cyrillic word of a Markdown file was measured with a font that lacks its letters').toBe(27);
   });
 
   afterAll(async () => {

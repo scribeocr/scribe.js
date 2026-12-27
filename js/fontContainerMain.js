@@ -12,6 +12,7 @@ import { ca } from './canvasAdapter.js';
 import { gs } from './generalWorkerMain.js';
 
 /** @typedef {import('./containers/fontContainer.js').DocFonts} DocFonts */
+/** @typedef {import('./containers/scribeDoc.js').ScribeDoc} ScribeDoc */
 
 /**
  * The built-in font load in flight, if any.
@@ -24,16 +25,26 @@ let loadBuiltInFontsRawInFlight = null;
 /** @type {?('latin'|'all')} */
 let loadedGlyphSet = null;
 
+// Both glyph sets register their faces under the same names, so each load registers after the one before it.
+let registering = Promise.resolve();
+
+/**
+ * Cached promise for the `all`-set face with the most characters.
+ * @type {?ReturnType<typeof loadOpentype>}
+ */
+let largestFace = null;
+
 /**
  * Load all raw (unoptimized) fonts.  This function is where font file names are hard-coded.
  * @param {('latin'|'all')} [glyphSet='latin'] - The set of glyphs to load.  'latin' includes only Latin characters, while 'all' includes Latin, Greek, and Cyrillic characters.
  *    This parameter does not matter for Node.js, which loads a `.ttf` version of the `all` set, regardless of this option.
  */
 export async function loadBuiltInFontsRaw(glyphSet = 'latin') {
-  // Checked before the loaded test below, since a load whose fonts are on the main thread may still be pushing them to the workers.
+  // Check in-flight loads before the early-return check below, because loadBuiltInFontsRawInner updates GlobalFonts.raw and loadedGlyphSet before worker sync finishes.
   if (loadBuiltInFontsRawInFlight
     && (loadBuiltInFontsRawInFlight.glyphSet === glyphSet
-      || loadBuiltInFontsRawInFlight.glyphSet === 'all' && glyphSet === 'latin')) {
+      || loadBuiltInFontsRawInFlight.glyphSet === 'all' && glyphSet === 'latin'
+        && !(GlobalFonts.raw && loadedGlyphSet === 'latin' && gs.loadedBuiltInFontsRawWorker))) {
     return loadBuiltInFontsRawInFlight.promise;
   }
 
@@ -55,23 +66,49 @@ export async function loadBuiltInFontsRaw(glyphSet = 'latin') {
 }
 
 /**
- * Widen the loaded built-in glyph set if `text` contains a character it has no glyph for.
- * @param {string} text
- * @returns {Promise<boolean>} Whether a wider set was loaded.
+ * Ensure the built-in glyph set covers characters in `text` that the `all` set supports.
+ * Rebuilds `doc.fonts.opt` when it was built from an older raw font set.
+ * Download failures leave the current glyph set in place so later calls can retry.
+ * @param {Iterable<string>} text
+ * @param {ScribeDoc} doc
+ * @returns {Promise<boolean>} Whether the raw or optimized fonts changed during the call.
  */
-export async function ensureGlyphSetForText(text) {
-  if (loadedGlyphSet === 'all' || !GlobalFonts.raw) return false;
-  // Every face in the latin build carries the same cmap, so any one of them answers for the whole build.
-  const probe = GlobalFonts.raw.NimbusRoman?.normal?.opentype;
-  if (!probe) return false;
-  for (const ch of text) {
-    if (ch.charCodeAt(0) <= 32) continue;
-    if (probe.charToGlyphIndex(ch) === 0) {
-      await loadBuiltInFontsRaw('all');
-      return true;
+export async function ensureGlyphSetForText(text, doc) {
+  const { fonts } = doc;
+  const rawBefore = GlobalFonts.raw;
+  const optBefore = fonts.opt;
+  await loadBuiltInFontsRaw();
+  if (loadedGlyphSet === 'latin') {
+    // Every face in the `latin` set has the same cmap, so checking NimbusRoman covers the whole set.
+    const latinFace = GlobalFonts.raw?.NimbusRoman?.normal?.opentype;
+    const missing = [...new Set(text)].filter((ch) => ch.charCodeAt(0) > 32 && latinFace?.charToGlyphIndex(ch) === 0);
+    if (missing.length > 0) {
+      try {
+        if (!largestFace) largestFace = loadOpentype(new URL('../fonts/all/URWGothicBook-Regular.woff', import.meta.url).href);
+        const face = await largestFace;
+        if (missing.some((ch) => face.charToGlyphIndex(ch) > 0)) await loadBuiltInFontsRaw('all');
+      } catch (err) {
+        largestFace = null;
+        if (err?.name === 'WorkerTerminatedError') throw err;
+        console.error('The larger glyph set could not be loaded:', err);
+      }
     }
   }
-  return false;
+  if (fonts.opt && fonts.optSource !== GlobalFonts.raw) {
+    if (!fonts.refitting) {
+      const raw = /** @type {FontContainer} */ (GlobalFonts.raw);
+      const stale = fonts.opt;
+      fonts.refitting = (async () => {
+        const remade = await optimizeFontContainerAll(raw, fonts.state.charMetrics, fonts.id);
+        if (fonts.opt !== stale) return;
+        fonts.opt = remade;
+        fonts.optSource = raw;
+        await syncToWorkers(fonts);
+      })().finally(() => { fonts.refitting = null; });
+    }
+    await fonts.refitting;
+  }
+  return GlobalFonts.raw !== rawBefore || fonts.opt !== optBefore;
 }
 
 /**
@@ -243,11 +280,14 @@ async function loadBuiltInFontsRawInner(glyphSet) {
     },
   };
 
-  GlobalFonts.raw = await /** @type {FontContainer} */(/** @type {any} */(loadFontsFromSource(srcObj)));
+  const registered = registering.then(async () => {
+    if (GlobalFonts.raw && glyphSet === 'latin' && loadedGlyphSet === 'all') return;
+    GlobalFonts.raw = await /** @type {FontContainer} */(/** @type {any} */(loadFontsFromSource(srcObj)));
 
-  // Recording this before the load resolves would make a failed upgrade look like a success, and the early return in loadBuiltInFontsRaw would then refuse to retry.
-  // Node reads the full set whatever was asked for.
-  loadedGlyphSet = typeof process === 'undefined' ? glyphSet : 'all';
+    loadedGlyphSet = typeof process === 'undefined' ? glyphSet : 'all';
+  });
+  registering = registered.catch(() => {});
+  await registered;
 
   // This assumes that the scheduler `init` method has at least started.
   if (gs.schedulerReady === null && !opt.inProcess) console.warn('Failed to load fonts to workers as workers have not been initialized yet.');
@@ -264,6 +304,8 @@ async function loadBuiltInFontsRawInner(glyphSet) {
  */
 let syncInFlight = null;
 
+const syncedFonts = new WeakSet();
+
 /**
  * Push the process-wide built-in raw fonts (`GlobalFonts.raw`) to every worker.
  * These are shared across all documents, so they are stored globally in each worker (no `docId`).
@@ -274,6 +316,8 @@ export function syncBuiltInFontsToWorkers() {
   if (!fonts) return Promise.resolve();
   // A newer set, such as `all` loaded over `latin`, needs a push of its own.
   if (syncInFlight && syncInFlight.fonts === fonts) return syncInFlight.promise;
+  // Restarting the worker pool clears `gs.loadedBuiltInFontsRawWorker` but not `syncedFonts`, so both checks are needed.
+  if (gs.loadedBuiltInFontsRawWorker && syncedFonts.has(fonts)) return Promise.resolve();
 
   const sync = { fonts, promise: /** @type {Promise<void>} */ (Promise.resolve()) };
   sync.promise = (async () => {
@@ -294,6 +338,7 @@ export function syncBuiltInFontsToWorkers() {
 
     await Promise.all(gs.schedulerInner.workers.map((worker) => worker.loadFontsWorker(input)));
     gs.loadedBuiltInFontsRawWorker = true;
+    syncedFonts.add(fonts);
   })().finally(() => {
     if (syncInFlight === sync) syncInFlight = null;
   });

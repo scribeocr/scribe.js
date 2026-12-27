@@ -1,11 +1,12 @@
 import { GlobalFonts } from './containers/fontContainer.js';
 import {
-  loadBuiltInFontsRaw,
+  ensureGlyphSetForText,
   optimizeFontContainerAll,
   setDefaultAuto,
   syncToWorkers,
 } from './fontContainerMain.js';
 import { gs } from './generalWorkerMain.js';
+import ocr from './objects/ocrObjects.js';
 
 /** @typedef {import('./containers/fontContainer.js').DocFonts} DocFonts */
 /** @typedef {import('./containers/scribeDoc.js').ScribeDoc} ScribeDoc */
@@ -279,7 +280,10 @@ const calcBestFonts = (fontMetrics) => {
 export async function runOptimization(doc, layer, evaluate = true, pages = null) {
   const docFonts = doc.fonts;
   const { images, pageMetrics } = doc;
-  await loadBuiltInFontsRaw();
+  const compareToImage = evaluate && !!(images.inputModes.image || images.inputModes.pdf);
+  const evalPages = compareToImage
+    ? (pages || Array.from({ length: Math.min(images.pageCount, 5) }, (_, n) => n)).map((n) => doc.pageStore.readOnlyPage(n, layer, true)) : [];
+  await ensureGlyphSetForText(evalPages.map((page) => (page ? ocr.getPageText(page) : '')).join(''), doc);
   // The import starts the workers without waiting for them, so a .scribe sidecar's font restore can reach this point while the worker list still has holes.
   await gs.schedulerReady;
 
@@ -292,19 +296,20 @@ export async function runOptimization(doc, layer, evaluate = true, pages = null)
   if (calculateOpt) {
     setDefaultAuto(docFonts, docFonts.state.charMetrics);
 
-    optimizeFontContainerAllPromise = optimizeFontContainerAll(GlobalFonts.raw, docFonts.state.charMetrics, docFonts.id)
+    const { raw } = GlobalFonts;
+    optimizeFontContainerAllPromise = optimizeFontContainerAll(raw, docFonts.state.charMetrics, docFonts.id)
       .then((res) => {
         docFonts.opt = res;
+        docFonts.optSource = raw;
       });
     // The evaluation below runs before this promise is awaited, so a rejection needs a handler now.
     optimizeFontContainerAllPromise.catch(() => {});
   }
 
   // If image data exists, select the correct font by comparing to the image.
-  if (evaluate && (images.inputModes.image || images.inputModes.pdf)) {
+  if (compareToImage) {
     const serifCandidates = await getSerifCandidateFonts(docFonts.state.charMetrics, doc.pageStore, layer);
 
-    const evalPages = (pages || Array.from({ length: Math.min(images.pageCount, 5) }, (_, n) => n)).map((n) => doc.pageStore.readOnlyPage(n, layer, true));
     docFonts.rawMetrics = await evaluateFonts(docFonts, images, pageMetrics, evalPages, false, serifCandidates);
     const bestMetricsRaw = calcBestFonts(docFonts.rawMetrics);
 

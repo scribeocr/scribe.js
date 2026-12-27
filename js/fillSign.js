@@ -1,5 +1,6 @@
 // Fill & sign rows live in doc.annotations, but PDF export flattens them into page content instead of writing them as annotations.
 import ocr from './objects/ocrObjects.js';
+import { ensureGlyphSetForText } from './fontContainerMain.js';
 import { calcWordMetrics } from './utils/fontUtils.js';
 import { calcLang, round3 } from './utils/miscUtils.js';
 
@@ -126,6 +127,16 @@ export function syncFillText(doc, n, row, prevBbox) {
     if (insertAt === -1) pageObj.lines.push(lineObj);
     else pageObj.lines.splice(insertAt, 0, lineObj);
   }
+
+  if (!row.contents) return;
+  const placedBbox = row.bbox;
+  ensureGlyphSetForText(row.contents, doc).then((changed) => {
+    // Dragging or a newer `syncFillText` call replaces `row.bbox` and re-places the text.
+    if (!changed || row.bbox !== placedBbox) return;
+    // Look up the current page index because the row's page can move while fonts load.
+    const at = doc.annotations.pages.findIndex((rows) => rows && rows.includes(row));
+    if (at !== -1) syncFillText(doc, at, row);
+  }).catch((err) => console.error(err));
 }
 
 /**

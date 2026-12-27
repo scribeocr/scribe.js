@@ -15,28 +15,7 @@ const LIST_INDENT = 24;
 const QUOTE_INDENT = 24;
 const HEADING_SIZES = [24, 20, 18, 16, 14, 14];
 
-/**
- * Font faces used to measure text, keyed by family and bold/italic combination.
- * Resolving against a throwaway `DocFonts` returns process-wide built-ins rather than any document's own fonts, which is what makes one cache safe to share across documents.
- * @type {Map<string, opentypeFont>}
- */
-const fontFaces = new Map();
-
 const fontLookupDoc = new DocFonts();
-
-/**
- * @param {Partial<Style>} style
- * @returns {opentypeFont}
- */
-const resolveFontFace = (style) => {
-  const key = `${style.font}|${style.bold ? 'b' : ''}${style.italic ? 'i' : ''}`;
-  let face = fontFaces.get(key);
-  if (!face) {
-    face = GlobalFonts.getFont(style, fontLookupDoc).opentype;
-    fontFaces.set(key, face);
-  }
-  return face;
-};
 
 /**
  * Calculates the advance of a string in pixels.
@@ -158,7 +137,7 @@ export async function convertDocMd({ mdStr, pageDims = null }) {
   const fnRefs = [];
 
   for (const block of blocks) {
-    const bodyFace = resolveFontFace({ font: FONT_FAMILY });
+    const bodyFace = GlobalFonts.getFont({ font: FONT_FAMILY }, fontLookupDoc).opentype;
     const ascHeight = bodyFace.ascender * (block.fontSize / bodyFace.unitsPerEm);
     const descHeight = bodyFace.descender * (block.fontSize / bodyFace.unitsPerEm);
     const lineHeight = LINE_HEIGHT * (block.fontSize / FONT_SIZE);
@@ -243,7 +222,7 @@ export async function convertDocMd({ mdStr, pageDims = null }) {
           break;
         }
 
-        const face = resolveFontFace(token.run);
+        const face = GlobalFonts.getFont(token.run, fontLookupDoc).opentype;
         const tokenWidth = getTextWidth(token.text, block.fontSize, face);
         const lastWord = lineObj.words[lineObj.words.length - 1];
 

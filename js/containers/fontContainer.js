@@ -439,6 +439,18 @@ export class DocFonts {
   /** @type {?FontContainer} */
   opt = null;
 
+  /**
+   * The built-in font set `opt` was made from.
+   * @type {?FontContainer}
+   */
+  optSource = null;
+
+  /**
+   * Promise for an in-flight rebuild of `opt` from a larger built-in font set.
+   * @type {?Promise<void>}
+   */
+  refitting = null;
+
   /** @type {?Awaited<ReturnType<import('../fontEval.js').evaluateFonts>>} */
   rawMetrics = null;
 
@@ -493,6 +505,7 @@ export class DocFonts {
    */
   clear() {
     this.opt = null;
+    this.optSource = null;
     this.rawMetrics = null;
     this.optMetrics = null;
 

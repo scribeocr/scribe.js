@@ -296,8 +296,9 @@ const restored = await scribe.openDocument({ scribeFiles: [session] });
 
 ## Recognition (OCR)
 
-Run the built-in Tesseract engine on a document's pages with `doc.recognize(options)`. Files must
-be imported first (they already are after `openDocument`). The recognized text becomes the active layer.
+Run the built-in recognition engine on a document's pages with `doc.recognize(options)`. Files
+must be imported first (they already are after `openDocument`). The recognized text becomes the
+active layer.
 
 ```js
 await doc.recognize({
@@ -315,7 +316,6 @@ await doc.recognize({
 | `modeAdv` | `'lstm' \| 'legacy' \| 'combined'` | `'combined'` | Engine selection. Overrides `mode`. |
 | `combineMode` | `'conf' \| 'data' \| 'none'` | `'data'` | How to merge with existing OCR data, if any. |
 | `vanillaMode` | `boolean` | `false` | Use the unmodified upstream Tesseract.js model. |
-| `config` | `Object<string, string>` | `{}` | Raw Tesseract config parameters. |
 | `model` | `RecognitionModel` | — | A custom recognition model (see [cloud adapters](#cloud-ocr-adapters)). |
 | `modelOptions` | `Object` | `{}` | Options forwarded to the custom model. |
 | `signal` | `AbortSignal` | — | Cancel a custom-model run. Completed pages are preserved. |
@@ -328,15 +328,36 @@ await doc.recognize({
 
 ### Languages
 
-Pass any Tesseract language codes in `langs` (e.g. `['eng', 'fra', 'deu']`). Some languages pull
-in extra fonts automatically: `chi_sim` loads a Chinese font, and `rus` / `ukr` / `ell` load
-Cyrillic/Greek glyph coverage.
+Specify the languages in a document by passing one or more supported language codes in `langs`
+(default `['eng']`). For documents with multiple languages on the same page, pass every language
+present (for example, `['eng', 'fra']`). Do not list more languages than are known to exist “just in
+case.” Each language increases runtime and increases the chances that words will be misidentified as
+the wrong language.
 
-By default the `.traineddata` language files are fetched from a CDN. To use a local or offline
-mirror, set `scribe.opt.langPath` to a directory containing `<lang>.traineddata.gz`:
+| Code | Language |
+| --- | --- |
+| `eng` | English (default) |
+| `cat` | Catalan |
+| `hrv` | Croatian |
+| `dan` | Danish |
+| `nld` | Dutch |
+| `fin` | Finnish |
+| `fra` | French |
+| `deu` | German |
+| `ita` | Italian |
+| `pol` | Polish |
+| `por` | Portuguese |
+| `ron` | Romanian |
+| `rus` | Russian |
+| `spa` | Spanish |
+| `swe` | Swedish |
+| `ukr` | Ukrainian |
+
+By default, Scribe.js downloads `<lang>.traineddata.gz` language files from a CDN. To load them
+from a local directory or self-hosted URL instead, set `scribe.opt.langPath`:
 
 ```js
-scribe.opt.langPath = '/assets/tessdata'; // loads /assets/tessdata/eng.traineddata.gz
+scribe.opt.langPath = '/assets/lang-data'; // loads /assets/lang-data/eng.traineddata.gz
 ```
 
 ### Progress
@@ -517,8 +538,8 @@ complete list of per-document defaults.
 
 - **Same origin.** All Scribe.js files must be served from the same origin as the importing code.
   CDN imports do not work and there is no UMD build.
-- **Assets.** Tesseract `.traineddata` files load from a CDN by default; point `opt.langPath` at a
-  same-origin directory to self-host them.
+- **Assets.** Language files (`<lang>.traineddata.gz`) load from a CDN by default; point
+  `scribe.opt.langPath` at a same-origin directory to self-host them.
 - **Inputs.** Use a `File`/`FileList` from an `<input type="file">`, or same-origin URLs.
 - **Templates.** Working setups for common build systems are listed in the
   [README](../README.md#templates) (ESM/no-build, Next.js, Webpack 5, Vue 2).

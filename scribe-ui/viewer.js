@@ -6,7 +6,7 @@ import {
 import { calcBoxOverlap, clearObjectProperties } from '../js/utils/miscUtils.js';
 import { docAddressLabel, parseDocAddress } from '../js/docAddress.js';
 import { nativeTextForPage } from '../js/textEdits.js';
-import { loadBuiltInFontsRaw } from '../js/fontContainerMain.js';
+import { ensureGlyphSetForText, loadBuiltInFontsRaw } from '../js/fontContainerMain.js';
 import { compareOCR } from '../js/recognizeConvert.js';
 import { PageStore } from '../js/containers/pageStore.js';
 import { UiText, UiOcrWord } from './js/viewerWordObjects.js';
@@ -2795,6 +2795,16 @@ export class ScribeViewer {
         await loadBuiltInFontsRaw();
         if (this.doc.pageStore.readOnlyPage(n) !== ocrData) return;
         this._renderCanvasWords(/** @type {OcrPage} */ (ocrData));
+        // View mode under the custom selection engine draws no letters, so it needs no fonts for them.
+        if (!this.useCustomSelection || this.state.displayMode !== 'invis') {
+          const { doc } = this;
+          ensureGlyphSetForText(scribe.utils.ocr.getPageText(/** @type {OcrPage} */ (ocrData)), doc).then((changed) => {
+            if (!changed || this.doc !== doc) return;
+            for (const wordObj of this._wordObjs[n] || []) {
+              if (wordObj !== UiText.inputWord) UiText.updateWordCanvas(wordObj);
+            }
+          }, (err) => console.error(err));
+        }
       } finally {
         store.pin(waiting, []);
       }

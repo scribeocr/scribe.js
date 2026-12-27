@@ -1,6 +1,8 @@
+import { ensureGlyphSetForText } from './fontContainerMain.js';
 import { gs } from './generalWorkerMain.js';
 import { ca } from './canvasAdapter.js';
 import { scribeDocDefaults } from './containers/scribeDocDefaults.js';
+import ocr from './objects/ocrObjects.js';
 
 /** @typedef {import('./containers/scribeDoc.js').ScribeDoc} ScribeDoc */
 
@@ -101,6 +103,7 @@ export async function drawDebugImages(args) {
  */
 export async function renderPageStatic(doc, page, options = {}) {
   const autoRotate = options.autoRotate ?? scribeDocDefaults.autoRotate;
+  await ensureGlyphSetForText(ocr.getPageText(page), doc);
   const image = await doc.images.getNative(page.n);
 
   return gs.renderPageStaticImp({

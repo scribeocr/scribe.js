@@ -909,8 +909,8 @@ export function createLineEditor(scribe, {
     restartBlink();
     requestPreview();
     draw();
-    ensureGlyphSetForText(clean)
-      .then((widened) => { if (widened) draw(); })
+    ensureGlyphSetForText(clean, st.doc)
+      .then((changed) => { if (changed) draw(); })
       .catch((e) => console.error('Edit Text: wider glyph set failed to load:', e));
   };
 

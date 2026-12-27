@@ -1,4 +1,5 @@
 import scribeLib from '../../../scribe.js';
+import { ensureGlyphSetForText } from '../../../js/fontContainerMain.js';
 import { ARTICLE_RULES, writeHtmlFragment } from '../../../js/export/writeHtml.js';
 import { pagesWithRedactionsApplied, paintRedactionsOntoImage } from '../../../js/export/export.js';
 import { docxFontEntry } from '../../../js/export/writeDocx.js';
@@ -817,6 +818,7 @@ export function createExportTool(app) {
         const marks = applied.rectsByPage.get(n);
         images[n] = marks ? await paintRedactionsOntoImage(image, marks, doc.pageMetrics[n].dims) : image;
       }
+      if (applied.pages[n]) await ensureGlyphSetForText(scribeLib.utils.ocr.getPageText(applied.pages[n]), doc);
       if (gen !== renderRun) return;
       if (nearPages && !nearPages.has(n)) continue;
       const frag = writeHtmlFragment({

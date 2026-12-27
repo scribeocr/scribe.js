@@ -2114,6 +2114,15 @@ describe('Check intra-word style runs survive a visible-text PDF export -> impor
     doc.addTextAnnots([{
       page: 1, x: 300, y: 400, comment: 'Note on the second page.',
     }]);
+    // In browser runs, this PDF contains only characters in the initially loaded fonts, so these addFillText calls start downloading the missing fonts.
+    // Those downloads are still in flight when doc.undo() runs, and the export below waits for them.
+    doc.addFillText(5, {
+      x: 300, y: 1600, contents: 'A typed note ±5½ Иван', fontSize: 40,
+    });
+    doc.addFillText(5, {
+      x: 300, y: 2000, contents: 'Отменено', fontSize: 40,
+    });
+    doc.undo();
 
     // The overlay export keeps the source /Info, which the visible-text export below does not carry, so the /Info regression test reads this one.
     overlayExport = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { docInfo: { Subject: 'Hex-tail override' } }));
@@ -2172,6 +2181,13 @@ describe('Check intra-word style runs survive a visible-text PDF export -> impor
     expect(pdfText.includes('/Subtype /Text /Rect [72 676 92 696]'), 'the visible-text export writes the note with a 20 pt icon box').toBe(true);
     const note = doc.annotations.pages[1].find((a) => a.type === 'text');
     expect([Math.round(note.bbox.left), Math.round(note.bbox.top)], 'the note returns to the point it was placed at after the visible-text round-trip').toEqual([300, 400]);
+  });
+
+  test('Typed text reaches an exported PDF with its signs and Cyrillic letters, and undone text does not', () => {
+    const words = doc.getPage(5).lines.flatMap((line) => line.words.map((word) => word.text));
+    expect(words.includes('±5½'), 'signs typed onto a page were dropped from the exported PDF').toBe(true);
+    expect(words.includes('Иван'), 'a Cyrillic name typed onto a page was dropped from the exported PDF').toBe(true);
+    expect(words.includes('Отменено'), 'typed text undone while the fonts for its letters were loading is in the exported PDF').toBe(false);
   });
 
   // Regression: the dictionary scanner took this /Title's closing '>' and the next '>' for the dictionary's '>>', so the copied /Title lost its '>' and the override was written inside it.

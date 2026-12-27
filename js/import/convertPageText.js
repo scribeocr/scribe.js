@@ -12,21 +12,6 @@ const MARGIN_VERTICAL = 30;
 const MARGIN_HORIZONTAL = 20;
 
 /**
- * Lazily-resolved opentype object for `'Times New Roman'` used to compute text widths and metrics.
- * Resolved once from `GlobalFonts.getFont` (process-wide built-ins) against a throwaway `DocFonts`,
- * so the result is the same for every document. Not gated on per-doc state.
- * @type {?opentypeFont}
- */
-let fontOpentype = null;
-
-const resolveFontOpentype = () => {
-  if (!fontOpentype) {
-    fontOpentype = GlobalFonts.getFont({ font: FONT_FAMILY }, new DocFonts()).opentype;
-  }
-  return fontOpentype;
-};
-
-/**
  * Calculates the advance of a string in pixels.
  * @param {string} text
  * @param {number} size
@@ -93,7 +78,7 @@ function splitIntoWords(line) {
 export async function convertPageText({ textStr, pageDims = null }) {
   let pageIndex = 0;
 
-  const font = resolveFontOpentype();
+  const font = GlobalFonts.getFont({ font: FONT_FAMILY }, new DocFonts()).opentype;
 
   const ASCENDER_HEIGHT = font.ascender * (FONT_SIZE / font.unitsPerEm);
   const DESCENDER_HEIGHT = font.descender * (FONT_SIZE / font.unitsPerEm);
