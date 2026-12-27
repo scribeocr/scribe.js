@@ -84,11 +84,13 @@ export class UiDataTableControl extends UiControlLine {
 
     let dragSnap = null;
     let topBefore = tc.top;
+    let bottomBefore = tc.bottom;
     makeDraggable(this.el, this.viewer, n, {
       onStart: () => {
         this.viewer.drag.isResizingColumns = true;
         dragSnap = this.viewer.doc.docHistory.snapshotLayout(this.viewer.doc, [n]);
         topBefore = tc.top;
+        bottomBefore = tc.bottom;
         if (top) {
           this.boundTop = 0;
           this.boundBottom = this.uiTable.bottomControl.y() - 20;
@@ -128,21 +130,27 @@ export class UiDataTableControl extends UiControlLine {
         const pageObj = this.uiTable.pageObj;
         const boxes = this.uiTable.layoutBoxesArr;
         if (table.rowBounds) {
+          const stripRows = (/** @type {number} */ from, /** @type {number} */ to) => (pageObj
+            ? scribe.utils.extractSingleTableContent(pageObj, boxes.map((box) => ({ ...box, coords: { ...box.coords, top: from, bottom: to } })), null).rowBottomArr
+            : []);
           let rows;
           if (top) {
             rows = table.rowBounds.filter((b) => b > tc.top + 2);
-            // Keep `topBefore` when raising the top edge captures text above it so that text forms its own row.
-            if (tc.top < topBefore - 2) {
-              rows.unshift(topBefore);
-              if (pageObj && scribe.utils.extractSingleTableContent(pageObj, boxes, rows).rowWordArr[0].every((cell) => cell.length === 0)) rows.shift();
-            }
+            const added = tc.top < topBefore - 2 ? stripRows(tc.top, topBefore) : [];
+            if (added.length > 0) rows.unshift(...added.slice(0, -1), topBefore);
           } else {
             rows = table.rowBounds.filter((b) => b < tc.bottom - 2);
-            // Append `tc.bottom` to close any non-empty band below the last surviving bound as its own row.
-            rows.push(tc.bottom);
-            if (rows.length > 1 && pageObj) {
-              const lastRow = scribe.utils.extractSingleTableContent(pageObj, boxes, rows).rowWordArr[rows.length - 1];
-              if (lastRow.every((cell) => cell.length === 0)) rows.pop();
+            const added = tc.bottom > bottomBefore + 2 ? stripRows(bottomBefore, tc.bottom) : [];
+            if (added.length > 0) {
+              // Extraction gives the last row all words down to the table bottom, so raise its bound to at least bottomBefore before appending rows.
+              if (rows.length > 0) rows[rows.length - 1] = Math.max(rows[rows.length - 1], bottomBefore);
+              rows.push(...added.slice(0, -1), tc.bottom);
+            } else if (rows.length < table.rowBounds.length) {
+              rows.push(tc.bottom);
+              if (rows.length > 1 && pageObj) {
+                const lastRow = scribe.utils.extractSingleTableContent(pageObj, boxes, rows).rowWordArr[rows.length - 1];
+                if (lastRow.every((cell) => cell.length === 0)) rows.pop();
+              }
             }
           }
           table.rowBounds = rows.length > 0 ? rows : [tc.bottom];

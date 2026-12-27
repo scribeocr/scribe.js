@@ -1,5 +1,5 @@
 import { calcColumnBounds } from '../utils/detectTables.js';
-import { maxOf, minOf } from '../utils/miscUtils.js';
+import { calcBoxOverlap, maxOf, minOf } from '../utils/miscUtils.js';
 import { cmykToRgb } from './pdfColorFunctions.js';
 
 // Graphics-heavy pages (figures, maps, charts) can carry hundreds of thousands of vector paths.
@@ -822,7 +822,21 @@ export function detectTableRegions(pageObj, paths, scale, visualHeightPts, boxOr
   }
 
   // === Phase 6: Stream order validation ===
-  return [...multiCol.filter((t) => t.detectionMethod === 'grid-strong' || t.detectionMethod === 'column-divider' || validateStreamOrder(t, lines)), ...provisionalGrids];
+  const tables = [...multiCol.filter((t) => t.detectionMethod === 'grid-strong' || t.detectionMethod === 'column-divider' || validateStreamOrder(t, lines)), ...provisionalGrids];
+
+  // Earlier phases can omit lines inside table.bbox from table.rows, which merges those lines into the row below during extraction.
+  for (const table of tables) {
+    if (table.detectionMethod !== 'text') continue;
+    /** @type {number[]} */
+    const lineIdxArr = [];
+    for (let i = 0; i < lines.length; i++) {
+      // Use the same > 0.5 word-overlap test as the table extractor so no extracted line is omitted.
+      if (lines[i].words.some((w) => calcBoxOverlap(w.bbox, table.bbox) > 0.5)) lineIdxArr.push(i);
+    }
+    const logical = deriveLogicalRows(lineIdxArr, lines, [table.bbox.left, ...table.colSeparators, table.bbox.right]);
+    if (logical.length > 0) table.rows = logical.map((r) => ({ lineIndices: r.lineIndices, y: r.top }));
+  }
+  return tables;
 }
 
 /**

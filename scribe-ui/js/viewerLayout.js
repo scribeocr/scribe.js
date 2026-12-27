@@ -554,13 +554,10 @@ function applyLayoutDataTables(viewer, srcN, minN, maxN) {
         table.continuesPrev = replaced.continuesPrev && replacedArr.indexOf(replaced) === replacedArr.lastIndexOf(replaced);
       }
 
-      // Multi-line rows from text-only detection are mostly separate rows, so ignore its rowBounds.
       // Omit replacedBox.top for the three methods below because the area above rowBounds[0] often holds header lines that detection did not record as rows.
       /** @type {Array<number>} */
       let edges = [];
-      if (rowBounds && detectionMethod !== 'text') {
-        edges = ['row-band', 'segmented-hline', 'header-underline'].includes(detectionMethod) ? rowBounds : [replacedBox.top, ...rowBounds];
-      }
+      if (rowBounds) edges = ['row-band', 'segmented-hline', 'header-underline'].includes(detectionMethod) ? rowBounds : [replacedBox.top, ...rowBounds];
       const pageObj = edges.length > 0 || table.headerRows ? viewer.doc.pageStore.readOnlyPage(n) : null;
       if (!pageObj) return table;
       const { rowWordArr, rowBottomArr } = extractSingleTableContent(pageObj, table.boxes);
