@@ -49,7 +49,7 @@ export async function initPdfWorker() {
     const messageHandler = async (data) => {
       if (workerPromises[data.id]) {
         if (data.status === 'reject') {
-          workerPromises[data.id].reject(data.data);
+          workerPromises[data.id].reject(data.data?.name === 'PdfPasswordError' ? Object.assign(new Error(data.data.message), { name: data.data.name }) : data.data);
           delete workerPromises[data.id];
         } else {
           workerPromises[data.id].resolve(data.data);

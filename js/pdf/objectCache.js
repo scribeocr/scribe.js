@@ -6,7 +6,7 @@ import {
   aesDecrypt, computeObjectKey, rc4, setupEncryption,
 } from './pdfCrypto.js';
 import {
-  extractStream, findRootObjNum,
+  extractStream, findEncryptEntry, findRootObjNum,
 } from './parsePdfUtils.js';
 
 const TEXT_CACHE_BUDGET_CHARS = 32 * 1024 * 1024;
@@ -67,6 +67,8 @@ export class ObjectCache {
     /** @type {Uint8Array|null} */
     this.encryptionKey = null;
     this.encryptObjNum = 0;
+    /** @type {?number} The encryption dictionary's /P permission flags, null for an unencrypted file. */
+    this.encryptP = null;
     /** Cipher mode for PDF streams. */
     this.cipherMode = 'RC4';
     /** Cipher mode for PDF strings. */
@@ -88,7 +90,7 @@ export class ObjectCache {
     for (const entry of Object.values(this.xrefEntries)) {
       if (entry.type === 1 && entry.offset >= fileLen) { this.xrefSeverelyCorrupt = true; break; }
     }
-    setupEncryption(this);
+    setupEncryption(this, findEncryptEntry(pdfBytes));
   }
 
   /**

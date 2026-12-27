@@ -222,7 +222,7 @@ program
 try {
   await program.parseAsync(process.argv);
 } catch (err) {
-  if (err?.name !== 'LanguageLoadError') throw err;
+  if (!['LanguageLoadError', 'PdfPasswordError'].includes(err?.name)) throw err;
   console.error(err.message);
   process.exitCode = 1;
 }

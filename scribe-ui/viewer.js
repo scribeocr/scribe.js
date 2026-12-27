@@ -729,6 +729,9 @@ export class ScribeViewer {
     /** @type {?EventTarget} */
     this._mouseDownTarget = null;
 
+    /** Whether the last press began in the open word editor. */
+    this._pressInWordEditor = false;
+
     /** @param {*} event */
     this.interactionCallback = (event) => {};
     /** @param {boolean} deselect */
@@ -2422,6 +2425,7 @@ export class ScribeViewer {
     scrollContainer.addEventListener('pointerdown', (event) => {
       this._lastPrimaryPointerType = event.pointerType || 'mouse';
       this._lastPointerDownClient = { x: event.clientX, y: event.clientY };
+      this._pressInWordEditor = !!UiText.input?.contains(/** @type {Node} */ (event.target));
     }, { capture: true, passive: true });
 
     // Click-to-follow for parsed /Link regions.
@@ -2627,7 +2631,7 @@ export class ScribeViewer {
       setActiveViewer(this);
       if (this.doc.pageMetrics.length === 0) return;
       if (event.pointerType === 'mouse' && event.button !== 0) return;
-      if (!this.enableCanvasSelection) return;
+      if (!this.enableCanvasSelection || this._pressInWordEditor) return;
       if (event.pointerType === 'touch' && this.mode === 'select') return;
 
       this._mouseDownTarget = /** @type {any} */ (event.target);
@@ -2671,11 +2675,11 @@ export class ScribeViewer {
 
       // If a word is being edited, the only allowed action is clicking outside the word to deselect it.
       if (editingWord) {
-        // The comparisons below match only the word, not the input element,
-        // so without inInput the opening double-click's own mouseup would close the editor instantly.
         const inInput = UiText.input && mouseUpTarget instanceof Node && UiText.input.contains(mouseUpTarget);
-        if (inInput || this._mouseDownTarget === UiText.inputWord || mouseUpTarget === UiText.inputWord) {
+        if (inInput || this._pressInWordEditor) {
           this.selecting = false;
+          // A middle-button pan can begin in the editor.
+          this.stopDragPinch(event);
           return;
         }
         this.destroyControls();

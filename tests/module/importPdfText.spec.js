@@ -1608,3 +1608,16 @@ describe('intel-history-1996-annual-report.pdf direct-parser regression', () => 
     });
   });
 });
+
+describe('Check that password-protected PDFs are refused.', () => {
+  test('A PDF that needs a password is refused by name', async () => {
+    const refusal = await scribe.openDocument([`${ASSETS_PATH}/password_protected.pdf`]).then(() => null, (err) => err);
+    expect(refusal, 'a PDF that needs a password opens as blank pages instead of being refused').toBeInstanceOf(Error);
+    expect(refusal.name, 'an app cannot tell a PDF that needs a password from one that is broken').toBe('PdfPasswordError');
+    expect(refusal.message, 'the refusal does not say what the PDF needs').toBe('The PDF needs a password.');
+  });
+
+  afterAll(async () => {
+    await scribe.terminate();
+  });
+});

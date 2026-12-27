@@ -5,7 +5,7 @@
  * Companion remover: `sanitizeMetadata.js`.
  */
 import {
-  findXrefOffset, parseXref, findRootObjNum,
+  findEncryptEntry, findXrefOffset, parseXref, findRootObjNum,
 } from '../parsePdfUtils.js';
 import { ObjectCache } from '../objectCache.js';
 import {
@@ -109,7 +109,7 @@ export function getMetadata(pdfBytes) {
 
   // Trailer: /Info, /ID, /Encrypt
   const trailer = trailerDictText(pdfBytes);
-  report.encrypted = /\/Encrypt\s+\d+\s+\d+\s+R/.test(trailer);
+  report.encrypted = findEncryptEntry(pdfBytes) !== null;
   const idM = /\/ID\s*\[\s*(<[0-9A-Fa-f\s]*>|\([^)]*\))/.exec(trailer);
   if (idM) report.docId = idM[1];
   else {

@@ -279,16 +279,10 @@ export function buildResourceInventory(pdfBytes) {
   for (const n of forms.values()) drawingBytes += n;
 
   // Permissions: the encryption dictionary's /P bit field (bit 3 print, 4 modify, 5 copy, 6 annotate).
-  // The cache records the dictionary even when it cannot set decryption up, so /P is readable for a file this build cannot decrypt.
-  let permissions = null;
-  if (objCache.encryptObjNum) {
-    const p = resolveIntValue(text(objCache.encryptObjNum), 'P', objCache, Number.NaN);
-    if (!Number.isNaN(p)) {
-      permissions = {
-        print: !!(p & 4), modify: !!(p & 8), copy: !!(p & 16), annotate: !!(p & 32),
-      };
-    }
-  }
+  const flags = objCache.encryptP;
+  const permissions = flags === null ? null : {
+    print: !!(flags & 4), modify: !!(flags & 8), copy: !!(flags & 16), annotate: !!(flags & 32),
+  };
 
   const other = Math.max(0, pdfBytes.length - imageBytes - fontBytes - drawingBytes - contentBytes);
   return {

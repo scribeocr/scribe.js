@@ -375,21 +375,26 @@ describe('Extract CLI command.', () => {
     const tmpDir = tmpUnique.get();
     const unreadable = `${tmpDir}/unreadable.docx`;
     fs.writeFileSync(unreadable, 'not a Word file');
-    const run = (/** @type {string} */ input, /** @type {string} */ output) => new Promise((resolve) => {
-      execFile(process.execPath, [fileURLToPath(new URL('../../cli/scribe.js', import.meta.url)), 'extract', input, output], { timeout: 20000 }, (err, stdout, stderr) => {
+    const locked = `${ASSETS_PATH}/password_protected.pdf`;
+    const run = (/** @type {string} */ command, /** @type {string} */ input, /** @type {string} */ output) => new Promise((resolve) => {
+      execFile(process.execPath, [fileURLToPath(new URL('../../cli/scribe.js', import.meta.url)), command, input, output], { timeout: 20000 }, (err, stdout, stderr) => {
         resolve({ code: err ? err.code : 0, stderr });
       });
     });
 
-    const [unopened, unwritten] = await Promise.all([
-      run(unreadable, `${tmpDir}/unreadable.txt`),
-      run(`${ASSETS_PATH}/ascenders_descenders_test.abbyy.xml`, `${unreadable}/text.txt`),
+    const [unopened, unwritten, lockedExtract, lockedRender] = await Promise.all([
+      run('extract', unreadable, `${tmpDir}/unreadable.txt`),
+      run('extract', `${ASSETS_PATH}/ascenders_descenders_test.abbyy.xml`, `${unreadable}/text.txt`),
+      run('extract', locked, `${tmpDir}/locked.txt`),
+      run('render', locked, tmpDir),
     ]);
 
     expect(unopened, 'extracting a damaged Word file must report it and exit with code 1, not keep running')
       .toEqual({ code: 1, stderr: expect.stringContaining('File format is not recognized') });
     expect(unwritten, 'an OCR file whose output folder cannot be created must report it and exit with code 1, not keep running')
       .toEqual({ code: 1, stderr: expect.stringContaining('EEXIST') });
+    expect({ lockedExtract, lockedRender }, 'a PDF that needs a password must be reported in one line and end the command with code 1')
+      .toEqual({ lockedExtract: { code: 1, stderr: 'The PDF needs a password.\n' }, lockedRender: { code: 1, stderr: 'The PDF needs a password.\n' } });
   }, 30000);
 
   it('Should extract a directory recursively, mirroring the tree and skipping unreadable files.', async () => {

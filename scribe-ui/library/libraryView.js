@@ -2838,7 +2838,7 @@ export function createLibraryInstance(viewer, opts) {
       try {
         doc = await openLibraryDoc(store, relPath, { ...entry, hash }, { deferText: true, sessions });
       } catch (err) {
-        viewer._showToast(`Saved “${titleOf(relPath)}”, but it could not be opened in place of the new PDF — ${err instanceof Error ? err.message : 'the file could not be loaded'}.`);
+        viewer._showToast(`Saved “${titleOf(relPath)}”, but it could not be opened in place of the new PDF — ${failureCause(err)}.`);
         return;
       }
       tab.name = titleOf(relPath);
@@ -5017,6 +5017,17 @@ export function createLibraryInstance(viewer, opts) {
     // Deferred so the pointerdown that opened the menu does not immediately close it.
     setTimeout(() => document.addEventListener('pointerdown', onMenuOutside), 0);
     document.addEventListener('keydown', onMenuKey, true);
+  };
+
+  /**
+   * Format an open failure as a short reason for a toast message.
+   * Strips any trailing period so callers can append punctuation.
+   * @param {unknown} err
+   * @returns {string}
+   */
+  const failureCause = (err) => {
+    if (!(err instanceof Error)) return 'the file could not be loaded';
+    return err.name === 'PdfPasswordError' ? 'it needs a password' : err.message.replace(/\.$/, '');
   };
 
   /**
@@ -7897,7 +7908,7 @@ export function createLibraryInstance(viewer, opts) {
         try {
           doc = await scribeLib.openDocument([pdfFile], { deferText: true });
         } catch (err) {
-          viewer._showToast(`Couldn't open “${titleOf(relPath)}” — ${err instanceof Error ? err.message : 'the file could not be loaded'}.`);
+          viewer._showToast(`Couldn't open “${titleOf(relPath)}” — ${failureCause(err)}.`);
           return;
         } finally {
           loads.endUserLoad();
@@ -7953,7 +7964,20 @@ export function createLibraryInstance(viewer, opts) {
       if (entry.hash && entry.pageDims && await store.recordsBlob(entry.hash)) {
         entry.lastOpened = Date.now();
         saveManifestSoon();
-        const seed = await loads.makeSeed(relPath, entry, target.pageN ?? 0);
+        /** @type {Awaited<ReturnType<typeof loads.makeSeed>>} */
+        let seed;
+        try {
+          seed = await loads.makeSeed(relPath, entry, target.pageN ?? 0);
+        } catch (err) {
+          if (err instanceof Error && err.name === 'PdfPasswordError') {
+            // Older manifests can still mark a password-protected PDF as indexed, and ingest skips unchanged files.
+            Object.assign(entry, { status: 'error', error: err.message, errorKind: 'parse' });
+            saveManifestSoon();
+            render();
+          }
+          viewer._showToast(`Couldn't open “${titleOf(relPath)}” — ${failureCause(err)}.`);
+          return;
+        }
         if (seed.doc.attachments.collection) {
           // An entry indexed before ingest recorded portfolios lacks the flag, so it is backfilled here.
           entry.portfolio = true;
@@ -8000,7 +8024,7 @@ export function createLibraryInstance(viewer, opts) {
       try {
         doc = await openLibraryDoc(store, relPath, { ...entry, hash }, { deferText: true, sessions });
       } catch (err) {
-        viewer._showToast(`Couldn't open “${titleOf(relPath)}” — ${err instanceof Error ? err.message : 'the file could not be loaded'}.`);
+        viewer._showToast(`Couldn't open “${titleOf(relPath)}” — ${failureCause(err)}.`);
         return;
       } finally {
         loads.endUserLoad();

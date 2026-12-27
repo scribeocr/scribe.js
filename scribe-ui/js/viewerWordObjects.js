@@ -567,10 +567,9 @@ export class UiText {
     // Restyling an existing element must instead write a feature's default back, to clear a value a previous styling left behind.
     const restyle = !fresh;
 
-    // Per-word dynamic styles, always written.
     // The static styles shared by every word live in the injected `.scribe-word` rule (see `ensureWordStyleSheet`), so they are not re-written per word.
-    elem.style.left = `${x1 - leftPadOffset}px`;
-    elem.style.top = `${topHTML - topPadOffset}px`;
+    elem.style.left = padPx ? `calc(${x1}px - ${leftPadOffset}px / var(--scribe-zoom, 1))` : `${x1}px`;
+    elem.style.top = padPx ? `calc(${topHTML}px - ${topPadOffset}px / var(--scribe-zoom, 1))` : `${topHTML}px`;
     elem.style.fontSize = `${fontSizeHTML}px`;
     elem.style.fontFamily = this.fontFaceName;
     elem.style.fontStyle = this.fontFaceStyle;
@@ -619,8 +618,8 @@ export class UiText {
     // Exceptions to the `.scribe-word` defaults: written only when they differ,
     // and cleared on a restyle so a stale value does not linger.
     if (padPx) {
-      elem.style.paddingLeft = `${padPx}px`;
-      elem.style.paddingRight = `${padPx}px`;
+      elem.style.paddingLeft = `calc(${padPx}px / var(--scribe-zoom, 1))`;
+      elem.style.paddingRight = `calc(${padPx}px / var(--scribe-zoom, 1))`;
     } else if (restyle) {
       elem.style.paddingLeft = '';
       elem.style.paddingRight = '';
@@ -990,6 +989,7 @@ export class UiText {
       UiText.inputInnerHTMLLast = '';
       UiText.inputCursorLast = 0;
       input.remove();
+      for (const handle of getViewer(itext)._controlArr) handle.style.display = '';
       readingsListSync(getViewer(itext));
       // This runs after the input is gone, because a callback that re-renders the page would otherwise re-enter this removal through `renderWords`.
       if (textNew && itext.changeTextCallback) itext.changeTextCallback(itext);
@@ -1059,8 +1059,9 @@ export class UiText {
 
     UiText.setCursor(letterIndex);
 
-    // Hide the read-only word while editing so only the input shows.
     itext.hide();
+    // Hide the width handles while editing because they sit over the ends of the word and intercept presses there.
+    for (const handle of getViewer(itext)._controlArr) handle.style.display = 'none';
     // The readings list stays out of the way while the editor is open.
     readingsListSync(getViewer(itext));
   };

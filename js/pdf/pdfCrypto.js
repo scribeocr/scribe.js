@@ -1,6 +1,6 @@
 import {
   matchesObjMarker, isPdfWhitespace, isAsciiDigit, byteIndexOf, parsePdfLiteralString, parsePdfHexString,
-  resolveIntValue, resolveNameValue, resolveDictValue, resolveBoolValue,
+  resolveIntValue, resolveNameValue, resolveDictValue, resolveBoolValue, bytesToLatin1, extractDict, scopeDictKeys,
 } from './pdfPrimitives.js';
 
 /** @type {Uint32Array} Pre-computed T values: floor(2^32 * abs(sin(i+1))) */
@@ -835,43 +835,6 @@ export function computeObjectKey(baseKey, objNum, genNum, useAES = false) {
 }
 
 /**
- * Find the last "/Encrypt N M R" reference in the PDF bytes.
- * @param {Uint8Array} bytes
- * @returns {{objNum: number, pos: number} | null} The referenced object number and the byte offset of its "/Encrypt", or null if there is no such reference.
- */
-function findEncryptRef(bytes) {
-  const marker = '/Encrypt';
-  const len = bytes.length;
-  let from = 0;
-  let lastObjNum = null;
-  let lastPos = -1;
-  while (true) {
-    const idx = byteIndexOf(bytes, marker, from);
-    if (idx === -1) return lastObjNum === null ? null : { objNum: lastObjNum, pos: lastPos };
-    let p = idx + marker.length;
-    if (p < len) {
-      const c = bytes[p];
-      if ((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || isAsciiDigit(c) || c === 0x5F) {
-        from = p;
-        continue;
-      }
-    }
-    while (p < len && isPdfWhitespace(bytes[p])) p++;
-    if (p >= len || !isAsciiDigit(bytes[p])) { from = p; continue; }
-    let objNum = 0;
-    while (p < len && isAsciiDigit(bytes[p])) { objNum = objNum * 10 + (bytes[p] - 0x30); p++; }
-    while (p < len && isPdfWhitespace(bytes[p])) p++;
-    if (p >= len || !isAsciiDigit(bytes[p])) { from = p; continue; }
-    while (p < len && isAsciiDigit(bytes[p])) p++;
-    while (p < len && isPdfWhitespace(bytes[p])) p++;
-    if (p >= len || bytes[p] !== 0x52) { from = p; continue; } // 'R'
-    lastObjNum = objNum;
-    lastPos = idx;
-    from = p + 1;
-  }
-}
-
-/**
  * Scan a byte range for "/ID [" and return the byte offset just past the '[' for the last match, or -1 if there is none.
  * @param {Uint8Array} bytes
  * @param {number} from - inclusive start of search range
@@ -892,7 +855,11 @@ function findIdArrayOpenInRange(bytes, from, to) {
         continue;
       }
     }
-    while (p < len && isPdfWhitespace(bytes[p])) p++;
+    while (p < len && (isPdfWhitespace(bytes[p]) || bytes[p] === 0x25)) {
+      // ReportLab writes a comment between /ID and its array.
+      if (bytes[p] === 0x25) while (p < len && bytes[p] !== 0x0A && bytes[p] !== 0x0D) p++;
+      else p++;
+    }
     if (p < len && bytes[p] === 0x5B) {
       last = p + 1;
       pos = p + 1;
@@ -942,37 +909,58 @@ function findEnclosingDictBounds(bytes, pos, maxLookback = 32_768) {
   return { lo, hi };
 }
 
+const DAMAGED_ENCRYPTION = 'The PDF is encrypted, and its encryption settings are damaged.';
+
+/** Create a PdfPasswordError for a PDF that cannot be opened with an empty password. */
+function passwordError() {
+  const err = new Error('The PDF needs a password.');
+  err.name = 'PdfPasswordError';
+  return err;
+}
+
 /**
  * Detect and set up PDF document encryption.
  * Supports V=1 and V=2 (RC4), V=4 (RC4 or AES-128), and V=5 (AES-256).
- * Assumes an empty user password.
  * @param {import('./objectCache.js').ObjectCache} objCache
+ * @param {ReturnType<typeof import('./parsePdfUtils.js').findEncryptEntry>} encryptMatch
+ * @throws {Error} Named `PdfPasswordError` if the document cannot be opened with an empty password, or a plain Error if its encryption entries are damaged.
  */
-export function setupEncryption(objCache) {
+export function setupEncryption(objCache, encryptMatch) {
   const { pdfBytes, xrefEntries } = objCache;
-
-  const encryptMatch = findEncryptRef(pdfBytes);
   if (!encryptMatch) return;
   const { objNum: encObjNum, pos: encryptRefPos } = encryptMatch;
 
-  let encEntry = xrefEntries[encObjNum];
-  if (!encEntry || encEntry.type !== 1 || !matchesObjMarker(pdfBytes, encEntry.offset, encObjNum)) {
-    objCache.ensureXrefRepaired();
-    encEntry = xrefEntries[encObjNum];
+  let encOffset = encryptMatch.dictPos;
+  if (encOffset === -1) {
+    let encEntry = xrefEntries[encObjNum];
+    if (!encEntry || encEntry.type !== 1 || !matchesObjMarker(pdfBytes, encEntry.offset, encObjNum)) {
+      objCache.ensureXrefRepaired();
+      encEntry = xrefEntries[encObjNum];
+    }
+    if (!encEntry || encEntry.type !== 1) return;
+    encOffset = encEntry.offset;
   }
-  if (!encEntry || encEntry.type !== 1) return;
-  const encOffset = encEntry.offset;
-  // Recorded before the version checks, so the dictionary stays reachable for a reader of /P when decryption itself is not set up.
   // Every decryption path also requires `encryptionKey`, which only a successful setup assigns.
   objCache.encryptObjNum = encObjNum;
 
-  const encRegion = pdfBytes.subarray(encOffset, Math.min(encOffset + 2000, pdfBytes.length));
-  const encText = String.fromCharCode.apply(null, encRegion); // true latin1, no Windows-1252 remapping
+  const region = bytesToLatin1(pdfBytes, encOffset, Math.min(encOffset + 65_536, pdfBytes.length));
+  const opening = /^(?:\d+\s+\d+\s+obj(?:[\s\0]|%[^\r\n]*[\r\n])*)?(?=<<)/.exec(region);
+  if (!opening) return;
+  const { keyText } = scopeDictKeys(extractDict(region, opening[0].length));
+  const stringOf = (/** @type {string} */ key) => {
+    const text = keyText(key);
+    const at = new RegExp(`/${key}\\s*(?=\\(|<(?!<))`).exec(text);
+    if (!at) return null;
+    const bytes = Uint8Array.from(text.slice(at.index + at[0].length), (c) => c.charCodeAt(0));
+    return (bytes[0] === 0x28 ? parsePdfLiteralString(bytes, 0) : parsePdfHexString(bytes, 0)).value;
+  };
 
-  const V = resolveIntValue(encText, 'V', objCache, -1);
-  const R = resolveIntValue(encText, 'R', objCache, -1);
-  const P = resolveIntValue(encText, 'P', objCache, Number.NaN);
+  const V = resolveIntValue(keyText('V'), 'V', objCache, -1);
+  const R = resolveIntValue(keyText('R'), 'R', objCache, -1);
+  const P = resolveIntValue(keyText('P'), 'P', objCache, Number.NaN);
   if (V === -1 || R === -1 || Number.isNaN(P)) return;
+  // Recorded before the version checks, so the permissions are readable for a file whose decryption is not set up.
+  objCache.encryptP = P;
 
   if (V !== 1 && V !== 2 && V !== 4 && V !== 5) {
     console.warn(`[parsePdfUtils] Unsupported encryption version V=${V}, R=${R}`);
@@ -982,7 +970,7 @@ export function setupEncryption(objCache) {
   let cipherMode = V === 5 ? 'AESV3' : 'RC4';
   let stringCipherMode = cipherMode;
   if (V === 4 || V === 5) {
-    const cfDict = resolveDictValue(encText, 'CF', objCache);
+    const cfDict = resolveDictValue(keyText('CF'), 'CF', objCache);
     const modeOf = (/** @type {string} */ filterName) => {
       if (filterName === 'Identity') return 'Identity';
       const filterDict = cfDict && resolveDictValue(cfDict, filterName, objCache);
@@ -991,27 +979,21 @@ export function setupEncryption(objCache) {
       if (cfm === 'AESV2' || cfm === 'AESV3') return cfm;
       return V === 5 ? 'AESV3' : 'RC4';
     };
-    cipherMode = modeOf(resolveNameValue(encText, 'StmF', objCache) || 'Identity');
-    stringCipherMode = modeOf(resolveNameValue(encText, 'StrF', objCache) || 'Identity');
+    cipherMode = modeOf(resolveNameValue(keyText('StmF'), 'StmF', objCache) || 'Identity');
+    stringCipherMode = modeOf(resolveNameValue(keyText('StrF'), 'StrF', objCache) || 'Identity');
     if (cipherMode === 'Identity' && stringCipherMode === 'Identity') return;
   }
 
   if (V === 5) {
-    const U = parsePdfStringAt(pdfBytes, encOffset, encText, '/U');
-    const UE = parsePdfStringAt(pdfBytes, encOffset, encText, '/UE');
-    const O = parsePdfStringAt(pdfBytes, encOffset, encText, '/O');
-    const OE = parsePdfStringAt(pdfBytes, encOffset, encText, '/OE');
-    if (!U || !UE || U.length < 48 || UE.length < 32) {
-      console.warn('[parsePdfUtils] V=5 encryption: missing or invalid /U or /UE');
-      return;
-    }
+    const U = stringOf('U');
+    const UE = stringOf('UE');
+    const O = stringOf('O');
+    const OE = stringOf('OE');
+    if (!U || !UE || U.length < 48 || UE.length < 32) throw new Error(DAMAGED_ENCRYPTION);
     const deriveKey = R === 5 ? deriveFileKeyR5 : deriveFileKeyR6;
     const fileKey = deriveKey(U, UE.subarray(0, 32),
       O && O.length >= 48 ? O : null, OE && OE.length >= 32 ? OE.subarray(0, 32) : null);
-    if (!fileKey) {
-      console.warn(`[parsePdfUtils] V=5 R=${R} encryption: password validation failed (non-empty password?)`);
-      return;
-    }
+    if (!fileKey) throw passwordError();
     objCache.encryptionKey = fileKey;
     objCache.cipherMode = cipherMode;
     objCache.stringCipherMode = stringCipherMode;
@@ -1022,66 +1004,52 @@ export function setupEncryption(objCache) {
   if (V === 4) {
     keyLength = 16;
   } else if (V === 2) {
-    keyLength = resolveIntValue(encText, 'Length', objCache, 40) / 8;
+    keyLength = resolveIntValue(keyText('Length'), 'Length', objCache, 40) / 8;
   }
 
-  const encryptMetadata = resolveBoolValue(encText, 'EncryptMetadata', objCache, true);
+  const encryptMetadata = resolveBoolValue(keyText('EncryptMetadata'), 'EncryptMetadata', objCache, true);
 
-  const O = parsePdfStringAt(pdfBytes, encOffset, encText, '/O');
-  if (!O) return;
+  const O = stringOf('O');
+  if (!O) throw new Error(DAMAGED_ENCRYPTION);
 
   // The /ID for key derivation is the one in the same dict as the /Encrypt reference, since a linearized PDF may carry a different array in its old end-of-file trailer.
   let idArrayIdx = -1;
   const encDict = encryptRefPos >= 0 ? findEnclosingDictBounds(pdfBytes, encryptRefPos) : null;
   if (encDict) idArrayIdx = findIdArrayOpenInRange(pdfBytes, encDict.lo, encDict.hi);
   if (idArrayIdx === -1) idArrayIdx = findIdArrayOpenInRange(pdfBytes, 0, pdfBytes.length);
-  if (idArrayIdx === -1) return;
-  let idPos = idArrayIdx;
-  while (idPos < pdfBytes.length && (pdfBytes[idPos] === 0x20 || pdfBytes[idPos] === 0x0A || pdfBytes[idPos] === 0x0D || pdfBytes[idPos] === 0x09)) idPos++;
-  let docID;
-  if (pdfBytes[idPos] === 0x28) {
-    docID = parsePdfLiteralString(pdfBytes, idPos).value;
-  } else if (pdfBytes[idPos] === 0x3C) {
-    docID = parsePdfHexString(pdfBytes, idPos).value;
-  } else {
-    return;
+  // A file without an /ID was encrypted with an empty one.
+  /** @type {Uint8Array} */
+  let docID = new Uint8Array(0);
+  if (idArrayIdx !== -1) {
+    let idPos = idArrayIdx;
+    while (idPos < pdfBytes.length && (pdfBytes[idPos] === 0x20 || pdfBytes[idPos] === 0x0A || pdfBytes[idPos] === 0x0D || pdfBytes[idPos] === 0x09)) idPos++;
+    if (pdfBytes[idPos] === 0x28) {
+      docID = parsePdfLiteralString(pdfBytes, idPos).value;
+    } else if (pdfBytes[idPos] === 0x3C) {
+      docID = parsePdfHexString(pdfBytes, idPos).value;
+    } else {
+      return;
+    }
   }
 
   const encKey = computeEncryptionKey(new Uint8Array(0), O, P, docID, keyLength, R, encryptMetadata);
 
+  const U = stringOf('U');
+  if (U && U.length >= 16) {
+    /** @type {Uint8Array} */
+    let check = PDF_PASSWORD_PADDING;
+    if (R >= 3) {
+      const padAndId = new Uint8Array(PDF_PASSWORD_PADDING.length + docID.length);
+      padAndId.set(PDF_PASSWORD_PADDING);
+      padAndId.set(docID, PDF_PASSWORD_PADDING.length);
+      check = md5(padAndId);
+    }
+    for (let i = 0; i < (R >= 3 ? 20 : 1); i++) check = rc4(encKey.map((b) => b ^ i), check);
+    // /O is always 32 bytes in these revisions, so another length means the file was damaged and no password will open it.
+    for (let i = 0; i < 16; i++) if (check[i] !== U[i]) throw O.length === 32 ? passwordError() : new Error(DAMAGED_ENCRYPTION);
+  }
+
   objCache.encryptionKey = encKey;
   objCache.cipherMode = cipherMode;
   objCache.stringCipherMode = stringCipherMode;
-}
-
-/**
- * Parse a PDF string value for a given key from the encrypt dict raw bytes.
- * @param {Uint8Array} pdfBytes
- * @param {number} encOffset - byte offset of the encrypt object
- * @param {string} encText - latin1 text of the encrypt region
- * @param {string} key - e.g. '/O', '/U', '/UE', '/OE', '/Perms'
- * @returns {Uint8Array|null}
- */
-function parsePdfStringAt(pdfBytes, encOffset, encText, key) {
-  const keyLen = key.length;
-  let searchFrom = 0;
-  let foundIdx = -1;
-  while (true) {
-    const idx = encText.indexOf(key, searchFrom);
-    if (idx === -1) break;
-    const nextChar = encText.charCodeAt(idx + keyLen);
-    if (nextChar >= 0x41 && nextChar <= 0x5A) { // A-Z
-      searchFrom = idx + 1;
-      continue;
-    }
-    foundIdx = idx;
-    break;
-  }
-  if (foundIdx === -1) return null;
-
-  let pos = encOffset + foundIdx + keyLen;
-  while (pos < pdfBytes.length && (pdfBytes[pos] === 0x20 || pdfBytes[pos] === 0x0A || pdfBytes[pos] === 0x0D || pdfBytes[pos] === 0x09)) pos++;
-  if (pdfBytes[pos] === 0x28) return parsePdfLiteralString(pdfBytes, pos).value;
-  if (pdfBytes[pos] === 0x3C) return parsePdfHexString(pdfBytes, pos).value;
-  return null;
 }

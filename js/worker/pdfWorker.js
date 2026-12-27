@@ -268,7 +268,8 @@ if (parentPort) {
         if (func === 'layoutPdfChunkRecords') for (const page of x.pages) transfer.push(page.record.buffer);
         port.postMessage({ data: x, id, status: 'resolve' }, transfer);
       })
-      .catch((/** @type {any} */ err) => port.postMessage({ data: err, id, status: 'reject' }));
+      // Structured cloning across postMessage does not preserve custom Error.name values.
+      .catch((/** @type {any} */ err) => port.postMessage({ data: err?.name === 'PdfPasswordError' ? { name: err.name, message: err.message } : err, id, status: 'reject' }));
   };
 
   if (typeof process === 'undefined') {

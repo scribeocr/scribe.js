@@ -987,6 +987,47 @@ function findRootObjNumUncached(pdfBytes) {
 }
 
 /**
+ * Find the /Encrypt entry in a PDF's trailers, newest first.
+ * @param {Uint8Array} pdfBytes
+ * @returns {?{ objNum: number, pos: number, dictPos: number }} Object number (0 if inline), /Encrypt byte offset, and inline dictionary offset (-1 if indirect), or null if unencrypted.
+ */
+export function findEncryptEntry(pdfBytes) {
+  const len = pdfBytes.length;
+  const entryAt = (/** @type {number} */ pos) => {
+    const m = /^\/Encrypt(?:[\s\0]*(<<)|[\s\0]+(\d+)[\s\0]+\d+[\s\0]+R)/.exec(bytesToLatin1(pdfBytes, pos, Math.min(pos + 64, len)));
+    if (!m) return null;
+    return m[1] ? { objNum: 0, pos, dictPos: pos + m[0].length - 2 } : { objNum: Number(m[2]), pos, dictPos: -1 };
+  };
+
+  const headerAdjust = Math.max(0, byteIndexOf(pdfBytes, '%PDF'));
+  const visited = new Set();
+  let offset = -1;
+  try { offset = findXrefOffset(pdfBytes); } catch { /* No trailer to follow. */ }
+  while (offset >= 0 && offset < len && !visited.has(offset)) {
+    visited.add(offset);
+    let start = offset;
+    while (start < len && isPdfWhitespace(pdfBytes[start])) start++;
+    const dictFrom = matchesObjHeader(pdfBytes, start) ? start : byteIndexOf(pdfBytes, 'trailer', start);
+    const dictPos = dictFrom === -1 ? -1 : byteIndexOf(pdfBytes, '<<', dictFrom);
+    if (dictPos === -1) break;
+    const dict = extractDictFromBytes(pdfBytes, dictPos);
+    const keyIdx = findTopLevelKeyIndex(dict.slice(2, -2), '/Encrypt');
+    const entry = keyIdx === -1 ? null : entryAt(dictPos + 2 + keyIdx);
+    if (entry) return entry;
+    const prev = Number(/\/Prev\s+(\d+)/.exec(dict)?.[1] ?? 0);
+    // Skip the fallback scan below once the trailer chain ends cleanly, since an uncompressed attached PDF can contain /Encrypt.
+    if (prev === 0) return null;
+    offset = prev + headerAdjust;
+  }
+
+  for (let pos = byteLastIndexOf(pdfBytes, '/Encrypt'); pos !== -1; pos = pos > 0 ? byteLastIndexOf(pdfBytes, '/Encrypt', pos - 1) : -1) {
+    const entry = entryAt(pos);
+    if (entry) return entry;
+  }
+  return null;
+}
+
+/**
  * Find the /Info (document information dictionary) object number from the PDF trailer.
  * @param {Uint8Array} pdfBytes
  * @returns {number|null}

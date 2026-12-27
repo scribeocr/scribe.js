@@ -190,9 +190,9 @@ export const renderCLI = async (inputFile, outputDir, options) => {
     const requestedPages = options?.pages ? parsePageRange(options.pages) : null;
 
     await scribe.init({ font: true });
-    const doc = await scribe.openDocument([inputFile]);
 
     try {
+      const doc = await scribe.openDocument([inputFile]);
       const { pageCount } = doc.inputData;
 
       if (!doc.images.pdfDims300?.length) {

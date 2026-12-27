@@ -2471,6 +2471,7 @@ class ScribePDFViewer {
    * Replace the displayed document with a new version of its bytes, keeping the page and zoom.
    * @param {File | Blob | ArrayBuffer | Uint8Array} file
    * @returns {Promise<boolean>} Whether the document was replaced.
+   * @throws {Error} Named `PdfPasswordError` when the new version needs a password.
    */
   async replaceActiveDoc(file) {
     const prev = this.doc;
@@ -2486,6 +2487,7 @@ class ScribePDFViewer {
     } catch (err) {
       console.error('Failed to reload the document:', err);
       if (doc) await doc.close().catch(() => {});
+      if (err instanceof Error && err.name === 'PdfPasswordError') throw err;
       return false;
     }
     // A tab's document is the tab's to close, as in `_closeTab`.
@@ -2823,10 +2825,10 @@ class ScribePDFViewer {
    * All non-PDF files (images, OCR, `.scribe`) are opened together into a single document/tab, the way the core import combines them.
    * The last opened tab becomes active.
    * @param {File[] | FileList} files
-   * @param {{group?: 0|1, onOpenFailed?: (name: string) => void, initialPage?: number,
+   * @param {{group?: 0|1, onOpenFailed?: (name: string, err: unknown) => void, initialPage?: number,
    *   onOutcome?: (outcome: {opened: Array<{file: ?File, tab: ?ViewerTab}>, failed: File[]}) => void}} [options] - `group` is the editor group the tabs open in, which becomes the active group.
    *   The tabs open in the lane without it, and the active group stays as it is.
-   *   `onOpenFailed` is called in place of the viewer's toast, with the name of a file whose bytes could not be opened.
+   *   `onOpenFailed` is called in place of the viewer's toast, with the name of a file whose bytes could not be opened and the error.
    *   `initialPage` is the 0-based starting page index for each opened document, clamped to its page range and defaulting to 0.
    *   `onOutcome` is called once after all files finish opening and tabs are created, before deferred text extraction completes.
    *   Each `opened` entry has the source `file` (the PDF, the sole non-PDF file, or null for a multi-file group) and its `tab` (null for a portfolio).
@@ -2926,8 +2928,8 @@ class ScribePDFViewer {
         console.error(`Failed to open ${pdf.name}:`, err);
         if (doc) await doc.close().catch(() => {});
         failed.push(pdf);
-        if (onOpenFailed) onOpenFailed(pdf.name || '');
-        else this._showToast(`Couldn't open “${pdf.name}” — the file couldn't be loaded.`);
+        if (onOpenFailed) onOpenFailed(pdf.name || '', err);
+        else this._showToast(`Couldn't open “${pdf.name}” — ${err instanceof Error && err.name === 'PdfPasswordError' ? 'it needs a password' : 'the file couldn\'t be loaded'}.`);
       }
     }
     // Images/OCR/.scribe are opened together into one document, the way the core import combines them.
@@ -2949,7 +2951,7 @@ class ScribePDFViewer {
         failed.push(...others);
         const single = others.length === 1;
         const label = single ? `“${others[0].name}”` : 'the selected files';
-        if (onOpenFailed) onOpenFailed(single ? others[0].name || '' : label);
+        if (onOpenFailed) onOpenFailed(single ? others[0].name || '' : label, err);
         else this._showToast(`Couldn't open ${label} — ${single ? 'the file' : 'they'} couldn't be loaded.`);
       }
     }
@@ -3350,7 +3352,7 @@ class ScribePDFViewer {
       if (at > at0 && rail) rail.insertPagesAt(at0, at - at0, landingCp);
     } catch (err) {
       console.error('Failed to insert pages from file:', err);
-      this._showToast('Couldn’t insert the file — it couldn’t be loaded.');
+      this._showToast(`Couldn’t insert the file — it ${err instanceof Error && err.name === 'PdfPasswordError' ? 'needs a password' : 'couldn’t be loaded'}.`);
     } finally {
       // Safe because the inserted pages render and export from each throwaway's refcounted source, which outlives this close.
       await Promise.all(temps.map((d) => d.close().catch(() => {})));

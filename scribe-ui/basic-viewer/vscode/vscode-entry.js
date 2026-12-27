@@ -26,10 +26,10 @@ const applyTheme = () => pdfViewer.setTheme(document.body.classList.contains('vs
 applyTheme();
 new MutationObserver(applyTheme).observe(document.body, { attributes: true, attributeFilter: ['class'] });
 
-/** @typedef {Error & {kind?: 'denied'|'missing'|'unreadable'|'other'}} ReadError */
+/** @typedef {Error & {kind?: 'denied'|'missing'|'unreadable'|'password'|'other'}} ReadError */
 /**
  * An Error tagged with the kind of read failure.
- * @param {'denied'|'missing'|'unreadable'|'other'} kind
+ * @param {'denied'|'missing'|'unreadable'|'password'|'other'} kind
  * @param {string} message
  * @returns {ReadError}
  */
@@ -61,6 +61,9 @@ const showOpenFailure = (err) => {
   } else if (kind === 'missing') {
     text = 'The file is missing or can’t be read.';
     hint = 'This tab opens the file as soon as it appears.';
+  } else if (kind === 'password') {
+    text = 'The PDF needs a password.';
+    hint = 'This tab opens the file once a copy without a password takes its place.';
   } else if (kind === 'unreadable') {
     text = `The file isn’t a ${/\.pdf$/i.test(config.name) ? 'PDF' : 'document'} the viewer can read.`;
     hint = 'If it is still being written, this tab opens it when the write finishes. To see it as text, use Reopen Editor With… and choose Text Editor.';
@@ -82,7 +85,9 @@ const showOpenFailure = (err) => {
 
 const openDoc = async () => {
   try {
-    await handleLoadFile(config.doc, config.page || 0, readDoc, { onOpenFailed: () => showOpenFailure(readError('unreadable', 'the file could not be opened')) });
+    await handleLoadFile(config.doc, config.page || 0, readDoc, {
+      onOpenFailed: (_name, err) => showOpenFailure(readError(err instanceof Error && err.name === 'PdfPasswordError' ? 'password' : 'unreadable', 'the file could not be opened')),
+    });
   } catch (err) {
     showOpenFailure(err);
   }
@@ -121,6 +126,7 @@ window.addEventListener('message', (event) => {
         let reason;
         if (kind === 'denied') reason = 'VS Code denied access to the file.';
         else if (kind === 'missing') reason = 'The file is missing or can’t be read.';
+        else if (err instanceof Error && err.name === 'PdfPasswordError') reason = 'The new version needs a password.';
         else if (kind === 'unreadable') reason = `The new version isn’t a ${/\.pdf$/i.test(config.name) ? 'PDF' : 'document'} the viewer can read.`;
         else reason = `The new version couldn’t be read: ${detail}.`;
         pdfViewer._showBanner(`${reason} This is the last version that opened.`, { lead: `Couldn’t reload ${config.name}` });

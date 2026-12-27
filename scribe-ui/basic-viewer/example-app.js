@@ -82,7 +82,7 @@ async function bringTabForward(viewer, file, page) {
  * @param {?number} page - 0-based page index to show.
  *   When null, a new tab opens at its first page and an already-open tab keeps its current page.
  * @param {(file: string) => Promise<{buffer: ArrayBuffer | Uint8Array, name: string}>} readFileFn
- * @param {{onOpenFailed?: (name: string) => void}} [options] - `onOpenFailed` is called in place of the viewer's toast when the file's bytes could not be opened.
+ * @param {{onOpenFailed?: (name: string, err: unknown) => void}} [options] - `onOpenFailed` is called in place of the viewer's toast when the file's bytes could not be opened.
  */
 async function handleLoadFile(file, page, readFileFn, { onOpenFailed } = {}) {
   if (!pdfViewer) throw new Error('handleLoadFile requires the auto-instantiated viewer. Use ScribePDFViewer + openFiles directly when embedding.');

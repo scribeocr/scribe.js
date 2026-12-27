@@ -3071,10 +3071,11 @@ export async function pdfFromImages(images) {
  * @param {Promise<unknown>} [options.textStart] - With `deferText`, start text extraction once this promise settles.
  * @param {boolean} [options.skipFontOpt]
  * @param {number} [options.pdfWorkerN]
- * @param {boolean} [options.pinned] - Keep the document's PDF workers out of the pool's room-making from its first lease.
+ * @param {boolean} [options.pinned] - Exclude the document's PDF workers when the pool makes room for other documents, starting from its first lease.
  * @param {File[]} [options.ocrFiles]
  * @param {File[]} [options.scribeFiles]
  * @param {(err: Error & {ocrPages?: number, pageCount?: number}) => void} [options.onOcrFileRejected] - Called when importing with `ocrFiles` fails, before retrying without them.
+ *   When the PDF needs a password, the promise rejects directly without calling this callback.
  * @param {() => void} [options.onProgress]
  * @returns {Promise<import('../../../js/containers/scribeDoc.js').ScribeDoc>}
  */
@@ -3111,7 +3112,7 @@ export async function openDocumentFromFile(file, {
       deferText, textStart, skipFontOpt, pdfWorkerN, pinned, onProgress,
     } : undefined);
   } catch (err) {
-    if (!ocrFiles.length) throw err;
+    if (!ocrFiles.length || (err instanceof Error && err.name === 'PdfPasswordError')) throw err;
     onOcrFileRejected?.(err instanceof Error ? err : new Error(String(err)));
     return openDocumentFromFile(file, {
       deferText, textStart, skipFontOpt, pdfWorkerN, pinned, scribeFiles, onProgress,
