@@ -324,9 +324,12 @@ export class UiText {
       this.el.addEventListener('dblclick', (event) => {
         if (!this.viewer?.proofreadEditing) return;
         if (event.button !== 0) return;
-        if (this.word?.line?.page && this.viewer?.doc && nativeTextForPage(this.viewer.doc, this.word.line.page)[this.word.id]) return;
+        // The clicked span can belong to a word on a neighboring line.
+        // Non-OCR text boxes, such as an order box's label, set `dynamicWidth` and skip `wordAt` so an underlying word cannot take the click.
+        const target = (!this.dynamicWidth && this.viewer.wordAt(event.clientX, event.clientY)) || this;
+        if (target.word?.line?.page && this.viewer?.doc && nativeTextForPage(this.viewer.doc, target.word.line.page)[target.word.id]) return;
         UiText._lastPointerClient = { x: event.clientX, y: event.clientY };
-        UiText.addTextInput(this);
+        UiText.addTextInput(target);
       });
     }
 
@@ -463,30 +466,38 @@ export class UiText {
   getParent() { return this.el ? this.el.parentNode : null; }
 
   /**
-   * Content-space axis-aligned bounding box of the word (handles zoom/rotation).
+   * Content-space bounds of the word's interactive box.
+   * The box extends 0.6 of the font size above the baseline.
+   * @returns {{x: number, y: number, width: number, height: number}}
+   */
+  getInteractiveRect() {
+    const v = getViewer(this);
+    const n = this.word.line.page.n;
+    const { orientation } = this.word.line;
+    const left = this._x - (this.word.visualCoords ? this.leftSideBearing : 0);
+    const corners = [
+      v.localToContent(n, orientation, left, this._y),
+      v.localToContent(n, orientation, left + this._width, this._y),
+      v.localToContent(n, orientation, left, this._y + this._height),
+      v.localToContent(n, orientation, left + this._width, this._y + this._height),
+    ];
+    const xs = corners.map((c) => c.x);
+    const ys = corners.map((c) => c.y);
+    const x = Math.min(...xs);
+    const y = Math.min(...ys);
+    return {
+      x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y,
+    };
+  }
+
+  /**
+   * Content-space bounds of the word's element, or of its interactive box when it has none.
+   * The element is as tall as the font's line height, so on tightly set lines it reaches over the words above and below.
    * @returns {{x: number, y: number, width: number, height: number}}
    */
   getClientRect() {
+    if (!this.el) return this.getInteractiveRect();
     const v = getViewer(this);
-    if (!this.el) {
-      // Under rotation the transformed rectangle is not axis-aligned, so the box hulls all four corners.
-      const n = this.word.line.page.n;
-      const { orientation } = this.word.line;
-      const left = this._x - (this.word.visualCoords ? this.leftSideBearing : 0);
-      const corners = [
-        v.localToContent(n, orientation, left, this._y),
-        v.localToContent(n, orientation, left + this._width, this._y),
-        v.localToContent(n, orientation, left, this._y + this._height),
-        v.localToContent(n, orientation, left + this._width, this._y + this._height),
-      ];
-      const xs = corners.map((c) => c.x);
-      const ys = corners.map((c) => c.y);
-      const x = Math.min(...xs);
-      const y = Math.min(...ys);
-      return {
-        x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y,
-      };
-    }
     const r = this.el.getBoundingClientRect();
     const tl = v.clientToContent(r.left, r.top);
     const br = v.clientToContent(r.right, r.bottom);
@@ -598,6 +609,11 @@ export class UiText {
     const selectText = this.viewer.state.displayMode === 'invis';
     elem.style.userSelect = selectText ? 'text' : 'none';
     elem.style.setProperty('-webkit-user-select', selectText ? 'text' : 'none');
+
+    // Letter spacing fits a word to its box, but a single letter has nothing to space.
+    // The letter that Add Word starts a word with is far narrower than the box drawn for it.
+    if (!pad && !selectText && this.charArr.length === 1) elem.style.minWidth = `${this._width / this._scaleX}px`;
+    else if (restyle) elem.style.minWidth = '';
 
     // Exceptions to the `.scribe-word` defaults: written only when they differ,
     // and cleared on a restyle so a stale value does not linger.

@@ -3831,6 +3831,39 @@ export class ScribeViewer {
     glideState.raf = requestAnimationFrame(step);
   }
 
+  /**
+   * The word under a client point.
+   * When overlapping words cover the point, returns the one whose interactive box is nearest.
+   * @param {number} clientX
+   * @param {number} clientY
+   * @returns {?UiOcrWord}
+   */
+  wordAt(clientX, clientY) {
+    const { n, x, y } = this.clientToPage(clientX, clientY);
+    const words = this.useCustomSelection ? this.ensureWordObjs(n).values() : this._wordObjs[n] || [];
+    /** @type {?UiOcrWord} */
+    let best = null;
+    let bestDist = Infinity;
+    let bestCenterDist = Infinity;
+    for (const word of words) {
+      if (word._destroyed || !word.visible()) continue;
+      const local = this.pageToLocal(n, word.word.line.orientation, x, y);
+      const dx = local.x - word.x();
+      // `word.width()` leaves out the side bearings of a word read from a PDF, which are part of what the user points at.
+      const width = word.word.bbox.right - word.word.bbox.left;
+      const baseline = word.y() + word.height();
+      if (dx < 0 || dx > width || local.y < baseline - word.fontAscentPx || local.y > baseline + word.fontDescentPx) continue;
+      const dist = Math.max(word.y() - local.y, 0, local.y - baseline);
+      const centerDist = Math.hypot(dx - width / 2, local.y - baseline + word.height() / 2);
+      if (dist > bestDist || (dist === bestDist && centerDist >= bestCenterDist)) continue;
+      best = word;
+      bestDist = dist;
+      bestCenterDist = centerDist;
+    }
+    // Hiding the text layer leaves `visible()` and stored coordinates intact, so check whether the span is rendered.
+    return best?.el && best.el.getClientRects().length === 0 ? null : best;
+  }
+
   getUiWords() {
     /** @type {Array<UiOcrWord>} */
     const words = [];

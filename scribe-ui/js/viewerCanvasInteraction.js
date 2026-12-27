@@ -23,14 +23,15 @@ import { MENU_PLATE_CSS, MENU_ROW_CSS, MENU_SEP_CSS } from './controls/menuStyle
 import { fillItemFromTarget, selectFillItem, deleteSelectedFillItem } from './viewerFillSign.js';
 
 /**
- * Resolve a DOM event's target to its UI object (the `UiOcrWord`/`UiRegion`/`UiDataColumn` attached as `el._scribeObj`),
- * walking up to the nearest word span or marked layout element.
- * @param {Event} event
+ * Resolve a DOM event's target to its UI object.
+ * For word targets, returns the word at the pointer coordinates, falling back to the target's word if none is found.
+ * @param {MouseEvent} event
  * @returns {?any}
  */
 function eventTargetObj(event) {
   const el = /** @type {any} */ (event.target)?.closest?.('.scribe-word, [data-scribe-kind]');
-  return el ? el._scribeObj || null : null;
+  const obj = el ? el._scribeObj || null : null;
+  return obj instanceof UiOcrWord ? obj.viewer.wordAt(event.clientX, event.clientY) ?? obj : obj;
 }
 
 /**
@@ -2166,17 +2167,10 @@ const showMenuForEvent = (viewer, event, targetObj) => {
 
 /**
  * @param {import('../viewer.js').ScribeViewer} viewer
- * @param {Object} box
- * @param {number} box.width
- * @param {number} box.height
- * @param {number} box.x
- * @param {number} box.y
+ * @param {Array<UiOcrWord>} words
  */
-function selectWords(viewer, box) {
-  const shapes = viewer.getUiWords();
-
-  const newSelectedWords = shapes.filter((shape) => rectsOverlap(box, shape.getClientRect()));
-  viewer.CanvasSelection.addWords(newSelectedWords);
+function selectWords(viewer, words) {
+  viewer.CanvasSelection.addWords(words);
 
   const selectedWords = viewer.CanvasSelection.getUiWords();
 
@@ -2247,7 +2241,8 @@ export const mouseupFunc2 = (viewer, event) => {
     };
     if (viewer.mode === 'select' && !viewer.state.layoutMode) {
       viewer.destroyControls(!event.ctrlKey);
-      selectWords(viewer, box);
+      const word = viewer.wordAt(event.clientX, event.clientY);
+      selectWords(viewer, word ? [word] : []);
       UiOcrWord.updateUI();
       updateHighlightGroupOutline(viewer);
     } else if (viewer.mode === 'select' && viewer.state.layoutMode) {
@@ -2260,7 +2255,10 @@ export const mouseupFunc2 = (viewer, event) => {
 
   if (viewer.mode === 'select' && !viewer.state.layoutMode) {
     viewer.destroyControls(!event.ctrlKey);
-    selectWords(viewer, marquee);
+    /** @type {Array<UiOcrWord>} */
+    const words = viewer.getUiWords();
+    // A hidden word keeps its interactive box, but its client rectangle is empty.
+    selectWords(viewer, words.filter((word) => rectsOverlap(marquee, word.getInteractiveRect()) && word.getClientRect().width > 0));
     UiOcrWord.updateUI();
     updateHighlightGroupOutline(viewer);
   } else if (viewer.mode === 'select' && viewer.state.layoutMode) {

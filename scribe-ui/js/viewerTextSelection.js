@@ -1228,33 +1228,16 @@ export class TextSelection {
   }
 
   /**
-   * The word under a client point, if the point is inside its box.
-   * This is the editing entry's hit test.
-   * While Proofread Text's editing is on, it returns null for a word with a native-text entry.
+   * The word under a client point.
+   * Returns null for words with a native-text entry while Proofread Text editing is active.
    * @param {number} clientX
    * @param {number} clientY
    * @returns {?import('./viewerWordObjects.js').UiOcrWord}
    */
   wordAt(clientX, clientY) {
-    const { n, x, y } = this.viewer.clientToPage(clientX, clientY);
-    const idx = this.index(n);
-    if (!idx) return null;
-    for (const [orientation, indices] of idx.byOrientation) {
-      const local = this.viewer.pageToLocal(n, orientation, x, y);
-      for (const li of indices) {
-        const entry = idx.lines[li];
-        if (local.y < entry.rectTop || local.y > entry.rectBottom) continue;
-        for (let wi = 0; wi < entry.boxes.length; wi++) {
-          const box = entry.boxes[wi];
-          if (local.x < box.left || local.x > box.right) continue;
-          const word = entry.words[wi];
-          // A word with a native-text entry belongs to Edit Text, so Proofread Text's click does not pick it.
-          if (this.viewer.proofreadEditing && this.viewer.doc && nativeTextForPage(this.viewer.doc, word.line.page)[word.id]) return null;
-          return this.viewer.ensureWordObjs(n).get(word.id) ?? null;
-        }
-      }
-    }
-    return null;
+    const kw = this.viewer.wordAt(clientX, clientY);
+    if (kw && this.viewer.proofreadEditing && this.viewer.doc && nativeTextForPage(this.viewer.doc, kw.word.line.page)[kw.word.id]) return null;
+    return kw;
   }
 
   /**
