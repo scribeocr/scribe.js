@@ -1,9 +1,8 @@
-// eslint-disable-next-line import/no-cycle
-import { ScribeViewer } from '../viewer.js';
+import { getDefault } from './viewerRegistry.js';
 
 /** @param {import('../viewer.js').ScribeViewer} viewer */
 export const deleteSelectedLayoutDataTable = (viewer) => {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const selectedColumns = _viewer.CanvasSelection.getUiDataColumns();
   if (selectedColumns.length === 0) return;
 
@@ -17,7 +16,7 @@ export const deleteSelectedLayoutDataTable = (viewer) => {
 
 /** @param {import('../viewer.js').ScribeViewer} viewer */
 export const deleteSelectedLayoutRegion = (viewer) => {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const selectedRegions = _viewer.CanvasSelection.getUiRegions();
   if (selectedRegions.length === 0) return;
 

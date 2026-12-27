@@ -2,6 +2,7 @@
  * Proof mode's readings list.
  */
 import scribe from '../../scribe.js';
+// Only use `viewerWordObjects.js` exports after module initialization, because top-level use fails when `viewerWordObjects.js` is imported first.
 // eslint-disable-next-line import/no-cycle
 import { UiText, UiOcrWord } from './viewerWordObjects.js';
 

@@ -1,7 +1,6 @@
 // The page raster is rendered from the original PDF bytes, so it keeps showing a field's printed appearance after the value is edited.
 // An edited field's value exists only in the overlay, drawn on an opaque cover over that stale appearance.
 import { layoutFieldValue } from '../../js/pdf/formFieldLayout.js';
-// eslint-disable-next-line import/no-cycle
 import { invalidateFillTargets } from './viewerFillSign.js';
 
 const PX_PER_PT = 300 / 72;

@@ -3,7 +3,7 @@ import { fillShapeFlags } from '../../js/containers/pageStore.js';
 import { IMAGE_EXTENSIONS, IMAGE_MIME_TYPES } from '../../js/import/import.js';
 import { gs } from '../../js/generalWorkerMain.js';
 import { ScribeViewer } from '../viewer.js';
-import { viewerClaimsKeystroke, getActiveViewer, setActiveViewer } from '../js/viewerRuntime.js';
+import { viewerClaimsKeystroke, getActiveViewer, setActiveViewer } from '../js/viewerRegistry.js';
 // Both engines are imported so `ScribeViewer.customSelection` can toggle between them at runtime.
 // Import only one for a slimmer build.
 import '../js/selection/customSelectionEngine.js';

@@ -1,14 +1,11 @@
 import scribe from '../../scribe.js';
-// eslint-disable-next-line import/no-cycle
-import { ScribeViewer } from '../viewer.js';
-// eslint-disable-next-line import/no-cycle
+import { getDefault } from './viewerRegistry.js';
 import { UiText, UiOcrWord } from './viewerWordObjects.js';
-// eslint-disable-next-line import/no-cycle
 import { invalidateFillTargets } from './viewerFillSign.js';
 
 /** @param {import('../viewer.js').ScribeViewer} viewer */
 export function deleteSelectedWord(viewer) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const selectedObjects = _viewer.CanvasSelection.getUiWords();
   const selectedN = selectedObjects.length;
 
@@ -52,7 +49,7 @@ export function deleteSelectedWord(viewer) {
  * @param {number} amount
  */
 export function modifySelectedWordBbox(viewer, side, amount) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const selectedWords = _viewer.CanvasSelection.getUiWords();
   if (selectedWords.length !== 1) return;
   const selectedWord = selectedWords[0];
@@ -76,7 +73,7 @@ export function modifySelectedWordBbox(viewer, side, amount) {
  * @param {boolean} [style.sup]
  */
 export async function modifySelectedWordStyle(viewer, style) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const selectedObjects = _viewer.CanvasSelection.getUiWords();
   if (!selectedObjects || selectedObjects.length === 0) return;
 

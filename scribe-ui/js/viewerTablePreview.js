@@ -1,4 +1,5 @@
 import scribe from '../../scribe.js';
+// Only use `viewerLayoutTable.js` exports after module initialization, because top-level use fails when `viewerLayoutTable.js` is imported first.
 // eslint-disable-next-line import/no-cycle
 import { unlinkTable } from './viewerLayoutTable.js';
 

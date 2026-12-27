@@ -1,4 +1,3 @@
-/* eslint-disable import/no-cycle */
 import scribe from '../scribe.js';
 import { pageMatchIds, search } from './js/viewerSearch.js';
 import {
@@ -35,11 +34,11 @@ import {
 } from './js/viewerFillSign.js';
 import { ensureLayerStyleSheet } from './js/viewerLayerStyles.js';
 import { populateBubbleMark, computePageHighlightHomes, computePageBubbleZoom } from './js/viewerCommentMarks.js';
+import { ScribeViewerState, ScribeViewerOpts, CanvasSelection } from './js/viewerRuntime.js';
 import {
-  ScribeViewerState, ScribeViewerOpts, CanvasSelection,
   registerViewer, unregisterViewer, getActiveViewer, setActiveViewer,
-  getDefaultViewer, getAllViewers, findViewerForTarget,
-} from './js/viewerRuntime.js';
+  getDefaultViewer, getAllViewers, findViewerForTarget, getDefault, setViewerClass,
+} from './js/viewerRegistry.js';
 import { DEBUG_RENDER_SCHED } from '../tess/TessScheduler.js';
 import { parIsFurniture } from '../js/objects/ocrObjects.js';
 
@@ -4748,9 +4747,7 @@ ScribeViewer.getAllFileEntries = getAllFileEntries;
 // Multi-viewer applications should construct their own `new ScribeViewer()` instances and use
 // the instance API directly. Each instance is independent.
 
-function getDefault() {
-  return getDefaultViewer() || new ScribeViewer();
-}
+setViewerClass(ScribeViewer);
 
 ScribeViewer.getDefault = getDefault;
 

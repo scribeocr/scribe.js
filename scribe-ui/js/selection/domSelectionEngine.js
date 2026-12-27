@@ -1,6 +1,6 @@
 import scribe from '../../../scribe.js';
 import { ScribeViewer } from '../../viewer.js';
-import { findViewerForTarget } from '../viewerRuntime.js';
+import { findViewerForTarget } from '../viewerRegistry.js';
 
 /**
  * The invisible-text (DOM) selection engine: word/filler spans plus the browser's native selection.

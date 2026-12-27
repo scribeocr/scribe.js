@@ -1,5 +1,4 @@
-// eslint-disable-next-line import/no-cycle
-import { ScribeViewer } from '../viewer.js';
+import { getDefault } from './viewerRegistry.js';
 import scribe from '../../scribe.js';
 import { parseCitation, resolveCitation } from '../../js/resolveCitation.js';
 import { createSearchClient } from '../library/search/searchClient.js';
@@ -195,7 +194,7 @@ function repaintCitation(viewer, previous) {
  * @returns {Promise<boolean>} Whether this find's matches are the ones painted.
  */
 export async function findText(viewer, text) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const s = _viewer._searchState;
   const { doc } = _viewer;
   const query = text.trim();
@@ -248,7 +247,7 @@ export async function findText(viewer, text) {
  * @returns {Promise<void>}
  */
 export async function goToMatch(viewer, index, { navigate = true, glide = false } = {}) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const s = _viewer._searchState;
   if (!s.matchList.length) {
     s.activeMatch = -1;
@@ -333,7 +332,7 @@ export async function searchDoc(viewer, query, { pageN, navigate = true } = {}) 
  * @returns {Promise<void>}
  */
 export function nextMatch(viewer) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   return goToMatch(_viewer, _viewer._searchState.activeMatch + 1, { glide: true });
 }
 
@@ -343,7 +342,7 @@ export function nextMatch(viewer) {
  * @returns {Promise<void>}
  */
 export function prevMatch(viewer) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const i = _viewer._searchState.activeMatch;
   // With no match active yet, "previous" is the last match, which index -1 wraps to.
   return goToMatch(_viewer, i < 0 ? -1 : i - 1, { glide: true });
@@ -354,25 +353,25 @@ export function prevMatch(viewer) {
  * For multi-viewer code, use `findText(viewer, text)` etc. directly.
  */
 export class search {
-  static get search() { return ScribeViewer.getDefault()._searchState.search; }
+  static get search() { return getDefault()._searchState.search; }
 
-  static set search(v) { ScribeViewer.getDefault()._searchState.search = v; }
+  static set search(v) { getDefault()._searchState.search = v; }
 
-  static get matchList() { return ScribeViewer.getDefault()._searchState.matchList; }
+  static get matchList() { return getDefault()._searchState.matchList; }
 
-  static set matchList(v) { ScribeViewer.getDefault()._searchState.matchList = v; }
+  static set matchList(v) { getDefault()._searchState.matchList = v; }
 
-  static get activeMatch() { return ScribeViewer.getDefault()._searchState.activeMatch; }
+  static get activeMatch() { return getDefault()._searchState.activeMatch; }
 
-  static set activeMatch(v) { ScribeViewer.getDefault()._searchState.activeMatch = v; }
+  static set activeMatch(v) { getDefault()._searchState.activeMatch = v; }
 
-  static findText = (text) => findText(ScribeViewer.getDefault(), text);
+  static findText = (text) => findText(getDefault(), text);
 
-  static goToMatch = (index) => goToMatch(ScribeViewer.getDefault(), index);
+  static goToMatch = (index) => goToMatch(getDefault(), index);
 
-  static nextMatch = () => nextMatch(ScribeViewer.getDefault());
+  static nextMatch = () => nextMatch(getDefault());
 
-  static prevMatch = () => prevMatch(ScribeViewer.getDefault());
+  static prevMatch = () => prevMatch(getDefault());
 }
 
 /**
@@ -384,7 +383,7 @@ export class search {
  * @returns {Promise<ReturnType<import('../../js/containers/scribeDoc.js').ScribeDoc['resolveCitation']>>}
  */
 export async function goToCitation(viewer, text, { highlight = true } = {}) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const doc = _viewer.doc;
   if (!doc) return [];
   if (doc._textReadySettle) {

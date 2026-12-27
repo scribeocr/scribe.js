@@ -1,6 +1,5 @@
 import scribe from '../../scribe.js';
-/* eslint-disable import/no-cycle */
-import { ScribeViewer } from '../viewer.js';
+import { getDefault } from './viewerRegistry.js';
 import { initBitmapWorker } from './bitmapWorkerMain.js';
 import { range } from '../../js/utils/miscUtils.js';
 import { SKIPPED, DEBUG_RENDER_SCHED } from '../../tess/TessScheduler.js';
@@ -227,7 +226,7 @@ export class ViewerImageCache {
   }
 
   _viewer() {
-    return this.viewer || ScribeViewer.getDefault();
+    return this.viewer || getDefault();
   }
 
   /**

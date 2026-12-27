@@ -1,11 +1,10 @@
 import scribe from '../../scribe.js';
 import { nativeTextForPage } from '../../js/textEdits.js';
 import { resolveReplacementChar } from '../../js/pdf/glyphResolve.js';
-// eslint-disable-next-line import/no-cycle
-import { ScribeViewer } from '../viewer.js';
+import { getDefault, getAllViewers } from './viewerRegistry.js';
+// Only use `viewerReadings.js` exports after module initialization, because top-level use fails when `viewerReadings.js` is imported first.
 // eslint-disable-next-line import/no-cycle
 import { readingsListSync } from './viewerReadings.js';
-// eslint-disable-next-line import/no-cycle
 import { invalidateFillTargets } from './viewerFillSign.js';
 
 /**
@@ -14,7 +13,7 @@ import { invalidateFillTargets } from './viewerFillSign.js';
  * @param {UiText} itext
  */
 function getViewer(itext) {
-  return itext.viewer || ScribeViewer.getDefault();
+  return itext.viewer || getDefault();
 }
 
 /**
@@ -142,7 +141,7 @@ export class UiText {
     markupType = null, markupColor = null, markupOpacity = 1, markupGroupId = null, markupComment = '',
     viewer, dom = true,
   }) {
-    const _viewer = viewer || ScribeViewer.getDefault();
+    const _viewer = viewer || getDefault();
     ensureWordStyleSheet();
 
     // In the table preview a word draws with the document's own embedded font once its program has settled and covers the text.
@@ -1162,7 +1161,7 @@ export class UiOcrWord extends UiText {
    * This should be called when any word is selected, after adding them to the selection.
    */
   static updateUI = () => {
-    for (const viewer of ScribeViewer.getAllViewers()) readingsListSync(viewer);
+    for (const viewer of getAllViewers()) readingsListSync(viewer);
   };
 
   /**

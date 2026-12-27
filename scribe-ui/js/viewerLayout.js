@@ -1,8 +1,5 @@
-/* eslint-disable import/no-cycle */
 import scribe from '../../scribe.js';
-import {
-  ScribeViewer,
-} from '../viewer.js';
+import { getDefault } from './viewerRegistry.js';
 import { UiText } from './viewerWordObjects.js';
 import {
   UiLayout, UiControlLine, makeDraggable,
@@ -363,7 +360,7 @@ export function setLayoutBoxInclusionRuleClick(viewer, rule) {
  */
 export const mergeDataTables = (tables) => {
   if (!tables || tables.length < 2) return;
-  const viewer = ScribeViewer.getDefault();
+  const viewer = getDefault();
   if (!checkDataTablesAdjacent(tables, viewer)) return;
 
   const tableFirst = tables[0];

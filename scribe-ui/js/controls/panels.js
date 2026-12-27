@@ -1,7 +1,7 @@
 // Page-area frame elements shared by the viewer and editor apps: the page-thumbnails rail and the custom overlay scrollbars.
 // Both are positioned over the viewer and driven by the stage.
 import { makeIconButton } from './toolbar.js';
-import { viewerClaimsKeystroke, findViewerForTarget } from '../viewerRuntime.js';
+import { viewerClaimsKeystroke, findViewerForTarget } from '../viewerRegistry.js';
 import { handleKeyboardEvent } from '../viewerShortcuts.js';
 import { installPageReorder, REORDER_SLIDE_MS } from './pageReorder.js';
 import { textMarkupPathData } from '../viewerHighlights.js';

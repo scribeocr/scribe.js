@@ -1,5 +1,4 @@
-// eslint-disable-next-line import/no-cycle
-import { ScribeViewer } from '../viewer.js';
+import { getDefault, getActiveViewer } from './viewerRegistry.js';
 import scribe from '../../scribe.js';
 import { UiText, UiOcrWord } from './viewerWordObjects.js';
 import { nativeTextForPage } from '../../js/textEdits.js';
@@ -34,7 +33,7 @@ const scrollIntoView = (viewer, kw, from = null) => {
  * @param {import('../viewer.js').ScribeViewer} viewer
  */
 export function selectNextWord(viewer) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const edited = UiText.inputWord instanceof UiOcrWord ? UiText.inputWord : null;
   if (UiText.inputRemove) UiText.inputRemove();
   const words = _viewer.getUiWords();
@@ -68,7 +67,7 @@ export function selectNextWord(viewer) {
  * @param {import('../viewer.js').ScribeViewer} viewer
  */
 export function selectPrevWord(viewer) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const edited = UiText.inputWord instanceof UiOcrWord ? UiText.inputWord : null;
   if (UiText.inputRemove) UiText.inputRemove();
   const words = _viewer.getUiWords();
@@ -142,7 +141,7 @@ export function wordsToCheck(doc) {
  * @param {1|-1} dir
  */
 export async function selectNextToCheck(viewer, dir) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   if (!_viewer.doc) return;
   // Commit any open word edit before building the list, because a text change raises the word's confidence to 100 and removes it from wordsToCheck.
   const edited = UiText.inputWord instanceof UiOcrWord ? UiText.inputWord : null;
@@ -185,7 +184,7 @@ export async function selectNextToCheck(viewer, dir) {
  * @param {boolean} selectMultiple
  */
 export function selectRightWord(viewer, selectMultiple = false) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const words = _viewer.getUiWords();
   let selectedWord;
   if (selectMultiple) {
@@ -235,7 +234,7 @@ export function selectRightWord(viewer, selectMultiple = false) {
  * @param {boolean} selectMultiple
  */
 export function selectLeftWord(viewer, selectMultiple = false) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const words = _viewer.getUiWords();
 
   let selectedWord;
@@ -285,7 +284,7 @@ export function selectLeftWord(viewer, selectMultiple = false) {
  * @param {import('../viewer.js').ScribeViewer} viewer
  */
 export function selectAboveWord(viewer) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const words = _viewer.getUiWords();
   const selectedWords = _viewer.CanvasSelection.getUiWords();
   if (selectedWords.length === 0) return;
@@ -329,7 +328,7 @@ export function selectAboveWord(viewer) {
  * @param {import('../viewer.js').ScribeViewer} viewer
  */
 export function selectBelowWord(viewer) {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   const words = _viewer.getUiWords();
   const selectedWords = _viewer.CanvasSelection.getUiWords();
   if (selectedWords.length === 0) return;
@@ -376,7 +375,7 @@ export function selectBelowWord(viewer) {
  * @param {KeyboardEvent} event
  */
 export function handleKeyboardEvent(viewer, event) {
-  const _viewer = viewer || ScribeViewer.getActiveViewer() || ScribeViewer.getDefault();
+  const _viewer = viewer || getActiveViewer() || getDefault();
   if (!_viewer) return;
   const activeElem = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   // The scan peek is Ctrl+Space, plus Option+Space on a Mac, where macOS claims Ctrl+Space for switching input sources.

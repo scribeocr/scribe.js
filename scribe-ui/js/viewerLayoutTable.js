@@ -1,12 +1,11 @@
-/* eslint-disable import/no-cycle */
 import scribe from '../../scribe.js';
-import {
-  ScribeViewer,
-} from '../viewer.js';
+import { getDefault } from './viewerRegistry.js';
 import {
   UiLayout, UiControlLine, makeDraggable, getLayoutViewer,
 } from './viewerLayoutBox.js';
 
+// Only use `viewerTablePreview.js` exports after module initialization, because top-level use fails when `viewerTablePreview.js` is imported first.
+// eslint-disable-next-line import/no-cycle
 import { applyTablePreview } from './viewerTablePreview.js';
 
 // A literal rather than the accent token, because the table overlay draws over the always-white page.
@@ -665,7 +664,7 @@ export class UiDataTable {
   // eslint-disable-next-line default-param-last
   constructor(pageObj, layoutDataTable, lockColumns = true, viewer) {
     /** @type {import('../viewer.js').ScribeViewer} */
-    this.viewer = viewer || ScribeViewer.getDefault();
+    this.viewer = viewer || getDefault();
     // The `columns` array is expected to be sorted left to right in other code.
     this.layoutBoxesArr = Object.values(layoutDataTable.boxes).sort((a, b) => a.coords.left - b.coords.left);
 
@@ -1091,7 +1090,7 @@ const getAdjacentTables = (viewer, table) => {
  * @param {import('../viewer.js').ScribeViewer} [viewer]
  */
 export const checkDataTablesAdjacent = (dataTables, viewer) => {
-  const _viewer = viewer || ScribeViewer.getDefault();
+  const _viewer = viewer || getDefault();
   for (let i = 0; i < dataTables.length - 1; i++) {
     const table = dataTables[i];
     const tableNext = dataTables[i + 1];

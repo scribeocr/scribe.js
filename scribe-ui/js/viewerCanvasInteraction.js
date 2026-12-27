@@ -1,9 +1,6 @@
-/* eslint-disable import/no-cycle */
 import scribe from '../../scribe.js';
 import { shortcutLabel } from './platform.js';
-import {
-  ScribeViewer,
-} from '../viewer.js';
+import { getDefault } from './viewerRegistry.js';
 import {
   addLayoutBox,
   addLayoutDataTable,
@@ -381,7 +378,7 @@ const createContextMenuHTML = () => {
 // time). When opened we store the owning viewer on `_menuViewer` and click handlers act on it.
 /** @type {?import('../viewer.js').ScribeViewer} */
 let _menuViewer = null;
-function mv() { return _menuViewer || ScribeViewer.getDefault(); }
+function mv() { return _menuViewer || getDefault(); }
 
 /** @param {number} i */
 const readingClick = (i) => {

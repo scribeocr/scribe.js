@@ -1,4 +1,3 @@
-/* eslint-disable import/no-cycle */
 import { UiOcrWord } from './viewerWordObjects.js';
 import {
   bboxToPageSpace, quadsOuterBox, textMarkupContainsPoint, textMarkupQuads,

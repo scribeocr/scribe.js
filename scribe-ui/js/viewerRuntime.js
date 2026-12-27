@@ -1,7 +1,9 @@
-/* eslint-disable import/no-cycle */
 import { UiDataColumn, UiRegion } from './viewerLayout.js';
 import { handleKeyboardEvent } from './viewerShortcuts.js';
 import { readingsListSync } from './viewerReadings.js';
+import {
+  getAllViewers, getActiveViewer, setActiveViewer, getDefaultViewer, findViewerForTarget, viewerClaimsKeystroke,
+} from './viewerRegistry.js';
 
 /** Per-viewer transient UI state (page index, options). */
 export class ScribeViewerState {
@@ -127,7 +129,7 @@ export class ScribeViewerOpts {
 
   set enableReadingsList(v) {
     this._enableReadingsList = v;
-    for (const viewer of _allViewers) if (viewer.opt === this) readingsListSync(viewer);
+    for (const viewer of getAllViewers()) if (viewer.opt === this) readingsListSync(viewer);
   }
 }
 
@@ -287,92 +289,17 @@ export class CanvasSelection {
   }
 }
 
-/** Registry of all live viewer instances. Used to route document-level events to the right viewer. */
-const _allViewers = new Set();
-
-// Tracks the most recently interacted-with viewer.
-// Keyboard shortcuts fire at the document level (no spatial target), so they route to this viewer.
-/** @type {?import('../viewer.js').ScribeViewer} */
-let _activeViewer = null;
-
-/** @type {?import('../viewer.js').ScribeViewer} */
-let _defaultViewer = null;
-
-/** @returns {Set<import('../viewer.js').ScribeViewer>} */
-export const getAllViewers = () => _allViewers;
-
-/** @returns {?import('../viewer.js').ScribeViewer} */
-export const getActiveViewer = () => _activeViewer;
-
-/** @param {?import('../viewer.js').ScribeViewer} v */
-export const setActiveViewer = (v) => { _activeViewer = v; };
-
-/** @returns {?import('../viewer.js').ScribeViewer} */
-export const getDefaultViewer = () => _defaultViewer;
-
-/** @param {?import('../viewer.js').ScribeViewer} v */
-export const setDefaultViewer = (v) => { _defaultViewer = v; };
-
-/**
- * Register a newly constructed viewer, making it the default if none exists yet.
- * @param {import('../viewer.js').ScribeViewer} v
- */
-export const registerViewer = (v) => {
-  _allViewers.add(v);
-  if (!_defaultViewer) _defaultViewer = v;
-};
-
-/**
- * Remove a destroyed viewer from the registry, clearing it as the active/default viewer if it held either role.
- * @param {import('../viewer.js').ScribeViewer} v
- */
-export const unregisterViewer = (v) => {
-  _allViewers.delete(v);
-  if (_defaultViewer === v) _defaultViewer = null;
-  if (_activeViewer === v) _activeViewer = null;
-};
-
-/**
- * Find the viewer whose element contains the given DOM node.
- * Used by document-level event listeners to route events to the right viewer.
- * @param {Node} target
- * @returns {?import('../viewer.js').ScribeViewer}
- */
-export function findViewerForTarget(target) {
-  for (const v of _allViewers) {
-    if (v.elem && v.elem.contains(target)) return v;
-  }
-  return null;
-}
-
-/**
- * Return whether a document-level keystroke belongs to `viewer`.
- * `rootElem` defaults to `viewer.elem` and can be widened to an outer container that includes the viewer's surrounding controls.
- * @param {?import('../viewer.js').ScribeViewer} viewer
- * @param {KeyboardEvent} event
- * @param {?Element} [rootElem]
- * @returns {boolean}
- */
-export function viewerClaimsKeystroke(viewer, event, rootElem = viewer?.elem ?? null) {
-  if (!viewer || viewer.opt.keyboardScope === 'off') return false;
-  const target = event.target instanceof Node ? event.target : null;
-  if (target && rootElem && rootElem.contains(target)) return true;
-  if (viewer.opt.keyboardScope === 'global') return (_activeViewer || _defaultViewer) === viewer;
-  if (target && target !== document.body && target !== document.documentElement) return false;
-  return _activeViewer === viewer;
-}
-
 // Document-level event listeners.
 // These fire at the document level (not per-viewer) because the canvas may be obscured by HTML
 // overlay text. We dispatch each event to the viewer whose element contains the target.
 
 document.addEventListener('mouseup', () => {
-  for (const v of _allViewers) v.stopAutoScroll();
+  for (const v of getAllViewers()) v.stopAutoScroll();
 });
 
 // Track the cursor at the document level while autoscrolling.
 document.addEventListener('mousemove', (event) => {
-  for (const v of _allViewers) {
+  for (const v of getAllViewers()) {
     if (v.autoScroll.active) {
       v.autoScroll.pointerX = event.clientX;
       v.autoScroll.pointerY = event.clientY;
@@ -382,12 +309,12 @@ document.addEventListener('mousemove', (event) => {
 
 // If the window loses focus while the middle button is held, the mouseup never arrives.
 window.addEventListener('blur', () => {
-  for (const v of _allViewers) v.stopAutoScroll();
+  for (const v of getAllViewers()) v.stopAutoScroll();
 });
 
 document.addEventListener('mouseover', (event) => {
   if (event.relatedTarget === null && !(event.buttons & 4)) {
-    for (const v of _allViewers) v.stopAutoScroll();
+    for (const v of getAllViewers()) v.stopAutoScroll();
   }
 });
 
@@ -450,7 +377,7 @@ document.addEventListener('mousedown', (event) => {
   const v = findViewerForTarget(event.target);
   if (v) {
     // Interacting with a viewer makes it the active one (the target of body-level keystrokes).
-    _activeViewer = v;
+    setActiveViewer(v);
     if (v.doc.pageMetrics.length > 0 && event.button === 1) {
       if (v.state.displayMode === 'invis' || !v.opt.middleClickPan) v.startAutoScroll(event);
       else v.startDrag(event);
@@ -460,9 +387,10 @@ document.addEventListener('mousedown', (event) => {
   // The click landed outside every viewer canvas.
   // A `'focused'`-scope viewer stops claiming body-level keystrokes unless the click landed on its own controls (toolbar, etc.).
   // A `'global'`-scope viewer keeps the page, matching a full-screen app.
-  if (_activeViewer && _activeViewer.opt.keyboardScope === 'focused') {
-    const outer = _activeViewer.outerElem;
-    if (!(outer instanceof HTMLElement && outer.contains(event.target))) _activeViewer = null;
+  const activeViewer = getActiveViewer();
+  if (activeViewer && activeViewer.opt.keyboardScope === 'focused') {
+    const outer = activeViewer.outerElem;
+    if (!(outer instanceof HTMLElement && outer.contains(event.target))) setActiveViewer(null);
   }
 });
 
@@ -477,6 +405,6 @@ document.addEventListener('keydown', (event) => {
   // The keystroke originates outside every viewer. A focused host control such as an input or button must never be hijacked,
   // so only the bare document body (meaning nothing in particular is focused) may route to a viewer.
   if (event.target !== document.body && event.target !== document.documentElement) return;
-  const v = _activeViewer || _defaultViewer;
+  const v = getActiveViewer() || getDefaultViewer();
   if (viewerClaimsKeystroke(v, event)) handleKeyboardEvent(v, event);
 });

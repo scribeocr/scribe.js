@@ -1,8 +1,5 @@
 import scribe from '../../scribe.js';
-// eslint-disable-next-line import/no-cycle
-import {
-  ScribeViewer,
-} from '../viewer.js';
+import { getDefault } from './viewerRegistry.js';
 import { UiText } from './viewerWordObjects.js';
 
 export const colColorsHex = ['#287bb5', '#19aa9a', '#099b57'];
@@ -50,7 +47,7 @@ export function makeDraggable(el, viewer, n, {
 
 /** Resolve the viewer for a layout object. Falls back to the default for backward compat. */
 export function getLayoutViewer(obj) {
-  return obj?.viewer || obj?.uiRegion?.viewer || obj?.uiTable?.viewer || ScribeViewer.getDefault();
+  return obj?.viewer || obj?.uiRegion?.viewer || obj?.uiTable?.viewer || getDefault();
 }
 
 /**
@@ -79,7 +76,7 @@ export class UiLayout {
    *    Falls back to the default viewer when omitted.
    */
   constructor(layoutBox, viewer) {
-    const _viewer = viewer || ScribeViewer.getDefault();
+    const _viewer = viewer || getDefault();
     const origX = layoutBox.coords.left;
     const origY = layoutBox.coords.top;
     const width = layoutBox.coords.right - layoutBox.coords.left;
