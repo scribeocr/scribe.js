@@ -1,5 +1,6 @@
 import { scribeDocDefaults } from '../containers/scribeDocDefaults.js';
-import { calcWordMetrics } from '../utils/fontUtils.js';
+import { GlobalFonts } from '../containers/fontContainer.js';
+import { addLigatures, calcWordMetrics, subsetFont } from '../utils/fontUtils.js';
 import ocr, {
   clonePage, isNoteLeader, parIsFurniture, parMarkerInText, splitNoteReference,
 } from '../objects/ocrObjects.js';
@@ -10,6 +11,10 @@ import { calcBoxOverlap } from '../utils/miscUtils.js';
 import { bytesToDataUrl } from '../utils/imageUtils.js';
 
 const formatNum = (num) => (num.toFixed(5).replace(/\.?0+$/, ''));
+
+// Package release that matches the current `fonts/all` files for CDN font links.
+// `npm version` updates this constant automatically when a font changes.
+const FONTS_RELEASE = '0.19.5';
 
 const LINE_END_HYPHEN_RE = /[-‐­]$/;
 
@@ -185,7 +190,7 @@ const makeSmallCapsDivs = (text, fontSizeHTMLSmallCaps) => {
 /**
  * Write pages as an HTML body fragment and CSS rules without document wrapper tags or `@font-face` declarations.
  * @param {Omit<Parameters<typeof writeHtmlChunks>[0], 'embedFonts' | 'htmlFitWindow' | 'fragment'>} params
- * @returns {{body: string, style: string, fontsUsed: Set<FontContainerFont>, title?: string}}
+ * @returns {{body: string, style: string, fontsUsed: Map<FontContainerFont, Set<string>>, title?: string}}
  */
 export function writeHtmlFragment(params) {
   const chunks = writeHtmlChunks({ ...params, fragment: true });
@@ -226,12 +231,13 @@ export function writeHtmlFragment(params) {
  * @param {boolean} [params.gatherNotes=true] - Collect footnotes and endnotes into linked note sections in `reflowText` mode.
  * @param {boolean} [params.notesPerPage=false] - Emit each page's gathered notes after that page's body blocks.
  * @param {('page'|'sequential')} [params.noteNumbers='page'] - Keep printed labels on numeric notes for `'page'`, or renumber them sequentially in reference order for `'sequential'`.
- * @param {boolean} [params.embedFonts] - Inline `@font-face` sources as base64 `data:` URIs when `true`, or link to the CDN when `false`.
+ * @param {boolean} [params.embedFonts] - Inline the built-in fonts as base64 `data:` URIs when `true`, or link them to the CDN when `false`.
+ *    Other fonts are always inlined as subsets containing only the characters used.
  *    Defaults to `scribeDocDefaults.embedFonts`.
  * @param {boolean} [params.htmlFitWindow=false] - Add a CSS rule scaling positioned pages down to fit narrower viewports.
  * @param {boolean} [params.fragment=false] - Yield only inner body markup, omitting the document head, `@font-face` declarations, and wrapper tags.
  * @param {?import('../containers/scribeDoc.js').ScribeDoc} [params.doc=null] - Owning document for progress reporting.
- * @returns {Generator<string, {style: string, fontsUsed: Set<FontContainerFont>, title?: string}, void>}
+ * @returns {Generator<string, {style: string, fontsUsed: Map<FontContainerFont, Set<string>>, title?: string}, void>}
  */
 export function* writeHtmlChunks({
   ocrPages, images, layoutPageArr = null, annotations = null, pageArr = null, minpage = 0, maxpage = -1,
@@ -253,8 +259,8 @@ export function* writeHtmlChunks({
   fragment = false,
   doc = null,
 }) {
-  /** @type {Set<FontContainerFont>} */
-  const fontsUsed = new Set();
+  /** @type {Map<FontContainerFont, Set<string>>} Maps each used font to the text strings rendered in it. */
+  const fontsUsed = new Map();
   const fonts = docFonts;
   const pageMetricsArr = pageMetrics;
 
@@ -278,10 +284,34 @@ export function* writeHtmlChunks({
       styleStr += `  body {\n    zoom:min(1, tan(atan2(calc(100vw - 20px), ${widest}px)));\n  }\n`;
     }
 
-    for (const fontI of fontsUsed) {
+    for (const [fontI, texts] of fontsUsed) {
+      const builtIn = GlobalFonts.raw?.[fontI.family]?.[fontI.style] === fontI;
       let fontSrc;
-      if (embedFonts) {
-        const fontBytes = new Uint8Array(fontI.src);
+      if (embedFonts || !builtIn) {
+        let fontBuffer = fontI.src;
+        if (!builtIn) {
+          const { opentype } = fontI;
+          const letters = [...new Set([...texts].join(''))];
+          const subset = subsetFont(opentype, letters);
+          // `subsetFont` strips OS/2 line metrics and kerning, so restore both to match the computed word positions.
+          subset.tables.os2 = opentype.tables.os2;
+          /** @type {Map<string, ?number>} */
+          const subsetIndexes = new Map(letters.map((letter) => [letter, subset.charToGlyphIndex(letter)]));
+          /** @type {Object<string, number>} */
+          const kerningPairs = {};
+          for (const text of texts) {
+            for (let i = 1; i < text.length; i++) {
+              const left = subsetIndexes.get(text[i - 1]);
+              const right = subsetIndexes.get(text[i]);
+              if (!left || !right) continue;
+              const kern = opentype.getKerningValue(opentype.charToGlyph(text[i - 1]), opentype.charToGlyph(text[i]));
+              if (kern) kerningPairs[`${left},${right}`] = kern;
+            }
+          }
+          subset.kerningPairs = kerningPairs;
+          fontBuffer = subset.toArrayBuffer();
+        }
+        const fontBytes = new Uint8Array(fontBuffer);
         const isWoff = fontBytes[0] === 0x77 && fontBytes[1] === 0x4F
           && fontBytes[2] === 0x46 && fontBytes[3] === 0x46;
         const fontMime = isWoff ? 'font/woff' : 'font/ttf';
@@ -299,10 +329,8 @@ export function* writeHtmlChunks({
         }
 
         fontSrc = `url('data:${fontMime};base64,${fontBase64}')`;
-      } else if (docFonts.added?.[fontI.family]) {
-        continue;
       } else {
-        const cdnPath = 'https://cdn.jsdelivr.net/npm/scribe.js-ocr@0.8.0/fonts/all/';
+        const cdnPath = `https://cdn.jsdelivr.net/npm/scribe.js-ocr@${FONTS_RELEASE}/fonts/all/`;
         let styleTitleCase = 'Regular';
         if (fontI.style === 'italic') {
           styleTitleCase = 'Italic';
@@ -311,7 +339,7 @@ export function* writeHtmlChunks({
         } else if (fontI.style === 'boldItalic') {
           styleTitleCase = 'BoldItalic';
         }
-        fontSrc = `url('${cdnPath}${fontI.family}-${styleTitleCase}.woff')`;
+        fontSrc = `url('${cdnPath}${fontI.family === 'Gothic' ? 'URWGothicBook' : fontI.family}-${styleTitleCase}.woff')`;
       }
 
       styleStr += `  @font-face {
@@ -768,7 +796,16 @@ export function* writeHtmlChunks({
     for (const g of pageArr) {
       for (const lineObj of ocrPages[g]?.lines || []) {
         for (const wordObj of lineObj.words) {
-          if (wordObj && wordObj.text && (!wordIds || wordIds.includes(wordObj.id))) fontsUsed.add(docFonts.getWordFont(wordObj));
+          if (!wordObj || !wordObj.text || (wordIds && !wordIds.includes(wordObj.id))) continue;
+          const { smallCaps } = wordObj.style;
+          const text = addLigatures(wordObj, docFonts, { ligatures }).join('');
+          const segments = smallCaps ? null : ocr.getWordStyleSegments(wordObj);
+          for (const { start, end, style } of segments || [{ start: 0, end: text.length, style: wordObj.style }]) {
+            const fontI = docFonts.getFont(style, wordObj.lang);
+            const texts = fontsUsed.get(fontI) || new Set();
+            const part = text.slice(start, end);
+            fontsUsed.set(fontI, texts.add(smallCaps ? part + part.toUpperCase() : part));
+          }
         }
       }
     }
@@ -910,8 +947,6 @@ export function* writeHtmlChunks({
             charSpacing, leftSideBearing, rightSideBearing, fontSize, charArr, advanceArr, kerningArr, font,
           } = calcWordMetrics(wordObj, docFonts, 0, { ligatures, kerning });
 
-          fontsUsed.add(font);
-
           const wordStr = charArr.join('');
 
           const charSpacingHTML = charSpacing * scale;
@@ -962,7 +997,8 @@ export function* writeHtmlChunks({
             if (styleSegments) {
               innerHTML = styleSegments.map((segment) => {
                 const fontSegment = docFonts.getFont(segment.style, wordObj.lang);
-                return `<span style="font-style:${fontSegment.fontFaceStyle};font-weight:${fontSegment.fontFaceWeight};">${ocr.escapeXml(wordStr.slice(segment.start, segment.end))}</span>`;
+                const family = fontSegment.fontFaceName === font.fontFaceName ? '' : `font-family:${fontSegment.fontFaceName};`;
+                return `<span style="${family}font-style:${fontSegment.fontFaceStyle};font-weight:${fontSegment.fontFaceWeight};">${ocr.escapeXml(wordStr.slice(segment.start, segment.end))}</span>`;
               }).join('');
             } else {
               innerHTML = ocr.escapeXml(wordStr);

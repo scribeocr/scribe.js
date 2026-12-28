@@ -41,7 +41,8 @@
     "test:module:browser:firefox": "vitest run --project=firefox",
     "test:module:browser:all": "vitest run --project=chrome --project=firefox",
     "test:module:all": "vitest run",
-    "test:cli": "vitest run --project=node tests/cli/cli.spec.js"
+    "test:cli": "vitest run --project=node tests/cli/cli.spec.js",
+    "version": "node dev/pinFontRelease.js"
   },
   "bin": {
     "scribe": "cli/scribe.js"
@@ -64,5 +65,10 @@
     "eslint-config-airbnb-base": {
       "eslint": "$eslint"
     }
+  },
+  "linkedFonts": {
+    "release": "0.19.5",
+    "sha256": "6c15f4e103dbfedbf19e1dd3ac17167bd6d392523a28ec8dfe901a2436662bc5",
+    "checkedAt": "0.20.0"
   }
 }

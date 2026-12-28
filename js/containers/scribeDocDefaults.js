@@ -111,7 +111,8 @@ export const scribeDocDefaults = {
   convertDupSourceTextToPaths: false,
 
   /**
-   * Embed fonts inline (base64 `data:` URIs) in HTML exports instead of referencing the jsDelivr CDN.
+   * Embed the built-in fonts inline (base64 `data:` URIs) in HTML exports instead of referencing the jsDelivr CDN.
+   * Other fonts are always embedded as subsets containing only the characters used.
    */
   embedFonts: false,
 

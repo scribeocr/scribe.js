@@ -3,11 +3,13 @@ import {
 } from 'vitest';
 import scribe from '../../scribe.js';
 import { writeHtmlFragment } from '../../js/export/writeHtml.js';
-import { ASSETS_PATH, LANG_PATH } from './_paths.js';
+import { ASSETS_PATH, LANG_PATH, readAssetBytes } from './_paths.js';
 import { docPages } from './_pages.js';
 
 scribe.opt.workerN = 1;
 scribe.opt.langPath = LANG_PATH;
+
+const isNode = typeof process !== 'undefined' && process.versions && process.versions.node;
 
 // Using arrow functions breaks references to `this`.
 
@@ -19,8 +21,15 @@ describe('Check export for .html files.', () => {
     const cdnHtml = /** @type {string} */ (await doc.exportData('html', { displayMode: 'proof' }));
     const cdnFaceCount = (cdnHtml.match(/@font-face/g) || []).length;
     expect(cdnFaceCount).toBe(1);
-    expect(cdnHtml).toContain("src: url('https://cdn.jsdelivr.net/npm/scribe.js-ocr@0.8.0/fonts/all/NimbusSans-Regular.woff')");
+    const { version, linkedFonts } = JSON.parse(new TextDecoder().decode(await readAssetBytes(`${ASSETS_PATH}/../../package.json`)));
+    const cdnFonts = `https://cdn.jsdelivr.net/npm/scribe.js-ocr@${linkedFonts.release}/fonts/all`;
+    expect(cdnHtml, 'an exported file links the fonts of another release than package.json records').toContain(`src: url('${cdnFonts}/NimbusSans-Regular.woff')`);
     expect(cdnHtml).not.toContain('data:font/');
+    if (isNode) {
+      const { linkedFontsDigest } = await import('../../dev/pinFontRelease.js');
+      const stale = linkedFontsDigest() !== linkedFonts.sha256 && version !== linkedFonts.checkedAt;
+      expect(stale, 'the version was raised without `npm version` after a font changed, so exported files link the old fonts').toBe(false);
+    }
 
     // Opt-in: a self-contained file that opens offline / from `file://` with no remote URL.
     const embeddedHtml = /** @type {string} */ (await doc.exportData('html', {
@@ -72,9 +81,40 @@ describe('Check export for .html files.', () => {
     expect(bracketHtml, 'angle brackets in a small-caps word are written as a tag').toContain('>D&lt;E&gt;F</span>');
     expect(bracketHtml, 'angle brackets in a word with mixed styles are written as a tag').toContain('>&lt;H&gt;I</span>');
     expect(bracketHtml, 'a quote in a word id ends its attribute').toContain(' id="word&quot;1"');
+    expect(bracketHtml, 'a file does not declare the bold font that only part of a word is drawn in').toContain(`src: url('${cdnFonts}/NimbusSans-Bold.woff')`);
     const bracketParams = { ...fragmentParams, ocrPages: docPages(doc), parIds: true };
     expect(writeHtmlFragment(bracketParams).body, 'a quote in a paragraph id ends its attribute in the page view').toContain(' data-par="par&quot;2"');
     expect(writeHtmlFragment({ ...bracketParams, reflowText: true }).body, 'a quote in a paragraph id ends its attribute in the reflowed view').toContain(' data-par="par&quot;2"');
+
+    const { lines } = line.page;
+    for (const word of lines[0].words) word.style.font = 'Gothic';
+    const addedSrc = /** @type {ArrayBuffer} */ ((await readAssetBytes(`${ASSETS_PATH}/../../fonts/fallback/NotoSansHebrew-Regular.ttf`)).buffer);
+    const { family } = await doc.addFont(addedSrc);
+    for (const word of lines[7].words) word.style.font = family;
+    lines[7].words[2].styleRuns = [{ i: 1, style: { italic: true } }];
+    const fontsHtml = /** @type {string} */ (await doc.exportData('html', { displayMode: 'proof' }));
+    const fontsFragment = writeHtmlFragment({ ...fragmentParams, ocrPages: /** @type {Array<OcrPage>} */ (docPages(doc)) });
+    expect(fontsHtml, 'the preview of a document with an added font is not what its exported file shows').toContain(`<body>\n${fontsFragment.body}</body>`);
+    expect(fontsHtml, 'Gothic is linked under a file name that does not exist').toContain(`src: url('${cdnFonts}/URWGothicBook-Regular.woff')`);
+    expect(fontsHtml, 'part of a word is not drawn in the font that stands in for a style its own font lacks')
+      .toContain('<span style="font-family:NimbusSans;font-style:italic;font-weight:normal;">umped</span>');
+    expect(fontsHtml, 'a file does not declare the font that stands in for a missing style').toContain(`src: url('${cdnFonts}/NimbusSans-Italic.woff')`);
+
+    const [, addedUrl, addedBase64] = /'Noto_20_Sans_20_Hebrew d\d+';[^}]+(url\('data:font\/ttf;base64,([^']+)'\))/.exec(fontsHtml) || [];
+    expect(typeof addedUrl, 'a file with linked fonts does not hold the font the document added').toBe('string');
+    const added = new DataView(Uint8Array.from(atob(addedBase64), (c) => c.charCodeAt(0)).buffer);
+    /** @type {Object<string, number>} */
+    const tableOffsets = {};
+    for (let i = 12; i < 12 + 16 * added.getUint16(4); i += 16) {
+      tableOffsets[String.fromCharCode(...new Uint8Array(added.buffer, i, 4))] = added.getUint32(i + 8);
+    }
+    expect(added.getUint16(tableOffsets.maxp + 4), 'a file holds other letters of the added font than the ones it uses').toBe(21);
+    expect([added.getUint16(tableOffsets['OS/2'] + 74), added.getUint16(tableOffsets['OS/2'] + 76)], 'the added font lost the line metrics that placed its lines').toEqual([1068, 292]);
+    expect('GPOS' in tableOffsets, 'the added font lost the kerning that spaced its words').toBe(true);
+    if (!isNode) {
+      const face = await new FontFace('added', addedUrl).load().catch(() => null);
+      expect(face?.status, 'the browser refuses the part of the added font a file holds').toBe('loaded');
+    }
 
     await doc.clear();
   });

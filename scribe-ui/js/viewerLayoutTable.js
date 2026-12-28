@@ -915,7 +915,8 @@ export class UiDataColumn extends UiLayout {
     this.uiTable = uiTable;
     this.draggable(false);
 
-    /* These listeners are element-level because the shell runs with `enableCanvasSelection` off, so the viewport's click-select pipeline never fires here.
+    /* These listeners are element-level because the viewer app runs with `enableCanvasSelection` off, so `mouseupFunc2` never selects there.
+       With it on, `mouseupFunc2` leaves a press and release on one column to them.
        In the preview a press selects the cell under the pointer, never the page-view column selection, whose tint would read as a range that Ctrl+C does not copy.
        Running on pointerdown and seeding a drag anchor lets a press on a non-active table sweep into a cell range in one gesture, across the re-render that replaces this element mid-press.
        The click path stays for the synthetic clicks the context menu forwards here. */
@@ -983,6 +984,7 @@ export class UiDataColumn extends UiLayout {
         if (next.length === selected.length) next.push(this);
         this.viewer.CanvasSelection.deselectAll();
         this.viewer.CanvasSelection.selectLayoutBoxes(next);
+        UiLayout.updateUI();
         return;
       }
       const sameTableSel = selected.filter((c) => c.layoutBox.table.id === tableId);
@@ -992,17 +994,20 @@ export class UiDataColumn extends UiLayout {
         const hi = Math.max(...xs);
         this.viewer.CanvasSelection.deselectAll();
         this.viewer.CanvasSelection.selectLayoutBoxes(this.uiTable.columns.filter((c) => c.x() >= lo && c.x() <= hi));
+        UiLayout.updateUI();
         return;
       }
       if (this.viewer.state.activeTableId === tableId) {
         this.viewer.CanvasSelection.deselectAll();
         this.viewer.CanvasSelection.selectLayoutBoxes([this]);
+        UiLayout.updateUI();
         return;
       }
       setActiveTable(this.viewer, tableId);
       pulseTable(this.viewer, this.layoutBox.table);
       this.viewer.CanvasSelection.selectLayoutBoxesById([this.layoutBox.id]);
       this.viewer.layoutTablesEdited(pageN);
+      UiLayout.updateUI();
     });
 
     this.select = () => {

@@ -737,6 +737,18 @@ export class ScribeViewer {
     /** Whether the last press began in the open word editor. */
     this._pressInWordEditor = false;
 
+    /**
+     * The mode at the last press.
+     * On Windows, button release resets `mode` before the context menu event fires.
+     */
+    this._pressMode = 'select';
+
+    /**
+     * Whether the last press fired a `contextmenu` event with Control held.
+     * On macOS, Control-click opens the context menu with the primary button.
+     */
+    this._controlClick = false;
+
     /** @param {*} event */
     this.interactionCallback = (event) => {};
     /** @param {boolean} deselect */
@@ -2418,8 +2430,14 @@ export class ScribeViewer {
     // `contextMenuFunc` lazily builds the shared menu, then shows only the actions that apply
     // (none on a read-only viewer, where it returns before suppressing the browser's own menu).
     scrollContainer.addEventListener('contextmenu', (event) => {
+      this._controlClick = event.ctrlKey;
       if ((this.useCustomSelection && this.textSel?.isDragging()) || this._editTextLineDrag
         || (this.selecting && this._lastPrimaryPointerType === 'touch')) { event.preventDefault(); return; }
+      // Control-click can start a primary-button marquee, and the release may land on the menu outside this container.
+      if (event.ctrlKey) {
+        this.selecting = false;
+        marquee.style.display = 'none';
+      }
       contextMenuFunc(this, event);
     });
 
@@ -2437,6 +2455,8 @@ export class ScribeViewer {
       this._lastPrimaryPointerType = event.pointerType || 'mouse';
       this._lastPointerDownClient = { x: event.clientX, y: event.clientY };
       this._pressInWordEditor = !!UiText.input?.contains(/** @type {Node} */ (event.target));
+      this._pressMode = this.mode;
+      this._controlClick = false;
     }, { capture: true, passive: true });
 
     // Click-to-follow for parsed /Link regions.
@@ -2704,7 +2724,7 @@ export class ScribeViewer {
           return;
         }
         this.destroyControls();
-      } else if (event.button === 0 && this._isBackgroundTarget(mouseUpTarget)
+      } else if (event.button === 0 && !this._controlClick && this._isBackgroundTarget(mouseUpTarget)
         && (this.selecting || this._isBackgroundTarget(/** @type {any} */ (this._mouseDownTarget)))) {
         this.destroyControls();
       }

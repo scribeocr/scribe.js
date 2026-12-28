@@ -1666,6 +1666,13 @@ export const contextMenuFunc = (viewer, event) => {
     const pointerRelative = viewer.clientToContent(event.clientX, event.clientY);
     const fillItemTarget = !viewer.state.layoutMode ? fillItemFromTarget(event.target) : null;
     let targetObj = eventTargetObj(event);
+    if (viewer.enableCanvasSelection && viewer._pressMode === 'select' && !viewer.state.layoutMode
+      && targetObj instanceof UiOcrWord && !viewer.CanvasSelection.getUiWords().includes(targetObj)) {
+      viewer.destroyControls();
+      selectWords(viewer, [targetObj]);
+      UiOcrWord.updateUI();
+      updateHighlightGroupOutline(viewer);
+    }
     // Fill bands and markup bars are pointer-transparent, so a right-click over one lands on no word element.
     if (!viewer.state.layoutMode && !fillItemTarget && !(targetObj instanceof UiOcrWord && (targetObj.highlightColor || targetObj.markupType))) {
       if (viewer.textSel) {
@@ -1702,6 +1709,7 @@ export const contextMenuFunc = (viewer, event) => {
     if (!viewer.state.tablePreview && rightClickColumn && !selectedColumns.some((c) => c.layoutBox.id === rightClickColumn.layoutBox.id)) {
       viewer.CanvasSelection.deselectAll();
       viewer.CanvasSelection.selectLayoutBoxes([rightClickColumn]);
+      UiLayout.updateUI();
       selectedColumns = viewer.CanvasSelection.getUiDataColumns();
     }
 
@@ -2209,29 +2217,28 @@ export function selectLayoutBoxesArea(viewer, box) {
 }
 
 export const mouseupFunc2 = (viewer, event) => {
-  hideContextMenu();
-
   viewer.interactionCallback(event);
 
   viewer.stopDragPinch(event);
-
-  const targetObj = eventTargetObj(event);
-
-  if (event.button === 2) {
-    const selectedColumnIds = viewer.CanvasSelection.getUiDataColumns().map((x) => x.layoutBox.id);
-    const selectedWordIds = viewer.CanvasSelection.getUiWords().map((x) => x.word.id);
-
-    if (!(targetObj instanceof UiDataColumn || targetObj instanceof UiOcrWord)) return;
-
-    if (targetObj instanceof UiDataColumn && selectedColumnIds.includes(targetObj.layoutBox.id)) return;
-    if (targetObj instanceof UiOcrWord && selectedWordIds.includes(targetObj.word.id)) return;
-  }
 
   const marqueeShown = viewer.selectingRectangle.style.display !== 'none';
   const marquee = marqueeBox(viewer);
   // Read whether a marquee was drawn, then hide it here. The `pointerup` caller leaves it visible for this read,
   // so hiding it any earlier would force the single-word click path below for every selection.
   viewer.selectingRectangle.style.display = 'none';
+
+  // Keep this guard above `hideContextMenu()` because macOS and Linux fire `contextmenu` on press.
+  if (event.button === 2 || viewer._controlClick) return;
+
+  hideContextMenu();
+
+  const targetObj = eventTargetObj(event);
+  // Pressing and releasing on the same column fires `UiDataColumn`'s click handler, so let it handle selection.
+  if (viewer.mode === 'select' && viewer.state.layoutMode && targetObj instanceof UiDataColumn && targetObj.el === viewer._mouseDownTarget) {
+    viewer.destroyControls(!(event.ctrlKey || event.metaKey || event.shiftKey));
+    return;
+  }
+
   // The click slop is 5 screen pixels, converted to the content space the marquee is measured in.
   const slop = 5 / viewer.zoomLevel;
   if (!marqueeShown || (marquee.width < slop && marquee.height < slop)) {

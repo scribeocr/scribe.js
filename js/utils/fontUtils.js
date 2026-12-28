@@ -15,7 +15,7 @@ import { scribeDocDefaults } from '../containers/scribeDocDefaults.js';
  * @param {Array<string>} charArr
  * @returns
  */
-export async function subsetFont(font, charArr = []) {
+export function subsetFont(font, charArr = []) {
   const glyphs = [];
 
   // Add the notdef glyph at the start of the subset.
