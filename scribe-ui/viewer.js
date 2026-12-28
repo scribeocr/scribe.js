@@ -497,6 +497,11 @@ export class ScribeViewer {
       isPinching: false,
       isDragging: false,
       isResizingColumns: false,
+      /**
+       * Callback that cancels an active region drag and restores the region to its pre-drag position, or null when no region is being dragged.
+       * @type {?(() => void)}
+       */
+      cancelRegionDrag: null,
       dragDeltaTotal: 0,
       lastX: 0,
       lastY: 0,
@@ -2055,6 +2060,11 @@ export class ScribeViewer {
   _setPinching(v) {
     if (this.drag.isPinching === v) return;
     this.drag.isPinching = v;
+    if (v) {
+      this.selecting = false;
+      this.selectingRectangle.style.display = 'none';
+      this.drag.cancelRegionDrag?.();
+    }
     if (IOS_WEBKIT && this.zoomLayer) {
       // iOS sizes each promoted surface from the unscaled layout box x device scale, so compositing every page-sized group and container while the zoom layer animates kills the tab mid-gesture.
       // The `scribe-pinch` class hides the rotated groups and the loop below hides far-offscreen page containers, so nothing visible changes.
@@ -2408,7 +2418,8 @@ export class ScribeViewer {
     // `contextMenuFunc` lazily builds the shared menu, then shows only the actions that apply
     // (none on a read-only viewer, where it returns before suppressing the browser's own menu).
     scrollContainer.addEventListener('contextmenu', (event) => {
-      if ((this.useCustomSelection && this.textSel?.isDragging()) || this._editTextLineDrag) { event.preventDefault(); return; }
+      if ((this.useCustomSelection && this.textSel?.isDragging()) || this._editTextLineDrag
+        || (this.selecting && this._lastPrimaryPointerType === 'touch')) { event.preventDefault(); return; }
       contextMenuFunc(this, event);
     });
 
@@ -2549,7 +2560,6 @@ export class ScribeViewer {
     // A single finger is left to the container's native pan.
     // The uncancelled touchstart lets the browser synthesize the compatibility mouse events that tap-driven UI inside the canvas relies on.
     scrollContainer.addEventListener('touchstart', (event) => {
-      if (this.mode !== 'select') return;
       if (event.touches.length < 2) return;
       event.preventDefault();
       this._setPinching(true);
@@ -2560,8 +2570,8 @@ export class ScribeViewer {
     }, { passive: false });
 
     scrollContainer.addEventListener('touchmove', (event) => {
-      // A press-and-hold has claimed this touch for a text selection or a line-range drag; native panning would fight the drag.
-      if ((this.useCustomSelection && this.textSel.isDragging()) || this._editTextLineDrag) { event.preventDefault(); return; }
+      if ((this.useCustomSelection && this.textSel.isDragging()) || this._editTextLineDrag
+        || (this.selecting && this.mode !== 'select')) { event.preventDefault(); return; }
       if (!event.touches[1]) return;
       event.preventDefault();
       this.executePinchTouch(event);
@@ -2601,8 +2611,13 @@ export class ScribeViewer {
       dblTap.downY = event.clientY;
       // While a field editor is open every tap counts as owned, because at phone zoom a field is a few pixels tall and the second tap of a double tap often lands just outside it.
       // The editor is read at press, because the focus change this press causes tears it down before the lift.
+      // Mirror the word `dblclick` hit-test and editability check so double-tapping an editable word opens its editor without also zooming.
+      const span = this.proofreadEditing && event.target instanceof Element ? event.target.closest('.scribe-word') : null;
+      const pressed = span && '_scribeObj' in span && span._scribeObj instanceof UiText ? span._scribeObj : null;
+      const tapped = pressed && ((!pressed.dynamicWidth && this.wordAt(event.clientX, event.clientY)) || pressed);
       dblTap.downOwned = (event.target instanceof Element
         && !!event.target.closest('.scribe-hl-cmark, .scribe-note-icon, .scribe-cmt-card, .scribe-hl-seed, .scribe-field, .scribe-item, .scribe-redact-tab, [contenteditable]'))
+        || (!!tapped && !nativeTextForPage(this.doc, tapped.word.line.page)[tapped.word.id])
         || !!this.elem?.querySelector('.scribe-field-input');
     });
     scrollContainer.addEventListener('pointerup', (event) => {
@@ -2633,6 +2648,7 @@ export class ScribeViewer {
       if (event.pointerType === 'mouse' && event.button !== 0) return;
       if (!this.enableCanvasSelection || this._pressInWordEditor) return;
       if (event.pointerType === 'touch' && this.mode === 'select') return;
+      if (!event.isPrimary || this.drag.isPinching) return;
 
       this._mouseDownTarget = /** @type {any} */ (event.target);
       const start = this.clientToContent(event.clientX, event.clientY);
@@ -2643,6 +2659,11 @@ export class ScribeViewer {
       marquee.style.width = '0';
       marquee.style.height = '0';
       this.selecting = true;
+    });
+
+    scrollContainer.addEventListener('pointercancel', () => {
+      this.selecting = false;
+      marquee.style.display = 'none';
     });
 
     // A native drag beginning inside an existing selection pointercancels the pointer gesture already underway, so the new selection dies a character or two in under a "no-drop" cursor.
@@ -2688,10 +2709,13 @@ export class ScribeViewer {
         this.destroyControls();
       }
 
+      // With a drawing tool on, a finger that drew no box was pinching or moving a region, so lifting it leaves the tool on.
+      const drewNoBox = event.pointerType === 'touch' && this.mode !== 'select' && !this.selecting;
+
       this.selecting = false;
 
       // A drag or pinch rather than a click: stop the gesture and skip the click handler.
-      if (event.button === 1 || (this.drag.isDragging && this.drag.dragDeltaTotal > 10) || this.drag.isPinching || this.drag.isResizingColumns) {
+      if (event.button === 1 || (this.drag.isDragging && this.drag.dragDeltaTotal > 10) || this.drag.isPinching || drewNoBox || this.drag.isResizingColumns) {
         marquee.style.display = 'none';
         this.stopAutoScroll();
         this.stopDragPinch(event);

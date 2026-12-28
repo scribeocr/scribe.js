@@ -33,6 +33,7 @@ export function makeDraggable(el, viewer, n, {
   };
   el.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
+    if (!e.isPrimary || viewer.drag.isPinching) return;
     // A box that cannot drag right now must let the press bubble, or the click path that selects and activates a table never runs.
     if (!canDrag()) return;
     e.preventDefault();
@@ -129,7 +130,7 @@ export class UiLayout {
     this.el.dataset.scribeKind = 'layout';
     /** @type {any} */ (this.el)._scribeObj = this;
     Object.assign(this.el.style, {
-      position: 'absolute', boxSizing: 'border-box', cursor: 'move', zIndex: '1',
+      position: 'absolute', boxSizing: 'border-box', cursor: 'move', touchAction: 'none', zIndex: '1',
     });
     this._applyStyle();
     this._position();
@@ -253,7 +254,7 @@ export class UiLayout {
   draggable(v) {
     if (v === undefined) return this._draggable;
     this._draggable = v;
-    if (this.el) this.el.style.cursor = v ? 'move' : 'default';
+    if (this.el) Object.assign(this.el.style, { cursor: v ? 'move' : 'default', touchAction: v ? 'none' : '' });
     return this._draggable;
   }
 
@@ -316,13 +317,21 @@ export class UiLayout {
     (this._handlers[type] || []).forEach((fn) => fn());
   }
 
-  /** Wire whole-box dragging (moves by the pointer delta, then writes the model on release). */
+  /** Wire whole-box dragging for this layout box. */
   _wireDrag() {
     makeDraggable(this.el, this.viewer, this._n, {
       canDrag: () => this._draggable,
       onStart: (p) => {
         if (!this._draggable) return;
         this._grab = { x: p.x - this._x, y: p.y - this._y };
+        this.viewer.drag.cancelRegionDrag = () => {
+          this._grab = null;
+          this.viewer.drag.cancelRegionDrag = null;
+          this.x(this.layoutBox.coords.left);
+          this.y(this.layoutBox.coords.top);
+          this._reposition();
+          this._fire('dragmove');
+        };
         this._fire('dragstart');
       },
       onMove: (p) => {
@@ -333,7 +342,9 @@ export class UiLayout {
         this._fire('dragmove');
       },
       onEnd: () => {
-        if (!this._draggable) return;
+        if (!this._draggable || !this._grab) return;
+        this._grab = null;
+        this.viewer.drag.cancelRegionDrag = null;
         this._fire('dragend');
       },
     });
