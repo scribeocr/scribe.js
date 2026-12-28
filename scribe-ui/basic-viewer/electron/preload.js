@@ -3,6 +3,26 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 /** @type {?((id: string) => void)} */
 let menuActionHandler = null;
 
+// Electron can finish loading the HTML even when a viewer module fails to import.
+// Answer both close messages from preload so an empty window can still close.
+/** @type {?(() => Promise<boolean>)} */
+let confirmClose = null;
+/** @type {?((data: {resume: boolean}) => Promise<void>)} */
+let teardown = null;
+ipcRenderer.on('app-close-query', async () => {
+  let proceed = true;
+  try {
+    if (confirmClose) proceed = await confirmClose();
+  } catch { /* Never block window close on error. */ }
+  ipcRenderer.send('app-close-answer', !!proceed);
+});
+ipcRenderer.on('app-teardown', async (_event, data) => {
+  try {
+    await teardown?.(data);
+  } catch { /* Best effort. */ }
+  ipcRenderer.send('app-teardown-done');
+});
+
 contextBridge.exposeInMainWorld('electronAPI', {
   platform: process.platform,
   isPackaged: process.argv.includes('--scribe-packaged'),
@@ -52,8 +72,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openRecent: (index) => ipcRenderer.send('open-recent', index),
   clearRecent: () => ipcRenderer.send('clear-recent'),
   removeRecent: (index) => ipcRenderer.send('remove-recent', index),
-  onAppCloseQuery: (callback) => ipcRenderer.on('app-close-query', () => callback()),
-  appCloseAnswer: (proceed) => ipcRenderer.send('app-close-answer', !!proceed),
-  onAppTeardown: (callback) => ipcRenderer.on('app-teardown', (_event, data) => callback(data)),
-  appTeardownDone: () => ipcRenderer.send('app-teardown-done'),
+  onAppCloseQuery: (callback) => { confirmClose = callback; },
+  onAppTeardown: (callback) => { teardown = callback; },
 });

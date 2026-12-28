@@ -279,11 +279,14 @@ function createWindow({ fresh = false } = {}) {
     };
     failsafe = setTimeout(state.finish, 3000);
   };
+  let preloadFailed = false;
   win.on('close', (event) => {
     clearTimeout(saveTimer);
     shellState.bounds = win.getNormalBounds();
     shellState.isMaximized = win.isMaximized();
     saveShellState();
+    // Without the preload bridge there is no one to answer a close query.
+    if (preloadFailed) return;
     event.preventDefault();
     // A quit re-closes the window while teardown is already under way, or while the renderer is still being asked.
     // Restarting the pass would re-send the IPC and re-arm the failsafe, so let the scheduled destroy finish the job.
@@ -320,11 +323,24 @@ function createWindow({ fresh = false } = {}) {
     ]).popup();
   });
 
-  win.loadURL(`${APP_SCHEME}://bundle/scribe-ui/basic-viewer/electron/electron.html`);
-
+  win.webContents.on('did-navigate', () => {
+    preloadFailed = false;
+    state.rendererReady = false;
+  });
+  win.webContents.on('preload-error', (_event, file, error) => {
+    preloadFailed = true;
+    console.error(`Failed to load ${file}`, error);
+  });
+  // Make startup errors visible in the terminal running npm start.
+  win.webContents.on('console-message', (details) => {
+    if (app.isPackaged || state.rendererReady || details.level !== 'error') return;
+    const { sourceId, lineNumber, message } = details;
+    console.error(sourceId ? `${sourceId}:${lineNumber} ${message}` : message);
+  });
   win.webContents.on('render-process-gone', () => {
     state.rendererReady = false;
     dropBatchesOf(state);
+    if (state.closeQuery && !win.isDestroyed()) win.destroy();
   });
   win.webContents.on('did-finish-load', () => {
     dropBatchesOf(state);
@@ -347,6 +363,8 @@ function createWindow({ fresh = false } = {}) {
       pendingMenuAction = null;
     }
   });
+
+  win.loadURL(`${APP_SCHEME}://bundle/scribe-ui/basic-viewer/electron/electron.html`);
 
   win.on('closed', () => {
     windows.delete(win.id);
