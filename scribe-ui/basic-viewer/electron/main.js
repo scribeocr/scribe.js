@@ -110,8 +110,12 @@ const overlayColors = (dark) => (dark
 const isGone = (err) => err.code === 'ENOENT' || err.code === 'ENOTDIR';
 /** @param {string} file */
 const fileKey = (file) => (process.platform === 'win32' ? file.toLowerCase() : file);
+/** @param {string} dir */
+const tildeDir = (dir) => {
+  const home = app.getPath('home');
+  return dir === home || dir.startsWith(home + path.sep) ? `~${dir.slice(home.length)}` : dir;
+};
 
-// macOS's Open Recent and the Windows jump list take additions only, so a removal rebuilds them from the kept list.
 /** @param {string[]} files */
 function setRecentFiles(files) {
   shellState.recentFiles = files;
@@ -131,14 +135,13 @@ async function pushRecentFiles() {
     }
   }
   if (present.length !== shellState.recentFiles.length) setRecentFiles(present);
-  const home = app.getPath('home');
-  broadcast('recent-files', present.map((f) => {
-    const dir = path.dirname(f);
-    return { label: path.basename(f), dir: dir === home || dir.startsWith(home + path.sep) ? `~${dir.slice(home.length)}` : dir };
-  }));
+  broadcast('recent-files', present.map((f) => ({ label: path.basename(f), dir: tildeDir(path.dirname(f)) })));
+  if (process.platform !== 'darwin') return;
+  const front = targetWindow();
+  if (front?.menuState) applyMenuState(front.menuState);
+  else setAppMenu(closeTabShown, recentFolderRowsShown);
 }
 
-// Feeds the macOS Open Recent menu, the Windows jump list, and the in-window menu's Open recent submenu.
 function recordRecentFile(file) {
   shellState.recentFiles = [file, ...shellState.recentFiles.filter((f) => fileKey(f) !== fileKey(file))].slice(0, 10);
   saveShellState();
@@ -373,13 +376,13 @@ function createWindow({ fresh = false } = {}) {
     pushFoldersOpenElsewhere();
     if (quitting || process.platform !== 'darwin' || windows.size) return;
     // No renderer is left to push menu state, so the menu resets here.
-    setAppMenu('Close Folder', false);
+    setAppMenu(false, []);
     if (reopenPending || pendingOpenFile || pendingMenuAction) createWindow();
   });
 }
 
-app.on('open-file', (event, filePath) => {
-  event.preventDefault();
+/** @param {string} filePath */
+function openFilePath(filePath) {
   const target = targetWindow();
   if (target?.rendererReady) {
     sendArgsToRenderer({ file: filePath }, target);
@@ -389,6 +392,10 @@ app.on('open-file', (event, filePath) => {
   // Before the app is ready, the first window delivers the held file.
   if (app.isReady() && !windows.size && !quitting) createWindow();
   else if (windows.size && !liveWindows().length) reopenPending = true;
+}
+app.on('open-file', (event, filePath) => {
+  event.preventDefault();
+  openFilePath(filePath);
 });
 
 /**
@@ -588,8 +595,9 @@ async function showOpenDialogFor(state) {
 }
 ipcMain.on('open-file-dialog', (event) => { showOpenDialogFor(stateOf(event.sender)); });
 
-let closeFolderLabel = 'Close Folder';
 let closeTabShown = false;
+/** @type {MenuState['recentFolderRows']} */
+let recentFolderRowsShown = [];
 /**
  * Run a native menu's action in a window's page.
  * @param {import('electron').BrowserWindow} win
@@ -602,10 +610,10 @@ const runMenuAction = (win, id) => {
 };
 /**
  * Build the macOS application menu.
- * @param {string} closeLabel - The Close Folder item's label.
- * @param {boolean} closeTab - Whether ⌘W closes a tab rather than the window, as in tabbed macOS windows.
+ * @param {boolean} closeTab - Whether Cmd+W closes a tab rather than the window.
+ * @param {MenuState['recentFolderRows']} recentFolderRows
  */
-function buildAppMenu(closeLabel, closeTab) {
+function buildAppMenu(closeTab, recentFolderRows) {
   const send = (id) => () => {
     const target = targetWindow();
     if (target) {
@@ -617,6 +625,41 @@ function buildAppMenu(closeLabel, closeTab) {
     if (windows.size) reopenPending = true;
     else createWindow();
   };
+  const folderRows = recentFolderRows.map((f, i) => ({
+    name: f.label,
+    dir: f.dir,
+    // Forward clicks on the front window's root folder to its renderer, since focusing an already-front window is a no-op.
+    click: () => { if (targetWindow()?.folderId === f.id || !focusFolderWindow(f.id)) send(`recent-folder-${i}`)(); },
+  }));
+  const fileRows = shellState.recentFiles.map((file) => ({
+    name: path.basename(file),
+    dir: tildeDir(path.dirname(file)),
+    click: () => openFilePath(file),
+  }));
+  /** @param {typeof fileRows[number]} row */
+  const recentItem = (row) => ({
+    // Electron drops a lone `&` from a label as a Windows accelerator mark, on macOS as well, so a literal one is doubled.
+    label: (row.dir && [...folderRows, ...fileRows].some((o) => o !== row && o.name === row.name) ? `${row.name} — ${row.dir}` : row.name).replace(/&/g, '&&'),
+    toolTip: row.dir ? path.join(row.dir, row.name) : '',
+    click: row.click,
+  });
+  /** @type {import('electron').MenuItemConstructorOptions[]} */
+  const recentItems = folderRows.map(recentItem);
+  if (folderRows.length && fileRows.length) recentItems.push({ type: 'separator' });
+  recentItems.push(...fileRows.map(recentItem));
+  if (recentItems.length) recentItems.push({ type: 'separator' });
+  recentItems.push({
+    label: 'Clear Menu',
+    enabled: recentItems.length > 0,
+    click: () => {
+      if (targetWindow()) {
+        send('clear-recent')();
+        return;
+      }
+      setRecentFiles([]);
+      pushRecentFiles();
+    },
+  });
   return Menu.buildFromTemplate([
     { role: 'appMenu' },
     {
@@ -633,9 +676,9 @@ function buildAppMenu(closeLabel, closeTab) {
             else send('open')();
           },
         },
-        { label: 'Open Recent', role: 'recentDocuments', submenu: [{ label: 'Clear Menu', role: 'clearRecentDocuments' }] },
+        { label: 'Open Recent', submenu: recentItems },
         { id: 'open-folder', label: 'Open Folder…', enabled: false, click: send('open-folder') },
-        { id: 'close-folder', label: closeLabel, enabled: false, click: send('close-folder') },
+        { id: 'close-folder', label: 'Close Folder', enabled: false, click: send('close-folder') },
         { id: 'pause-indexing', label: 'Pause Indexing', enabled: false, click: send('pause-indexing') },
         { id: 'recognize-all', label: 'Recognize Text', enabled: false, click: send('recognize-all') },
         {
@@ -721,18 +764,20 @@ function buildAppMenu(closeLabel, closeTab) {
 
 /** The menu this shell last installed. */
 let appMenu = null;
+let appMenuKey = '';
 /**
  * Install the macOS application menu.
- * @param {string} closeLabel
  * @param {boolean} closeTab
+ * @param {MenuState['recentFolderRows']} recentFolderRows
  */
-function setAppMenu(closeLabel, closeTab) {
-  // Electron installs a default menu of its own at ready, so only the menu this shell built counts as installed.
-  // Labels are not dynamic in Electron, so a label change rebuilds the menu.
-  if (appMenu && Menu.getApplicationMenu() === appMenu && closeLabel === closeFolderLabel && closeTab === closeTabShown) return;
-  closeFolderLabel = closeLabel;
+function setAppMenu(closeTab, recentFolderRows) {
+  // Electron cannot add or remove rows in an installed application menu, so a change to the Recent list or to the Close Tab row rebuilds it.
+  const key = JSON.stringify([closeTab, recentFolderRows, shellState.recentFiles]);
+  if (appMenu && Menu.getApplicationMenu() === appMenu && key === appMenuKey) return;
+  appMenuKey = key;
   closeTabShown = closeTab;
-  appMenu = buildAppMenu(closeLabel, closeTab);
+  recentFolderRowsShown = recentFolderRows;
+  appMenu = buildAppMenu(closeTab, recentFolderRows);
   Menu.setApplicationMenu(appMenu);
 }
 
@@ -740,8 +785,10 @@ function setAppMenu(closeLabel, closeTab) {
 function applyMenuState(state) {
   if (process.platform === 'darwin') {
     setAppMenu(
-      typeof state.closeFolderLabel === 'string' ? state.closeFolderLabel : closeFolderLabel,
       typeof state.closeTab === 'boolean' ? state.closeTab : closeTabShown,
+      // Accept or reject the array as a whole, since click handlers address each folder by its index in the renderer's list.
+      Array.isArray(state.recentFolderRows) && state.recentFolderRows.every((f) => typeof f?.label === 'string' && typeof f?.dir === 'string' && typeof f?.id === 'string')
+        ? state.recentFolderRows : recentFolderRowsShown,
     );
   }
   const menu = Menu.getApplicationMenu();
@@ -780,6 +827,7 @@ function applyMenuState(state) {
   set('recognize-auto', { enabled: state.libraryConnected && typeof state.recognizeAuto === 'boolean', checked: !!state.recognizeAuto });
   set('library-storage', { enabled: state.libraryConnected });
   set('close-folder', { enabled: state.libraryConnected });
+  if (typeof state.closeFolderLabel === 'string') set('close-folder', { label: state.closeFolderLabel });
 }
 
 // The application menu shows the window in front, so another window's push is kept until that window is focused.
@@ -808,12 +856,19 @@ app.on('browser-window-focus', (_event, win) => {
   if (s?.menuState) applyMenuState(s.menuState);
 });
 
-ipcMain.on('focus-folder-window', (_event, /** @type {string} */ id) => {
+/**
+ * Focus the window that has a root folder open.
+ * @param {string} id - The root folder's registry id.
+ * @returns {boolean} Whether a window had the root folder open.
+ */
+function focusFolderWindow(id) {
   const s = liveWindows().find((w) => w.folderId === id);
-  if (!s) return;
+  if (!s) return false;
   if (s.win.isMinimized()) s.win.restore();
   s.win.focus();
-});
+  return true;
+}
+ipcMain.on('focus-folder-window', (_event, /** @type {string} */ id) => { focusFolderWindow(id); });
 ipcMain.on('new-window', () => createWindow({ fresh: true }));
 
 const FOLDER_ID = /^[0-9a-f]{16}$/;
@@ -1076,9 +1131,7 @@ ipcMain.handle('folder-bind', async (event, folder) => {
     await fs.promises.rename(savedWorkPath(unclaimed.id), savedWorkPath(id)).catch(() => {});
     await writeFolderRecord(id);
   });
-  const home = app.getPath('home');
-  const parent = path.dirname(real);
-  return { id, path: real, dir: parent === home || parent.startsWith(home + path.sep) ? `~${parent.slice(home.length)}` : parent };
+  return { id, path: real, dir: tildeDir(path.dirname(real)) };
 });
 
 // Take only a root folder's id and a relative path inside it so the renderer cannot reveal arbitrary files.
@@ -1087,9 +1140,7 @@ const folderPathFor = (id) => (typeof id === 'string' && FOLDER_ID.test(id) ? sh
 ipcMain.handle('folder-path', (_event, id) => {
   const p = folderPathFor(id);
   if (!p) return null;
-  const home = app.getPath('home');
-  const dir = path.dirname(p);
-  return { path: p, dir: dir === home || dir.startsWith(home + path.sep) ? `~${dir.slice(home.length)}` : dir };
+  return { path: p, dir: tildeDir(path.dirname(p)) };
 });
 ipcMain.on('reveal-folder', (_event, id) => {
   const p = folderPathFor(id);
@@ -1208,7 +1259,7 @@ if (!gotTheLock) {
     // macOS gets a real application menu carrying the app's commands; the in-window menu button is hidden there.
     // Other platforms keep the in-window menu, and their window styling is unchanged.
     if (process.platform === 'darwin') {
-      setAppMenu(closeFolderLabel, closeTabShown);
+      setAppMenu(closeTabShown, recentFolderRowsShown);
     } else {
       // Electron otherwise installs its default menu, whose accelerators fire even though a frameless window never draws it.
       // Ctrl+W quits, Ctrl+R reloads and loses the session, and Ctrl+0 and Ctrl+plus/minus drive Chromium page zoom over the app's own.

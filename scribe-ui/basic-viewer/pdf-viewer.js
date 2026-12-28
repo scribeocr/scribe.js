@@ -444,7 +444,7 @@ const ICON_RESET_ZOOM = appMenuIcon('<circle cx="7.5" cy="7.5" r="5"/><path d="M
  * @typedef {{docOpen: boolean, split: boolean,
  *   coverEnabled: boolean, coverChecked: boolean, darkChecked: boolean,
  *   fieldsEnabled: boolean, fieldsChecked: boolean, library: boolean, libraryConnected: boolean, closeFolderLabel: string,
- *   indexing: 'running'|'paused'|'idle', closeTab: boolean, folderId: ?string,
+ *   indexing: 'running'|'paused'|'idle', closeTab: boolean, folderId: ?string, recentFolderRows: Array<{label: string, dir: string, id: string}>,
  *   recognition: {state: 'running'|'paused'|'none'|'idle', docs: number, pages: number}, recognizeAuto: ?boolean}} MenuState
  *   `recognition` reports the state of the menu item that recognizes the whole document library and the counts it would queue when idle.
  *   `recognizeAuto` is whether documents are recognized as they arrive, or null where that is not offered.
@@ -1386,6 +1386,7 @@ class ScribePDFViewer {
         'recognize-all': () => this._library?.runRecognitionRow?.(),
         'recognize-auto': () => this._library?.toggleAutoRecognize?.(),
         'library-storage': () => this._library?.openStorage?.(),
+        'clear-recent': () => this._recents.clear(),
       };
       appMenu.addAction('Open file…', OPEN_SVG, this._menuCommands.open, shortcutLabel('O'));
       this._recentsSubmenu = appMenu.addSubmenu('Open recent', RECENT_SVG);
@@ -1394,6 +1395,7 @@ class ScribePDFViewer {
         const rows = this._recents.list().map((e) => ({ label: e.label, onClick: e.open, onRemove: e.remove }));
         if (rows.length) rows.push('sep', { label: 'Clear list', onClick: () => this._recents.clear() });
         this._recentsSubmenu.setItems(rows);
+        this._notifyMenuState();
       });
       this._printMenuRow = appMenu.addAction('Print…', PRINT_SVG, this._menuCommands.print, shortcutLabel('P'));
       this._menuCommands.inspect = () => this._enterInspectFromMenu();
@@ -7689,11 +7691,14 @@ class ScribePDFViewer {
 
   /**
    * Run one of the app's menu commands by id, for a desktop shell routing its native menu items here.
+   * `recent-folder-<n>` opens row n of the menu state's `recentFolderRows`.
    * Ids unknown or unavailable in this viewer configuration are ignored.
    * @param {string} id
    * @returns {void | Promise<void>}
    */
   runMenuCommand(id) {
+    const recentFolder = /^recent-folder-(\d+)$/.exec(id);
+    if (recentFolder) return this._recents.list().filter((e) => e.kind === 'folder')[Number(recentFolder[1])]?.open();
     const fn = this._menuCommands?.[id];
     if (fn) return fn();
     return undefined;
@@ -7726,6 +7731,7 @@ class ScribePDFViewer {
       closeTab: front ? !!front.close : this._activeTab >= 0 && (this._libraryInstances.length > 0 || this._tabs.length >= 2),
       // Lets a shell with several windows find the one that has a folder open.
       folderId: this._library?.folderId?.() || null,
+      recentFolderRows: this._recents.list().filter((e) => e.kind === 'folder').map((e) => ({ label: e.label, dir: e.dir, id: e.id ?? '' })),
     };
   }
 
