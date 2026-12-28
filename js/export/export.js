@@ -45,7 +45,9 @@ import { bytesToBase64 } from '../utils/imageUtils.js';
  * @property {number} [maxPage=-1] - Last 0-based page index to export (inclusive), or `-1` for the last page.
  * @property {?Array<number>} [pageArr=null] - Array of 0-based page indices to include.
  *   Overrides `minPage` and `maxPage` when provided.
- * @property {('invis'|'ebook'|'eval'|'proof'|'annot')} [displayMode]
+ * @property {boolean} [annotationsOnly=false] - Save annotation changes to the input PDF or image without adding recognized or uploaded text.
+ *   Document edits such as redactions, text edits, and form field values are still saved.
+ * @property {('invis'|'ebook'|'eval'|'proof')} [displayMode]
  * @property {('color'|'binary')} [colorMode]
  * @property {number} [overlayOpacity]
  * @property {boolean} [addOverlay]
@@ -695,6 +697,9 @@ export async function pagesWithRedactionsApplied(doc, {
  * @returns {AsyncGenerator<string|ArrayBuffer|Uint8Array>}
  */
 async function* exportChunks(doc, format, options) {
+  const annotationsOnly = options.annotationsOnly ?? false;
+  if (annotationsOnly && format !== 'pdf') throw new Error(`annotationsOnly applies only to PDF exports, and this export is '${format}'.`);
+
   await doc.textReady;
   if (doc._textMissing) throw new Error('The document could not be loaded, so it was not exported.');
 
@@ -702,11 +707,14 @@ async function* exportChunks(doc, format, options) {
   let maxPage = options.maxPage ?? -1;
   let pageArr = options.pageArr ?? null;
 
-  const displayMode = options.displayMode ?? scribeDocDefaults.displayMode;
+  const displayMode = annotationsOnly ? 'invis' : options.displayMode ?? scribeDocDefaults.displayMode;
+  if (!['invis', 'ebook', 'eval', 'proof'].includes(displayMode)) {
+    throw new Error(`Unknown displayMode '${displayMode}'.${/** @type {string} */ (displayMode) === 'annot' ? ' To save annotations alone, use annotationsOnly.' : ''}`);
+  }
   const colorMode = options.colorMode ?? scribeDocDefaults.colorMode;
   const overlayOpacity = options.overlayOpacity ?? scribeDocDefaults.overlayOpacity;
-  const addOverlay = options.addOverlay ?? scribeDocDefaults.addOverlay;
-  const autoRotate = options.autoRotate ?? scribeDocDefaults.autoRotate;
+  const addOverlay = annotationsOnly || (options.addOverlay ?? scribeDocDefaults.addOverlay);
+  const autoRotate = !annotationsOnly && (options.autoRotate ?? scribeDocDefaults.autoRotate);
   const confThreshHigh = options.confThreshHigh ?? scribeDocDefaults.confThreshHigh;
   const confThreshMed = options.confThreshMed ?? scribeDocDefaults.confThreshMed;
   const ligatures = options.ligatures ?? scribeDocDefaults.ligatures;
@@ -719,7 +727,7 @@ async function* exportChunks(doc, format, options) {
   const lineNumbers = options.lineNumbers ?? scribeDocDefaults.lineNumbers;
   const removeMargins = options.removeMargins ?? scribeDocDefaults.removeMargins;
   const includeImagesOpt = options.includeImages ?? scribeDocDefaults.includeImages;
-  const convertDupSourceTextToPaths = options.convertDupSourceTextToPaths ?? scribeDocDefaults.convertDupSourceTextToPaths;
+  const convertDupSourceTextToPaths = !annotationsOnly && (options.convertDupSourceTextToPaths ?? scribeDocDefaults.convertDupSourceTextToPaths);
   const embedFonts = options.embedFonts ?? scribeDocDefaults.embedFonts;
   const enableLayout = options.enableLayout ?? scribeDocDefaults.enableLayout;
   const compressScribe = options.compressScribe ?? scribeDocDefaults.compressScribe;
@@ -737,6 +745,8 @@ async function* exportChunks(doc, format, options) {
   }
   if (format === 'pdf' && pageArr.length === 0) throw new Error('There are no pages to export, so no PDF was written.');
 
+  if (annotationsOnly && !doc.inputData.pdfMode && !doc.inputData.imageMode) throw new Error('annotationsOnly needs a PDF or an image to save annotations onto, and this document has neither.');
+
   // Export a specific named OCR layer when requested (e.g. a single engine's output), else the active one.
   const layerOption = options.layer ?? options.ocrName;
   if (layerOption && layerOption !== 'active' && !doc.pageStore.has(layerOption)) {
@@ -752,12 +762,12 @@ async function* exportChunks(doc, format, options) {
   // Mirrors the routed PDF overlay skip condition, where pages without session OCR write no text overlay.
   const wordsUnwritten = (/** @type {number} */ n) => insertInputPDF && routeCategories && !convertDupSourceTextToPaths && !suppliedOcrLayer && !doc.inputData.ocrApplied?.[n];
 
-  if ((format === 'pdf' && displayMode !== 'annot') || (format === 'html' && !options.reflow)) {
+  if (format === 'pdf' || (format === 'html' && !options.reflow)) {
     /** @type {Set<string>} */
     const letters = new Set();
     for (const n of pageArr) {
       for (const line of doc.pageStore.readOnlyPage(n, ocrLayerName ?? 'active')?.lines || []) {
-        if (wordsUnwritten(n) && !isFillTextLine(line)) continue;
+        if ((annotationsOnly || wordsUnwritten(n)) && !isFillTextLine(line)) continue;
         for (const word of line.words) {
           for (const letter of word.text) letters.add(letter);
         }
@@ -766,9 +776,7 @@ async function* exportChunks(doc, format, options) {
     await ensureGlyphSetForText(letters, doc);
   }
 
-  const {
-    rectsByPage: redactRectsByPage, pages: ocrDownload, annotations: annotationsPagesExport,
-  } = await pagesWithRedactionsApplied(doc, {
+  const { rectsByPage: redactRectsByPage, pages: layerPages, annotations } = await pagesWithRedactionsApplied(doc, {
     pageArr,
     layer: ocrLayerName ?? 'active',
     // Beyond `.scribe`, PDF and HTML exports need `word.chars` outside the `'pdf'` layer (where words may lack `style.size`) to size short or non-Latin lines.
@@ -779,6 +787,14 @@ async function* exportChunks(doc, format, options) {
     applyMarks: format !== 'scribe',
     wordsUnwritten,
   });
+  // Upgrade older per-word highlight rows here while their words are at hand, since `annotationsOnly` passes only typed Fill & Sign text to the PDF writers.
+  const ocrDownload = annotationsOnly ? lazyArray(layerPages.length, (i) => i in layerPages, (i) => {
+    const page = layerPages[i];
+    return page && { ...page, lines: page.lines.filter(isFillTextLine) };
+  }) : layerPages;
+  const annotationsPagesExport = annotationsOnly
+    ? annotations.map((rows, i) => (rows?.length > 0 && pageArr.includes(i) ? upgradeTextMarkupRows(rows, layerPages[i], doc.fonts) : rows))
+    : annotations;
 
   if (format === 'pdf') {
     if (convertDupSourceTextToPaths && !insertInputPDF) {
@@ -983,11 +999,10 @@ async function* exportChunks(doc, format, options) {
 
           /** @type {?number[]} */
           let convertFullPages = null;
-          // Annot exports write no replacement text layer, so they do not convert source text to paths.
-          let convertBrokenType3 = displayMode !== 'annot';
+          let convertBrokenType3 = !annotationsOnly;
           // convertDupSourceTextToPaths converts ALL text to paths by explicit request,
           // so it skips the category routing below entirely.
-          if (routeCategories && !convertDupSourceTextToPaths && !suppliedOcrLayer && pageStats && pageStats.length > 0
+          if (!annotationsOnly && routeCategories && !convertDupSourceTextToPaths && !suppliedOcrLayer && pageStats && pageStats.length > 0
             && (overlayOcrArr.length === 0 || overlayOcrArr.length === pageStats.length)) {
             // Flattening turns the page's own text into paths, leaving the overlay as its only extractable text.
             // The `ocrApplied` conjunct is what keeps a page that was never OCR'd from losing its text that way.

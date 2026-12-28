@@ -1031,7 +1031,7 @@ describe('Check export for .pdf files.', () => {
     await exported.close();
   });
 
-  test('PDF overlay (annot mode): all pages retained, text not duplicated, and a multi-line highlight round-trips as one consolidated annotation, un-duplicated on re-export', async () => {
+  test('PDF overlay (annotationsOnly): all pages retained, text not duplicated, and a multi-line highlight round-trips as one consolidated annotation, un-duplicated on re-export', async () => {
     scribe.ScribeDoc.defaults.usePDFText.native.main = true;
     scribe.ScribeDoc.defaults.keepPDFTextAlways = true;
     doc = await scribe.openDocument([`${ASSETS_PATH}/Iris (plant) - Wikipedia_123.pdf`]);
@@ -1100,10 +1100,15 @@ describe('Check export for .pdf files.', () => {
     const linkCount = (pages) => pages.flatMap((p) => p || []).filter((a) => a.type === 'link').length;
     expect(linkCount(doc.annotations.pages), 'addLinks adds three link annotations beside the 97 lifted source URI links').toBe(100);
 
-    scribe.ScribeDoc.defaults.displayMode = 'annot';
-    scribe.ScribeDoc.defaults.addOverlay = true;
-    const exportedPdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf'));
-    expect(exportedPdf.byteLength, 'annot-mode overlay export produces a non-trivial PDF').toBeGreaterThan(1000);
+    await expect(doc.exportData('txt', { annotationsOnly: true }), 'a text export must not drop annotationsOnly without saying so').rejects.toThrow('annotationsOnly applies only to PDF exports');
+    expect(await doc.exportData('pdf', { displayMode: /** @type {'invis'} */ (/** @type {string} */ ('annot')) })
+      .then(() => 'exported', (err) => err.message), 'the removed mode must name its replacement')
+      .toBe('Unknown displayMode \'annot\'. To save annotations alone, use annotationsOnly.');
+
+    Object.assign(scribe.ScribeDoc.defaults, { displayMode: 'ebook', addOverlay: false, convertDupSourceTextToPaths: true });
+    const exportedPdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { annotationsOnly: true }));
+    Object.assign(scribe.ScribeDoc.defaults, { displayMode: 'invis', addOverlay: true, convertDupSourceTextToPaths: false });
+    expect(exportedPdf.byteLength, 'the annotationsOnly export produces a non-trivial PDF').toBeGreaterThan(1000);
 
     await doc.clear();
     scribe.ScribeDoc.defaults.usePDFText.native.main = true;
@@ -1114,8 +1119,10 @@ describe('Check export for .pdf files.', () => {
     expect(docPages(doc).length, 'all 3 source pages survive the overlay round-trip').toBe(3);
     expect(
       countWords(docPages(doc)),
-      'annot mode must not emit a visible overlay text layer on top of the source text',
+      'an annotationsOnly export must not add a text layer to the source text',
     ).toBe(1064);
+    expect(docPages(doc).flatMap((page) => page.lines.flatMap((line) => line.words)).filter((w) => w.style.opacity === 0).length, 'the page text was replaced by a hidden copy').toBe(0);
+    expect(pageImagePlacements(doc, 1).length, 'the pictures of page 1 must stay as the source has them').toBe(2);
 
     const page0Text = /** @type {string} */ (await doc.exportData('text', { minPage: 0, maxPage: 0 }));
     expect(page0Text, 'source page-0 text is preserved through the overlay round-trip').toContain('Iris');
@@ -1154,7 +1161,7 @@ describe('Check export for .pdf files.', () => {
 
     // The highlight now lives in both the source /Annots and the model, so export must drop the source copy or each round-trip doubles the count.
     // That only happens after a round-trip, so only this second export can catch the duplication.
-    const reExportedPdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf'));
+    const reExportedPdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { annotationsOnly: true }));
     await doc.clear();
     scribe.ScribeDoc.defaults.usePDFText.native.main = true;
     scribe.ScribeDoc.defaults.keepPDFTextAlways = true;
@@ -2222,6 +2229,8 @@ describe('Check native text line deletion and replacement survive .scribe persis
   let sessionObj;
   /** @type {string} */
   let fillPageEdit;
+  /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
+  let annotationsOnlyDoc;
 
   beforeAll(async () => {
     scribe.ScribeDoc.defaults.usePDFText.native.main = true;
@@ -2249,6 +2258,7 @@ describe('Check native text line deletion and replacement survive .scribe persis
       },
       kind: 'path',
     }]);
+    annotationsOnlyDoc = await scribe.openDocument({ pdfFiles: [await srcDoc.exportData('pdf', { annotationsOnly: true })] });
     strays = strayFields(srcDoc);
     parFaults = paragraphFaults(srcDoc);
     srcDoc.assistantChats.chats.push({
@@ -2321,6 +2331,13 @@ describe('Check native text line deletion and replacement survive .scribe persis
     }]);
     noCharsPdf = /** @type {ArrayBuffer} */ (await noCharsDoc.exportData('pdf'));
     noCharsReDoc = await scribe.openDocument({ pdfFiles: [noCharsPdf] });
+  });
+
+  test('An annotationsOnly export saves the edits made to the document, typed text included', () => {
+    const lines = [0, 1, 2].map((n) => annotationsOnlyDoc.getPage(n).lines.map(lineText));
+    expect(lines[2].includes('A typed note'), 'typed Fill & Sign text is missing from the PDF').toBe(true);
+    expect(lines[0].includes('Several Iris varieties are used in the Iris flower data set'), 'a replaced line kept its old text').toBe(true);
+    expect(pageImagePlacements(annotationsOnlyDoc, 1).length, 'a deleted picture is still on page 1').toBe(1);
   });
 
   test('Edited pages leave no undeclared fields on OCR words or chars', () => {

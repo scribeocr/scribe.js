@@ -218,7 +218,7 @@ export function writeHtmlFragment(params) {
  * @param {?Array<string>} [params.wordIds=null] - Subset of word IDs to include.
  * @param {import('../containers/fontContainer.js').DocFonts} params.docFonts
  * @param {Array<PageMetrics>} params.pageMetrics
- * @param {('invis'|'ebook'|'eval'|'proof'|'annot')} [params.displayMode] - Defaults to `scribeDocDefaults.displayMode`.
+ * @param {('invis'|'ebook'|'eval'|'proof')} [params.displayMode] - Defaults to `scribeDocDefaults.displayMode`.
  * @param {number} [params.confThreshHigh] - Defaults to `scribeDocDefaults.confThreshHigh`.
  * @param {number} [params.confThreshMed] - Defaults to `scribeDocDefaults.confThreshMed`.
  * @param {number} [params.overlayOpacity] - Defaults to `scribeDocDefaults.overlayOpacity`.

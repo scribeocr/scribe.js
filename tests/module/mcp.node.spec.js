@@ -105,12 +105,10 @@ describeNode('MCP tool: create_highlighted_pdf', () => {
     const outputPath = path.join(TMP, 'mcp_highlight_test.pdf');
     if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
 
-    const result = await toolHandlers.create_highlighted_pdf({
-      file: path.join(ASSETS, 'complaint_1.pdf'),
-      dataFile: path.join(ASSETS, 'complaint_1.abbyy.xml'),
-      outputPath,
-      highlights: [{ page: 0, startLine: 0, endLine: 2 }],
-    });
+    const source = { file: path.join(ASSETS, 'complaint_1.pdf'), dataFile: path.join(ASSETS, 'complaint_1.abbyy.xml'), outputPath };
+    await expect(toolHandlers.create_highlighted_pdf({ ...source, highlights: [{ page: 1, startLine: 0 }], pages: [] }), 'a call that selects no pages must fail')
+      .rejects.toThrow('There are no pages to export');
+    const result = await toolHandlers.create_highlighted_pdf({ ...source, highlights: [{ page: 0, startLine: 0, endLine: 2 }] });
     expect(fs.existsSync(outputPath)).toBe(true);
     expect(result.highlightsApplied).toBe(1);
     expect(result.totalLinesHighlighted).toBe(3);
@@ -123,6 +121,12 @@ describeNode('MCP tool: create_highlighted_pdf', () => {
         },
       },
     ]);
+
+    const saved = await scribe.openDocument([outputPath]);
+    expect(saved.annotations.pages.map((rows) => rows.length), 'the PDF carries a highlight from the call that failed').toEqual([1, 0]);
+    expect([0, 1].map((n) => saved.getPage(n, { layer: 'pdf' }).lines.reduce((sum, line) => sum + line.words.length, 0)),
+      'the data file\'s text was added to a page that has its own').toEqual([397, 257]);
+    await saved.close();
     fs.unlinkSync(outputPath);
   });
 });

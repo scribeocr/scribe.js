@@ -24,7 +24,7 @@ import { buildInfoDictBody, patchFileId, FILE_ID_PLACEHOLDER } from './pdfObject
  *   Overrides `minpage` and `maxpage` when provided.
  * @param {number} [params.minpage=0]
  * @param {number} [params.maxpage=-1]
- * @param {('ebook'|'eval'|'proof'|'invis'|'annot')} [params.textMode='ebook']
+ * @param {('ebook'|'eval'|'proof'|'invis')} [params.textMode='ebook']
  * @param {boolean} [params.rotateText=false]
  * @param {boolean} [params.rotateBackground=false]
  * @param {boolean} [params.rotateOrientation=false] - If true, flip page width and height to account for 90 or 270 degree image rotation.
@@ -92,7 +92,7 @@ export async function writePdf({
   /** @type {Array<Array<string | import('./writePdfStreams.js').PdfBinaryObject> | null>} */
   let pdfFontObjStrArr = [];
 
-  if (ocrArr && ocrArr.length > 0 && textMode !== 'annot') {
+  if (ocrArr && ocrArr.length > 0) {
     const fontRefs = await createPdfFontRefs(objectI, ocrArr, docFonts, { ligatures });
     pdfFonts = fontRefs.pdfFonts;
     pdfFontRefs = fontRefs.pdfFontRefs;
@@ -379,7 +379,7 @@ ${xrefOffset}
  * @param {number} params.parentIndex
  * @param {number} params.proofOpacity
  * @param {Object<string, PdfFontFamily>} params.pdfFonts
- * @param {('ebook'|'eval'|'proof'|'invis'|'annot')} params.textMode
+ * @param {('ebook'|'eval'|'proof'|'invis')} params.textMode
  * @param {number} params.angle
  * @param {boolean} [params.rotateOrientation=false] - If true, flip page width and height to account for 90 or 270 degree rotation.
  * @param {boolean} [params.rotateText=false]
@@ -432,7 +432,7 @@ async function ocrPageToPDF({
     outputDims = inputDims;
   }
 
-  const noTextContent = !pageObj || pageObj.lines.length === 0 || textMode === 'annot';
+  const noTextContent = !pageObj || pageObj.lines.length === 0;
   const noImageContent = (!imageName || !imageObjIndices || imageObjIndices.length === 0) && regionImages.length === 0;
 
   const pageIndex = firstObjIndex;

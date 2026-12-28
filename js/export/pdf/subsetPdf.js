@@ -567,7 +567,7 @@ export async function rebuildPdfSubset({
       let fillTextObjStr = '';
       /** @type {Set<PdfFontInfo>} */
       let pageFontsUsed = new Set();
-      if (pageObj && pageObj.lines.length > 0 && textMode !== 'annot') {
+      if (pageObj && pageObj.lines.length > 0) {
         const angle = pageMetricsArr[i].angle || 0;
         // Fill-text lines are re-emitted as a visible stream below, so keeping them in the main layer would make the text extract twice.
         const mainPage = fillTextActive ? { ...pageObj, lines: pageObj.lines.filter((l) => !isFillTextLine(l)) } : pageObj;

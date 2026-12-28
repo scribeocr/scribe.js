@@ -26,7 +26,7 @@ export class ScribeViewerState {
     /** @type {'color'|'binary'} */
     this.colorMode = 'color';
     /**
-     * @type {'invis'|'ebook'|'eval'|'proof'|'annot'}
+     * @type {'invis'|'ebook'|'eval'|'proof'}
      */
     this.displayMode = 'invis';
     /** @type {1|2} */

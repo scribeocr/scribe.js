@@ -50,7 +50,7 @@ import { substituteFaceOutputObjects, recordFaceTag } from '../../pdf/substitute
  * @param {Array<PageMetrics>} params.pageMetricsArr
  * @param {?Array<number>} [params.pageArr=null] - 0-based source page indices to include, in output order.
  *   Defaults to all pages.
- * @param {("ebook"|"eval"|"proof"|"invis"|"annot")} [params.textMode="invis"]
+ * @param {("ebook"|"eval"|"proof"|"invis")} [params.textMode="invis"]
  * @param {boolean} [params.rotateText=true]
  * @param {boolean} [params.rotateBackground=false]
  * @param {number} [params.confThreshHigh=85]
@@ -221,7 +221,7 @@ export async function overlayPdfText({
   nextObjNum += 1;
 
   // Step 3: Create font references starting at nextObjNum when writing text overlay.
-  const needsOcrFonts = !!ocrArr?.some((p) => p?.lines?.length > 0) && textMode !== 'annot';
+  const needsOcrFonts = !!ocrArr?.some((p) => p?.lines?.length > 0);
   /** @type {Object<string, PdfFontFamily>} */
   let pdfFonts = {};
   if (needsOcrFonts) {
@@ -406,7 +406,7 @@ export async function overlayPdfText({
     let fillTextObjStr = '';
     /** @type {Set<PdfFontInfo>} */
     let pageFontsUsed = new Set();
-    if (pageObj && pageObj.lines.length > 0 && textMode !== 'annot' && pixelDims) {
+    if (pageObj && pageObj.lines.length > 0 && pixelDims) {
       const angle = pageMetrics?.angle || 0;
       // The fill-text lines are re-emitted as visible text below, so leaving them in the main layer would duplicate the text on export.
       const mainPage = fillTextActive ? { ...pageObj, lines: pageObj.lines.filter((l) => !isFillTextLine(l)) } : pageObj;

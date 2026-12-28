@@ -85,11 +85,15 @@ export const scribeDocDefaults = {
    */
   minOcrLayerAccuracy: null,
 
-  /** @type {('invis'|'ebook'|'eval'|'proof'|'annot')} */
+  /** @type {('invis'|'ebook'|'eval'|'proof')} */
   displayMode: 'invis',
 
   overlayOpacity: 80,
 
+  /**
+   * Export a PDF input by adding to its original pages.
+   * When false, each page is rebuilt from an image of itself, with the text layer drawn over it.
+   */
   addOverlay: true,
 
   standardizePageSize: false,

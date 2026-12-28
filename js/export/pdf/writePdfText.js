@@ -17,7 +17,7 @@ const MAX_WORD_TC_RATIO = 0.05;
  * @param {OcrPage} pageObj
  * @param {dims} outputDims
  * @param {Object<string, PdfFontFamily>} pdfFonts
- * @param {('ebook'|'eval'|'proof'|'invis'|'annot')} textMode -
+ * @param {('ebook'|'eval'|'proof'|'invis')} textMode -
  * @param {number} angle
  * @param {DocFonts} [docFonts] - Per-document fonts.
  * @param {boolean} rotateText

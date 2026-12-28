@@ -411,7 +411,7 @@ describe('correctType3CharBBoxes restores OcrPage character dimensions.', () => 
           left: 300, top: 300, right: 700, bottom: 500,
         },
       }]);
-      const withRectangle = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { displayMode: 'annot', addOverlay: true }));
+      const withRectangle = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { annotationsOnly: true }));
       doc.clearShapes();
       const corrected = await scribe.utils.replaceType3FontsWithCorrected({ basePdfData: withRectangle, type3GlyphMappings: new Map(outlines.map((hash, i) => [hash, 'Iris'[i]])) });
       const correctedDoc = await scribe.openDocument({ pdfFiles: [corrected] });

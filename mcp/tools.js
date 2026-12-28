@@ -53,6 +53,8 @@ async function ensureInit() {
 let currentDoc = null;
 let currentFile = null;
 let currentDataFile = null;
+/** @type {WeakSet<import('../js/containers/scribeDoc.js').ScribeDoc>} */
+const recognizedDocs = new WeakSet();
 async function ensureFileLoaded(filePath, dataFilePath) {
   // If no data file was explicitly provided and the same file is already loaded,
   // reuse the current data file to avoid re-importing without companion OCR data.
@@ -495,7 +497,8 @@ async function recognizeDocument({ file, langs, dataFile }) {
   }
 
   const doc = await ensureFileLoaded(filePath, dataFilePath);
-  await doc.recognize({ langs: langs || ['eng'] });
+  await doc.recognize({ langs: langs || ['eng'], ocrPages: 'autoShallow' });
+  recognizedDocs.add(doc);
   return { file: filePath, pageCount: doc.inputData.pageCount, recognized: true };
 }
 
@@ -517,13 +520,13 @@ async function createHighlightedPdf({
   const outPath = resolve(outputPath);
   const doc = await ensureFileLoaded(filePath, dataFilePath);
 
-  const result = doc.addHighlights(highlights);
-
-  await doc.download('pdf', outPath, { pageArr: pages || null, displayMode: 'annot' });
-
-  doc.clearHighlights();
-
-  return { outputPath: outPath, ...result };
+  try {
+    const result = doc.addHighlights(highlights);
+    await doc.download('pdf', outPath, { pageArr: pages || null, annotationsOnly: !recognizedDocs.has(doc) });
+    return { outputPath: outPath, ...result };
+  } finally {
+    doc.clearHighlights();
+  }
 }
 
 async function renderPage({
@@ -943,7 +946,8 @@ const TOOLS = [
     name: 'create_highlighted_pdf',
     description: 'Create a PDF with specified passages highlighted, underlined, or struck through. '
       + 'Line mode: provide startLine/endLine, optionally with text to narrow to specific words. '
-      + 'Quote mode: provide just page and text to search and highlight matching words.',
+      + 'Quote mode: provide just page and text to search and highlight matching words. '
+      + 'If "recognize" was run on the document, the PDF also gets the recognized text, so it is searchable. Otherwise nothing but the markup is added.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -953,7 +957,7 @@ const TOOLS = [
         },
         dataFile: {
           type: 'string',
-          description: 'Path to a companion data file (.scribe.json, Textract JSON, .hocr, .stext, etc.) with OCR/text data.',
+          description: 'Path to a companion data file (.scribe.json, Textract JSON, .hocr, .stext, etc.) with OCR/text data. Used to find the passages. Supplying it does not add its text to the PDF.',
         },
         outputPath: {
           type: 'string',
