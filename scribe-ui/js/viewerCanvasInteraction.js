@@ -2208,10 +2208,10 @@ export function selectLayoutBoxesArea(viewer, box) {
   const shapes = [...viewer.getUiDataColumns(), ...viewer.getUiRegions()];
   const layoutBoxes = shapes.filter((shape) => rectsOverlap(box, shape.getClientRect()));
 
-  // Activating a table re-renders it and replaces these column objects, so the selection has to be re-resolved by id rather than passing them along.
+  // Activating a table re-renders it and the table active before it, which replaces the column objects of both and deselects them.
   const columns = layoutBoxes.filter((shape) => shape instanceof UiDataColumn);
   if (columns.length > 0 && columns[0].layoutBox.table.id !== viewer.state.activeTableId) {
-    const ids = layoutBoxes.map((shape) => shape.layoutBox.id);
+    const ids = [...viewer.CanvasSelection.getUiLayoutBoxes(), ...layoutBoxes].map((shape) => shape.layoutBox.id);
     setActiveTable(viewer, columns[0].layoutBox.table.id);
     viewer.CanvasSelection.selectLayoutBoxesById(ids);
     viewer.layoutTablesEdited(columns[0].layoutBox.table.page.n);
@@ -2252,13 +2252,13 @@ export const mouseupFunc2 = (viewer, event) => {
       x: ptr.x, y: ptr.y, width: 1, height: 1,
     };
     if (viewer.mode === 'select' && !viewer.state.layoutMode) {
-      viewer.destroyControls(!event.ctrlKey);
+      viewer.destroyControls(!(event.ctrlKey || event.metaKey));
       const word = viewer.wordAt(event.clientX, event.clientY);
       selectWords(viewer, word ? [word] : []);
       UiOcrWord.updateUI();
       updateHighlightGroupOutline(viewer);
     } else if (viewer.mode === 'select' && viewer.state.layoutMode) {
-      viewer.destroyControls(!event.ctrlKey);
+      viewer.destroyControls(!(event.ctrlKey || event.metaKey));
       selectLayoutBoxesArea(viewer, box);
       UiLayout.updateUI();
     }
@@ -2266,7 +2266,7 @@ export const mouseupFunc2 = (viewer, event) => {
   }
 
   if (viewer.mode === 'select' && !viewer.state.layoutMode) {
-    viewer.destroyControls(!event.ctrlKey);
+    viewer.destroyControls(!(event.ctrlKey || event.metaKey));
     /** @type {Array<UiOcrWord>} */
     const words = viewer.getUiWords();
     // A hidden word keeps its interactive box, but its client rectangle is empty.
@@ -2274,7 +2274,7 @@ export const mouseupFunc2 = (viewer, event) => {
     UiOcrWord.updateUI();
     updateHighlightGroupOutline(viewer);
   } else if (viewer.mode === 'select' && viewer.state.layoutMode) {
-    viewer.destroyControls(!event.ctrlKey);
+    viewer.destroyControls(!(event.ctrlKey || event.metaKey));
     selectLayoutBoxesArea(viewer, marquee);
     UiLayout.updateUI();
   } else if (['addWord', 'recognizeWord', 'recognizeArea', 'printCoords', 'addLayoutBoxOrder', 'addLayoutBoxExclude', 'addLayoutBoxImage', 'addLayoutBoxDataTable'].includes(viewer.mode)) {

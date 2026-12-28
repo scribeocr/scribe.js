@@ -237,12 +237,13 @@ export function computePageBubbleZoom(viewer, n) {
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {number} n
  * @param {Array<{left: number, right: number, top: number, bottom: number}>} runBoxes - The highlight's bands, one per line, in displayed-page coordinates.
- * @param {?Array<{left: number, top: number, right: number, bottom: number, side: string, rowMid: number}>} [placedHomes] - Bubbles placed so far, which this one avoids and then joins.
+ * @param {?Array<{left: number, top: number, right: number, bottom: number, side: string, rowMid: number, largestLeft: number}>} [placedHomes]
+ *   Bubbles placed so far, which this one avoids and then joins.
+ *   `largestLeft` is the bubble's left edge at its largest size.
  */
 export function computeHighlightMarginHome(viewer, n, runBoxes, placedHomes = null) {
   const disp = viewer.getDisplayDims(n);
   const { z, effZ, maxH } = computePageBubbleZoom(viewer, n);
-  let wPage = 30 / effZ;
   const hPage = 22 / effZ;
   // Anchor on the last line so a card that falls back below the highlight opens next to its bubble.
   const lastRun = runBoxes.reduce((a, r) => (r.bottom > a.bottom ? r : a));
@@ -255,6 +256,8 @@ export function computeHighlightMarginHome(viewer, n, runBoxes, placedHomes = nu
   const { linesDisp, medianLineH } = getPageLineMetrics(viewer, n, disp);
   let colLeft = minRunL;
   let colRight = maxRunR;
+  let edgeLeft = minRunL;
+  let edgeRight = maxRunR;
   let leftClearLeft = minRunL;
   let rightClearRight = maxRunR;
   let leftObstructionRight = 0;
@@ -274,9 +277,13 @@ export function computeHighlightMarginHome(viewer, n, runBoxes, placedHomes = nu
       ? Math.max(...directLines.map((c) => c.right - c.left))
       : (maxRunR - minRunL);
     const maxColSpanW = Math.max(disp.width * 0.54, refLineW * 1.45);
+    const ownLeft = Math.min(minRunL, ...directLines.map((c) => c.left));
+    const ownRight = Math.max(maxRunR, ...directLines.map((c) => c.right));
+    const otherColumns = linesDisp.filter((c) => c.top <= midY && c.bottom >= midY && (c.right <= ownLeft - minGap || c.left >= ownRight + minGap));
     const colSample = linesDisp.filter((c) => c.bottom >= minRunT - nearYPad && c.top <= maxRunB + nearYPad
       && (c.right - c.left) <= maxColSpanW
-      && Math.min(c.right, maxRunR + bandPad) > Math.max(c.left, minRunL - bandPad));
+      && Math.min(c.right, maxRunR + bandPad) > Math.max(c.left, minRunL - bandPad)
+      && !otherColumns.some((o) => Math.min(o.right, c.right) > Math.max(o.left, c.left)));
     if (colSample.length > 0) {
       colLeft = Math.min(minRunL, ...colSample.map((c) => c.left));
       colRight = Math.max(maxRunR, ...colSample.map((c) => c.right));
@@ -284,6 +291,8 @@ export function computeHighlightMarginHome(viewer, n, runBoxes, placedHomes = nu
       colLeft = Math.min(minRunL, ...directLines.map((c) => c.left));
       colRight = Math.max(maxRunR, ...directLines.map((c) => c.right));
     }
+    edgeLeft = colLeft;
+    edgeRight = colRight;
     leftClearLeft = colLeft;
     rightClearRight = colRight;
     for (const c of linesDisp) {
@@ -299,18 +308,37 @@ export function computeHighlightMarginHome(viewer, n, runBoxes, placedHomes = nu
         rightNear = Math.min(rightNear, c.left);
         if ((c.right - c.left) > medianLineH * 2.4 || c.right > disp.width * 0.92) rightObstructionLeft = Math.min(rightObstructionLeft, c.left);
       }
+      if (c.right > colLeft - minGap && c.left < colRight + minGap && c.bottom > midY - maxH * 0.5 && c.top < midY + maxH * 0.5) {
+        edgeLeft = Math.min(edgeLeft, c.left);
+        edgeRight = Math.max(edgeRight, c.right);
+      }
     }
+    leftClearLeft = Math.min(leftClearLeft, edgeLeft);
+    rightClearRight = Math.max(rightClearRight, edgeRight);
   }
 
   // 1. The side the highlight belongs to, from page geometry alone, so it never flips with zoom or scroll.
   const pageLeftOpen = leftObstructionRight === 0 && leftClearLeft >= disp.width * 0.04;
   const pageRightOpen = rightObstructionLeft >= disp.width - 1 && disp.width - rightClearRight >= disp.width * 0.04;
   const homeLeft = pageLeftOpen || !pageRightOpen;
-  // Test the inter-column gap at `maxH` so side selection stays fixed across zoom, requiring 4px clearance to this column and 2px to the neighbor at full scale.
-  const across = (homeLeft ? minRunL - colLeft : colRight - maxRunR) / Math.max(1, colRight - colLeft);
-  const gapW = homeLeft ? rightNear - colRight : colLeft - leftNear;
-  const otherIsGap = homeLeft ? rightNear < disp.width : leftNear > 0;
-  const intrinsicLeft = across >= 0.5 && (!otherIsGap || gapW >= maxH * (30 * (1 - BUBBLE_MAX_NARROW) + 6) / 22) ? !homeLeft : homeLeft;
+  // Require 4px clearance to this column and 2px to the neighbor at 22px nominal height.
+  const minGapW = maxH * (30 * (1 - BUBBLE_MAX_NARROW) + 6) / 22;
+  const leftGapFits = leftNear > 0 && edgeLeft - leftNear >= minGapW;
+  const rightGapFits = rightNear < disp.width && rightNear - edgeRight >= minGapW;
+  const leftFits = pageLeftOpen || leftGapFits;
+  const rightFits = pageRightOpen || rightGapFits;
+  let intrinsicLeft = homeLeft;
+  if (runBoxes.length > 1) {
+    // Keep wrapped highlights on the 50% rule so indented blocks do not flip to the right margin away from a short final line.
+    const across = (homeLeft ? minRunL - colLeft : colRight - maxRunR) / Math.max(1, colRight - colLeft);
+    const otherFits = homeLeft ? rightNear === disp.width || rightGapFits : leftNear === 0 || leftGapFits;
+    if (across >= 0.5 && otherFits) intrinsicLeft = !homeLeft;
+  } else {
+    const distLeft = minRunL - edgeLeft;
+    const distRight = edgeRight - maxRunR;
+    if (leftFits !== rightFits) intrinsicLeft = leftFits;
+    else if (leftFits && Math.abs(distLeft - distRight) > medianLineH * 0.25) intrinsicLeft = distLeft < distRight;
+  }
 
   // 2. A highlight in the middle of its column takes the other margin when a bubble already rests in its own, beside the same line or the next.
   let wantLeft = intrinsicLeft;
@@ -326,20 +354,32 @@ export function computeHighlightMarginHome(viewer, n, runBoxes, placedHomes = nu
   }
 
   // 3. Position the bubble, keeping at least 4px to its own column in an inter-column gap so the protruding pointer tip clears the text.
-  let restTopPage = Math.max(4 / effZ, Math.min(disp.height - hPage - 4 / effZ, midY - hPage * 0.5));
-  let inGap = wantLeft !== homeLeft && otherIsGap;
-  if (inGap) wPage = Math.max(30 * (1 - BUBBLE_MAX_NARROW) / effZ, Math.min(wPage, gapW - 8 / effZ));
-  const gapClear = Math.min(10 / effZ, Math.max(4 / effZ, (gapW - wPage) / 2));
-  const gapLeftPage = wantLeft ? colLeft - gapClear - wPage : colRight + gapClear;
-  if (inGap && placedHomes && placedHomes.some((pr) => (pr.side !== (wantLeft ? 'left' : 'right') || Math.abs(pr.rowMid - midY) < medianLineH * 0.3)
-    && Math.abs(gapLeftPage - pr.left) < 28 / effZ
-    && restTopPage < pr.bottom + 3 / effZ && restTopPage + hPage > pr.top - 3 / effZ)) {
-    inGap = false;
-    wantLeft = homeLeft;
-    wPage = 30 / effZ;
+  const restOnSide = (left, scale) => {
+    const gapUsed = (left ? !pageLeftOpen && leftGapFits : !pageRightOpen && rightGapFits) && (runBoxes.length === 1 || left !== homeLeft);
+    const gapW = left ? edgeLeft - leftNear : rightNear - edgeRight;
+    const w = gapUsed ? Math.max(30 * (1 - BUBBLE_MAX_NARROW) / scale, Math.min(30 / scale, gapW - 8 / scale)) : 30 / scale;
+    const textGap = gapUsed ? Math.min(10 / scale, Math.max(4 / scale, (gapW - w) / 2)) : 10 / scale;
+    const besideLeft = gapUsed ? edgeLeft : leftClearLeft;
+    const besideRight = gapUsed ? edgeRight : rightClearRight;
+    return {
+      inGap: gapUsed, wPage: w, textGapPage: textGap, restLeftPage: left ? besideLeft - textGap - w : besideRight + textGap,
+    };
+  };
+  // Check gap collisions at the largest bubble size so zooming never flips a bubble's side.
+  const minZ = 22 / maxH;
+  const largest = restOnSide(wantLeft, minZ);
+  let largestLeft = largest.restLeftPage;
+  if (placedHomes && largest.inGap && (wantLeft ? rightFits : leftFits)
+    && placedHomes.some((pr) => (pr.side !== (wantLeft ? 'left' : 'right') || Math.abs(pr.rowMid - midY) < medianLineH * 0.3)
+      && Math.abs(largestLeft - pr.largestLeft) < 28 / minZ
+      && Math.abs(pr.rowMid - midY) < maxH + 3 / minZ)) {
+    wantLeft = !wantLeft;
+    largestLeft = restOnSide(wantLeft, minZ).restLeftPage;
   }
-  let restLeftPage = wantLeft ? leftClearLeft - 10 / effZ - wPage : rightClearRight + 10 / effZ;
-  if (inGap) restLeftPage = gapLeftPage;
+  const {
+    inGap, wPage, textGapPage, restLeftPage,
+  } = restOnSide(wantLeft, effZ);
+  let restTopPage = Math.max(4 / effZ, Math.min(disp.height - hPage - 4 / effZ, midY - hPage * 0.5));
 
   // 4. Step down past same-line collisions only so bubbles on adjacent lines overlap and stay aligned with their own lines.
   if (placedHomes) {
@@ -357,7 +397,7 @@ export function computeHighlightMarginHome(viewer, n, runBoxes, placedHomes = nu
       if (!bumped) break;
     }
     placedHomes.push({
-      left: restLeftPage, top: restTopPage, right: restLeftPage + wPage, bottom: restTopPage + hPage, side: wantLeft ? 'left' : 'right', rowMid: midY,
+      left: restLeftPage, top: restTopPage, right: restLeftPage + wPage, bottom: restTopPage + hPage, side: wantLeft ? 'left' : 'right', rowMid: midY, largestLeft,
     });
   }
 
@@ -389,7 +429,7 @@ export function computeHighlightMarginHome(viewer, n, runBoxes, placedHomes = nu
     lockRight: wantLeft,
     roomPx: Math.floor(roomPx),
     clearPx: Math.floor(clearPx),
-    textGapPx: (inGap ? gapClear : 10 / effZ) * z,
+    textGapPx: textGapPage * z,
   };
 }
 
@@ -441,7 +481,7 @@ export function computePageHighlightHomes(viewer, n, extraCandidate = null) {
     return lastA.left - lastB.left;
   });
 
-  /** @type {Array<{left: number, top: number, right: number, bottom: number, side: string, rowMid: number}>} */
+  /** @type {Array<{left: number, top: number, right: number, bottom: number, side: string, rowMid: number, largestLeft: number}>} */
   const placedHomes = [];
   /** @type {Map<string, ReturnType<typeof computeHighlightMarginHome>>} */
   const byKey = new Map();

@@ -2794,7 +2794,8 @@ export class ScribeViewer {
           return;
         }
         this.destroyControls();
-      } else if (event.button === 0 && !this._controlClick && this._isBackgroundTarget(mouseUpTarget)
+      } else if (event.button === 0 && !this._controlClick && !(this.enableCanvasSelection && this.mode === 'select' && (event.ctrlKey || event.metaKey))
+        && this._isBackgroundTarget(mouseUpTarget)
         && (this.selecting || this._isBackgroundTarget(/** @type {any} */ (this._mouseDownTarget)))) {
         this.destroyControls();
       }
