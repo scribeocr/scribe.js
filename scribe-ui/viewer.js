@@ -223,6 +223,8 @@ export class ScribeViewer {
     this._pageRow = [];
     /** @type {Array<number>} Page index -> its x origin in content space. */
     this._pageLefts = [];
+    /** @type {Array<dims>} Page index -> the displayed size it was laid out with. */
+    this._pageSizes = [];
     /** Largest row extents, in content px. */
     this._maxRowWidth = 0;
     this._maxRowHeight = 0;
@@ -953,34 +955,40 @@ export class ScribeViewer {
   }
 
   /**
-   * Partition the document into rows and lay them out, filling the per-page stops, x origins, and row indices.
+   * Partition the document into rows and lay them out, filling the per-page stops, x origins, sizes, and row indices.
    * Each row is centered as a unit, and its members are top-aligned, so a page's stop is also its container's top.
+   * While an import is still converting pages, the layout ends before the first page without a size.
+   * Preserves the current page's viewport position when a prior layout exists.
    */
   calcPageLayout() {
     const margin = ScribeViewer.pageMargin;
     const perRow = this.state.pagesPerRow === 2 ? 2 : 1;
 
-    this._rows.length = 0;
-    this._pageRow.length = 0;
-    this._pageLefts.length = 0;
+    const cp = this.state.cp.n;
+    /** Return the current page's top-center point in client px, or null if not yet laid out. */
+    const placeOf = () => {
+      if (!this.zoomLayer || !this._pageSizes[cp]) return null;
+      const origin = this.zoomLayer.getBoundingClientRect();
+      return { x: origin.left + (this._pageLefts[cp] + this._pageSizes[cp].width / 2) * this.zoomLevel, y: origin.top + this._pageStopsStart[cp] * this.zoomLevel };
+    };
+    const before = placeOf();
+    this._invalidateLayout();
 
     const nPages = this.doc.pageMetrics.length;
     /** @type {Array<{start: number, count: number, width: number, height: number}>} */
     const rows = [];
     let maxRowWidth = 0;
     let maxRowHeight = 0;
-    let complete = true;
-    for (let i = 0; i < nPages;) {
-      const count = Math.min(perRow === 2 && this.state.coverAlone && i === 0 ? 1 : perRow, nPages - i);
+    for (let i = 0; i < nPages && this.getDisplayDims(i);) {
+      let count = Math.min(perRow === 2 && this.state.coverAlone && i === 0 ? 1 : perRow, nPages - i);
       let width = 0;
       let height = 0;
       for (let k = 0; k < count; k++) {
         const dims = this.getDisplayDims(i + k);
-        if (!dims) { complete = false; break; }
+        if (!dims) { count = k; break; }
         width += dims.width + (k > 0 ? margin : 0);
         if (dims.height > height) height = dims.height;
       }
-      if (!complete) break;
       rows.push({
         start: i, count, width, height,
       });
@@ -992,7 +1000,7 @@ export class ScribeViewer {
     this._maxRowHeight = maxRowHeight;
 
     const gutter = this._panGutter();
-    if (complete) this._contentWidth = maxRowWidth + gutter.x * 2;
+    this._contentWidth = maxRowWidth + gutter.x * 2;
 
     let y = gutter.y + margin;
     for (let r = 0; r < rows.length; r++) {
@@ -1001,17 +1009,45 @@ export class ScribeViewer {
       let x = (this._contentWidth - row.width) / 2;
       for (let k = 0; k < row.count; k++) {
         const n = row.start + k;
+        const { width, height } = /** @type {dims} */ (this.getDisplayDims(n));
         this._pageRow[n] = r;
         this._pageStopsStart[n] = y;
         this._pageStopsEnd[n] = y + row.height + margin;
         this._pageLefts[n] = x;
-        x += /** @type {dims} */ (this.getDisplayDims(n)).width + margin;
+        this._pageSizes[n] = { width, height };
+        x += width + margin;
+        const pc = this.pageContainerArr[n];
+        if (!pc || (pc.style.width === `${width}px` && pc.style.height === `${height}px`)) continue;
+        pc.style.width = `${width}px`;
+        pc.style.height = `${height}px`;
+        for (const group of /** @type {NodeListOf<HTMLElement>} */ (pc.querySelectorAll(':scope > [data-orientation]'))) {
+          const box = this.createGroup(n, Number(group.dataset.orientation)).style;
+          Object.assign(group.style, {
+            left: box.left, top: box.top, width: box.width, height: box.height, transformOrigin: box.transformOrigin,
+          });
+        }
       }
       y += row.height + margin;
     }
-    if (!complete) return;
     this._contentHeight = y + gutter.y;
-    this._updateContentSize();
+    this._updateContentSize(true);
+
+    const after = placeOf();
+    if (!before || !after) return;
+    // Writing scrollLeft or scrollTop cancels an active scroll, so skip the write when the page has not moved.
+    if (Math.abs(after.x - before.x) >= 0.5) this.scrollContainer.scrollLeft += after.x - before.x;
+    if (Math.abs(after.y - before.y) >= 0.5) this.scrollContainer.scrollTop += after.y - before.y;
+  }
+
+  /**
+   * Return whether the first page not yet laid out now has dimensions or any laid-out page's dimensions changed.
+   * @returns {boolean}
+   */
+  _layoutOutdated() {
+    return !!this.getDisplayDims(this._pageSizes.length) || this._pageSizes.some((size, n) => {
+      const dims = this.getDisplayDims(n);
+      return !dims || dims.width !== size.width || dims.height !== size.height;
+    });
   }
 
   /**
@@ -1111,6 +1147,7 @@ export class ScribeViewer {
    * @returns {number}
    */
   rowStep(n, dir) {
+    if (this._layoutOutdated()) this.calcPageLayout();
     const r = this.rowOfPage(n);
     if (r === null) return n + dir;
     const row = this._rows[r + dir];
@@ -1145,6 +1182,7 @@ export class ScribeViewer {
     this._rows.length = 0;
     this._pageRow.length = 0;
     this._pageLefts.length = 0;
+    this._pageSizes.length = 0;
   }
 
   /**
@@ -1177,8 +1215,11 @@ export class ScribeViewer {
     return s > 0 ? Math.round(coord * s) / s : coord;
   }
 
-  /** Size the content sizer to the scaled document extent so the native scrollbars get the right range, and re-center the pages. */
-  _updateContentSize() {
+  /**
+   * Size the content sizer to the scaled document extent so the native scrollbars get the right range, and re-center the pages.
+   * @param {boolean} [laidOut=false] - The pages were just laid out, so place them even during a zoom gesture.
+   */
+  _updateContentSize(laidOut = false) {
     if (!this.contentSizer) return;
     this._scrollMetricsCache = null; // content extent changing -> cached scrollHeight/Width are stale
     // Pages are centered within the document's own content width, independent of the viewport.
@@ -1193,7 +1234,7 @@ export class ScribeViewer {
     // The write guards read inline style (no forced layout), so skipping unmoved pages costs nothing.
     // Read the layout arrays directly, since `_pageLeft`/`getPageStop` could re-enter `calcPageLayout`.
     // Skipped mid-gesture, since the snap changes with every zoom step and a moved container repaints its whole subtree, word spans included.
-    if (!this._zoomGestureActive) {
+    if (laidOut || !this._zoomGestureActive) {
       for (let n = 0; n < this.pageContainerArr.length; n++) {
         const pc = this.pageContainerArr[n];
         if (!pc) continue;
@@ -2930,7 +2971,7 @@ export class ScribeViewer {
    *   false = full raster window, and clears any glide tail.
    */
   async displayPage(n, scroll = false, refresh = true, deferText = false, deferRaster = false) {
-    if (Number.isNaN(n) || n < 0 || n > (this.doc.inputData.pageCount - 1)) {
+    if (Number.isNaN(n) || n < 0 || n > (this.doc.inputData.pageCount - 1) || !this.getDisplayDims(n)) {
       if (this.displayPageCallback) this.displayPageCallback();
       return;
     }
@@ -2945,7 +2986,7 @@ export class ScribeViewer {
       const rowIdx = this.rowOfPage(n);
       const rowDims = rowIdx === null ? null : this.rowDisplayDims(rowIdx);
       this.setInitialPositionZoom(rowDims || this.doc.pageMetrics[n].dims);
-    }
+    } else if (this._layoutOutdated()) this.calcPageLayout();
 
     // Where a landing scroll will put the viewport, decided before the raster request so the pages about to be on screen are the ones requested.
     // The scroll fires `updateCurrentPage`, which picks the row at the viewport center.
@@ -3395,6 +3436,7 @@ export class ScribeViewer {
     const localH = orientation % 2 === 1 ? dims.width : dims.height;
     const group = document.createElement('div');
     group.className = 'scribe-group';
+    group.dataset.orientation = String(orientation);
     Object.assign(group.style, {
       position: 'absolute',
       left: `${disp.width * 0.5 - localW * 0.5}px`,
@@ -3548,9 +3590,8 @@ export class ScribeViewer {
    */
   getCommentMarksGroup(n) {
     if (!this._commentMarkGroups[n]) {
-      const disp = this.getDisplayDims(n);
       const pc = this._ensurePageContainer(n);
-      if (!disp || !pc) return null;
+      if (!pc) return null;
       // The layer is kept apart from the highlight layer, whose `mix-blend-mode: multiply` would blend the bubbles into the page.
       // It is never rotated, so bubbles stay upright on a rotated page.
       const group = document.createElement('div');
@@ -3559,8 +3600,8 @@ export class ScribeViewer {
         position: 'absolute',
         left: '0px',
         top: '0px',
-        width: `${disp.width}px`,
-        height: `${disp.height}px`,
+        width: '100%',
+        height: '100%',
         pointerEvents: 'none',
         zIndex: '3',
       });
