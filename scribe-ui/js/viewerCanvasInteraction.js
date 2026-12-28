@@ -188,7 +188,7 @@ async function addWordManual(viewer, n, box) {
     word: wordObj,
     outline: outlineWord,
     fillBox: false,
-    listening: !viewer.state.layoutMode,
+    listening: !viewer.useCustomSelection,
     viewer,
   });
 
@@ -199,6 +199,11 @@ async function addWordManual(viewer, n, box) {
   lineDiv.appendChild(wordCanvas.el);
   if (!viewer._wordObjs[n]) viewer._wordObjs[n] = [];
   viewer._wordObjs[n].push(wordCanvas);
+  viewer._wordObjMaps[n]?.set(wordObj.id, wordCanvas);
+  if (viewer.textSel) {
+    viewer.textSel.invalidatePage(n);
+    if (viewer.textSel.pages().has(n)) viewer.textSel.clear();
+  }
 }
 
 const menuIcon = (inner) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" style="pointer-events:none;display:block;width:100%;height:100%;" aria-hidden="true">${inner}</svg>`;

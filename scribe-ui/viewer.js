@@ -4048,7 +4048,9 @@ export class ScribeViewer {
   }
 
   /**
-   * Destroy objects in the overlay layer. By default, only objects outside the current view are destroyed.
+   * Destroy objects in the overlay layer.
+   * By default, only objects outside the current view are destroyed.
+   * Passing false also removes every page's overlay layer from the DOM.
    * @param {boolean} [outsideViewOnly=true]
    */
   destroyOverlay(outsideViewOnly = true) {
@@ -4061,6 +4063,12 @@ export class ScribeViewer {
         this.overlayGroupsRenderIndices.splice(i, 1);
         i--;
       }
+    }
+    // Remove every page's overlay element so empty layers do not block pointer events on the page underneath.
+    // Pages scrolled out of view earlier keep an empty layer but are no longer in `overlayGroupsRenderIndices`.
+    if (!outsideViewOnly) {
+      for (const group of this._overlayGroups) group?.remove();
+      this._overlayGroups.length = 0;
     }
   }
 
@@ -4380,8 +4388,9 @@ export class ScribeViewer {
           diff: diffPage ? diffPage.sides.get(wordObj.id) || null : null,
           diffCurrent: !!diffPage && diffPage.current.has(wordObj.id),
           docLink: docLinkBoxes.some((b) => calcBoxOverlap(wordObj.bbox, b) >= 0.5),
-          // Paint-only under the custom engine: the spans are display, never pointer targets.
-          listening: !this.state.layoutMode && !this.useCustomSelection,
+          // Do not disable listening in layout mode, because retained pages are not rebuilt when it ends, leaving words built during layout mode unclickable.
+          // While layout mode is on, the overlay layer already covers the words.
+          listening: !this.useCustomSelection,
           viewer: this,
         });
 
