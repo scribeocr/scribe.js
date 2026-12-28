@@ -3568,7 +3568,8 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
 
 /**
  * Convert one detected table into a LayoutDataTable attached to `dataTablePage`.
- * Row bounds prefer exact drawn-line bottoms, then disjoint row-band bottoms, then text bottoms.
+ * A `'text'` table gets no `rowBounds`, so extraction gives each of its printed lines a row.
+ * For every other detection method, `rowBounds` prefer exact drawn-line bottoms, then disjoint row-band bottoms, then text bottoms.
  * @param {import("./detectPdfTables.js").DetectedTable} dt
  * @param {LayoutDataTablePage} dataTablePage
  * @param {OcrPage} pageObj
@@ -3586,8 +3587,9 @@ function convertDetectedTable(dt, dataTablePage, pageObj) {
   dataTable.detectionMethod = dt.detectionMethod || 'text';
   dataTable.bandColor = dt.rowBandRegion?.bandColor ?? null;
   dataTable.title = dt.title || null;
+  // The rows of a 'text' table leave out some of its printed lines, and bounds made from them would merge each such line into the row below it.
   // Some candidates carry rows for only part of their final bbox, which would fuse everything above into one megarow.
-  if (dt.rows && dt.rows.length > 0) {
+  if (dataTable.detectionMethod !== 'text' && dt.rows && dt.rows.length > 0) {
     // A band overlapping another band is 2-D header geometry (a rowspan title, stacked colspan cells), not a row boundary.
     const bands = dt.rowBandRegion ? dt.rowBandRegion.rowYs : null;
     const bandUsable = bands ? bands.map((b, i) => bands.every((o, j) => j === i || o.bottom <= b.top + 1 || o.top >= b.bottom - 1)) : null;

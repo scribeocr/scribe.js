@@ -1474,11 +1474,14 @@ describe('Check that `keepPDFTextAlways` option works.', () => {
 describe('intel-history-1996-annual-report.pdf direct-parser regression', () => {
   /** @type {Record<number, any>} */
   const page = {};
+  /** @type {ReturnType<typeof extractPDFTextDirect>[number]} */
+  let parsed13;
 
   beforeAll(async () => {
     const pdfBytes = await readPdfBytes(`${ASSETS_PATH}/intel-history-1996-annual-report.pdf`);
     const pages = /** @type {any[]} */ (extractPDFTextDirect(pdfBytes));
     for (const i of [7, 8, 10, 18]) page[i] = pages[i].pageObj;
+    parsed13 = pages[13];
   });
 
   describe('page 10 — dot leaders split from preceding text', () => {
@@ -1573,6 +1576,24 @@ describe('intel-history-1996-annual-report.pdf direct-parser regression', () => 
       expect(page[7].lines[49].words[0].text).toBe('I');
       expect(page[7].lines[49].words[0].style.dropcap).toBe(true);
       expect(page[7].lines[49].words[1].text).toBe('n1996,');
+    });
+  });
+
+  describe('page 13 — a table found by the alignment of its text alone', () => {
+    test('Each printed line of the table is a row of its own', () => {
+      const { rows } = scribe.extractTextFromTables(parsed13.pageObj, parsed13.dataTablePage)[0];
+      expect(rows, 'two entries of the table share a row, so their dollar values share a cell').toEqual([
+        ['(In millions)', '1996', '1995'],
+        ['Swaps hedging investments in debt securities', '$ 900', '$ 824'],
+        ['Swaps hedging investments in equity securities', '$ 918', '$ 567'],
+        ['Swaps hedging debt', '$ 456', '$ 156'],
+        ['Currency forward contracts', '$ 1,499', '$ 1,310'],
+        ['Currency options', '$ 94', '$ 28'],
+        ['Options hedging investments', '', ''],
+        ['in marketable equity securities', '$ 82', '$ —'],
+        ['Options hedging investments in', '', ''],
+        ['non-marketable instruments', '$ —', '$ 82'],
+      ]);
     });
   });
 
