@@ -207,7 +207,6 @@ const ghostByViewer = new WeakMap();
 
 /**
  * Detected fill targets per viewer, by page, with the document they were found on.
- * Text edits never invalidate it, because Fill & Sign is mode-exclusive with text editing.
  * @type {WeakMap<object, {doc: object, byPage: Map<number, Array<Object>>}>}
  */
 const fdTargetsByViewer = new WeakMap();
@@ -233,7 +232,6 @@ function fdTargets(viewer, n) {
   return cache.byPage.get(n);
 }
 
-const FD_OCCUPYING = new Set(['ink', 'scribeFillSignImage', 'stamp', 'freetext', 'field']);
 /**
  * Drop cached fill targets for page `n`, or for all pages when `n` is omitted.
  * @param {import('../viewer.js').ScribeViewer} viewer
@@ -244,6 +242,7 @@ export function invalidateFillTargets(viewer, n = null) {
   else fdTargetsByViewer.get(viewer)?.byPage.delete(n);
 }
 
+const FD_OCCUPYING = new Set(['ink', 'scribeFillSignImage', 'stamp', 'freetext', 'field']);
 
 /**
  * Whether a detected target is covered by a placed fill item or a live form field, whose own interactions must win there.
@@ -334,8 +333,8 @@ function refreshItems(viewer, n, wordsChanged = false) {
   // A placed item can cover an unsigned signature field, whose sign-here affordance then drops.
   viewer.renderFormFields(n);
   if (wordsChanged) {
-    // Skip `renderWords` for unrendered pages so they are not eagerly built and pinned.
     invalidateFillTargets(viewer, n);
+    // Skip `renderWords` for unrendered pages so they are not eagerly built and pinned.
     if (viewer.textGroupsRenderIndices.includes(n)) viewer.renderWords(n);
     else {
       viewer._wordObjs[n] = [];

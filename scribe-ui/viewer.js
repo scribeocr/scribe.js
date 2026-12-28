@@ -3033,6 +3033,8 @@ export class ScribeViewer {
     const windowArr = [n, ...this.windowPages(n).filter((p) => p !== n)];
     const inDoc = (p) => p < this.doc.pageMetrics.length && (p === n || p < this.doc.pageStore.slotCount());
 
+    // Clear all cached pages here, not just `windowArr`, because a refresh can follow text changes on off-screen pages.
+    if (refresh) invalidateFillTargets(this);
     if (!deferText) {
       for (const p of windowArr) {
         if (!inDoc(p)) continue;
@@ -3065,8 +3067,6 @@ export class ScribeViewer {
 
     if (!deferText) {
       this.destroyText();
-    // Clear all cached pages here, not just `windowArr`, because a refresh can follow text changes on off-screen pages.
-    if (refresh) invalidateFillTargets(this);
       this.destroyOverlay();
     }
 
@@ -4081,6 +4081,7 @@ export class ScribeViewer {
    * @param {boolean} [outsideViewOnly=true]
    */
   destroyText(outsideViewOnly = true) {
+    if (!outsideViewOnly) invalidateFillTargets(this);
     for (let i = 0; i < this.textGroupsRenderIndices.length; i++) {
       const n = this.textGroupsRenderIndices[i];
       if (Math.abs(n - this.state.cp.n) > ScribeViewer.textRetainPages || !outsideViewOnly) {
@@ -4113,7 +4114,6 @@ export class ScribeViewer {
       if (!map || this.textGroupsRenderIndices.includes(n)) return;
       this._wordObjs[n] = [];
       this._wordObjMaps[n] = null;
-    if (!outsideViewOnly) invalidateFillTargets(this);
     });
     this.doc?.pageStore.pin(this, this.textGroupsRenderIndices);
   }

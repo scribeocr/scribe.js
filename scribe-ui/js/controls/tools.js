@@ -3224,6 +3224,7 @@ export function refreshEditedPages(scribe, pages) {
   /** @type {Array<Promise<void>>} */
   const swaps = [];
   for (const n of new Set(pages)) {
+    invalidateFillTargets(scribe, n);
     // A document-wide edit would otherwise raster and rebuild word DOM for hundreds of pages the user never viewed.
     if (!scribe.textGroupsRenderIndices.includes(n)) {
       scribe.doc?.images?.invalidatePageRender(n);
@@ -3234,7 +3235,6 @@ export function refreshEditedPages(scribe, pages) {
       continue;
     }
     swaps.push(scribe.refreshPageRaster(n));
-    invalidateFillTargets(scribe, n);
     scribe.renderWords(n);
     scribe.renderHighlights?.(n);
     // Redaction tints and the export preview depend on the page's text edits.

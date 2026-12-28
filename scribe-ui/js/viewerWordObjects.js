@@ -846,9 +846,9 @@ export class UiText {
       const n = wordI.word.line.page.n;
       viewer.textSel.invalidatePage(n);
       viewer.scheduleMarkRepaint(n);
-    invalidateFillTargets(viewer, wordI.word.line.page.n);
       if (!viewer.textSel.isEmpty()) viewer.textSel.renderPage(n);
     }
+    invalidateFillTargets(viewer, wordI.word.line.page.n);
 
     // The readings list hangs under the word, so it follows the word's new geometry.
     readingsListSync(viewer);
