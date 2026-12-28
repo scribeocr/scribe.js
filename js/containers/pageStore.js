@@ -294,6 +294,23 @@ function encodeEntry(entry) {
 }
 
 /**
+ * Encode a modified in-memory entry into its records, keeping its page in memory.
+ * @param {PageEntry} entry
+ */
+function encodeInPlace(entry) {
+  const made = encodeEntry(entry);
+  entry.flags = made.flags;
+  if (made.detail) {
+    entry.detail = made.sameDetail ? entry.priorDetail : holdRecord(made.detail);
+    entry.detailOrder = null;
+  }
+  entry.record = made.sameRecord ? entry.priorRecord : holdRecord(made.record);
+  entry.priorRecord = null;
+  entry.priorDetail = null;
+  entry.clean = true;
+}
+
+/**
  * Capture an entry's current state as a `PageSnapshot`.
  * @param {PageEntry} entry
  * @returns {PageSnapshot}
@@ -368,22 +385,11 @@ function list(entry) {
   for (const old of droppable) {
     if (droppableWords <= opt.pageBudget || old === entry) break;
     const page = /** @type {OcrPage} */ (old.page);
-    if (!old.clean) {
-      const made = encodeEntry(old);
-      old.flags = made.flags;
-      if (made.detail) {
-        old.detail = made.sameDetail ? old.priorDetail : holdRecord(made.detail);
-        old.detailOrder = null;
-      }
-      old.record = made.sameRecord ? old.priorRecord : holdRecord(made.record);
-    }
-    old.priorRecord = null;
-    old.priorDetail = null;
+    if (!old.clean) encodeInPlace(old);
     old.angle = page.angle;
     old.page = null;
     old.detailed = false;
     old.extras = null;
-    old.clean = true;
     entryOf.delete(page);
     unlist(old);
   }
@@ -692,6 +698,35 @@ export class PageStore {
   cleanRecord(n, layer = 'active') {
     const entry = this.#slots(layer)?.[n];
     return entry && entry.clean ? entry.record : null;
+  }
+
+  /**
+   * Return the page record at `n`, encoding a modified page first.
+   * The page object stays in place and then counts as unmodified, so callers must read it through `getPage` again before changing it.
+   * @param {number} n
+   * @param {string} [layer]
+   * @returns {?HeldRecord} Null when the layer holds no page at `n`.
+   */
+  currentRecord(n, layer = 'active') {
+    const entry = this.#slots(layer)?.[n];
+    if (!entry) return null;
+    if (!entry.clean) encodeInPlace(entry);
+    return entry.record;
+  }
+
+  /**
+   * Decode an independent copy of the page at `n`.
+   * The returned page omits character boxes.
+   * @param {number} n
+   * @param {string} [layer]
+   * @returns {?OcrPage} Null when the layer holds no page at `n`.
+   */
+  decodePage(n, layer = 'active') {
+    const record = this.currentRecord(n, layer);
+    if (!record) return null;
+    const page = decodePageRecord(record.deflated ? inflateRecord(record.bytes) : record.bytes);
+    page.n = n;
+    return page;
   }
 
   /**

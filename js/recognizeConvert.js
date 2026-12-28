@@ -212,9 +212,12 @@ export async function evalOCRPage(doc, params) {
  * @param {string} layerB - Name of a text layer, or `'active'`.
  * @param {Parameters<import('./worker/compareOCRModule.js').compareOCRPageImp>[0]['options']} [options]
  * @param {?function} [progressCallback=null]
- * @param {?(i: number, page: OcrPage) => void} [onPage=null] - Receives each compared page as it finishes, leaving the returned `ocr` array empty.
+ * @param {?(i: number, page: OcrPage, metrics: ?EvalMetrics) => void} [onPage=null] - Receives each compared page as it finishes, leaving the returned `ocr` array empty.
+ * @param {?Iterable<number>} [pages=null] - 0-based indices of the pages to compare, or null for all.
+ *   Indices are read lazily as there is room to send each page.
+ *   When given, each page is compared using a fresh copy without character boxes.
  */
-export async function compareOCR(doc, layerA, layerB, options, progressCallback = null, onPage = null) {
+export async function compareOCR(doc, layerA, layerB, options, progressCallback = null, onPage = null, pages = null) {
   /** @type {Parameters<import('./worker/compareOCRModule.js').compareOCRPageImp>[0]['options']} */
   const compOptions = {
     ignorePunct: scribeDocDefaults.ignorePunct,
@@ -235,8 +238,10 @@ export async function compareOCR(doc, layerA, layerB, options, progressCallback 
   const debugImageArr = [];
 
   const comparePageI = async (i) => {
-    const pageA = doc.pageStore.readOnlyPage(i, layerA, true);
-    const pageB = doc.pageStore.readOnlyPage(i, layerB, true);
+    // The scheduler copies a page only when a worker takes the job, so use `decodePage` to isolate queued pages from concurrent edits.
+    const read = (/** @type {string} */ layer) => (pages ? doc.pageStore.decodePage(i, layer) : doc.pageStore.readOnlyPage(i, layer, true));
+    const pageA = read(layerA);
+    const pageB = read(layerB);
     // A per-page OCR subset leaves skipped pages empty, so skip any page missing from either input.
     if (!pageA || !pageB) {
       if (progressCallback) progressCallback();
@@ -259,7 +264,7 @@ export async function compareOCR(doc, layerA, layerB, options, progressCallback 
       docId: doc.id,
     });
 
-    if (onPage) onPage(i, res.page);
+    if (onPage) onPage(i, res.page, res.metrics);
     else ocrArr[i] = res.page;
 
     metricsArr[i] = res.metrics;
@@ -272,12 +277,11 @@ export async function compareOCR(doc, layerA, layerB, options, progressCallback 
   const maxInFlight = gs.schedulerInner.getNumWorkers() + 2;
   /** @type {Set<Promise<void>>} */
   const inFlight = new Set();
-  const pageCount = doc.pageStore.slotCount(layerA);
-  for (let i = 0; i < pageCount; i++) {
-    while (inFlight.size >= maxInFlight) await Promise.race(inFlight);
+  for (const i of pages || Array(doc.pageStore.slotCount(layerA)).keys()) {
     const job = comparePageI(i).catch((err) => { errors[i] = err; });
     inFlight.add(job);
     job.then(() => inFlight.delete(job));
+    while (inFlight.size >= maxInFlight) await Promise.race(inFlight);
   }
   await Promise.all(inFlight);
 

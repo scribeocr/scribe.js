@@ -3,12 +3,11 @@ import { pageMatchIds, search } from './js/viewerSearch.js';
 import {
   UiDataColumn, UiLayout, UiRegion, layout,
 } from './js/viewerLayout.js';
-import { calcBoxOverlap, clearObjectProperties } from '../js/utils/miscUtils.js';
+import { calcBoxOverlap } from '../js/utils/miscUtils.js';
 import { docAddressLabel, parseDocAddress } from '../js/docAddress.js';
 import { nativeTextForPage } from '../js/textEdits.js';
 import { ensureGlyphSetForText, loadBuiltInFontsRaw } from '../js/fontContainerMain.js';
 import { compareOCR } from '../js/recognizeConvert.js';
-import { PageStore } from '../js/containers/pageStore.js';
 import { UiText, UiOcrWord } from './js/viewerWordObjects.js';
 import { ViewerImageCache, IOS_WEBKIT } from './js/viewerImageCache.js';
 import { IS_MAC } from './js/platform.js';
@@ -41,6 +40,13 @@ import {
 } from './js/viewerRegistry.js';
 import { DEBUG_RENDER_SCHED } from '../tess/TessScheduler.js';
 import { parIsFurniture } from '../js/objects/ocrObjects.js';
+
+/**
+ * The latest comparison of each page with the ground truth, keyed by the page's record.
+ * `truth` is the ground truth page's record, and `metrics` is null when the comparison failed.
+ * @type {WeakMap<object, {config: string, truth: ?object, metrics: ?EvalMetrics}>}
+ */
+const evalOfRecord = new WeakMap();
 
 /**
  * @typedef {{left: number, right: number, top: number, bottom: number}} FillTerritory
@@ -725,13 +731,12 @@ export class ScribeViewer {
     /** @type {?Map<number, {sides: Map<string, 'removed'|'added'>, current: Set<string>}>} */
     this._diffMarks = null;
 
+    /** @type {Array<EvalMetrics>} */
     this.evalStats = [];
-    this._evalStatsConfig = {
-      /** @type {string|undefined} */
-      ocrActive: undefined,
-      ignorePunct: scribe.ScribeDoc.defaults.ignorePunct,
-      ignoreCap: scribe.ScribeDoc.defaults.ignoreCap,
-    };
+    /** Settles when the latest comparison with the ground truth ends. */
+    this._evalRun = Promise.resolve();
+    /** @type {?Promise<void>} The comparison that starts when the running one ends. */
+    this._evalNext = null;
 
     /** @type {?EventTarget} */
     this._mouseDownTarget = null;
@@ -905,11 +910,6 @@ export class ScribeViewer {
     this.imageCache.clear();
 
     this.evalStats.length = 0;
-    this._evalStatsConfig = {
-      ocrActive: undefined,
-      ignorePunct: scribe.ScribeDoc.defaults.ignorePunct,
-      ignoreCap: scribe.ScribeDoc.defaults.ignoreCap,
-    };
 
     this._searchState = {
       search: '', matchList: [], activeMatch: -1,
@@ -2822,7 +2822,7 @@ export class ScribeViewer {
    */
   async renderWords(n) {
     // Load character boxes onto rendered pages for font metrics, intra-word selection, and word editing.
-    let ocrData = this.doc.pageStore.readOnlyPage(n, 'active', true);
+    const ocrData = this.doc.pageStore.readOnlyPage(n, 'active', true);
 
     const noInfo = this.doc.inputData.xmlMode[n] === undefined;
     const noInput = !this.doc.inputData.xmlMode[n] && !(this.doc.inputData.imageMode || this.doc.inputData.pdfMode);
@@ -2870,10 +2870,9 @@ export class ScribeViewer {
       return;
     }
 
-    if (this.doc.inputData.evalMode) {
-      await this._compareGroundTruth();
-      ocrData = this.doc.pageStore.readOnlyPage(n, 'active', true);
-    }
+    // Start the comparison without awaiting so words draw immediately.
+    // It recolors the rendered words once it finishes.
+    if (this.doc.inputData.evalMode) this._compareGroundTruth().catch((err) => console.error(err));
 
     if (this.doc.inputData.xmlMode[n]) {
       // Pin page n across await loadBuiltInFontsRaw() so eviction cannot rebuild a new OcrPage and trip the staleness check below.
@@ -3080,6 +3079,11 @@ export class ScribeViewer {
           layout.renderLayoutBoxes(this, p);
         }
       }
+    }
+
+    if (this.doc.inputData.evalMode && !deferText) {
+      await this._compareGroundTruth();
+      if (this.doc === docAtStart && this.displayPageCallback) this.displayPageCallback();
     }
   }
 
@@ -4128,51 +4132,88 @@ export class ScribeViewer {
           scribe.ScribeDoc.defaults.confThreshMed, scribe.ScribeDoc.defaults.confThreshHigh, scribe.ScribeDoc.defaults.overlayOpacity);
         obj.fill(fill);
         obj.opacity(opacity);
+        obj.outline = this.opt.outlineWords || displayMode === 'eval' && obj.word.conf > scribe.ScribeDoc.defaults.confThreshHigh && !obj.word.matchTruth;
       }
     }
   }
 
   /**
-   * Compare the active OCR pages against the ground truth and update `evalStats`.
+   * Compare the active text layer with the ground truth, mark the words that match, and update `evalStats`.
+   * A page is compared again only after its text, its ground truth or a comparison option has changed.
+   * One comparison runs at a time, and calls made while it runs share the next.
+   * @returns {Promise<void>}
    */
-  async _compareGroundTruth() {
-    const oemActive = this.doc.activeLayer;
-
-    if (!oemActive) {
-      console.error('No OCR data active');
-      return;
-    }
-
-    const evalStatsConfigNew = {
-      ocrActive: oemActive,
-      ignorePunct: scribe.ScribeDoc.defaults.ignorePunct,
-      ignoreCap: scribe.ScribeDoc.defaults.ignoreCap,
-    };
-    /** @type {Parameters<typeof this.doc.compareOCR>[2]} */
-    const compOptions = {
-      ignorePunct: scribe.ScribeDoc.defaults.ignorePunct,
-      ignoreCap: scribe.ScribeDoc.defaults.ignoreCap,
-      confThreshHigh: scribe.ScribeDoc.defaults.confThreshHigh,
-      confThreshMed: scribe.ScribeDoc.defaults.confThreshMed,
-    };
-
-    if (JSON.stringify(this._evalStatsConfig) !== JSON.stringify(evalStatsConfigNew) || this.evalStats.length === 0) {
-      this._evalStatsConfig = evalStatsConfigNew;
-
-      // TODO: This will overwrite any edits made by the user while `compareOCR` is running.
-      // Is this a problem that is likely to occur in real use? If so, how should it be fixed?
-      const store = this.doc.pageStore;
-      const res = await compareOCR(this.doc, 'active', 'Ground Truth', compOptions, null, (i, page) => {
-        store.setSnapshot(i, oemActive, PageStore.snapshotOfPage(page, oemActive === 'pdf' ? store.extras(i, false) : null));
-      });
-
-      for (const [i, err] of Object.entries(res.errors)) {
-        this.doc.warningHandler({ message: `Page ${Number(i) + 1}: the comparison with the ground truth failed (${err && err.message ? err.message : err}); the page is kept as it is.` });
+  _compareGroundTruth() {
+    if (this._evalNext) return this._evalNext;
+    const next = this._evalRun.then(async () => {
+      this._evalNext = null;
+      const { doc } = this;
+      if (!doc) return;
+      const layer = doc.activeLayer;
+      if (!layer) {
+        console.error('No OCR data active');
+        return;
       }
 
-      clearObjectProperties(this.evalStats);
-      Object.assign(this.evalStats, res.metrics);
-    }
+      const store = doc.pageStore;
+      const optionsNow = () => {
+        const {
+          ignorePunct, ignoreCap, confThreshHigh, confThreshMed,
+        } = scribe.ScribeDoc.defaults;
+        return {
+          ignorePunct, ignoreCap, confThreshHigh, confThreshMed,
+        };
+      };
+      const compOptions = optionsNow();
+      const config = JSON.stringify(compOptions);
+      const superseded = () => this.doc !== doc || doc.activeLayer !== layer || JSON.stringify(optionsNow()) !== config;
+
+      /** @type {Array<EvalMetrics>} */
+      const metrics = [];
+      /** @type {Map<number, Array<object>>} The records of each compared page and its ground truth as they were when it was sent. */
+      const sent = new Map();
+      const stalePages = function* stalePages() {
+        for (let i = 0; i < store.slotCount(layer) && !superseded(); i++) {
+          const record = store.currentRecord(i, layer);
+          const truth = store.currentRecord(i, 'Ground Truth');
+          if (!record || !truth) continue;
+          const known = evalOfRecord.get(record);
+          if (known && known.truth === truth && known.config === config) {
+            if (known.metrics) metrics[i] = known.metrics;
+            continue;
+          }
+          sent.set(i, [record, truth]);
+          yield i;
+        }
+      };
+
+      const { errors } = await compareOCR(doc, layer, 'Ground Truth', compOptions, null, (i, page, pageMetrics) => {
+        metrics[i] = /** @type {EvalMetrics} */ (pageMetrics);
+        const [record, truth] = /** @type {Array<object>} */ (sent.get(i));
+        if (store.currentRecord(i, layer) !== record || store.currentRecord(i, 'Ground Truth') !== truth) return;
+        const live = /** @type {OcrPage} */ (store.getPage(i, layer));
+        page.lines.forEach((line, l) => line.words.forEach(({ compTruth, matchTruth }, w) => {
+          Object.assign(live.lines[l].words[w], { compTruth, matchTruth });
+        }));
+        const marked = /** @type {object} */ (store.currentRecord(i, layer));
+        // Re-read the ground truth record because updating `live` changes it too when `layer` is 'Ground Truth'.
+        evalOfRecord.set(marked, { config, truth: store.currentRecord(i, 'Ground Truth'), metrics: pageMetrics });
+      }, stalePages());
+
+      for (const [i, err] of Object.entries(errors)) {
+        doc.warningHandler({ message: `Page ${Number(i) + 1}: the comparison with the ground truth failed (${err && err.message ? err.message : err}); the page is kept as it is.` });
+        const [record, truth] = /** @type {Array<object>} */ (sent.get(Number(i)));
+        evalOfRecord.set(record, { config, truth, metrics: null });
+      }
+      if (superseded()) return;
+
+      this.evalStats.length = 0;
+      Object.assign(this.evalStats, metrics);
+      if (sent.size > 0 && this.state.displayMode === 'eval') this.setWordColorOpacity();
+    });
+    this._evalNext = next;
+    this._evalRun = next.catch(() => {});
+    return next;
   }
 
   /**

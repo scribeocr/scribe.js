@@ -134,7 +134,9 @@ export function installDebugMenu(appMenu, viewer, openFiles, host) {
   host?.container.addEventListener('scribe-active-doc-change', followEvalFlag);
   host?._teardownCallbacks.push(() => host.container.removeEventListener('scribe-active-doc-change', followEvalFlag));
 
-  appMenu.addAction('Show eval counts', BUG_SVG, () => {
+  appMenu.addAction('Show eval counts', BUG_SVG, async () => {
+    // A word corrected by hand does not redraw its page, so the counts can be out of date.
+    if (viewer.doc?.inputData.evalMode) await viewer._compareGroundTruth();
     const n = viewer.state.cp.n;
     const page = viewer.evalStats[n];
     if (!page) {
