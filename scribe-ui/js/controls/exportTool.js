@@ -333,9 +333,8 @@ export function createExportTool(app) {
   pane.className = 'scribe-export-pane';
   pane.tabIndex = 0;
   pane.setAttribute('aria-label', 'Export preview');
-  // The pane sits inside a viewer's container, whose document-level wheel and key handlers would pan the viewer under it and cancel the pane's own scroll.
+  // The viewer's document-level key handler would pan the viewer under the pane and cancel the pane's own scroll.
   // Only the scroll keys stop, so Esc and the shortcuts still work.
-  pane.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
   pane.addEventListener('keydown', (e) => {
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) e.stopPropagation();
   });

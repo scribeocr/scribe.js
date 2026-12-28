@@ -84,6 +84,7 @@ const CHEV_UP_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" 
  *   Plain taps on that surface's own controls are untouched.
  * @returns {{
  *   stripElem: HTMLDivElement,
+ *   tabElem: ?HTMLButtonElement,
  *   setActive: (n: number) => void,
  *   park: () => void,
  *   settle: () => void,
@@ -124,9 +125,11 @@ export function createCompanionStrip(scribe, {
   let dirty = false;
   let visibleOn = false;
   let swallowTabClick = false;
+  /** @type {?HTMLButtonElement} */
+  let tab = null;
 
   if (onExpand) {
-    const tab = document.createElement('button');
+    tab = document.createElement('button');
     tab.type = 'button';
     tab.className = 'scribe-strip-tab';
     tab.title = 'All pages';
@@ -515,6 +518,12 @@ export function createCompanionStrip(scribe, {
     const changed = tucked !== t;
     tucked = t;
     stripElem.classList.toggle('tucked', t);
+    if (t && row.contains(document.activeElement)) {
+      const home = tab || scribe.scrollContainer;
+      if (home) home.focus({ preventScroll: true });
+      if (row.contains(document.activeElement)) /** @type {HTMLElement} */ (document.activeElement).blur();
+    }
+    row.inert = t;
     if (!animate || reduceMotion()) {
       // Suppress the transform transition for an instant jump, flushing so it cannot animate from the old position later.
       stripElem.classList.add('dragging');
@@ -794,6 +803,6 @@ export function createCompanionStrip(scribe, {
   }
 
   return {
-    stripElem, setActive, park, settle, rebuild, setVisible, setTucked, isTucked: () => tucked, setRecognition, finishRecognition, destroy,
+    stripElem, tabElem: tab, setActive, park, settle, rebuild, setVisible, setTucked, isTucked: () => tucked, setRecognition, finishRecognition, destroy,
   };
 }

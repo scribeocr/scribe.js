@@ -450,6 +450,7 @@ export function buildGhost(cards, rect, badgeCount, parent = document.body) {
  * @param {ReorderContext} ctx
  * @returns {{
  *   onThumbPointerDown: (e: PointerEvent, n: number) => void,
+ *   onThumbTouchEnd: (e: TouchEvent) => void,
  *   onChkPointerDown: (e: PointerEvent, n: number) => void,
  *   cancelDrag: () => void,
  *   insertionGapAt: (clientX: number, clientY: number) => number,
@@ -845,6 +846,8 @@ export function installPageReorder(ctx) {
   // Page and release time of the last clean browse-mode tap, for the double-tap-to-open.
   /** @type {?{n: number, t: number}} */
   let lastTap = null;
+  // Whether the browse-mode tap being released opened its page, for `onThumbTouchEnd`.
+  let tapOpenedPage = false;
 
   /**
    * The non-lifted page cell under a point, hit-tested against the live (reflowed) layout.
@@ -1210,6 +1213,7 @@ export function installPageReorder(ctx) {
     if (mode === 'browse') {
       // Browse gestures are read-only, so they run even where the reorder guard below would bail (editing disabled, single page).
       touch = new ThumbTouch(e, n, mode, ctx.scrollElem.scrollTop);
+      tapOpenedPage = false; // a pen press can end with no touchend to consume the flag
       // A browse tap opens the page from onTouchUp, so the click that follows must not navigate a second time.
       ctx.suppressClick = true;
       lastTouchT = Date.now();
@@ -1356,6 +1360,7 @@ export function installPageReorder(ctx) {
       if (caughtScroll) { lastTap = null; return; }
       if (lastTap && lastTap.n === n && now - lastTap.t <= DBL_TAP_MS) {
         lastTap = null;
+        tapOpenedPage = true;
         ctx.openPage(n);
       } else {
         lastTap = { n, t: now };
@@ -1378,6 +1383,18 @@ export function installPageReorder(ctx) {
     // Neither lifted nor swept: a plain tap, left to the click handler.
     for (const [, entry] of ctx.mounted) entry.thumbElem.classList.remove('prelift');
     endTouch();
+  }
+
+  /**
+   * Cancel `touchend` after a tap opens a page.
+   * This suppresses follow-up mouse events that can hit elements underneath once the Pages view closes.
+   * Attach this listener to each thumbnail because closing can unmount the thumbnail before `touchend` fires, preventing the event from bubbling to `scrollElem`.
+   * @param {TouchEvent} e
+   */
+  function onThumbTouchEnd(e) {
+    if (!tapOpenedPage) return;
+    tapOpenedPage = false;
+    if (e.cancelable) e.preventDefault();
   }
 
   /** @param {PointerEvent} e */
@@ -1480,6 +1497,6 @@ export function installPageReorder(ctx) {
   }
 
   return {
-    onThumbPointerDown, onChkPointerDown, cancelDrag, insertionGapAt, placeInsertLineAt, touchActive,
+    onThumbPointerDown, onThumbTouchEnd, onChkPointerDown, cancelDrag, insertionGapAt, placeInsertLineAt, touchActive,
   };
 }

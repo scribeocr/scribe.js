@@ -25,7 +25,7 @@ const buildBootstrapViewer = () => {
     pdfViewerContElem.style.height = '100dvh';
   }
   const v = new ScribePDFViewer(pdfViewerContElem, {
-    keyboardScope: 'global', comments: true, library: inDesktopShell || DOCUMENT_LIBRARY, automate: AUTOMATE, recognition: !inVsCodeWebview,
+    keyboardScope: 'global', overscrollBehavior: 'contain', comments: true, library: inDesktopShell || DOCUMENT_LIBRARY, automate: AUTOMATE, recognition: !inVsCodeWebview,
   });
   // Expose key modules on `globalThis.df` for debugging and tests. Not part of the public API.
   // Use the module imports/exports instead.

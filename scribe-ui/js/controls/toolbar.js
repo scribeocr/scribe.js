@@ -2353,8 +2353,10 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
     .${r}.scribe-phone .scribe-toast-stack { bottom: calc(72px + env(safe-area-inset-bottom, 0px)); }
 
     /* ---- Phone editing modes: the Edit slot's mode sheet, the dock's mode bar, and the docked verb bar. ---- */
+    /* The bottom sheets and the Pages room are laid out in the phone UI alone: parked off-screen by a transform, they would otherwise keep focusable controls in the desktop tab order and add scrollable overflow below the root. */
     .${r} .scribe-mode-sheet {
       position: absolute;
+      display: none;
       left: 0; right: 0;
       bottom: calc(56px + env(safe-area-inset-bottom, 0px));
       z-index: 25;
@@ -2367,6 +2369,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       transform: translateY(calc(102% + 56px + env(safe-area-inset-bottom, 0px)));
       transition: transform 0.26s cubic-bezier(0.3, 0.9, 0.3, 1);
     }
+    .${r}.scribe-phone .scribe-mode-sheet { display: block; }
     .${r} .scribe-mode-sheet.open { transform: translateY(0); }
     .${r} .scribe-mode-sheet.dragging { transition: none; }
     @media (prefers-reduced-motion: reduce) {
@@ -2537,6 +2540,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
        The scrim element below is retained but never shown. */
     .${r} .scribe-sheet-scrim {
       position: absolute;
+      display: none;
       inset: 0;
       z-index: 24;
       background: rgba(12, 16, 26, 0.42);
@@ -2544,6 +2548,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       pointer-events: none;
       transition: opacity 0.22s ease;
     }
+    .${r}.scribe-phone .scribe-sheet-scrim { display: block; }
     .${r} .scribe-sheet-scrim.open { opacity: 1; pointer-events: auto; }
     .${r} .scribe-sheet {
       position: absolute;
@@ -2551,7 +2556,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       bottom: calc(56px + env(safe-area-inset-bottom, 0px));
       z-index: 25;
       height: 50%;
-      display: flex;
+      display: none;
       flex-direction: column;
       box-sizing: border-box;
       background: var(--scribe-surface);
@@ -2563,6 +2568,7 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       transform: translateY(calc(102% + 56px + env(safe-area-inset-bottom, 0px)));
       transition: transform 0.26s cubic-bezier(0.3, 0.9, 0.3, 1), height 0.26s cubic-bezier(0.3, 0.9, 0.3, 1);
     }
+    .${r}.scribe-phone .scribe-sheet { display: flex; }
     .${r} .scribe-sheet.open { transform: translateY(0); }
     /* The inspector's full height leaves 44px of page in view above it (SHEET_FULL_GAP in pdf-viewer.js). */
     .${r} .scribe-sheet.scribe-sheet-full { height: calc(100% - 56px - 44px - env(safe-area-inset-bottom, 0px)); }
@@ -2684,12 +2690,13 @@ export function addControlStyles(rootClass = 'scribe-pdf-viewer') {
       left: 0; right: 0; top: 0;
       bottom: calc(56px + env(safe-area-inset-bottom, 0px));
       z-index: 25;
-      display: flex;
+      display: none;
       flex-direction: column;
       background: var(--scribe-canvas);
       transform: translateY(calc(103% + 56px + env(safe-area-inset-bottom, 0px)));
       transition: transform 0.26s cubic-bezier(0.3, 0.9, 0.3, 1);
     }
+    .${r}.scribe-phone .scribe-pages-room { display: flex; }
     .${r} .scribe-pages-room.open { transform: translateY(0); }
     .${r} .scribe-pages-room.dragging { transition: none; }
     /* Mid-morph the room is one stretching panel: overflow clips the parked reveal row, and the hairline makes the band it starts as pixel-identical to the strip it covers.

@@ -53,7 +53,8 @@ function ensureStyles() {
       border-radius:8px 8px 0 0;display:flex;align-items:center;justify-content:center;
       color:var(--scribe-ink-2);box-shadow:0 -1px 2px rgba(20,30,60,.05);}
     .scribe-morph-tab svg{width:12px;height:12px;}
-    .scribe-strip.scribe-tab-riding .scribe-strip-tab{visibility:hidden;}
+    /* Not visibility: hidden, which would drop the keyboard focus a closing room has just handed to the tab. */
+    .scribe-strip.scribe-tab-riding .scribe-strip-tab{opacity:0;pointer-events:none;}
   `;
   document.head.appendChild(style);
 }

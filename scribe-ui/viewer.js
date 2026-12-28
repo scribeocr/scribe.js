@@ -2438,8 +2438,7 @@ export class ScribeViewer {
       scrollbarWidth: 'none',
       // One finger pans natively, keeping the platform's momentum.
       touchAction: 'pan-x pan-y',
-      // Reaching the document edge must not scroll-chain into a host page or trigger pull-to-refresh.
-      overscrollBehavior: 'contain',
+      overscrollBehavior: this.opt.overscrollBehavior || 'auto',
     });
 
     const contentSizer = document.createElement('div');
@@ -2617,6 +2616,36 @@ export class ScribeViewer {
       });
       scrollContainer.addEventListener('mouseleave', clearHlLift);
     }
+
+    scrollContainer.addEventListener('wheel', (event) => {
+      if (this.doc.pageMetrics.length === 0) return;
+      if (event.ctrlKey || event.metaKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        const trackPadMode = ![100, 120].includes(event.deltaY)
+          && ![100, 120].includes(Math.abs(Math.round(event.deltaY * window.devicePixelRatio * 1e5) / 1e5))
+          && Math.round(event.deltaY) !== event.deltaY;
+        let delta = event.deltaY;
+        if (event.deltaMode === 1) delta *= 10;
+        if (trackPadMode) {
+          delta *= 7;
+          delta = Math.min(600, Math.max(-720, delta));
+        }
+        const scaleBy = Math.min(1.1, Math.max(0.9, 0.999 ** delta));
+        this._zoomStage(scaleBy, { x: event.clientX, y: event.clientY });
+        this.destroyControls();
+        return;
+      }
+      if (event.shiftKey && event.deltaX === 0 && event.deltaY !== 0) {
+        const dx = event.deltaMode === 1 ? event.deltaY * 16 : (event.deltaMode === 2 ? event.deltaY * scrollContainer.clientWidth : event.deltaY);
+        const canScrollX = (dx < 0 && scrollContainer.scrollLeft > 0)
+          || (dx > 0 && scrollContainer.scrollLeft + scrollContainer.clientWidth < scrollContainer.scrollWidth - 0.5);
+        if (canScrollX || scrollContainer.style.overscrollBehavior === 'contain') {
+          event.preventDefault();
+          scrollContainer.scrollLeft += dx;
+        }
+      }
+    }, { passive: false });
 
     // A single finger is left to the container's native pan.
     // The uncancelled touchstart lets the browser synthesize the compatibility mouse events that tap-driven UI inside the canvas relies on.

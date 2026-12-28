@@ -755,6 +755,9 @@ class ScribePDFViewer {
    *   `'focused'` (default) handles keystrokes only when interaction is inside this viewer, safe beside host UI and for multiple viewers on one page.
    *   `'global'` handles them anywhere on the page when this is the active viewer, for a full-screen single-viewer app.
    *   `'off'` disables them.
+   * @param {'auto'|'contain'} [options.overscrollBehavior='auto'] - CSS `overscroll-behavior` on the scroll container.
+   *   `'auto'` (default) lets edge scrolls chain to a scrollable host page.
+   *   Pass `'contain'` in a full-viewport standalone shell to stop them from chaining to ancestor scrollers or triggering pull-to-refresh.
    * @param {boolean} [options.comments=false] - Enable the note tool, comments side panel, and rendering of imported /Text note annotations.
    *   The note tool also needs `highlight` enabled.
    * @param {boolean} [options.coarsePointer] - Size controls for a touch-primary device.
@@ -801,6 +804,7 @@ class ScribePDFViewer {
       fit = 'auto',
       autoResize = true,
       keyboardScope = 'focused',
+      overscrollBehavior = 'auto',
       comments = false,
       edit = true,
       redact = edit,
@@ -935,6 +939,8 @@ class ScribePDFViewer {
      */
     this.scribe = options.scribe || new ScribeViewer();
     this.scribe.opt.keyboardScope = keyboardScope;
+    this.scribe.opt.overscrollBehavior = overscrollBehavior;
+    if (this.scribe.scrollContainer) this.scribe.scrollContainer.style.overscrollBehavior = overscrollBehavior;
     // This app uses no pan-style navigation in any view mode, so the middle button autoscrolls everywhere.
     this.scribe.opt.middleClickPan = false;
     this.scribe.opt.enableComments = comments;
@@ -1165,10 +1171,10 @@ class ScribePDFViewer {
     this.pdfViewerElem.style.maxWidth = '100%';
     this.pdfViewerElem.style.maxHeight = '100%';
     this.pdfViewerElem.style.boxSizing = 'border-box';
-    // Clip oversized children to the component box.
-    // `relative` extends the clip over absolute children and anchors them to the component (correct when embedded).
+    // `position: relative` anchors absolutely positioned children to the component when embedded and lets `overflow: clip` clip them to the component box.
+    // `overflow: hidden` is still a programmatic scroll container, so `focus()` or `scrollIntoView()` on a child parked below the box scrolls the toolbar out of view.
     this.pdfViewerElem.style.position = 'relative';
-    this.pdfViewerElem.style.overflow = 'hidden';
+    this.pdfViewerElem.style.overflow = 'clip';
     this.pdfViewerElem.style.backgroundColor = 'var(--scribe-canvas)';
     this.pdfViewerElem.style.fontFamily = '-apple-system, system-ui, \'Segoe UI\', sans-serif';
 
@@ -3629,6 +3635,7 @@ class ScribePDFViewer {
     const viewer = new ScribeViewer();
     viewer.enableHTMLOverlay = true;
     viewer.opt.keyboardScope = this.scribe.opt.keyboardScope;
+    viewer.opt.overscrollBehavior = this.scribe.opt.overscrollBehavior;
     viewer.opt.middleClickPan = false;
     // The toolbar's tools follow the active group, so the group's viewer takes the lane's tool options other than forms.
     viewer.opt.enableComments = this.scribe.opt.enableComments;
@@ -6378,6 +6385,7 @@ class ScribePDFViewer {
     speedRow.append(speedNm, seg);
     sheet.append(sheetHd, langRow, speedRow);
     this.pdfViewerElem.appendChild(sheet);
+    sheet.inert = true;
     attachSheetDrag(sheet, sheetHd, { host: this.pdfViewerElem, resizable: false, onDismiss: () => this._closeRecognizeSheet() });
     const onSheetDocClick = (e) => {
       if (!sheet.classList.contains('open')) return;
@@ -6518,17 +6526,39 @@ class ScribePDFViewer {
     return this._recognizeAlreadyRan() ? 'Recognized' : 'Make scanned pages selectable';
   }
 
+  /**
+   * Move keyboard focus out of a container before it becomes inert.
+   * Focuses the first rendered, non-inert element in `openers`, falling back to the document's scroll container and finally blurring the active control.
+   * Visibility is tested with `getClientRects()` because exiting the phone UI hides phone openers by stylesheet `display: none` before close handlers run while `style.display` stays empty.
+   * @param {HTMLElement} surface
+   * @param {Array<HTMLElement | null | undefined>} openers
+   */
+  _releaseFocus(surface, openers) {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !surface.contains(active)) return;
+    for (const el of [...openers, this.scribe.scrollContainer]) {
+      if (!el || !el.isConnected || el.getClientRects().length === 0 || el.closest('[inert]')) continue;
+      el.focus({ preventScroll: true });
+      if (document.activeElement === el) return;
+    }
+    active.blur();
+  }
+
   /** Open the settings sheet, closing the tools sheet if it was open. */
   _openRecognizeSheet() {
     if (!this._recognizeSheetElem) return;
     this._closeModeSheet();
     this._syncRecognizeRow();
+    this._recognizeSheetElem.inert = false;
     this._recognizeSheetElem.classList.add('open');
   }
 
   _closeRecognizeSheet() {
     const sheet = this._recognizeSheetElem;
     if (!sheet) return;
+    const ui = this._recognizeDockParts;
+    this._releaseFocus(sheet, ui ? [ui.chip, ui.two] : []);
+    sheet.inert = true;
     sheet.classList.remove('open', 'dragging');
     // An inline offset outranks the class transform, so the one a dismissing drag leaves must not survive to the next open.
     sheet.style.transform = '';
@@ -6681,6 +6711,7 @@ class ScribePDFViewer {
       const host = document.createElement('div');
       sheet.append(hd, host);
       this.pdfViewerElem.appendChild(sheet);
+      sheet.inert = true;
       attachSheetDrag(sheet, hd, { host: this.pdfViewerElem, resizable: false, onDismiss: () => this._closePhoneColorSheet(true) });
       this._colorSheetElem = sheet;
       this._colorSheetHost = host;
@@ -6693,6 +6724,7 @@ class ScribePDFViewer {
       cancel: () => this._closePhoneColorSheet(true),
       sample: (onPick, onMove, onCancel) => sv._editTextSample?.(onPick, { onMove, onCancel }),
     }, start, { sampler: true, noFocus: true });
+    this._colorSheetElem.inert = false;
     this._colorSheetElem.classList.add('open');
   }
 
@@ -6701,6 +6733,8 @@ class ScribePDFViewer {
     if (revert) this.scribe._editTextPreviewColor?.(null);
     const sheet = this._colorSheetElem;
     if (!sheet) return;
+    this._releaseFocus(sheet, [this._vbarParts?.custom]);
+    sheet.inert = true;
     sheet.classList.remove('open', 'dragging');
     sheet.style.transform = '';
   }
@@ -6718,6 +6752,7 @@ class ScribePDFViewer {
       const host = document.createElement('div');
       sheet.append(hd, host);
       this.pdfViewerElem.appendChild(sheet);
+      sheet.inert = true;
       attachSheetDrag(sheet, hd, { host: this.pdfViewerElem, resizable: false, onDismiss: () => this._closePhoneFontSheet() });
       this._fontSheetElem = sheet;
     }
@@ -6773,6 +6808,7 @@ class ScribePDFViewer {
     builtInHd.style.display = 'none';
     host.appendChild(builtInHd);
     for (const f of FACE_FAMILIES) host.appendChild(mkRow(f.id, f.name, faceCssFamily(f.id), null));
+    sheet.inert = false;
     sheet.classList.add('open');
     /** @type {?Record<string, {fits: boolean, reason?: string}>} */
     let fits = null;
@@ -6805,6 +6841,8 @@ class ScribePDFViewer {
   _closePhoneFontSheet() {
     const sheet = this._fontSheetElem;
     if (!sheet) return;
+    this._releaseFocus(sheet, [this._vbarParts?.font]);
+    sheet.inert = true;
     sheet.classList.remove('open', 'dragging');
     sheet.style.transform = '';
   }
@@ -8111,6 +8149,7 @@ class ScribePDFViewer {
     sheetList.className = 'scribe-mode-sheet-list';
     sheet.append(sheetHd, sheetList);
     this.pdfViewerElem.appendChild(sheet);
+    sheet.inert = true;
     attachSheetDrag(sheet, sheetHd, {
       host: this.pdfViewerElem,
       resizable: false,
@@ -8160,6 +8199,7 @@ class ScribePDFViewer {
         });
         sheetList.appendChild(row);
       }
+      sheet.inert = false;
       sheet.classList.add('open');
     });
     const onModeSheetDocClick = (e) => {
@@ -8354,6 +8394,8 @@ class ScribePDFViewer {
   _closeModeSheet() {
     const sheet = this._modeSheetElem;
     if (!sheet) return;
+    this._releaseFocus(sheet, [this._dockEditBtn]);
+    sheet.inert = true;
     sheet.classList.remove('open', 'dragging');
     // An inline offset outranks the class transform, so the one a dismissing drag leaves must not survive to the next open.
     sheet.style.transform = '';
@@ -8399,6 +8441,7 @@ class ScribePDFViewer {
     room.className = 'scribe-pages-room';
     const roomHd = document.createElement('div');
     roomHd.className = 'scribe-room-hd';
+    roomHd.inert = true;
     const roomTitle = document.createElement('span');
     roomTitle.className = 'scribe-room-title';
     roomTitle.textContent = 'Pages';
@@ -8440,6 +8483,7 @@ class ScribePDFViewer {
     roomHd.append(roomTitle, roomCount, roomEdit, roomRevert, roomDone);
     const roomBody = document.createElement('div');
     roomBody.className = 'scribe-room-body';
+    roomBody.inert = true;
     room.append(roomHd, roomBody);
     this._pagesRoomElem = room;
     this._roomBodyElem = roomBody;
@@ -8503,7 +8547,7 @@ class ScribePDFViewer {
         if (morph) {
           morph.settle(!commit, (stillOpen) => {
             if (stillOpen) return;
-            this._roomOpen = false;
+            this._setRoomOpen(false);
             if (this._companionStrip) this._companionStrip.settle();
           });
         }
@@ -8513,7 +8557,7 @@ class ScribePDFViewer {
       room.getBoundingClientRect();
       room.classList.remove('dragging');
       if (commit) {
-        this._roomOpen = false;
+        this._setRoomOpen(false);
         room.classList.remove('open');
       }
       room.style.transform = '';
@@ -8602,6 +8646,7 @@ class ScribePDFViewer {
     content.className = 'scribe-sheet-content';
     this._sheetContentElem = content;
     sheet.append(hd, content);
+    sheet.inert = true;
     this._sheetElem = sheet;
     this.pdfViewerElem.append(scrim, sheet, room);
 
@@ -8664,6 +8709,7 @@ class ScribePDFViewer {
   /** Open the bottom sheet on the last-shown view. */
   _openSheet() {
     if (!this._sheetElem || this._sheetOpen) return;
+    this._sheetElem.inert = false;
     // Switching from an open Pages view, the sheet is placed at rest beneath the room with no transition, and the room's slide-down is what uncovers it.
     const uncover = this._roomOpen;
     if (uncover) this._beginRoomSink();
@@ -8710,6 +8756,8 @@ class ScribePDFViewer {
   _closeSheet(instant = false) {
     if (!this._sheetElem || !this._sheetOpen) return;
     this._sheetOpen = false;
+    this._releaseFocus(this._sheetElem, [this._sheetPanelsBtn]);
+    this._sheetElem.inert = true;
     if (instant) {
       this._sheetElem.style.transition = 'none';
       this._sheetScrimElem.style.transition = 'none';
@@ -8899,12 +8947,25 @@ class ScribePDFViewer {
     }
   }
 
+  /**
+   * Record whether the Pages room is open and keep its header and grid inert while closed.
+   * The room element itself never turns inert, because taps pass through an inert element and would reach the page beneath while the room slides out.
+   * @param {boolean} open
+   */
+  _setRoomOpen(open) {
+    this._roomOpen = open;
+    const room = this._pagesRoomElem;
+    if (!room) return;
+    if (!open) this._releaseFocus(room, [this._companionStrip?.tabElem, this._dockEditBtn]);
+    for (const region of room.children) /** @type {HTMLElement} */ (region).inert = !open;
+  }
+
   /** Open the full-height Pages room, sliding it up from behind the dock. */
   _openPagesRoom() {
     if (!this._pagesRoomElem || this._roomOpen || !this._phoneUi) return;
     this._cancelRoomSink();
     this._closeSheet(true);
-    this._roomOpen = true;
+    this._setRoomOpen(true);
     this._showPagesRoomContent();
     // Clear any residue of an interrupted drag: a leftover inline transform (or the transition-suppressing drag class) would park the room off-position.
     this._pagesRoomElem.classList.remove('dragging');
@@ -8963,7 +9024,7 @@ class ScribePDFViewer {
     if (!room || !this._roomOpen) return;
     if (this._pagesMorph) this._pagesMorph.abort();
     this._setRoomEditing(false);
-    this._roomOpen = false;
+    this._setRoomOpen(false);
     if (this._companionStrip) this._companionStrip.park();
     room.classList.add('sinking');
     room.classList.remove('open');
@@ -8998,7 +9059,7 @@ class ScribePDFViewer {
   _closePagesRoom(instant = false) {
     if (!instant && this._pagesMorph && this._pagesMorph.isActive()) {
       this._setRoomEditing(false);
-      this._roomOpen = false;
+      this._setRoomOpen(false);
       this._pagesMorph.settle(false);
       return;
     }
@@ -9007,7 +9068,7 @@ class ScribePDFViewer {
     this._cancelRoomSink();
     this._setRoomEditing(false);
     if (!this._pagesRoomElem || !this._roomOpen) return;
-    this._roomOpen = false;
+    this._setRoomOpen(false);
     // Park the covered strip on the active page first: the close must reveal it at rest, not still gliding after an in-room navigation.
     if (this._companionStrip) this._companionStrip.park();
     if (!instant && this._pagesMorph
@@ -9044,7 +9105,7 @@ class ScribePDFViewer {
     if (morph && morph.isActive()) {
       if (phase === 'move' && !morph.settling()) { morph.frame(dy); return; }
       if (phase === 'end' && !morph.settling()) {
-        morph.settle(dy > Math.min(140, travel * 0.25), (committed) => { if (committed) this._roomOpen = true; });
+        morph.settle(dy > Math.min(140, travel * 0.25), (committed) => { if (committed) this._setRoomOpen(true); });
       }
       return;
     }
@@ -9069,7 +9130,7 @@ class ScribePDFViewer {
           morph.frame(0);
           morph.settle(true, (committed) => {
             // The sheet closes only once the grown room covers it, so its relayout does not reflow the document mid-climb.
-            if (committed) { this._roomOpen = true; this._closeSheet(true); }
+            if (committed) { this._setRoomOpen(true); this._closeSheet(true); }
           });
           return;
         }
@@ -9102,7 +9163,7 @@ class ScribePDFViewer {
     room.classList.remove('dragging');
     room.style.transform = '';
     if (commit) {
-      this._roomOpen = true;
+      this._setRoomOpen(true);
       setTimeout(() => { if (this._roomOpen && this._thumbnailPanel) this._thumbnailPanel.refit(); }, 300);
     } else {
       room.classList.remove('open');

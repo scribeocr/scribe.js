@@ -85,6 +85,13 @@ export class ScribeViewerOpts {
      */
     this.keyboardScope = 'focused';
     /**
+     * CSS `overscroll-behavior` applied to the viewer's scroll container.
+     * - `'auto'` (default): scrolls reaching a document edge chain to any scrollable ancestor, matching embedded frames on a host page.
+     * - `'contain'`: stops edge scrolls from chaining to ancestor scrollers or triggering the host viewport's pull-to-refresh, for full-viewport shells.
+     * @type {'auto'|'contain'}
+     */
+    this.overscrollBehavior = 'auto';
+    /**
      * Panning model.
      * - `false` (default): the document stays clamped so it fills or centers in the viewport,
      *   never scrolling past its own edges (a document-centric, word-processor feel). This is what the basic viewer wants.
@@ -317,60 +324,6 @@ document.addEventListener('mouseover', (event) => {
     for (const v of getAllViewers()) v.stopAutoScroll();
   }
 });
-
-/**
- * Track-pad detection heuristic for wheel events.
- * @param {WheelEvent} event
- */
-const checkTrackPad = (event) => {
-  if ([100, 120].includes(event.deltaY)) return false;
-  if ([100, 120].includes(Math.abs(Math.round(event.deltaY * window.devicePixelRatio * 1e5) / 1e5))) return false;
-  if (Math.round(event.deltaY) === event.deltaY) return false;
-  return true;
-};
-
-/**
- * Handle a wheel event for a specific viewer (zoom, pan, or scroll).
- * @param {import('../viewer.js').ScribeViewer} viewer
- * @param {WheelEvent} event
- */
-const handleWheel = (viewer, event) => {
-  event.preventDefault();
-  event.stopPropagation();
-
-  // A trackpad pinch arrives as a Ctrl+wheel event.
-  if (event.ctrlKey || event.metaKey) {
-    const trackPadMode = checkTrackPad(event);
-
-    let delta = event.deltaY;
-    if (event.deltaMode === 1) delta *= 10;
-
-    if (trackPadMode) {
-      delta *= 7;
-      delta = Math.min(600, Math.max(-720, delta));
-    }
-
-    let scaleBy = 0.999 ** delta;
-    if (scaleBy > 1.1) scaleBy = 1.1;
-    if (scaleBy < 0.9) scaleBy = 0.9;
-
-    viewer._zoomStage(scaleBy, { x: event.clientX, y: event.clientY });
-    viewer.destroyControls();
-  } else if (event.shiftKey) {
-    viewer.destroyControls();
-    const deltaX = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX * -1 : event.deltaY * -1;
-    viewer.pan({ deltaX });
-  } else {
-    viewer.destroyControls();
-    viewer.pan({ deltaY: event.deltaY * -1, deltaX: event.deltaX * -1 });
-  }
-};
-
-document.addEventListener('wheel', (event) => {
-  if (!(event.target instanceof Node)) return;
-  const v = findViewerForTarget(event.target);
-  if (v && v.doc.pageMetrics.length > 0) handleWheel(v, event);
-}, { passive: false });
 
 document.addEventListener('mousedown', (event) => {
   if (!(event.target instanceof Node)) return;

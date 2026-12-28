@@ -204,6 +204,7 @@ export function createThumbnailPanel(scribe, {
   // Clear sits by the count, away from Delete, so dismissing a selection never borders the destructive verb.
   const roomBar = document.createElement('div');
   roomBar.className = 'scribe-thumb-selbar';
+  roomBar.inert = true;
   const roomBarCount = document.createElement('span');
   roomBarCount.className = 'scribe-thumb-selbar-count';
   const roomBarClear = document.createElement('button');
@@ -799,6 +800,7 @@ export function createThumbnailPanel(scribe, {
     boxElem.addEventListener('click', (e) => { if (!suppressClick) handleThumbClick(e, idx()); });
     // A press that never crosses the reorder drag threshold stays a plain click, because suppressClick is set only once a drag begins.
     boxElem.addEventListener('pointerdown', (e) => reorder.onThumbPointerDown(e, idx()));
+    boxElem.addEventListener('touchend', reorder.onThumbTouchEnd, { passive: false });
     boxElem.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       // The room's modes have no page menu: browse is read-only, and Edit mutates on the cells.
@@ -1813,7 +1815,15 @@ export function createThumbnailPanel(scribe, {
     if (selected.size === 0) batchAnchorClientY = null;
     if (show) positionBatchBar();
     roomBarCount.textContent = `${selected.size} selected`;
-    roomBar.classList.toggle('on', roomMode === 'edit' && selected.size > 0);
+    const roomBarOn = roomMode === 'edit' && selected.size > 0;
+    // `toolbar.js` hides the inactive bar with `opacity: 0` and `pointer-events: none`, so `inert` is needed to remove its buttons from the tab order and accessibility tree.
+    // Move focus to `panelElem` before setting `inert` because a focused control inside a newly inert subtree keeps focus until the next rendering update.
+    if (!roomBarOn && roomBar.contains(document.activeElement)) {
+      panelElem.focus({ preventScroll: true });
+      if (roomBar.contains(document.activeElement)) /** @type {HTMLElement} */ (document.activeElement).blur();
+    }
+    roomBar.inert = !roomBarOn;
+    roomBar.classList.toggle('on', roomBarOn);
   }
 
   /**
@@ -2913,6 +2923,43 @@ export function createScrollbars(scribe, viewerContainer) {
 
   installScrollbarDrag('y', vTrack, vThumb);
   installScrollbarDrag('x', hTrack, hThumb);
+
+  const forwardTrackWheel = (/** @type {WheelEvent} */ event) => {
+    const sc = scribe.scrollContainer;
+    if (!sc || !scribe.doc || scribe.doc.pageMetrics.length === 0) return;
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      sc.dispatchEvent(new WheelEvent('wheel', {
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        deltaZ: event.deltaZ,
+        deltaMode: event.deltaMode,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+        cancelable: true,
+      }));
+      return;
+    }
+    const scaleY = event.deltaMode === 1 ? 16 : (event.deltaMode === 2 ? sc.clientHeight : 1);
+    const scaleX = event.deltaMode === 1 ? 16 : (event.deltaMode === 2 ? sc.clientWidth : 1);
+    let dx = event.deltaX * scaleX;
+    let dy = event.deltaY * scaleY;
+    if (event.shiftKey && dx === 0 && dy !== 0) { dx = dy; dy = 0; }
+    const canScrollY = (dy < 0 && sc.scrollTop > 0) || (dy > 0 && sc.scrollTop + sc.clientHeight < sc.scrollHeight - 0.5);
+    const canScrollX = (dx < 0 && sc.scrollLeft > 0) || (dx > 0 && sc.scrollLeft + sc.clientWidth < sc.scrollWidth - 0.5);
+    if (canScrollY || canScrollX || sc.style.overscrollBehavior === 'contain') {
+      event.preventDefault();
+      if (dx) sc.scrollLeft += dx;
+      if (dy) sc.scrollTop += dy;
+    }
+  };
+  vTrack.addEventListener('wheel', forwardTrackWheel, { passive: false });
+  hTrack.addEventListener('wheel', forwardTrackWheel, { passive: false });
 
   // Native scroll fires `scroll`.
   // Zoom changes the content size, caught by observing the scroll container and its content.
