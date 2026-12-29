@@ -8,6 +8,7 @@ export function deleteSelectedWord(viewer) {
   const _viewer = viewer || getDefault();
   const selectedObjects = _viewer.CanvasSelection.getUiWords();
   const selectedN = selectedObjects.length;
+  if (!_viewer._checkWordsCurrent(selectedObjects)) return;
 
   /** @type {Object<string, Array<string>>} */
   const selectedIds = {};
@@ -53,6 +54,7 @@ export function modifySelectedWordBbox(viewer, side, amount) {
   const selectedWords = _viewer.CanvasSelection.getUiWords();
   if (selectedWords.length !== 1) return;
   const selectedWord = selectedWords[0];
+  if (!_viewer._checkWordsCurrent(selectedWords)) return;
 
   _viewer.doc.editWords([selectedWord.word.line.page], 'Resized word', () => {
     selectedWord.word.bbox[side] += amount;
@@ -78,6 +80,7 @@ export async function modifySelectedWordStyle(viewer, style) {
   if (!selectedObjects || selectedObjects.length === 0) return;
 
   if (UiText.inputRemove) UiText.inputRemove();
+  if (!_viewer._checkWordsCurrent(selectedObjects)) return;
 
   const pages = [...new Set(selectedObjects.map((wordI) => wordI.word.line.page))];
   _viewer.doc.editWords(pages, 'Changed word style', () => {

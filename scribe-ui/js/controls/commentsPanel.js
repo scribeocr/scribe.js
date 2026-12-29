@@ -2,6 +2,7 @@
 // A card is a text markup (quoting its covered text), a freestanding note, or a redaction mark (listed for review, though it has no comment thread).
 // A sibling of the bookmarks and thumbnails rails.
 import { makeIconButton, measureScrollbarGutter, setTimestamp } from './toolbar.js';
+import { panelClaimsKeystroke } from '../viewerRegistry.js';
 import { annotMatchesWord } from '../viewerHighlights.js';
 import { createNote, pageNotes } from '../viewerNotes.js';
 import { removeRedactionGroup } from '../viewerRedactions.js';
@@ -144,7 +145,8 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
   const menuElem = document.createElement('div');
   menuElem.className = 'scribe-cm-menu';
   menuElem.style.display = 'none';
-  (scribe.outerElem || panelElem).appendChild(menuElem);
+  const menuHost = scribe._overlayHost || scribe.outerElem || panelElem;
+  menuHost.appendChild(menuElem);
 
   const toggleElem = makeIconButton('Comments', COMMENT_SVG);
 
@@ -168,7 +170,7 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
    */
   function showMenuAt(x, y) {
     menuElem.style.display = 'block';
-    const host = (scribe.outerElem || panelElem).getBoundingClientRect();
+    const host = menuHost.getBoundingClientRect();
     menuElem.style.left = `${x - host.left}px`;
     menuElem.style.top = `${y - host.top}px`;
   }
@@ -766,7 +768,7 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
     });
     const r = btn.getBoundingClientRect();
     showMenuAt(r.left, r.bottom + 2);
-    const host = (scribe.outerElem || panelElem).getBoundingClientRect();
+    const host = menuHost.getBoundingClientRect();
     menuElem.style.left = `${Math.max(4, r.right - menuElem.offsetWidth - host.left)}px`;
   }
 
@@ -2154,7 +2156,7 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
    * @param {KeyboardEvent} e
    */
   function onKeyDown(e) {
-    if (!visible || (scribe.opt && scribe.opt.keyboardScope === 'off')) return;
+    if (!visible || !panelClaimsKeystroke(scribe, e, panelElem, menuElem)) return;
     const t = /** @type {?HTMLElement} */ (e.target);
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a') {

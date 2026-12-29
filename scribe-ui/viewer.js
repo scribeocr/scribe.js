@@ -186,6 +186,12 @@ export class ScribeViewer {
      * @type {?HTMLElement}
      */
     this.outerElem = null;
+    /**
+     * The element this viewer's menus and comment card mount on.
+     * Defaults to `outerElem` when unset.
+     * @type {?HTMLElement}
+     */
+    this._overlayHost = null;
     /** @type {HTMLDivElement} */
     this.HTMLOverlayBackstopElem = /** @type {any} */ (null);
 
@@ -457,6 +463,12 @@ export class ScribeViewer {
     this._redactPreviewOn = false;
     /** @type {Array<number>} */
     this.textGroupsRenderIndices = [];
+    /**
+     * Per page, the latest `renderWords` call and the `OcrPage` it drew, null until it draws one.
+     * A refresh drops every entry, and taking down a page's text drops the page's.
+     * @type {Array<?{page: ?OcrPage}>}
+     */
+    this._textDraws = [];
     /** @type {Array<number>} */
     this.overlayGroupsRenderIndices = [];
 
@@ -873,6 +885,7 @@ export class ScribeViewer {
     this._commentMarks.length = 0;
     this._commentMarkGroups.length = 0;
     this.textGroupsRenderIndices.length = 0;
+    this._textDraws.length = 0;
     this._doc?.pageStore.pin(this, []);
     this._overlayGroups.length = 0;
     this._notesGroups.length = 0;
@@ -2497,6 +2510,11 @@ export class ScribeViewer {
       this._pressInWordEditor = !!UiText.input?.contains(/** @type {Node} */ (event.target));
       this._pressMode = this.mode;
       this._controlClick = false;
+      // Skip open editors so clicks inside them do not tear down an active edit.
+      // Skip width handles so their release check can restore the width, warn, and redraw the page.
+      if (event.target instanceof Element && event.target.closest('[contenteditable], .scribe-word-handle')) return;
+      const { n } = this.clientToPage(event.clientX, event.clientY);
+      if (this._textStale(n)) this.renderWords(n);
     }, { capture: true, passive: true });
 
     // Click-to-follow for parsed /Link regions.
@@ -2851,6 +2869,14 @@ export class ScribeViewer {
    * @param {number} n
    */
   async renderWords(n) {
+    // Commit any open word edit on this page before clearing the text groups, because Firefox fires no blur on replaceChildren and Chrome fires it mid-clear.
+    // It comes before the page is read, because saving the word can make the page store decode the page anew.
+    if (UiText.inputWord?.viewer === this && UiText.inputWord.word.line.page.n === n && UiText.inputRemove) UiText.inputRemove();
+
+    // Of overlapping calls for one page only the latest draws, and none draws once a refresh or a teardown has dropped its entry.
+    const draw = { page: /** @type {?OcrPage} */ (null) };
+    this._textDraws[n] = draw;
+
     // Load character boxes onto rendered pages for font metrics, intra-word selection, and word editing.
     const ocrData = this.doc.pageStore.readOnlyPage(n, 'active', true);
 
@@ -2864,8 +2890,6 @@ export class ScribeViewer {
     const imageMissing = false;
     const pdfMissing = false;
 
-    // Commit any open word edit on this page before clearing the text groups, because Firefox fires no blur on replaceChildren and Chrome fires it mid-clear.
-    if (UiText.inputWord?.viewer === this && UiText.inputWord.word.line.page.n === n && UiText.inputRemove) UiText.inputRemove();
     if (this._textGroups[n]) {
       for (const group of Object.values(this._textGroups[n])) {
         // The Edit Text tool's line editor and ink-preview canvases outlive a word rebuild; the tool removes them itself.
@@ -2884,12 +2908,15 @@ export class ScribeViewer {
       for (const group of Object.values(this._selectGroups[n])) {
         group.replaceChildren();
       }
-      this.textSel?.destroyPage(n);
     }
+    // Pointing at text builds the page's index without a selection layer, so the index is dropped with or without one.
+    this.textSel?.destroyPage(n);
     this._wordObjs[n] = [];
     this._wordObjMaps[n] = null;
 
     this.CanvasSelection.deselectAllWords(n);
+    // Drop width handles detached by clearing `_textGroups[n]` above so they do not retain the replaced page in memory.
+    this._controlArr = this._controlArr.filter((control) => this.zoomLayer.contains(control));
 
     // Guard sits after the clears, not at the function top, so disabling the overlay still sheds its stale groups and words.
     if (this.textOverlayDisabledDebug) return;
@@ -2911,7 +2938,8 @@ export class ScribeViewer {
       store.pin(waiting, [n]);
       try {
         await loadBuiltInFontsRaw();
-        if (this.doc.pageStore.readOnlyPage(n) !== ocrData) return;
+        if (this._textDraws[n] !== draw || this.doc.pageStore.readOnlyPage(n) !== ocrData) return;
+        draw.page = /** @type {OcrPage} */ (ocrData);
         this._renderCanvasWords(/** @type {OcrPage} */ (ocrData));
         // View mode under the custom selection engine draws no letters, so it needs no fonts for them.
         if (!this.useCustomSelection || this.state.displayMode !== 'invis') {
@@ -3063,16 +3091,23 @@ export class ScribeViewer {
     const windowArr = [n, ...this.windowPages(n).filter((p) => p !== n)];
     const inDoc = (p) => p < this.doc.pageMetrics.length && (p === n || p < this.doc.pageStore.slotCount());
 
-    // Clear all cached pages here, not just `windowArr`, because a refresh can follow text changes on off-screen pages.
-    if (refresh) invalidateFillTargets(this);
+    // A refresh can follow text changes on off-screen pages, and in-place edits (a merge, a split) that the page-identity checks cannot see.
+    // So it drops what is cached for every page, not just `windowArr`, and a page kept built out of view is drawn again once it comes back.
+    if (refresh) {
+      invalidateFillTargets(this);
+      this._textDraws.length = 0;
+      this._wordObjMaps.length = 0;
+      this.textSel?.invalidatePages();
+    }
     if (!deferText) {
+      const [firstRow, lastRow] = this.visibleRows(landingTop) || [0, -1];
       for (const p of windowArr) {
         if (!inDoc(p)) continue;
-        if (refresh || !this.textGroupsRenderIndices.includes(p)) {
-          // A refresh can follow an in-place edit of the page's words (a merge, a split), which the index's page-identity check cannot see.
-          if (refresh && this.useCustomSelection && this.textSel) this.textSel.invalidatePage(p);
-          await this.renderWords(p);
-        }
+        if (!this.textGroupsRenderIndices.includes(p) || this._textStale(p)) await this.renderWords(p);
+      }
+      // Zoomed out, pages kept built show beyond the window too.
+      for (let row = firstRow; row <= lastRow; row++) {
+        for (const p of this.rowPages(row)) if (this._textStale(p)) await this.renderWords(p);
       }
     }
     if (this.doc !== docAtStart) return;
@@ -4107,6 +4142,36 @@ export class ScribeViewer {
   }
 
   /**
+   * Whether page `n`'s built text layer has to be drawn again, because a refresh came after its last draw or the document has since replaced the page.
+   * A page the active layer no longer holds, as when a recognition has just started, is left as drawn.
+   * @param {number} n
+   */
+  _textStale(n) {
+    if (!this.textGroupsRenderIndices.includes(n)) return false;
+    const draw = this._textDraws[n];
+    if (!draw) return true;
+    const live = this.doc.pageStore.readOnlyPage(n);
+    return !!live && draw.page !== live;
+  }
+
+  /**
+   * Check whether `words` still belong to the document's current page text.
+   * If any page was replaced, clears controls, reports a warning, redraws stale pages, and returns false.
+   * @param {Array<UiOcrWord>} words
+   * @returns {boolean}
+   */
+  _checkWordsCurrent(words) {
+    const pages = [...new Set(words.map((x) => x.word.line.page))].filter((page) => this.doc.pageStore.readOnlyPage(page.n) !== page);
+    if (pages.length === 0) return true;
+    this.destroyControls();
+    for (const { n } of pages) {
+      this.doc.warningHandler({ message: `Page ${n + 1}: the text was replaced after the words were selected, so they were not changed.` });
+      if (this._textStale(n)) this.renderWords(n);
+    }
+    return false;
+  }
+
+  /**
    * Destroy objects in the text layer. By default, only objects outside the current view are destroyed.
    * @param {boolean} [outsideViewOnly=true]
    */
@@ -4131,17 +4196,18 @@ export class ScribeViewer {
           for (const group of Object.values(this._selectGroups[n])) {
             group.replaceChildren();
           }
-          this.textSel?.destroyPage(n);
         }
+        this.textSel?.destroyPage(n);
         this._wordObjs[n] = [];
         this._wordObjMaps[n] = null;
+        this._textDraws[n] = null;
         this.textGroupsRenderIndices.splice(i, 1);
         i--;
       }
     }
     // ensureWordObjs can also populate _wordObjs and _wordObjMaps on unrendered pages outside textGroupsRenderIndices.
-    this._wordObjMaps.forEach((map, n) => {
-      if (!map || this.textGroupsRenderIndices.includes(n)) return;
+    this._wordObjs.forEach((words, n) => {
+      if (!words || words.length === 0 || this.textGroupsRenderIndices.includes(n)) return;
       this._wordObjs[n] = [];
       this._wordObjMaps[n] = null;
     });

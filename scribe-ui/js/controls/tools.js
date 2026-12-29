@@ -1,6 +1,7 @@
 // Document interaction tools shared by the viewer and editor apps: text highlighting
 // (toggle, color picker, comment marks), the upload drop zone, and the file-to-ScribeDoc loader.
 import scribeLib from '../../../scribe.js';
+import { modeClaimsKeystroke, viewerClaimsKeystroke } from '../viewerRegistry.js';
 import {
   makeIconButton, setTimestamp, EDIT_PAGES_SVG, RECOGNIZE_SVG,
   measureScrollbarGutter,
@@ -278,7 +279,7 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
     const CARD_MIN_W = 176;
 
     // ---- Comment card ----
-    const editorHost = scribe.outerElem || scribe.elem;
+    const editorHost = scribe._overlayHost || scribe.outerElem || scribe.elem;
     // The host also holds the toolbar and the tabs, so the comment surfaces sit in a layer that covers the document area alone and clips them to it.
     const surfaceLayer = document.createElement('div');
     surfaceLayer.style.cssText = 'position:absolute;left:0;top:0;overflow:clip;pointer-events:none;';
@@ -4720,7 +4721,7 @@ export function createEditTextTool(initialViewer) {
     };
 
     const keydownHandler = (ev) => {
-      if (!editMode) return;
+      if (!editMode || !modeClaimsKeystroke(scribe, ev)) return;
       if (ev.key === 'Escape') {
         if (sampling) {
           ev.preventDefault();
@@ -5270,7 +5271,7 @@ export function createGraphicsEditTool(initialViewer) {
       window.addEventListener('pointerup', onUp);
     };
     const keyHandler = (/** @type {KeyboardEvent} */ ev) => {
-      if (!graphicsMode) return;
+      if (!graphicsMode || !modeClaimsKeystroke(scribe, ev)) return;
       const t = ev.target;
       if (t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
       // A selection left by another document is no selection, so it does not take Escape.
@@ -5577,6 +5578,7 @@ export function createExtractTablesTool(app) {
   const pageEscKey = (e) => {
     if (e.key !== 'Escape' || e.defaultPrevented) return;
     const sv = app.scribe;
+    if (!modeClaimsKeystroke(sv, e)) return;
     const t = /** @type {?HTMLElement} */ (e.target);
     if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
     if (armed) {
@@ -5609,6 +5611,7 @@ export function createExtractTablesTool(app) {
   };
 
   const previewKey = (e) => {
+    if (!viewerClaimsKeystroke(previewViewer(), e)) return;
     const t = /** @type {?HTMLElement} */ (e.target);
     if (t && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
     const nativeSel = window.getSelection && window.getSelection();
@@ -5978,6 +5981,7 @@ export function createInspectDocumentTool(app) {
   // An Escape that clears nothing here falls through to the mode-exit handler.
   const pageEscKey = (e) => {
     if (e.key !== 'Escape' || e.defaultPrevented) return;
+    if (!modeClaimsKeystroke(app.scribe, e)) return;
     const t = /** @type {?HTMLElement} */ (e.target);
     if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
     if (armed) { setArmed(false); e.preventDefault(); return; }

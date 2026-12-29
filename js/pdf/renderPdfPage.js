@@ -5,7 +5,7 @@ import {
   parseSeparationTint, parseTintColorSpace,
   tintComponentsToRGB, cmykToRgb, evaluateFunction, parseFunction, tintSamplesToRgb,
 } from './pdfColorFunctions.js';
-import { extractPdfAnnotations } from './parsePdfAnnots.js';
+import { extractPdfAnnotations, readAppearanceEntry } from './parsePdfAnnots.js';
 import {
   findRootObjNum, applyPredictor, getPageContentStreams, isFormOCHidden, parseHiddenOCMCNames, parseFormMatrix,
 } from './parsePdfUtils.js';
@@ -5514,38 +5514,13 @@ export async function renderPdfPageAsImage(
       const flags = resolveIntValue(annotKeys.keyText('F'), 'F', objCache, 0);
       if (flags & 1 || flags & 2 || flags & 32) continue; // Invisible (bit 1), Hidden (bit 2), NoView (bit 6)
 
-      let apObjNum = null;
+      const normal = readAppearanceEntry(annotKeys, 'N', objCache);
+      let apObjNum = normal.stream;
+      if (normal.states) {
+        const asMatch = /\/AS\s*\/(\w+)/.exec(annotKeys.keyText('AS'));
+        apObjNum = normal.states[asMatch ? asMatch[1] : 'Off'] ?? null;
+      }
       let apSynthesized = false;
-      let apDictText = annotKeys.keyText('AP');
-      const apIndirectMatch = /\/AP\s+(\d+)\s+\d+\s+R/.exec(annotKeys.keyText('AP'));
-      if (apIndirectMatch) {
-        const refText = objCache.getObjectText(Number(apIndirectMatch[1]));
-        if (refText) apDictText = refText;
-      }
-      const apDirectMatch = /\/AP\s*<<[\s\S]*?\/N\s+(\d+)\s+\d+\s+R/.exec(apDictText)
-        || /^<<[\s\S]*?\/N\s+(\d+)\s+\d+\s+R/.exec(apDictText);
-      if (apDirectMatch) {
-        apObjNum = Number(apDirectMatch[1]);
-        // /N may be an indirect ref to a sub-state dict (checkbox/radio) rather than the appearance stream.
-        // That dict has no /BBox, so follow /AS to the state's stream.
-        const nObjText = objCache.getObjectText(apObjNum);
-        if (nObjText && !/\/BBox/.test(nObjText)) {
-          const asMatch = /\/AS\s*\/(\w+)/.exec(annotKeys.keyText('AS'));
-          const currentState = asMatch ? asMatch[1] : 'Off';
-          const stateRefMatch = new RegExp(`\\/${currentState}\\s+(\\d+)\\s+\\d+\\s+R`).exec(nObjText);
-          if (stateRefMatch) apObjNum = Number(stateRefMatch[1]);
-        }
-      } else {
-        // Inline sub-state dict: /AP << /N << /Yes 31 0 R /Off 32 0 R >> >>
-        const apDictMatch = /\/AP\s*<<[\s\S]*?\/N\s*<<([\s\S]*?)>>/.exec(apDictText)
-          || /^<<[\s\S]*?\/N\s*<<([\s\S]*?)>>/.exec(apDictText);
-        if (apDictMatch) {
-          const asMatch = /\/AS\s*\/(\w+)/.exec(annotKeys.keyText('AS'));
-          const currentState = asMatch ? asMatch[1] : 'Off';
-          const stateRefMatch = new RegExp(`\\/${currentState}\\s+(\\d+)\\s+\\d+\\s+R`).exec(apDictMatch[1]);
-          if (stateRefMatch) apObjNum = Number(stateRefMatch[1]);
-        }
-      }
 
       const widget = widgetByRef.get(annotRef);
       const resolvedFieldType = widget?.ft ?? '';

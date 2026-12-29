@@ -900,9 +900,14 @@ export class TextSelection {
    */
   invalidatePage(n) { this._index[n] = null; }
 
-  invalidateAll() {
+  /** Drop every page's cached text index and keep the selection. */
+  invalidatePages() {
     this._index.length = 0;
     this._undrawnIndexed = [];
+  }
+
+  invalidateAll() {
+    this.invalidatePages();
     this._rectPool.length = 0;
     this._markPool.length = 0;
     this._handleGroups.length = 0;

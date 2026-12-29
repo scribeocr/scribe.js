@@ -114,6 +114,7 @@ export function createLineEditor(scribe, {
   canvas.className = 'scribe-edit-text-editor';
   Object.assign(canvas.style, { position: 'absolute', pointerEvents: 'auto', cursor: 'text' });
   const hiddenInput = document.createElement('textarea');
+  hiddenInput.className = 'scribe-edit-text-input';
   Object.assign(hiddenInput.style, {
     position: 'fixed',
     left: '0',

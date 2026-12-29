@@ -2,7 +2,7 @@ import { UiDataColumn, UiRegion } from './viewerLayout.js';
 import { handleKeyboardEvent } from './viewerShortcuts.js';
 import { readingsListSync } from './viewerReadings.js';
 import {
-  getAllViewers, getActiveViewer, setActiveViewer, getDefaultViewer, findViewerForTarget, viewerClaimsKeystroke,
+  BODY_MOUNTED_SELECTOR, getAllViewers, getActiveViewer, setActiveViewer, getDefaultViewer, findViewerForTarget, viewerClaimsKeystroke,
 } from './viewerRegistry.js';
 
 /** Per-viewer transient UI state (page index, options). */
@@ -338,12 +338,14 @@ document.addEventListener('mousedown', (event) => {
     return;
   }
   // The click landed outside every viewer canvas.
-  // A `'focused'`-scope viewer stops claiming body-level keystrokes unless the click landed on its own controls (toolbar, etc.).
+  // A `'focused'`-scope viewer stops claiming body-level keystrokes unless the click landed on its own controls (toolbar, etc., or a menu it mounts on `<body>`).
   // A `'global'`-scope viewer keeps the page, matching a full-screen app.
   const activeViewer = getActiveViewer();
   if (activeViewer && activeViewer.opt.keyboardScope === 'focused') {
     const outer = activeViewer.outerElem;
-    if (!(outer instanceof HTMLElement && outer.contains(event.target))) setActiveViewer(null);
+    const ownControl = (outer instanceof HTMLElement && outer.contains(event.target))
+      || (event.target instanceof Element && !!event.target.closest(BODY_MOUNTED_SELECTOR));
+    if (!ownControl) setActiveViewer(null);
   }
 });
 

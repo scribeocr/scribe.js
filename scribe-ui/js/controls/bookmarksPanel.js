@@ -2,6 +2,7 @@
 // Renders scribe.doc.outline as a navigable tree: clicking a bookmark jumps to its destination.
 // Rows are text-first, like a book's table of contents: hierarchy comes from indentation and type (top-level entries semibold, title-only parents as section labels), not per-row icons.
 import { makeIconButton } from './toolbar.js';
+import { panelClaimsKeystroke } from '../viewerRegistry.js';
 
 // A bookmark-ribbon glyph for the toolbar toggle (also the view's tab in the unified sidebar's switch strip).
 export const BOOKMARK_SVG = '<svg viewBox="0 0 16 16" width="1em" height="1em" fill="currentColor"><path d="M4 2a1 1 0 0 0-1 1v11l5-3 5 3V3a1 1 0 0 0-1-1H4z"/></svg>';
@@ -137,7 +138,8 @@ export function createBookmarksPanel(scribe, {
   const menuElem = document.createElement('div');
   menuElem.className = 'scribe-bm-menu';
   menuElem.style.display = 'none';
-  (scribe.outerElem || panelElem).appendChild(menuElem);
+  const menuHost = scribe._overlayHost || scribe.outerElem || panelElem;
+  menuHost.appendChild(menuElem);
 
   const toggleElem = makeIconButton('Bookmarks', BOOKMARK_SVG);
 
@@ -208,7 +210,7 @@ export function createBookmarksPanel(scribe, {
    */
   function showMenuAt(x, y) {
     menuElem.style.display = 'block';
-    const host = (scribe.outerElem || panelElem).getBoundingClientRect();
+    const host = menuHost.getBoundingClientRect();
     menuElem.style.left = `${x - host.left}px`;
     menuElem.style.top = `${y - host.top}px`;
   }
@@ -342,7 +344,7 @@ export function createBookmarksPanel(scribe, {
       setTimeout(commit, 180);
     });
     menuElem.style.display = 'block';
-    const host = (scribe.outerElem || panelElem).getBoundingClientRect();
+    const host = menuHost.getBoundingClientRect();
     const panelRect = panelElem.getBoundingClientRect();
     const rowRect = row.getBoundingClientRect();
     const mw = menuElem.offsetWidth;
@@ -1117,7 +1119,7 @@ export function createBookmarksPanel(scribe, {
    * @param {KeyboardEvent} e
    */
   function onKeyDown(e) {
-    if (!visible || (scribe.opt && scribe.opt.keyboardScope === 'off')) return;
+    if (!visible || !panelClaimsKeystroke(scribe, e, panelElem, menuElem)) return;
     const t = /** @type {?HTMLElement} */ (e.target);
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a') {

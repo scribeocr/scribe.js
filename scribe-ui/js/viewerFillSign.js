@@ -1,6 +1,7 @@
 // Fill & Sign: rendering and editing of items placed on the page, the floating tool palette, the signature creation dialog, and the saved-signature store.
 import { ensureGlyphSetForText } from '../../js/fontContainerMain.js';
 import { isFillTextRow } from '../../js/fillSign.js';
+import { modeClaimsKeystroke } from './viewerRegistry.js';
 
 // Importing makeIconButton from toolbar.js would close an import cycle, since toolbar.js imports viewer.js and viewer.js imports this module.
 const SIG_STORE_KEY = 'scribeSignatures';
@@ -1393,6 +1394,7 @@ export function createFillSignPalette(app) {
   };
 
   const onKey = (e) => {
+    if (!modeClaimsKeystroke(viewer, e)) return;
     const t = document.activeElement;
     if (t instanceof HTMLElement && (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement || t.isContentEditable)) return;
     if (e.key === 'Escape') {

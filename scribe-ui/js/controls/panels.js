@@ -122,8 +122,6 @@ function clearPageClipboard() {
  * @param {(scrollTop: number, viewportH: number, own: boolean) => void} [cfg.onScrolled] - Called as the rail scrolls, with its scroll offset and viewport height.
  *   `own` is true for programmatic scrolls initiated by the panel.
  * @param {(cols: number) => void} [cfg.onGridChange] - Called when the number of columns changes.
- * @param {HTMLElement} [cfg.overlayHost] - Element the floating batch pill and the context menu mount on and are placed within.
- *   Defaults to the viewer's outer element, else the panel itself.
  * @returns {{
  *   panelElem: HTMLDivElement, toggleElem: HTMLSpanElement, containsNode: (node: Node) => boolean,
  *   rebuild: (activeN?: number) => void, cancelCut: () => void, setActive: (n: number) => void,
@@ -140,7 +138,7 @@ function clearPageClipboard() {
  * }}
  */
 export function createThumbnailPanel(scribe, {
-  onSelect, onPageOpen, onExtract, onInsertFromFile, onPasteRefused, onResize, onScrolled, onGridChange, overlayHost,
+  onSelect, onPageOpen, onExtract, onInsertFromFile, onPasteRefused, onResize, onScrolled, onGridChange,
 }) {
   let desktopCellW = THUMB_W;
   try {
@@ -195,7 +193,7 @@ export function createThumbnailPanel(scribe, {
   batchBar.append(batchCount, batchRotateLeftBtn, batchRotateBtn, batchDeleteBtn);
   // Mount the strip on the viewer root (a sibling of the panel) rather than inside it: the panel clips its overflow,
   // so a child could not sit beside the rail. The root shares the panel's positioning context and the scoped styles.
-  const batchHost = overlayHost || scribe.outerElem || panelElem;
+  const batchHost = scribe._overlayHost || scribe.outerElem || panelElem;
   batchHost.appendChild(batchBar);
   batchBar.addEventListener('click', () => panelElem.focus({ preventScroll: true }));
 

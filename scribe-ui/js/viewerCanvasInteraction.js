@@ -399,7 +399,7 @@ const splitWordClick = () => {
   hideContextMenu();
   const uiWord = viewer.contextMenuWord;
 
-  if (!uiWord) return;
+  if (!uiWord || !viewer._checkWordsCurrent([uiWord])) return;
 
   const splitIndex = UiOcrWord.getCursorIndex(uiWord);
   const { wordA, wordB } = scribe.utils.splitOcrWord(uiWord.word, splitIndex, viewer.doc.fonts);
@@ -418,6 +418,7 @@ const mergeWordsClick = () => {
   const selectedUiWords = viewer.CanvasSelection.getUiWords();
   const selectedWords = selectedUiWords.map((x) => x.word);
   if (selectedUiWords.length < 2 || !scribe.utils.checkOcrWordsAdjacent(selectedWords)) return;
+  if (!viewer._checkWordsCurrent(selectedUiWords)) return;
   viewer.doc.editWords([selectedWords[0].line.page], 'Merged words', () => {
     scribe.utils.ocr.replaceLineWords(selectedWords[0].line, selectedWords, [scribe.utils.mergeOcrWords(selectedWords)]);
   });

@@ -239,6 +239,7 @@ function endPreview() {
  */
 function applyReading(viewer, itext, group) {
   endPreview();
+  if (!viewer._checkWordsCurrent([itext])) return;
   dismissedWord = itext;
   const { word } = itext;
   const run = readingRun(word, group);

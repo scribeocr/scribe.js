@@ -3,7 +3,9 @@ import { fillShapeFlags } from '../../js/containers/pageStore.js';
 import { IMAGE_EXTENSIONS, IMAGE_MIME_TYPES } from '../../js/import/import.js';
 import { gs } from '../../js/generalWorkerMain.js';
 import { ScribeViewer } from '../viewer.js';
-import { viewerClaimsKeystroke, getActiveViewer, setActiveViewer } from '../js/viewerRegistry.js';
+import {
+  BODY_MOUNTED_SELECTOR, appClaimsKeystroke, modeClaimsKeystroke, getActiveViewer, setActiveViewer,
+} from '../js/viewerRegistry.js';
 // Both engines are imported so `ScribeViewer.customSelection` can toggle between them at runtime.
 // Import only one for a slimmer build.
 import '../js/selection/customSelectionEngine.js';
@@ -1164,6 +1166,17 @@ class ScribePDFViewer {
     // The component's outer element (toolbar + canvas).
     // Lets the viewer treat a click on its own controls as "still inside the viewer" when deciding whether to relinquish keyboard focus.
     this.scribe.outerElem = this.pdfViewerElem;
+    const onUse = (/** @type {Event} */ e) => {
+      const active = getActiveViewer();
+      if (active !== this.scribe && active !== this._rightGroup?.viewer) setActiveViewer(this._activeViewer());
+      // The toolbar's buttons cancel their mousedown, which would leave the focus in another viewer or a field of the host page.
+      const held = document.activeElement;
+      if (e.type === 'mousedown' && this.scribe.opt.keyboardScope === 'focused' && held && held !== document.body
+        && !this.pdfViewerElem.contains(held) && !held.closest(BODY_MOUNTED_SELECTOR)) {
+        this._activeViewer().scrollContainer?.focus({ preventScroll: true });
+      }
+    };
+    for (const type of ['pointerdown', 'mousedown', 'focusin']) this.pdfViewerElem.addEventListener(type, onUse, true);
     this.pdfViewerElem.style.width = `${initWidth}px`;
     this.pdfViewerElem.style.height = `${initHeight}px`;
     // The px size above can momentarily exceed the container, so cap it to the content box.
@@ -1352,9 +1365,9 @@ class ScribePDFViewer {
       const pageNav = createPageNav(barViewer);
       const zoom = createZoomControls(barViewer);
       const rotate = createRotateControls(barViewer);
-      const print = createPrintControls(this.scribe, this.pdfViewerElem);
+      const print = createPrintControls(this.scribe);
       this._print = print;
-      const open = createOpenControls(this.scribe, this.pdfViewerElem, (files) => this.openFiles(files), this._openPicker);
+      const open = createOpenControls(this.scribe, (files) => this.openFiles(files), this._openPicker);
       this._open = open;
 
       // The hidden Open and Print controls stay in the DOM so their file input, Ctrl/Cmd+O and +P shortcuts, and busy state keep working.
@@ -1504,7 +1517,7 @@ class ScribePDFViewer {
       this._toolbarButtonsElem = toolbarButtons;
 
       // Find / search controls (right-aligned).
-      this._searchBar = createSearchBar(this.scribe, this.pdfViewerElem, () => this._promptRecognize());
+      this._searchBar = createSearchBar(this.scribe, () => this._promptRecognize());
       // The find bar floats (absolute) under the toolbar, so it must hang off `toolbarElem` (the positioned ancestor) rather than the right-zone flex row.
       // Otherwise showing it would reflow the other controls.
       toolbarElem.appendChild(this._searchBar.findGroupElem);
@@ -1708,8 +1721,7 @@ class ScribePDFViewer {
 
     const onGroupKey = (/** @type {KeyboardEvent} */ e) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey || e.defaultPrevented || this._phoneUi || !this._tabStrip) return;
-      const el = document.activeElement;
-      if (el && el !== document.body && !this.pdfViewerElem.contains(el)) return;
+      if (!appClaimsKeystroke(this.scribe, e)) return;
       if (e.key === '\\') {
         e.preventDefault();
         // With nothing open the library fills the window, and a group under it would be out of sight.
@@ -1729,8 +1741,7 @@ class ScribePDFViewer {
     const onUndoKey = (/** @type {KeyboardEvent} */ e) => {
       const key = typeof e.key === 'string' ? e.key.toLowerCase() : '';
       if (e.defaultPrevented || !(e.ctrlKey || e.metaKey) || e.altKey || (key !== 'z' && key !== 'y')) return;
-      if (!viewerClaimsKeystroke(this.scribe, e, this.pdfViewerElem)
-        && !(this._rightGroup && viewerClaimsKeystroke(this._rightGroup.viewer, e, this.pdfViewerElem))) return;
+      if (!appClaimsKeystroke(this.scribe, e)) return;
       const t = e.target;
       if (t instanceof Node && this._libraryInstances.some((inst) => inst.containsNode?.(t))) return;
       if (this._fieldOwnsUndo() || this._frontSurface()) return;
@@ -1749,10 +1760,9 @@ class ScribePDFViewer {
       if (e.defaultPrevented || !(e.ctrlKey || e.metaKey) || e.altKey) return;
       const zoomIn = ['+', '=', '×'].includes(e.key);
       if (!zoomIn && !['-', '_', '–', '0'].includes(e.key)) return;
-      // The Edit Text line editor mounts its input under <body>, outside this viewer, so 'focused' keyboard scope rejects it.
+      // The input of an open Edit Text line sits under <body>, so a line opened from code can hold the focus before anything makes this viewer active.
       const fromEditLine = this.scribe.opt.keyboardScope !== 'off' && !!this.scribe._editTextLineEditor?.ownsInput(e.target);
-      if (!fromEditLine && !viewerClaimsKeystroke(this.scribe, e, this.pdfViewerElem)
-        && !(this._rightGroup && viewerClaimsKeystroke(this._rightGroup.viewer, e, this.pdfViewerElem))) return;
+      if (!fromEditLine && !appClaimsKeystroke(this.scribe, e)) return;
       const sv = fromEditLine ? this.scribe : this._activeViewer();
       if (this._frontSurface() || !(sv.doc?.pageMetrics?.length > 0)) return;
       e.preventDefault();
@@ -2084,6 +2094,7 @@ class ScribePDFViewer {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       const t = e.target;
       if (t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      if (!modeClaimsKeystroke(this.scribe, e)) return;
       if (this._modes.current()) {
         e.preventDefault();
         this._modes.leave().catch(() => {});
@@ -3633,8 +3644,10 @@ class ScribePDFViewer {
     sash.addEventListener('dblclick', () => { this._rightGroupFrac = 0.5; this._relayout(); });
     this.pdfViewerElem.append(sash, el);
     const viewer = new ScribeViewer();
+    viewer.outerElem = this.pdfViewerElem;
+    viewer._overlayHost = body;
     viewer.enableHTMLOverlay = true;
-    viewer.opt.keyboardScope = this.scribe.opt.keyboardScope;
+    viewer.opt.keyboardScope = this._keyboardScopeBehindSurface ?? this.scribe.opt.keyboardScope;
     viewer.opt.overscrollBehavior = this.scribe.opt.overscrollBehavior;
     viewer.opt.middleClickPan = false;
     // The toolbar's tools follow the active group, so the group's viewer takes the lane's tool options other than forms.
@@ -3952,7 +3965,6 @@ class ScribePDFViewer {
     };
     if (!this._thumbnailPanel) return side;
     side.thumbnails = createThumbnailPanel(viewer, {
-      overlayHost: body,
       onSelect: (n) => {
         const item = this._rightGroup?.active;
         if (item?.view?.pane && item.view.goToPage) item.view.goToPage(n);
@@ -10177,10 +10189,12 @@ class ScribePDFViewer {
    * @param {import('../../js/containers/scribeDoc.js').ScribeDoc} doc
    */
   async _redrawRecognized(doc) {
-    const shown = this._viewerShowing(doc);
-    if (!shown) return;
-    shown.destroyText(false);
-    await shown.displayPage(shown.state.cp.n, false, true);
+    // Side by side shows one document in both groups.
+    for (const shown of [this.scribe, this._rightGroup?.viewer]) {
+      if (!shown || shown.doc !== doc) continue;
+      shown.destroyText(false);
+      await shown.displayPage(shown.state.cp.n, false, true);
+    }
   }
 
   /**

@@ -1,6 +1,6 @@
 import {
   resolveArrayValue, parsePdfDate, resolveBoolValue, resolveNameValue, resolveNumValue, resolveIntValue,
-  resolveStringValue, parsePdfLiteralString, resolveDictValue, decodePdfString, scopeDictKeys, bytesToLatin1,
+  resolveStringValue, parsePdfLiteralString, resolveDictValue, decodePdfString, decodePdfName, scopeDictKeys, bytesToLatin1,
 } from './pdfPrimitives.js';
 import { resolveItemDest } from './parseOutline.js';
 import { tokenizeContentStream } from './contentStream.js';
@@ -121,7 +121,7 @@ function shapeIsReproducible(subtype, annotKeys, objCache) {
   if (!normalRef) return false;
   const apObjNum = Number(normalRef[1]);
   const apObjText = objCache.getObjectText(apObjNum);
-  // The renderer skips passthrough annotations whose appearance object is missing, so lifting the shape keeps it visible.
+  // A shape whose appearance object is missing is drawn from the properties the writer reproduces.
   if (!apObjText) return true;
   if (!/\/BBox(?![A-Za-z0-9])/.test(apObjText)) return false;
   const apBytes = objCache.getStreamBytes(apObjNum);
@@ -371,6 +371,30 @@ function stampIsLiftable(annotText, objCache) {
 }
 
 /**
+ * Read one entry of an annotation's appearance dictionary.
+ * @param {{ keyText: (key: string) => string }} annotKeys
+ * @param {'N'|'D'} key
+ * @param {import('./objectCache.js').ObjectCache} objCache
+ * @returns {{ stream: ?number, states: ?Object<string, number> }} `stream` is the stream's object number, null for a subdictionary.
+ *   `states` maps each state name to its stream's object number, null for a stream.
+ *   Both are null when the entry is absent or refers to a missing object.
+ */
+export function readAppearanceEntry(annotKeys, key, objCache) {
+  const apText = resolveDictValue(annotKeys.keyText('AP'), 'AP', objCache);
+  const entry = apText ? scopeDictKeys(apText).keyText(key) : '';
+  const entryText = resolveDictValue(entry, key, objCache);
+  if (!entryText) return { stream: null, states: null };
+  if (/\/(?:BBox|Length)(?![A-Za-z0-9])/.test(entryText)) {
+    const refMatch = new RegExp(`/${key}\\s+(\\d+)\\s+\\d+\\s+R`).exec(entry);
+    return { stream: refMatch ? Number(refMatch[1]) : null, states: null };
+  }
+  /** @type {Object<string, number>} */
+  const states = {};
+  for (const m of entryText.matchAll(/\/([^\s/<>[\]()]+)\s+(\d+)\s+\d+\s+R/g)) states[decodePdfName(m[1])] = Number(m[2]);
+  return { stream: null, states };
+}
+
+/**
  * Sorts a page's /Annots into the buckets the importer lifts, plus the refs of the remaining visible annotations.
  * Lifting a Widget into `widgets` or a stamp annotation into `stamps` does not remove it from `passthroughRefs`, so its source object still renders and survives export.
  * @param {import('./objectCache.js').ObjectCache} objCache
@@ -526,20 +550,12 @@ export function extractPdfAnnotations(objCache, pageObjText) {
           const tIdx = chainDicts.findIndex((k) => k.has('T'));
           if (tIdx >= 0) valueRef = chainRefs[tIdx];
 
+          const normal = readAppearanceEntry(annotKeys, 'N', objCache);
           let onState = null;
           if (ft === 'Btn' && !(ff & 0x10000)) {
-            const apText = resolveDictValue(annotKeys.keyText('AP'), 'AP', objCache);
+            onState = Object.keys(normal.states ?? {}).find((state) => state !== 'Off') ?? null;
             // When a producer such as Apple Preview replaces /N with a single stream, /D can still hold the per-state dictionary.
-            for (const key of ['N', 'D']) {
-              const stateText = apText ? resolveDictValue(apText, key, objCache) : null;
-              if (!stateText || /\/BBox(?![A-Za-z0-9])/.test(stateText)) continue;
-              for (const m of stateText.matchAll(/\/([^\s/<>[\]()]+)\s+\d+\s+\d+\s+R/g)) {
-                const state = m[1].replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
-                if (state !== 'Off') { onState = state; break; }
-              }
-              if (onState != null) break;
-            }
-            if (onState == null && value != null) onState = value;
+            if (onState == null) onState = Object.keys(readAppearanceEntry(annotKeys, 'D', objCache).states ?? {}).find((state) => state !== 'Off') ?? value;
             if (onState == null) {
               onState = 'Yes';
               const kids = (ff & 0x8000) && chainDicts[1] ? resolveArrayValue(chainDicts[1].keyText('Kids'), 'Kids', objCache) : null;
@@ -573,25 +589,11 @@ export function extractPdfAnnotations(objCache, pageObjText) {
             }
           }
 
-          let apRef = null;
-          let apStates = null;
-          const apDictText = resolveDictValue(annotKeys.keyText('AP'), 'AP', objCache);
-          if (apDictText) {
-            const nText = resolveDictValue(apDictText, 'N', objCache);
-            // A /N carrying /BBox is the appearance stream itself; otherwise it is a per-state dict.
-            if (nText && /\/BBox(?![A-Za-z0-9])/.test(nText)) {
-              const nRefM = /\/N\s+(\d+)\s+\d+\s+R/.exec(apDictText);
-              if (nRefM) apRef = Number(nRefM[1]);
-            } else if (nText) {
-              apStates = {};
-              for (const m of nText.matchAll(/\/([^\s/<>[\]()]+)\s+(\d+)\s+\d+\s+R/g)) {
-                const state = m[1].replace(/#([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
-                apStates[state] = Number(m[2]);
-              }
-              const as = resolveNameValue(annotKeys.keyText('AS'), 'AS', objCache);
-              const current = as ?? (ft === 'Btn' ? (value != null && onState != null ? onState : 'Off') : null);
-              if (current != null && apStates[current] != null) apRef = apStates[current];
-            }
+          let apRef = normal.stream;
+          if (normal.states) {
+            const as = resolveNameValue(annotKeys.keyText('AS'), 'AS', objCache);
+            const current = as ?? (ft === 'Btn' ? (value != null && onState != null ? onState : 'Off') : null);
+            if (current != null) apRef = normal.states[current] ?? null;
           }
 
           const wRectStr = resolveArrayValue(annotKeys.keyText('Rect'), 'Rect', objCache);
@@ -614,7 +616,7 @@ export function extractPdfAnnotations(objCache, pageObjText) {
               onState,
               options,
               apRef,
-              apStates,
+              apStates: normal.states,
             });
           }
         } catch { /* skip this malformed widget */ }

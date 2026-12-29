@@ -167,6 +167,7 @@ export async function selectNextToCheck(viewer, dir) {
   }
   const place = lists[n][k];
   if (n !== _viewer.state.cp.n) await _viewer.displayPage(n, true, false);
+  else if (_viewer._textStale(n)) await _viewer.renderWords(n);
   const target = _viewer.doc.pageStore.readOnlyPage(n)?.lines[Math.floor(place / 65536)]?.words[place % 65536];
   const ui = target && _viewer.getUiWords().find((x) => x.word === target);
   if (!ui) return;

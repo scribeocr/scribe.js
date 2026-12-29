@@ -74,19 +74,69 @@ export function findViewerForTarget(target) {
   return null;
 }
 
+/** Matches the viewer elements mounted on `<body>` that the user can press or focus. */
+export const BODY_MOUNTED_SELECTOR = '#scribe-context-menu, #scribe-touch-callout, .scribe-readings, .scribe-edit-text-input';
+
 /**
  * Return whether a document-level keystroke belongs to `viewer`.
- * `rootElem` defaults to `viewer.elem` and can be widened to an outer container that includes the viewer's surrounding controls.
  * @param {?import('../viewer.js').ScribeViewer} viewer
  * @param {KeyboardEvent} event
- * @param {?Element} [rootElem]
  * @returns {boolean}
  */
-export function viewerClaimsKeystroke(viewer, event, rootElem = viewer?.elem ?? null) {
+export function viewerClaimsKeystroke(viewer, event) {
   if (!viewer || viewer.opt.keyboardScope === 'off') return false;
   const target = event.target instanceof Node ? event.target : null;
-  if (target && rootElem && rootElem.contains(target)) return true;
+  const holder = target && findViewerForTarget(target);
+  if (holder) return holder === viewer;
+  const rootElem = viewer.outerElem || viewer.elem;
+  if (target && rootElem?.contains(target)) {
+    const sharing = [..._allViewers].filter((v) => (v.outerElem || v.elem) === rootElem);
+    return (sharing.find((v) => v === _activeViewer) || sharing[0]) === viewer;
+  }
   if (viewer.opt.keyboardScope === 'global') return (_activeViewer || _defaultViewer) === viewer;
-  if (target && target !== document.body && target !== document.documentElement) return false;
+  const nothingFocused = !target || target === document.body || target === document.documentElement;
+  if (!nothingFocused && !(target instanceof Element && target.closest(BODY_MOUNTED_SELECTOR))) return false;
   return _activeViewer === viewer;
+}
+
+/**
+ * Return whether a document-level keystroke belongs to `viewer` or another viewer in the same viewer app.
+ * @param {import('../viewer.js').ScribeViewer} viewer
+ * @param {KeyboardEvent} event
+ * @returns {boolean}
+ */
+export function appClaimsKeystroke(viewer, event) {
+  if (viewerClaimsKeystroke(viewer, event)) return true;
+  if (!viewer.outerElem) return false;
+  return [..._allViewers].some((v) => v.outerElem === viewer.outerElem && viewerClaimsKeystroke(v, event));
+}
+
+/**
+ * Return whether a document-level keystroke belongs to the tool mode running in `viewer`.
+ * @param {import('../viewer.js').ScribeViewer} viewer
+ * @param {KeyboardEvent} event
+ * @returns {boolean}
+ */
+export function modeClaimsKeystroke(viewer, event) {
+  if (event.key !== 'Escape') return viewerClaimsKeystroke(viewer, event);
+  const target = event.target instanceof Element ? event.target : null;
+  const holder = target && findViewerForTarget(target);
+  if (holder && holder !== viewer && (holder.scrollContainer?.contains(target) || target.closest('.scribe-cmt-card'))) return false;
+  return appClaimsKeystroke(viewer, event);
+}
+
+/**
+ * Return whether a document-level keystroke belongs to the bookmarks or comments panel of `viewer`.
+ * @param {import('../viewer.js').ScribeViewer} viewer
+ * @param {KeyboardEvent} event
+ * @param {Element} panelElem
+ * @param {Element} menuElem - The panel's menu, which is mounted outside it.
+ * @returns {boolean}
+ */
+export function panelClaimsKeystroke(viewer, event, panelElem, menuElem) {
+  if (viewer.opt.keyboardScope === 'off') return false;
+  const target = event.target instanceof Element ? event.target : null;
+  if (panelElem.contains(target) || menuElem.contains(target)) return true;
+  if (target?.closest('.scribe-thumb-panel, .scribe-bookmarks-panel, .scribe-comments-panel')) return false;
+  return viewerClaimsKeystroke(viewer, event);
 }

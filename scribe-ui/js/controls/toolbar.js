@@ -1,7 +1,7 @@
 // Toolbar building blocks shared by the viewer and editor apps: the icon-button and separator
 // primitives and the three-zone shell, the toolbar-resident controls (page navigation, zoom, find),
 // and the shared control stylesheet injected once per app.
-import { ScribeViewer } from '../../viewer.js';
+import { appClaimsKeystroke } from '../viewerRegistry.js';
 import {
   findText, nextMatch, prevMatch, goToMatch, searchDoc,
 } from '../viewerSearch.js';
@@ -385,10 +385,9 @@ export const PRINT_SVG = appMenuIcon('<path d="M4.5 5.5v-3h7v3M4.5 11.5h-1a1 1 0
 /**
  * Build the print control and its Ctrl/Cmd+P shortcut, wired to export the current document and open the browser print dialog.
  * @param {import('../../viewer.js').ScribeViewer} scribe
- * @param {HTMLElement} rootElem - The app's root element (used to scope the Ctrl/Cmd+P shortcut).
  * @returns {{ printControls: HTMLSpanElement, printElem: HTMLSpanElement, installPrintShortcut: () => (() => void) }}
  */
-export function createPrintControls(scribe, rootElem) {
+export function createPrintControls(scribe) {
   const printControls = document.createElement('span');
   const printElem = makeIconButton('Print', PRINT_SVG);
   printControls.appendChild(printElem);
@@ -414,12 +413,7 @@ export function createPrintControls(scribe, rootElem) {
   function installPrintShortcut() {
     const handler = (event) => {
       if (!((event.key === 'p' || event.key === 'P') && (event.ctrlKey || event.metaKey) && !event.altKey)) return;
-      if (scribe.opt.keyboardScope === 'off') return;
-      const target = event.target instanceof Node ? event.target : null;
-      const insideThis = !!(target && rootElem.contains(target));
-      const isActive = ScribeViewer.getActiveViewer() === scribe;
-      const inScope = scribe.opt.keyboardScope === 'global' ? isActive : (insideThis || isActive);
-      if (!inScope) return;
+      if (!appClaimsKeystroke(scribe, event)) return;
       event.preventDefault();
       print();
     };
@@ -438,13 +432,12 @@ export const RECENT_SVG = appMenuIcon('<circle cx="7.5" cy="7.5" r="5"/><path d=
 /**
  * Build the Open button, hidden multi-file input, and scoped Ctrl/Cmd+O shortcut.
  * @param {import('../../viewer.js').ScribeViewer} scribe
- * @param {HTMLElement} rootElem - The app's root element (used to scope the Ctrl/Cmd+O shortcut).
  * @param {(files: File[]) => void} onFiles - Called with the chosen files.
  * @param {?(() => void)} [openPicker] - Custom file picker (such as a native desktop dialog) used instead of the hidden file input.
  *   When provided, chosen files are delivered by the host rather than `onFiles`.
  * @returns {{ openControls: HTMLSpanElement, openElem: HTMLSpanElement, installOpenShortcut: () => (() => void) }}
  */
-export function createOpenControls(scribe, rootElem, onFiles, openPicker = null) {
+export function createOpenControls(scribe, onFiles, openPicker = null) {
   const openControls = document.createElement('span');
   const openElem = makeIconButton('Open', OPEN_SVG);
   openControls.appendChild(openElem);
@@ -471,12 +464,7 @@ export function createOpenControls(scribe, rootElem, onFiles, openPicker = null)
   function installOpenShortcut() {
     const handler = (event) => {
       if (!((event.key === 'o' || event.key === 'O') && (event.ctrlKey || event.metaKey) && !event.altKey)) return;
-      if (scribe.opt.keyboardScope === 'off') return;
-      const target = event.target instanceof Node ? event.target : null;
-      const insideThis = !!(target && rootElem.contains(target));
-      const isActive = ScribeViewer.getActiveViewer() === scribe;
-      const inScope = scribe.opt.keyboardScope === 'global' ? isActive : (insideThis || isActive);
-      if (!inScope) return;
+      if (!appClaimsKeystroke(scribe, event)) return;
       event.preventDefault();
       pick();
     };
@@ -1595,7 +1583,6 @@ export function createTabStrip({
 /**
  * Build the find/search bar and its behaviors.
  * @param {import('../../viewer.js').ScribeViewer} initialViewer
- * @param {HTMLElement} rootElem - The app's root element (used to scope the Ctrl/Cmd+F shortcut).
  * @param {?(() => void)} [onOpen] - Called when the bar opens for the user to type in.
  * @returns {{
  *   searchElem: HTMLSpanElement, findGroupElem: HTMLSpanElement,
@@ -1605,7 +1592,7 @@ export function createTabStrip({
  *   installFindShortcut: () => (() => void), rebind: (viewer: import('../../viewer.js').ScribeViewer) => Promise<void>
  * }}
  */
-export function createSearchBar(initialViewer, rootElem, onOpen = null) {
+export function createSearchBar(initialViewer, onOpen = null) {
   let scribe = initialViewer;
   const searchElem = makeIconButton('Find', barIcon('find'));
   searchElem.dataset.tipKey = shortcutLabel('F');
@@ -1836,11 +1823,7 @@ export function createSearchBar(initialViewer, rootElem, onOpen = null) {
       const isFind = mod && (event.key === 'f' || event.key === 'F');
       const isStep = (mod && (event.key === 'g' || event.key === 'G')) || (!mod && event.key === 'F3');
       if (!isFind && !isStep) return;
-      const target = event.target instanceof Node ? event.target : null;
-      const insideThis = !!(target && rootElem.contains(target));
-      const isActive = ScribeViewer.getActiveViewer() === scribe;
-      const inScope = scribe.opt.keyboardScope === 'global' ? isActive : (insideThis || isActive);
-      if (!inScope) return;
+      if (!appClaimsKeystroke(scribe, event)) return;
       event.preventDefault();
       if (isFind) openSearch();
       else stepMatch(event.shiftKey);

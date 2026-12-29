@@ -1,6 +1,7 @@
 import { ensureGlyphSetForText } from '../../js/fontContainerMain.js';
 import scribe from '../../scribe.js';
 import { nativeTextForPage } from '../../js/textEdits.js';
+import { calcBoxOverlap } from '../../js/utils/miscUtils.js';
 import { resolveReplacementChar } from '../../js/pdf/glyphResolve.js';
 import { getDefault, getAllViewers } from './viewerRegistry.js';
 // Only use `viewerReadings.js` exports after module initialization, because top-level use fails when `viewerReadings.js` is imported first.
@@ -952,11 +953,11 @@ export class UiText {
 
       if (UiText.smartQuotes) textNew = scribe.utils.replaceSmartQuotes(textNew);
 
+      const viewer = getViewer(itext);
+      const page = itext.word.line?.page;
       // Words are not allowed to be empty.
       if (textNew) {
         if (textNew !== itext.word.text) {
-          const viewer = getViewer(itext);
-          const page = itext.word.line?.page;
           const edit = () => {
             itext.word.text = textNew;
             // A person typed it, so the word is no longer in doubt.
@@ -965,10 +966,29 @@ export class UiText {
             itext.word.styleRuns = undefined;
             if (itext.word.readings) itext.word.readings = [{ source: 'user', text: textNew, conf: 100 }, ...itext.word.readings.filter((r) => r.source !== 'user')];
           };
-          // A word of the document's active layer records an undoable step.
-          // A stand-in word, such as the table preview's, is edited outright.
-          if (page && viewer.doc?.pageStore.readOnlyPage(page.n) === page) {
-            viewer.doc.editWords([page.n], 'Edited word', edit);
+          // eslint-disable-next-line no-use-before-define
+          if (page && itext instanceof UiOcrWord && viewer.doc) {
+            const store = viewer.doc.pageStore;
+            // Held, because reading the native text can evict the page the word was found on, and the edit would go to a copy the store has dropped.
+            store.held(() => {
+              const live = store.readOnlyPage(page.n) || null;
+              if (live !== page) {
+                // The document replaced the page while the word was open.
+                // Word ids are positional, so in the new version the same id can name another word, and only the place on the page finds this one.
+                const nativeText = nativeTextForPage(viewer.doc, live);
+                const old = itext.word;
+                const word = live?.lines.filter((l) => l.orientation === old.line.orientation).flatMap((l) => l.words)
+                  .find((w) => !nativeText[w.id] && calcBoxOverlap(w.bbox, old.bbox) >= 0.5 && calcBoxOverlap(old.bbox, w.bbox) >= 0.5);
+                if (!word) {
+                  viewer.doc.warningHandler({ message: `Page ${page.n + 1}: the text was replaced while a word was being edited, and no word is in its place now, so the correction "${textNew}" was not saved.` });
+                  // Nothing was changed, so `changeTextCallback` is not called below.
+                  textNew = '';
+                  return;
+                }
+                itext.word = word;
+              }
+              viewer.doc.editWords([page.n], 'Edited word', edit);
+            });
             const { fill, opacity } = scribe.utils.ocr.getWordFillOpacity(itext.word, viewer.state.displayMode,
               scribe.ScribeDoc.defaults.confThreshMed, scribe.ScribeDoc.defaults.confThreshHigh, scribe.ScribeDoc.defaults.overlayOpacity);
             itext.fill(fill);
@@ -990,6 +1010,9 @@ export class UiText {
       UiText.inputCursorLast = 0;
       input.remove();
       for (const handle of getViewer(itext)._controlArr) handle.style.display = '';
+      // The page can still show the text the document replaced, and then it is drawn again to show the correction.
+      // The check waits a frame, because a caller can be about to redraw the page or take it down.
+      if (page) requestAnimationFrame(() => { if (viewer._textStale(page.n)) viewer.renderWords(page.n); });
       readingsListSync(getViewer(itext));
       // This runs after the input is gone, because a callback that re-renders the page would otherwise re-enter this removal through `renderWords`.
       if (textNew && itext.changeTextCallback) itext.changeTextCallback(itext);
