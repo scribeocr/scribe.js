@@ -101,8 +101,8 @@ describe('Pages pasted into a document that started with no text and was emptied
   });
 
   test('Pages keep their own angles through a paste, the undo of a deletion at the first index, a move and its undo', () => {
-    const first = 0.006551833006054945;
-    const second = -0.09186075575690829;
+    const first = 0.006551286791242695;
+    const second = -0.0918530975000698;
     expect(angles.afterSkewedPaste, 'pasted pages did not bring their own angles').toEqual([[first, first], [second, second], [0, 0]]);
     expect(angles.afterUndoFirstDelete, 'undoing the deletion of the first page did not bring back its own angle').toEqual([[first, first], [second, second], [0, 0]]);
     expect(angles.afterMove, 'a moved page did not keep its angle').toEqual([[second, second], [0, 0], [first, first]]);

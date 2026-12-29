@@ -1,8 +1,9 @@
 import { opt } from '../containers/app.js';
 import { scribeDocDefaults } from '../containers/scribeDocDefaults.js';
 import { markFillTextRefs, syncFillText } from '../fillSign.js';
-import { upgradeTextMarkupRows, liftedMarkupSources, LIFTED_ANNOT_TYPES } from '../addHighlights.js';
-import { TEXT_ANNOT_ICON_PX } from '../pdf/parsePdfAnnots.js';
+import {
+  upgradeTextMarkupRows, liftedMarkupSources, scaleAnnotation, LIFTED_ANNOT_TYPES,
+} from '../addHighlights.js';
 import { setFormValue } from '../formFields.js';
 import {
   loadBuiltInFontsRaw,
@@ -12,7 +13,7 @@ import { calcCharMetricsLayer } from '../fontStatistics.js';
 import { gs } from '../generalWorkerMain.js';
 import { imageUtils, ImageWrapper } from '../objects/imageObjects.js';
 import {
-  addCircularRefsDataTables, addCircularRefsRegions, LayoutDataTablePage, LayoutPage,
+  addCircularRefsDataTables, addCircularRefsRegions, LayoutDataTablePage, LayoutPage, scaleDataTablePage,
 } from '../objects/layoutObjects.js';
 import ocr, { OcrPage, addCircularRefsOcr, updateOcrFormat } from '../objects/ocrObjects.js';
 import { PageMetrics } from '../objects/pageMetricsObjects.js';
@@ -26,8 +27,8 @@ import {
 import { countOcrPages, importOCRFiles } from './importOCR.js';
 import { extractInternalPDFText } from '../extractPDFText.js';
 import { openSavedDoc } from '../containers/savedDoc.js';
-import { PageStore, holdJson, pageRuns } from '../containers/pageStore.js';
-import { PAGE_FRAME_MAX_WIDTH } from '../pdf/pageGeometry.js';
+import { PageStore, holdJson, heldJson, pageRuns } from '../containers/pageStore.js';
+import { hocrLineFingerprint } from './convertPageHocr.js';
 
 /** @typedef {import('../containers/scribeDoc.js').ScribeDoc} ScribeDoc */
 
@@ -315,6 +316,7 @@ async function readScribeFile(scribeFile) {
           layoutDataTables: header.layoutDataTables,
           annotations: header.annotations,
           pageRotations: header.pageRotations,
+          pageDims: header.pageDims,
           outline: header.outline,
           inputData: header.inputData,
           session: header.session ? {
@@ -324,6 +326,7 @@ async function readScribeFile(scribeFile) {
             fillShapes: new Array(n).fill(null),
             truth: new Array(n).fill(null),
             hocrSource: { head: header.session.hocrSourceHead ?? null, pages: new Array(n).fill(null) },
+            ocrFileDims: new Array(n).fill(null),
           } : undefined,
         };
       };
@@ -345,6 +348,7 @@ async function readScribeFile(scribeFile) {
           if (rec.fillShapes !== undefined) assembled.session.fillShapes[rec.i] = rec.fillShapes;
           if (rec.truth !== undefined) assembled.session.truth[rec.i] = rec.truth;
           if (rec.hocrSource !== undefined) assembled.session.hocrSource.pages[rec.i] = rec.hocrSource;
+          if (rec.ocrFileDims !== undefined) assembled.session.ocrFileDims[rec.i] = rec.ocrFileDims;
         }
       };
 
@@ -401,8 +405,9 @@ async function readScribeFile(scribeFile) {
  * @param {'whole'|'docBlocks'|'pageRecords'} [part='whole']
  * @param {?{layer: ?string, pages: Array<?import('../containers/savedDoc.js').SavedPage>}} [records] - Pre-encoded saved-file pages to load into `layer`.
  *   `layer` is `null` when the document has no text.
- * @returns {Promise<{rotations: ?Array<number>, sourceIndices: ?Array<?number>, origins: ?ScribeSessionData['origins'], pageOrigins: ?ScribeSessionData['pageOrigins'],
- *   outline: ?Array<import('../objects/outlineObjects.js').OutlineNode>, heldAnnotTypes: ?Array<string>}>}
+ * @returns {Promise<{rotations: ?Array<number>, pageDims: ?Array<?[number, number]>, sourceIndices: ?Array<?number>, origins: ?ScribeSessionData['origins'],
+ *   pageOrigins: ?ScribeSessionData['pageOrigins'], outline: ?Array<import('../objects/outlineObjects.js').OutlineNode>, heldAnnotTypes: ?Array<string>}>}
+ *   `pageDims` lists the `[width, height]` a `.scribe` file states for each page, or is `null` when the file states none or `part` is not `'whole'`.
  *   `heldAnnotTypes` lists the PDF annotation types already lifted into the restored annotations, or `null` when `part` is `'pageRecords'`.
  */
 async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized }, part = 'whole', records = null) {
@@ -522,6 +527,9 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
       const pages = scribeRestoreObj.session.hocrSource.pages || [];
       for (let i = 0; i < pages.length; i++) if (pages[i]) doc.hocrSource.pages[i] = { 'User Upload': holdJson(pages[i]) };
     }
+    if (scribeRestoreObj.session.ocrFileDims) {
+      scribeRestoreObj.session.ocrFileDims.forEach((dims, i) => { if (dims) doc.ocrFileDims.pages[i] = { 'User Upload': dims }; });
+    }
     if (scribeRestoreObj.session.fillShapes) {
       const site = (/** @type {Array<number>} */ t) => ({
         left: t[0], top: t[1], right: t[2], bottom: t[3],
@@ -561,6 +569,7 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
 
   const savedRotations = scribeRestoreObj.pageRotations ?? null;
   const savedSourceIndices = scribeRestoreObj.session?.pageSourceIndices ?? null;
+  const statedDims = part === 'whole' ? scribeRestoreObj.pageDims ?? null : null;
   if (pageRecords && records) {
     const { layer } = records;
     if (layer !== null) {
@@ -580,15 +589,17 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
       addCircularRefsOcr(pages);
     }
 
-    doc.pageStore.add('User Upload', pages.length);
+    const pageCount = statedDims && !doc.inputData.pdfMode && !doc.inputData.imageMode ? Math.max(pages.length, statedDims.length) : pages.length;
+    doc.pageStore.add('User Upload', pageCount);
     let lineNumMissing = false;
-    for (let i = 0; i < pages.length; i++) {
+    for (let i = 0; i < pageCount; i++) {
       const read = /** @type {?OcrPage|StagedPage} */ (pages[i]);
-      const staged = read && 'snap' in read ? read : stagePage(read || new OcrPage(i, { height: 1920, width: 1080 }));
+      const stated = statedDims?.[i] ? { width: statedDims[i][0], height: statedDims[i][1] } : null;
+      const staged = read && 'snap' in read ? read : stagePage(read || new OcrPage(i, stated || { height: 1920, width: 1080 }));
       pages[i] = null;
       doc.inputData.xmlMode[i] = true;
       if (part === 'whole') {
-        doc.pageMetrics[i] = new PageMetrics(staged.dims);
+        doc.pageMetrics[i] = new PageMetrics(stated || staged.dims);
         doc.pageMetrics[i].rotation = savedRotations?.[i] || 0;
         doc.pageMetrics[i].sourcePageN = savedSourceIndices?.[i] ?? null;
       }
@@ -612,6 +623,7 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
   // A returned `null` (key absent) means a pre-outline .scribe, so the PDF's own bookmarks win; `[]` means the session deliberately had none.
   return {
     rotations: savedRotations,
+    pageDims: statedDims,
     sourceIndices: savedSourceIndices,
     origins: scribeRestoreObj.session?.origins ?? null,
     pageOrigins: scribeRestoreObj.session?.pageOrigins ?? null,
@@ -765,6 +777,8 @@ export async function importFiles(doc, files, options = {}) {
 
   /** @type {number[]|null} */
   let restoredRotations = null;
+  /** @type {?Array<?[number, number]>} */
+  let restoredPageDims = null;
   /** @type {Array<?number>|null} */
   let restoredSourceIndices = null;
   /** @type {?ScribeSessionData['origins']} */
@@ -785,6 +799,7 @@ export async function importFiles(doc, files, options = {}) {
       ? await restoreSession(doc, { file: structuredClone(saved.blocks), segmentedNormalized: true }, 'docBlocks')
       : await restoreSession(doc, await readScribeFile(scribeFiles[0]));
     restoredRotations = restoreRes.rotations;
+    restoredPageDims = restoreRes.pageDims;
     restoredSourceIndices = restoreRes.sourceIndices;
     restoredOrigins = restoreRes.origins;
     restoredPageOrigins = restoreRes.pageOrigins;
@@ -1049,6 +1064,9 @@ export async function importFiles(doc, files, options = {}) {
     if (doc.hocrSource.pages[i] === undefined) {
       doc.hocrSource.pages[i] = null;
     }
+    if (doc.ocrFileDims.pages[i] === undefined) {
+      doc.ocrFileDims.pages[i] = null;
+    }
   }
 
   // Render first page for PDF only
@@ -1122,6 +1140,37 @@ export async function importFiles(doc, files, options = {}) {
         doc.warningHandler({ message: 'The session refers to pages the source file does not have, so the source page order is kept.' });
       }
     }
+    for (const [i, stated] of (restoredPageDims || []).entries()) {
+      const dims = doc.pageMetrics[i]?.dims;
+      if (!stated || !dims || (stated[0] === dims.width && stated[1] === dims.height)) continue;
+      const sx = dims.width / stated[0];
+      const sy = dims.height / stated[1];
+      const page = doc.pageStore.getPage(i, 'User Upload', true);
+      if (page) {
+        const held = doc.hocrSource.pages[i]?.['User Upload'];
+        /** @type {?HocrSourcePage} */
+        const source = held ? heldJson(held) : null;
+        // Find untouched lines before scaling so updating `fp` afterward does not mark pre-save edits as unchanged for hOCR export.
+        const untouched = page.lines.filter((line) => source?.lines[line.id] && !source.lines[line.id].dropped && source.lines[line.id].fp === hocrLineFingerprint(line));
+        const statedSize = page.dims.width === stated[0] && page.dims.height === stated[1];
+        ocr.scalePage(page, sx, sy, true);
+        if (statedSize) page.dims = { ...dims };
+        if (source) {
+          for (const line of untouched) source.lines[line.id].fp = hocrLineFingerprint(line);
+          doc.hocrSource.pages[i]['User Upload'] = holdJson(source);
+        }
+      }
+      if (doc.layoutDataTables.pages[i]) scaleDataTablePage(doc.layoutDataTables.pages[i], sx, sy);
+      for (const region of Object.values(doc.layoutRegions.pages[i]?.boxes || {})) {
+        region.coords.left *= sx;
+        region.coords.top *= sy;
+        region.coords.right *= sx;
+        region.coords.bottom *= sy;
+      }
+      for (const row of doc.annotations.pages[i] || []) scaleAnnotation(row, sx, sy);
+      if (!doc.ocrFileDims.pages[i]) doc.ocrFileDims.pages[i] = {};
+      if (!doc.ocrFileDims.pages[i]['User Upload']) doc.ocrFileDims.pages[i]['User Upload'] = [stated[0], stated[1]];
+    }
     doc.pageStore.syncAngles();
     for (let i = 0; i < doc.pageMetrics.length; i++) {
       if (restoredRotations?.[i]) doc.pageMetrics[i].rotation = restoredRotations[i];
@@ -1166,6 +1215,7 @@ export async function importFiles(doc, files, options = {}) {
           file.session.fillShapes = pages.map((page) => page?.extras?.fillShapes ?? null);
           if (pages.some((page) => page?.extras?.truth)) file.session.truth = pages.map((page) => page?.extras?.truth ?? null);
           file.session.hocrSource = { head: file.session.hocrSourceHead ?? null, pages: pages.map((page) => page?.extras?.hocrSource ?? null) };
+          file.session.ocrFileDims = pages.map((page) => page?.extras?.ocrFileDims ?? null);
         }
         doc.tableLinkSuggestions = file.tableLinks ?? [];
         await restoreSession(doc, { file, segmentedNormalized: true }, 'pageRecords', { layer: saved.layer, pages });
@@ -1228,28 +1278,14 @@ export async function importFiles(doc, files, options = {}) {
       };
     }
     try {
-      await convertOCR(doc, doc.ocrRaw.active, true, format, oemName, doc.pageMetrics, { docxLineSplitMode });
+      await convertOCR(doc, doc.ocrRaw.active, format, oemName, doc.pageMetrics, { docxLineSplitMode });
     } finally {
       doc.progressHandler = reported;
     }
     if (!scribeDocDefaults.keepRawData) doc.ocrRaw.active = Array(doc.ocrRaw.active.length);
 
-    const pagesWithoutOcr = doc.inputData.ocrPageMatch?.pagesWithoutOcr;
-    if (pagesWithoutOcr?.length && doc.images.pdfDims300) {
-      const ratios = [];
-      for (let n = 0; n < doc.inputData.pageCount; n++) {
-        const width = doc.pageStore.readOnlyPage(n)?.dims?.width;
-        if (width && doc.images.pdfDims300[n]?.width) ratios.push(width / doc.images.pdfDims300[n].width);
-      }
-      ratios.sort((a, b) => a - b);
-      const ratio = ratios[Math.floor(ratios.length / 2)] || 1;
-      for (const n of pagesWithoutOcr) {
-        if (doc.images.pdfDims300[n] && doc.pageMetrics[n]) {
-          doc.pageMetrics[n].dims = { width: doc.images.pdfDims300[n].width * ratio, height: doc.images.pdfDims300[n].height * ratio };
-        }
-        // Per-page consumers expect a page object at every index, so a page without an OCR page gets an empty one.
-        if (doc.pageMetrics[n]) doc.pageStore.setPage(n, new OcrPage(n, doc.pageMetrics[n].dims), oemName);
-      }
+    for (const n of doc.inputData.ocrPageMatch?.pagesWithoutOcr || []) {
+      if (doc.pageMetrics[n]) doc.pageStore.setPage(n, new OcrPage(n, doc.pageMetrics[n].dims), oemName);
     }
 
     if (!skipFontOpt && !['stext', 'textract', 'google_vision', 'google_doc_ai', 'azure_doc_intel'].includes(format)) {
@@ -1323,10 +1359,6 @@ export async function importFiles(doc, files, options = {}) {
       const pm = doc.pageMetrics[n];
       if (!dims300 || !pm) continue;
       const sourceId = pm.sourceId ?? doc.images.primarySourceId;
-      const readWidth = Math.min(dims300.width, PAGE_FRAME_MAX_WIDTH);
-      const sx = pm.dims.width / readWidth;
-      const sy = pm.dims.height / (dims300.height * readWidth / dims300.width);
-      const rescale = Math.abs(sx - 1) > 1e-3 || Math.abs(sy - 1) > 1e-3;
       const held = doc._liftedAnnotTypes.pages[n];
       /** @type {Array<Annotation>} */
       const rows = [];
@@ -1342,26 +1374,6 @@ export async function importFiles(doc, files, options = {}) {
           const target = sourceId === doc.images.primarySourceId ? pageOfSource.get(a.dest.pageIndex) : undefined;
           if (target === undefined) continue;
           if (target !== a.dest.pageIndex) row = { ...a, dest: { ...a.dest, pageIndex: target } };
-        }
-        if (rescale) {
-          const scaled = structuredClone(row);
-          if ('bbox' in scaled) {
-            scaled.bbox.left *= sx;
-            scaled.bbox.top *= sy;
-            scaled.bbox.right = scaled.type === 'text' ? scaled.bbox.left + TEXT_ANNOT_ICON_PX : scaled.bbox.right * sx;
-            scaled.bbox.bottom = scaled.type === 'text' ? scaled.bbox.top + TEXT_ANNOT_ICON_PX : scaled.bbox.bottom * sy;
-          }
-          if ('quadCorners' in scaled && scaled.quadCorners) {
-            for (const quad of scaled.quadCorners) {
-              for (let k = 0; k < quad.length; k++) quad[k] *= k % 2 ? sy : sx;
-            }
-          }
-          if ('points' in scaled) for (let k = 0; k < scaled.points.length; k++) scaled.points[k] *= k % 2 ? sy : sx;
-          if ('vertices' in scaled) for (let k = 0; k < scaled.vertices.length; k++) scaled.vertices[k] *= k % 2 ? sy : sx;
-          // The PDF export converts a font size and a stroke width back by the vertical scale.
-          if ('fontSize' in scaled) scaled.fontSize *= sy;
-          if ('borderWidth' in scaled && scaled.borderWidth) scaled.borderWidth *= sy;
-          row = scaled;
         }
         rows.push(row);
       }
@@ -1462,6 +1474,6 @@ export async function importFilesSupp(doc, files, ocrName) {
   const format = /** @type {("hocr" | "abbyy" | "stext" | "textract" | "text")} */ (ocrData.format);
   if (format === 'hocr' && ocrData.hocrHead) doc.hocrSource.head[ocrName] = ocrData.hocrHead;
 
-  await convertOCR(doc, ocrData.hocrRaw, false, format, ocrName, doc.pageMetrics);
+  await convertOCR(doc, ocrData.hocrRaw, format, ocrName, doc.pageMetrics, { supplemental: true });
   await assignLayerLineNums(doc.pageStore, ocrName);
 }

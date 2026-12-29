@@ -74,6 +74,7 @@ export async function writeSavedDoc(doc) {
     }
     if (envelope.session.truth?.[n]) extras.truth = envelope.session.truth[n];
     if (envelope.session.hocrSource?.pages[n]) extras.hocrSource = envelope.session.hocrSource.pages[n];
+    if (envelope.session.ocrFileDims?.[n]) extras.ocrFileDims = envelope.session.ocrFileDims[n];
     const extrasBytes = Object.keys(extras).length ? encoder.encode(JSON.stringify(extras)) : null;
     const record = made.record.deflated ? made.record.bytes : await deflateRecord(made.record.bytes);
     let detail = null;

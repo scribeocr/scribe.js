@@ -4,6 +4,8 @@ import {
 import scribe from '../../scribe.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
 import { docPages } from './_pages.js';
+import { hocrAtScale } from './_scaledOcr.js';
+import { pageImagePlacements } from '../../js/fillSign.js';
 
 /**
  * @param {Uint8Array} bytes - xlsx workbook.
@@ -29,6 +31,40 @@ scribe.opt.langPath = LANG_PATH;
 describe('Check createTablesFromText and extractTextFromTables.', () => {
   test('Should import document', async () => {
     doc = await scribe.openDocument([`${ASSETS_PATH}/border_patrol_tables.pdf`]);
+  });
+
+  test('Beside OCR text of another pixel size, the PDF\'s tables, pictures and own text meet that text at the page\'s scale', async () => {
+    const ownHocr = /** @type {string} */ (await doc.exportData('hocr'));
+    for (const [name, factor] of /** @type {Array<[string, number]>} */ ([['half', 0.5], ['twice', 2]])) {
+      const pair = await scribe.openDocument({
+        pdfFiles: [`${ASSETS_PATH}/border_patrol_tables.pdf`], ocrFiles: [new TextEncoder().encode(hocrAtScale(ownHocr, factor)).buffer],
+      }, { skipFontOpt: true });
+      expect(pair.pageMetrics.map((pm) => `${pm.dims.width}x${pm.dims.height}`), `beside OCR text at ${name} the page's size, the PDF's pages took the OCR file's size`)
+        .toEqual(['3300x2550', '3300x2550', '3300x2550', '3300x2550']);
+      expect(scribe.extractTextFromTables(pair.getPage(0), pair.layoutDataTables.pages[0])[0].rows[1],
+        `beside OCR text at ${name} the page's size, the PDF's table columns and the OCR words are at two scales, so a row's cells mix`)
+        .toEqual(['Miami', '127', '1,891', '1,358', '594', '650', '241', '0', '0', '0']);
+      const compared = (await pair.compareOCR('User Upload', 'pdf')).metrics[0];
+      expect([compared.total, compared.correct, compared.extra], `beside OCR text at ${name} the page's size, a comparison with the PDF's own words finds them in other places`)
+        .toEqual([362, 362, 0]);
+
+      const picture = pageImagePlacements(pair, 0)[0];
+      pair.deleteImages([{
+        n: 0,
+        rect: {
+          left: picture.left, top: picture.top, right: picture.right, bottom: picture.bottom,
+        },
+      }]);
+      pair.addRedactions([{ page: 0, text: 'Operations' }]);
+      const exportedPdf = /** @type {ArrayBuffer} */ (await pair.exportData('pdf', { pageArr: [0] }));
+      const exported = await scribe.openDocument({ pdfFiles: [exportedPdf] });
+      expect(pageImagePlacements(exported, 0).length, `beside OCR text at ${name} the page's size, a deleted picture is still drawn in the exported PDF`).toBe(0);
+      const exportedPage = exported.getPage(0, { layer: 'pdf' });
+      expect([exportedPage.lines.reduce((n, line) => n + line.words.length, 0), scribe.utils.ocr.getPageText(exportedPage).includes('Operations')],
+        `beside OCR text at ${name} the page's size, a word redacted by its text is still in the exported PDF, or other words went with it`).toEqual([722, false]);
+      await exported.close();
+      await pair.close();
+    }
   });
 
   // Runs before the createTablesFromText test below, which overwrites page 0's detected tables.

@@ -102,7 +102,7 @@ describe('Check Node.js commands.', () => {
     // CLI equivalent: node cli/scribe.js check tests/test-assets/henreys_grave.pdf tests/test-assets/henreys_grave.abbyy.xml
     // Workers is set to 1 to avoid results changing based on the number of CPU cores due to the OCR engine learning.
     await checkCLI([`${ASSETS_PATH}/henreys_grave.pdf`, `${ASSETS_PATH}/henreys_grave.abbyy.xml`], { workers: 1, lang: ['eng'] });
-    expect(consoleOutput, '`check --lang eng` reports the confidence the default language gives').toMatch(/180 of 185/);
+    expect(consoleOutput, '`check --lang eng` reports the confidence the default language gives').toMatch(/181 of 185/);
   }, 30000);
 
   // Regression: this PDF draws its entire text layer inside a Form XObject, with the page content stream doing only `/Fm0 Do`.
@@ -156,7 +156,7 @@ describe('Check Node.js commands.', () => {
     expect(noTruth?.message, '`eval` with no ground-truth file is refused, not scored as NaN')
       .toBe('No ground-truth OCR file provided: `eval` needs a .hocr or Abbyy .xml file to score the recognition against.');
     await evalInternalCLI([`${ASSETS_PATH}/henreys_grave.pdf`, `${ASSETS_PATH}/henreys_grave.abbyy.xml`], { workers: 1 });
-    expect(consoleOutput, '`eval` prints the error rate of the engine\'s own reading, 5 of the 185 ground-truth words').toContain('Word Error Rate: 0.03');
+    expect(consoleOutput, '`eval` prints the error rate of the engine\'s own reading, 4 of the 185 ground-truth words').toContain('Word Error Rate: 0.02');
   }, 30000);
 
   it('Should fail a run whose `--lang` has no language data with an error naming the language (`recognize --lang`).', async () => {
@@ -297,7 +297,7 @@ describe('Check Node.js commands.', () => {
     await overlayCLI([`${ASSETS_PATH}/henreys_grave.pdf`, `${ASSETS_PATH}/henreys_grave.abbyy.xml`], {
       output: tmpDir, robust: true, conf: true, vis: true, workers: 1,
     });
-    expect(consoleOutput).toMatch(/180 of 185/);
+    expect(consoleOutput).toMatch(/181 of 185/);
     expect(fs.existsSync(`${tmpDir}/henreys_grave_vis.pdf`)).toBe(true);
   }, 30000);
 

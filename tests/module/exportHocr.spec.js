@@ -5,6 +5,7 @@ import scribe from '../../scribe.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
 import { docPages } from './_pages.js';
 import { docxPart } from './_docx.js';
+import { hocrAtScale, altoAtScale } from './_scaledOcr.js';
 
 scribe.opt.workerN = 1;
 scribe.opt.langPath = LANG_PATH;
@@ -180,6 +181,26 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
   let lineOnlyAllGermanDocx;
   /** @type {string} */
   let lineOnlyRedacted;
+  /**
+   * The uploaded hOCR scaled to twice its pixel dimensions.
+   * @type {string}
+   */
+  let doubledInput;
+  /**
+   * Page size, word box, and hOCR exports for the layer imported from `doubledInput`.
+   * @type {Record<string, string|Array<number>>}
+   */
+  const doubled = {};
+  /**
+   * Warnings, page size, word box, and ALTO export for the layer imported from the ALTO fixture at 2x width and 3x height.
+   * @type {Record<string, unknown>}
+   */
+  const stretched = {};
+  /**
+   * Page size and hOCR export after reopening the edited session with a different-sized image.
+   * @type {Record<string, string>}
+   */
+  const besideOtherImage = {};
 
   beforeAll(async () => {
     input = await readFileContent(`${ASSETS_PATH}/bill.hocr`);
@@ -239,13 +260,41 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
     uploadAfterModel = /** @type {string} */ (await doc.exportData('hocr', { ocrName: 'User Upload' }));
     modelExport = /** @type {string} */ (await doc.exportData('hocr', { ocrName: 'Mock hOCR' }));
 
-    const saveAndRestore = async (/** @type {string} */ ocrName) => {
+    const saveAndRestore = async (/** @type {string} */ ocrName, image = 'bill.png') => {
       const session = /** @type {string} */ (await doc.exportData('scribe', { scribeSession: true, compressScribe: false, ocrName }));
-      const restored = await scribe.openDocument({ scribeFiles: [new TextEncoder().encode(session).buffer], imageFiles: [`${ASSETS_PATH}/bill.png`] });
-      return /** @type {string} */ (await restored.exportData('hocr'));
+      const restored = await scribe.openDocument({ scribeFiles: [new TextEncoder().encode(session).buffer], imageFiles: [`${ASSETS_PATH}/${image}`] });
+      const size = `${restored.getPage(0).dims.width}x${restored.getPage(0).dims.height}`;
+      return { hocr: /** @type {string} */ (await restored.exportData('hocr')), size };
     };
-    restoredUpload = await saveAndRestore('User Upload');
-    restoredModel = await saveAndRestore('Mock hOCR');
+    restoredUpload = (await saveAndRestore('User Upload')).hocr;
+    restoredModel = (await saveAndRestore('Mock hOCR')).hocr;
+    const resized = await saveAndRestore('User Upload', 'testocr.png');
+    besideOtherImage.size = resized.size;
+    besideOtherImage.hocr = resized.hocr;
+
+    doubledInput = hocrAtScale(input, 2);
+    await doc.importFilesSupp([new File([doubledInput], 'bill.double.hocr')], 'Double');
+    const doubledPage = () => doc.getPage(0, { layer: 'Double' });
+    const wordBox = (/** @type {OcrWord} */ word) => [word.bbox.left, word.bbox.top, word.bbox.right, word.bbox.bottom];
+    doubled.size = `${doubledPage().dims.width}x${doubledPage().dims.height}`;
+    doubled.word = wordBox(doubledPage().lines[1].words[0]);
+    doubled.unedited = /** @type {string} */ (await doc.exportData('hocr', { ocrName: 'Double' }));
+    doubledPage().lines[1].words[0].text = 'Lien';
+    doubled.edited = /** @type {string} */ (await doc.exportData('hocr', { ocrName: 'Double' }));
+    doubled.restored = (await saveAndRestore('Double')).hocr;
+
+    /** @type {Array<string>} */
+    const stretchWarnings = [];
+    const warningHandlerPrev = doc.warningHandler;
+    doc.warningHandler = ({ message }) => { stretchWarnings.push(message); };
+    await doc.importFilesSupp([new File([altoAtScale(await readFileContent(`${ASSETS_PATH}/bill.alto.xml`), 2, 3)], 'bill.stretched.alto.xml')], 'Stretched');
+    doc.warningHandler = warningHandlerPrev;
+    const stretchedPage = doc.getPage(0, { layer: 'Stretched' });
+    stretched.warnings = stretchWarnings;
+    stretched.size = `${stretchedPage.dims.width}x${stretchedPage.dims.height}`;
+    stretched.word = wordBox(stretchedPage.lines[0].words[0]);
+    stretchedPage.lines[0].words[0].style.size = 12;
+    stretched.alto = /** @type {string} */ (await doc.exportData('alto', { ocrName: 'Stretched' }));
 
     const second = doc.getPage(0, { layer: 'Second' });
     scribe.utils.ocr.deletePageWords(second, second.lines[0].words.map((word) => word.id));
@@ -361,6 +410,53 @@ describe('Check .hocr export of a document imported from hOCR.', () => {
   test('Every layer\'s remembered markup survives a session save and restore', async () => {
     expect(restoredUpload, 'the upload exports differently after a session restore').toBe(langEdited);
     expect(restoredModel, 'the model\'s layer exports differently after a session restore').toBe(modelExport);
+  });
+
+  test('An hOCR file of another pixel size is read at the page\'s scale and written back in the file\'s own pixels', async () => {
+    expect([doubled.size, doubled.word], 'a layer made from an hOCR file of twice the page\'s pixel size is not held at the page\'s scale').toEqual(['957x307', [32, 35, 66, 47]]);
+    expect(lineMarkup(/** @type {string} */ (doubled.unedited)), 'an unedited export changed a line of an hOCR file whose pages have another pixel size than the page')
+      .toEqual(lineMarkup(doubledInput));
+    expect(doubled.unedited, 'an unedited export does not return the page tag of an hOCR file whose pages have another pixel size than the page')
+      .toContain("<div class='ocr_page' id='page_1' title='image \"_img/bill.png\"; bbox 0 0 1914 614; ppageno 0; scan_res 96 96'>");
+    const before = lineMarkup(doubledInput);
+    const after = lineMarkup(/** @type {string} */ (doubled.edited));
+    expect(before.map((line, i) => (line === after[i] ? null : i)).filter((i) => i !== null), 'an edit to one word rewrote other lines of a file of another pixel size').toEqual([1]);
+    expect(after[1], 'the edited line of a file of another pixel size does not carry the new text').toContain('>Lien</span>');
+    expect([...after[1].matchAll(/title=(["'])(.*?)\1/g)].map((m) => m[2]), 'the edited line of a file of another pixel size, or one of its words, is not written in the file\'s own pixels').toEqual([
+      'bbox 64 70 648 100; baseline 0 -6; x_size 30; x_descenders 6; x_ascenders 8',
+      'bbox 64 70 132 94; x_wconf 96',
+      'bbox 142 70 174 94; x_wconf 96',
+      'bbox 182 70 278 94; x_wconf 96',
+      'bbox 290 70 454 100; x_wconf 96',
+      'bbox 466 70 536 94; x_wconf 97',
+      'bbox 546 70 648 94; x_wconf 96',
+    ]);
+    expect(doubled.restored, 'a layer made from a file of another pixel size exports differently after a session restore').toBe(doubled.edited);
+  });
+
+  test('An ALTO file stretched against the page is read at the page\'s scale, with a warning, and written back in the file\'s own pixels', async () => {
+    expect(stretched.warnings, 'a file whose page has other proportions than the page was fitted without a warning that names the page and both sizes')
+      .toEqual(['Page 1: the imported text was made for a page of 1914 by 921 pixels and this page is 957 by 307, so its words were fitted to the page and may not lie on the print.']);
+    expect([stretched.size, stretched.word], 'a layer made from an ALTO file of another pixel size is not held at the page\'s scale').toEqual(['957x307', [32, 17, 78, 30]]);
+    const alto = /** @type {string} */ (stretched.alto);
+    expect(alto.match(/<Page [^>]*>/)?.[0], 'the ALTO export does not give the page the size the file gave it').toBe('<Page ID="Page1" PHYSICAL_IMG_NR="1" HEIGHT="921" WIDTH="1914">');
+    expect(alto.match(/<String [^>]*CONTENT="FIRST"[^>]*>/)?.[0], 'a word of the ALTO export is not in the file\'s own pixels, or does not refer to its text style')
+      .toBe('<String WC="1.00" STYLEREFS="font0" CONTENT="FIRST" HEIGHT="39" WIDTH="92" VPOS="51" HPOS="64"/>');
+    expect(alto.match(/<TextStyle ID="font0"[^>]*>/)?.[0], 'a font size of the ALTO export is not in the file\'s own pixels').toBe('<TextStyle ID="font0" FONTFAMILY="Arial" FONTSIZE="36"/>');
+  });
+
+  test('An edited session reopened beside an image of another size keeps its edits and returns the untouched lines as uploaded', async () => {
+    expect(besideOtherImage.size, 'a session that states its page size was not brought to the size of the image it was reopened beside').toBe('640x480');
+    const before = lineMarkup(langEdited);
+    const after = lineMarkup(besideOtherImage.hocr);
+    expect(after.length, 'a line was added or lost when the session was reopened beside an image of another size').toBe(14);
+    expect(before.map((line, i) => (line === after[i] ? null : i)).filter((i) => i !== null),
+      'a line the user did not touch is not returned as uploaded once the session was reopened beside an image of another size').toEqual([1, 6]);
+    expect(after[1], 'a line edited before the save was written back as its uploaded markup').toContain('>Lien</span>');
+    expect(after[1].match(/title="([^"]*)"/)?.[1], 'a line edited before the save is not written within a pixel of where the file has it')
+      .toBe('bbox 31 35 324 50; baseline 0 -3; x_size 15.197917; x_descenders 3.197917; x_ascenders 4');
+    expect(besideOtherImage.hocr, 'the page tag is not returned as uploaded once the session was reopened beside an image of another size')
+      .toContain("<div class='ocr_page' id='page_1' title='image \"_img/bill.png\"; bbox 0 0 957 307; ppageno 0; scan_res 96 96'>");
   });
 
   test('A paragraph holding a line the importer dropped is returned as uploaded', async () => {

@@ -3,12 +3,14 @@ import {
 } from 'vitest';
 import scribe from '../../scribe.js';
 import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
+import { readSavedHead } from '../../js/containers/savedDoc.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
 import { docxPart } from './_docx.js';
 import {
   LAYOUTS, saveRestoreSave, emptyStores, scribeText, diffValues,
 } from './_scribeRoundTrip.js';
 import { docPages, expectSamePage } from './_pages.js';
+import { hocrAtScale } from './_scaledOcr.js';
 
 /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
 let doc;
@@ -131,8 +133,8 @@ describe('Check .scribe export function.', () => {
       edgeWords[7].chars[0].text = undefined;
 
       const pageBudget = scribe.opt.pageBudget;
-      doc.insertParsedPage(0, orig, { layer: 'every field', setActive: false, mainData: false });
-      doc.insertParsedPage(0, edge, { layer: 'edge values', setActive: false, mainData: false });
+      doc.insertParsedPage(0, orig, { layer: 'every field', setActive: false });
+      doc.insertParsedPage(0, edge, { layer: 'edge values', setActive: false });
       scribe.opt.pageBudget = 1;
       doc.getPage(0);
       const bare = doc.getPage(0, { layer: 'every field' });
@@ -452,6 +454,7 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
 
   beforeAll(async () => {
     const filing = await scribe.openDocument([filingPath]);
+    const filingHocr = /** @type {string} */ (await filing.exportData('hocr'));
     const records = new Blob((await writeSavedDoc(filing)).parts);
     const image = await scribe.openDocument([imagePath, `${ASSETS_PATH}/testocr.abbyy.xml`]);
     const pages = await scribe.openDocument({ imageFiles: pagePaths });
@@ -496,6 +499,19 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
           changed[`${state.name}, ${layout}, ${path}`] = result.changed;
         }
       }
+    }
+
+    for (const [layout, options] of LAYOUTS) {
+      const saved = await pages.exportData('scribe', options);
+      const header = JSON.parse((await scribeText(saved)).split('\n')[0]);
+      const alone = await scribe.openDocument({ scribeFiles: [typeof saved === 'string' ? new TextEncoder().encode(saved).buffer : saved] });
+      fromSaved[`textless, ${layout}`] = {
+        stated: header.pageDims,
+        pageCount: alone.pageCount,
+        sizes: alone.pageMetrics.map((pm) => `${pm.dims.width}x${pm.dims.height}`),
+        rotations: alone.pageMetrics.map((pm) => pm.rotation),
+      };
+      await alone.close();
     }
 
     // A deleted and a moved page give the saved file a page order that differs from the PDF's.
@@ -543,8 +559,10 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     const ocrPath = `${ASSETS_PATH}/E.D.Mich._2_12-cv-13821-AC-DRG_1_0.xml`;
     const together = await scribe.openDocument([filingPath, ocrPath]);
     const togetherLines = (await scribeText(await together.exportData('scribe', sessionOptions))).split('\n').filter(Boolean);
+    const togetherRecords = new Blob((await writeSavedDoc(together)).parts);
+    fromSaved.recordsPageDims = (await readSavedHead(togetherRecords, true)).blocks.pageDims;
     const fromOcr = await scribe.openDocument({ pdfFiles: [filingPath] }, {
-      saved: { records: new Blob((await writeSavedDoc(together)).parts), pageDims: together.pageMetrics.map((pm) => [pm.dims.width, pm.dims.height]) },
+      saved: { records: togetherRecords, pageDims: together.pageMetrics.map((pm) => [pm.dims.width, pm.dims.height]) },
     });
     await together.close();
     const fromOcrLines = (await scribeText(await fromOcr.exportData('scribe', sessionOptions))).split('\n').filter(Boolean);
@@ -553,7 +571,9 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
       diffValues(togetherLines[i] ? JSON.parse(togetherLines[i]) : undefined, fromOcrLines[i] ? JSON.parse(fromOcrLines[i]) : undefined, i === 0 ? 'header' : `page ${i - 1}`, fromSaved.ocrFileChanged);
     }
     fromOcr.getPage(1);
-    fromSaved.readChangesText = (await writeSavedDoc(fromOcr)).textChanged;
+    const unmoved = await writeSavedDoc(fromOcr);
+    fromSaved.readChangesText = unmoved.textChanged;
+    fromSaved.unmovedWorkBlocks = Object.keys((await readSavedHead(new Blob(unmoved.parts), true)).blocks);
     const undonePage = fromOcr.getPage(2);
     fromOcr.editWords([undonePage], 'Edited word', () => { undonePage.lines[0].words[0].text = 'EDITED'; });
     fromOcr.undo();
@@ -562,6 +582,20 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     fromOcr.resolveCitation('3');
     fromOcr.resolveDocAddress('scribe-doc://0123456789abcdef/2?cite=3');
     fromSaved.lookupChangesText = (await writeSavedDoc(fromOcr)).textChanged;
+
+    const besideDouble = await scribe.openDocument({ pdfFiles: [filingPath], ocrFiles: [new TextEncoder().encode(hocrAtScale(filingHocr, 2)).buffer] }, { skipFontOpt: true });
+    const doubleRecords = new Blob((await writeSavedDoc(besideDouble)).parts);
+    await besideDouble.close();
+    const fromDouble = await scribe.openDocument({ pdfFiles: [filingPath] }, { saved: { records: doubleRecords } });
+    await fromDouble.textReady;
+    const doubleWord = fromDouble.getPage(0).lines[0].words[0];
+    fromSaved.fromDouble = {
+      page: `${fromDouble.pageMetrics[0].dims.width}x${fromDouble.pageMetrics[0].dims.height}`,
+      word: [doubleWord.text, doubleWord.bbox.left, doubleWord.bbox.top, doubleWord.bbox.right, doubleWord.bbox.bottom],
+      hocrPage: /** @type {string} */ (await fromDouble.exportData('hocr', { pageArr: [0] })).match(/<div class='ocr_page'[^>]*>/)?.[0],
+      sessionSizes: JSON.parse(/** @type {string} */ (await fromDouble.exportData('scribe', { scribeSession: true, compressScribe: false }))).session.ocrFileDims,
+    };
+    await fromDouble.close();
 
     const tables = await scribe.openDocument([`${ASSETS_PATH}/border_patrol_tables.pdf`]);
     const article = await scribe.openDocument([`${ASSETS_PATH}/academic_article_1.pdf`]);
@@ -699,8 +733,10 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
       return pageCount;
     }, (err) => err.message);
 
+    const firstPageSize = pages.pageMetrics[0].dims;
     pages.pageMetrics[0].dims = { width: '"><i>', height: '"><i>' };
     outside.textlessMarkup = [await pages.exportData('hocr'), await pages.exportData('alto')].map((text) => String(text).includes('"><i>'));
+    pages.pageMetrics[0].dims = firstPageSize;
 
     await pages.recognize({ model: MockHocrModel });
     ['one', 'two', 'three'].forEach((text, n) => { pages.getPage(n).lines[0].words[0].text = text; });
@@ -762,6 +798,29 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
 
   test('A PDF and its OCR file opened from their saved files save the file the two save when opened together', () => {
     expect(fromSaved.ocrFileChanged, 'values differ between a PDF opened with its OCR file and the same pair opened from their saved files').toEqual([]);
+  });
+
+  test('A records file states every page\'s size, and a work file saved over it with no page moved does not repeat them', () => {
+    expect(fromSaved.recordsPageDims, 'the records file of a six-page filing does not state the size of each page').toEqual(Array(6).fill([2550, 3300]));
+    expect(fromSaved.unmovedWorkBlocks, 'a work file saved over its records file with no page moved holds a block the records file already has').toEqual([]);
+  });
+
+  test('A PDF saved beside OCR text of twice its pixel size reopens from its saved files with the text at the page\'s scale', () => {
+    expect(fromSaved.fromDouble, 'the text came back at the OCR file\'s scale, or the hOCR export or a session written from the reopened document lost the file\'s own page size').toEqual({
+      page: '2550x3300',
+      word: ['UNITED', 852, 301, 1047, 357],
+      hocrPage: "<div class='ocr_page' id='page_1' title='bbox 0 0 5100 6600'>",
+      sessionSizes: Array(6).fill([5100, 6600]),
+    });
+  });
+
+  test('A document with no text reopens alone with the pages its saved file states', () => {
+    const stated = [[320, 180], [648, 382], [2033, 193]];
+    const reopened = {
+      stated, pageCount: 3, sizes: ['320x180', '648x382', '2033x193'], rotations: [0, 90, 0],
+    };
+    expect(fromSaved['textless, single'], 'a single-JSON file of three images with no text does not state their sizes, or opened alone without its three pages').toEqual(reopened);
+    expect(fromSaved['textless, segmented'], 'a segmented file of three images with no text does not state their sizes, or opened alone without its three pages').toEqual(reopened);
   });
 
   test('A read, an undone edit and a citation lookup leave a document opened from its saved files with no text to save', () => {
@@ -830,7 +889,7 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     expect(outside.segmentedSession, 'a segmented session file reopened beside the PDF without the pages of other files as they were saved').toEqual({ ...pagesSaved, sameDrawing: true });
     expect(outside.singleSession, 'a single-JSON session file reopened beside the PDF without the pages of other files as they were saved').toEqual(pagesSaved);
     expect(outside.sessionAlone, 'a session file opened with no PDF beside it gave a page the size of another page')
-      .toEqual(['612x792', '3300x2550', '3300x2550', '2025x3000', '2550x3300', '2550x3300', '2550x3300', '2550x3300', '2025x3000']);
+      .toEqual(['2550x3300', '3300x2550', '3300x2550', '2025x3000', '2550x3300', '2550x3300', '2550x3300', '2550x3300', '2025x3000']);
     expect(outside.defaultFileHasSession, 'a default .scribe export must hold no session block, with or without pages of other files').toBe(false);
   });
 
@@ -886,11 +945,19 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     expect(JSON.stringify(filledFile.ocr[1]).includes('ocrx_word'), 'the raw hOCR markup is saved into the session').toBe(false);
   });
 
+  test('A recognition model\'s page of another pixel size is saved at the page\'s scale, and the file states each page\'s size', () => {
+    const modelWord = filledFile.ocr[1].lines[0].words[0].bbox;
+    expect([filledFile.ocr[1].dims, modelWord.left, modelWord.top, modelWord.bottom],
+      'the page a recognition model read at 612 by 792, or the left, top and bottom of its word, is saved at that size and not at the 2550 by 3300 of its page')
+      .toEqual([{ width: 2550, height: 3300 }, 417, 417, 500]);
+    expect(filledFile.pageDims, 'the standard file does not state the size of each of its six pages').toEqual(Array(6).fill([2550, 3300]));
+  });
+
   // A store that is empty in the filled state passes the comparison above without being tested, since nothing equals nothing.
   test('The filled state fills every store the standard file holds', () => {
     const grew = 'the standard file gained or lost a store: fill it in the filled state above, then list it here';
     expect(Object.keys(filledFile).sort(), grew).toEqual([
-      'annotations', 'fontState', 'inputData', 'layoutDataTables', 'layoutRegions', 'ocr', 'outline', 'pageRotations',
+      'annotations', 'fontState', 'inputData', 'layoutDataTables', 'layoutRegions', 'ocr', 'outline', 'pageDims', 'pageRotations',
     ]);
     expect(Object.keys(filledFile.inputData).sort(), grew).toEqual(['liftedAnnotationTypes', 'ocrApplied', 'pageStats', 'pdfType', 'requiresOCR']);
     expect([...emptyStores(filledFile), ...emptyStores(filledFile.inputData, 'inputData.')], 'a store holds nothing in the filled state, so its round trip goes untested').toEqual([]);
@@ -913,11 +980,21 @@ describe('A session whose font statistics cannot be scored still opens with its 
   const warnings = [];
   /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
   let restored;
+  /** @type {Record<string, unknown>} Page dimensions and sample word boxes from the saved file and from reopening it alongside the PDF. */
+  const scales = {};
 
   beforeAll(async () => {
     const saved = await scribe.openDocument([imagePath, `${ASSETS_PATH}/econometrica_example.abbyy.xml`]);
     const file = JSON.parse(/** @type {string} */ (await saved.exportData('scribe', { compressScribe: false })));
     await saved.close();
+    const authorBox = (/** @type {OcrPage} */ page) => {
+      const word = /** @type {OcrWord} */ (page.lines.flatMap((line) => line.words).find((w) => w.text === 'Shubhdeep'));
+      return [word.bbox.left, word.bbox.top, word.bbox.right, word.bbox.bottom];
+    };
+    scales.saved = [file.pageDims, file.ocr[0].dims, authorBox(file.ocr[0])];
+    const besidePdf = await scribe.openDocument({ scribeFiles: [new TextEncoder().encode(JSON.stringify(file)).buffer], pdfFiles: [`${ASSETS_PATH}/econometrica_example.pdf`] });
+    scales.besidePdf = [besidePdf.pageMetrics[0].dims, besidePdf.getPage(0).dims, authorBox(besidePdf.getPage(0))];
+    await besidePdf.close();
     for (const family of Object.values(file.fontState.charMetrics)) {
       for (const style of Object.values(family)) if (style && typeof style === 'object') delete style.widthObs;
     }
@@ -932,6 +1009,13 @@ describe('A session whose font statistics cannot be scored still opens with its 
 
   test('The session opens with every word of its page', () => {
     expect(restored.getPage(0).lines.reduce((n, line) => n + line.words.length, 0), 'the restored text is lost when font optimization fails').toBe(532);
+  });
+
+  test('A project saved at an image\'s size states that size, and opens beside a PDF page of another size with its words at the PDF\'s scale', () => {
+    expect(scales.saved, 'a project saved from an image and an OCR file of another pixel size does not state the image\'s size, or holds its words at the OCR file\'s scale')
+      .toEqual([[[2000, 2889]], { width: 2000, height: 2889 }, [875, 413, 1100, 443]]);
+    expect(scales.besidePdf, 'a project that states a page size of 2000 by 2889 keeps its words at that scale beside a PDF page of 2025 by 2925')
+      .toEqual([{ width: 2025, height: 2925 }, { width: 2025, height: 2925 }, [886, 418, 1114, 449]]);
   });
 
   test('The failed font optimization is reported as one warning', () => {

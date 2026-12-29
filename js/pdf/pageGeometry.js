@@ -76,13 +76,10 @@ export function pageGeometry(page, dpi) {
 
 /**
  * Return a page's unrounded size in its page-pixel frame.
- * Returns `dims` unchanged if it differs from the rounded frame size, preserving dimensions from an imported OCR file.
- * @param {{width: number, height: number}} dims - The page's stored size.
- * @param {{ visualWidthPts: number, visualHeightPts: number, dpi: number, pageWidth: number, pageHeight: number }} geometry
+ * @param {{ visualWidthPts: number, visualHeightPts: number, dpi: number }} geometry
  * @returns {{width: number, height: number}}
  */
-export function unroundedPageDims(dims, geometry) {
-  if (dims.width !== geometry.pageWidth || dims.height !== geometry.pageHeight) return dims;
+export function unroundedPageDims(geometry) {
   // Multiply by dpi before dividing by 72 rather than using geometry.scale so exact integer pixel dimensions avoid float drift.
   return { width: geometry.visualWidthPts * geometry.dpi / 72, height: geometry.visualHeightPts * geometry.dpi / 72 };
 }

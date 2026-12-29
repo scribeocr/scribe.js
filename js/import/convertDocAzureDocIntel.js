@@ -63,11 +63,12 @@ export async function convertDocAzureDocIntel({ ocrStr, pageDims, sourcePageNs =
       continue;
     }
 
-    if (pageData.unit !== 'pixel') {
-      if (!pageDimsN || !pageDimsN.width || !pageDimsN.height) {
-        throw new Error('Page dimensions must be provided for non-pixel units.');
-      }
+    if (pageData.unit !== 'pixel' && (!pageDimsN || !pageDimsN.width || !pageDimsN.height)) {
+      throw new Error('Page dimensions must be provided for non-pixel units.');
+    }
 
+    // Scale pixel-unit results too, since the image analyzed by Azure can have different dimensions from the page.
+    if (pageDimsN && pageDimsN.width && pageDimsN.height) {
       const pageDimsMult = {
         width: pageDimsN.width / pageData.width,
         height: pageDimsN.height / pageData.height,
@@ -257,7 +258,7 @@ function convertTableLayoutAzure(tables, pageDims, pagesData) {
     const pageDimsN = pageDims[pageIdx];
     let multW = 1;
     let multH = 1;
-    if (pageData && pageDimsN && pageData.unit !== 'pixel') {
+    if (pageData && pageDimsN && pageDimsN.width && pageDimsN.height) {
       multW = pageDimsN.width / pageData.width;
       multH = pageDimsN.height / pageData.height;
     }

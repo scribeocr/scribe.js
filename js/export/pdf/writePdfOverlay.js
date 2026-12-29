@@ -164,7 +164,7 @@ export async function overlayPdfText({
     const dims = pageMetricsArr?.[i]?.dims;
     if (!dims) throw new Error(`Cannot apply redactions on page ${i}: page dimensions are unknown.`);
     const box = pages[i].cropBox || pages[i].mediaBox || [0, 0, 612, 792];
-    const { rects, frame } = redactMarksToContent(marks.map((m) => m.bbox), unroundedPageDims(dims, pageGeometry(pages[i])), box, pages[i].rotate || 0);
+    const { rects, frame } = redactMarksToContent(marks.map((m) => m.bbox), unroundedPageDims(pageGeometry(pages[i])), box, pages[i].rotate || 0);
     redactRegionsByPage.set(i, rects);
     redactFrameByPage.set(i, frame);
   }
@@ -184,7 +184,7 @@ export async function overlayPdfText({
     const dims = pageMetricsArr?.[i]?.dims;
     if (!dims) throw new Error(`Cannot apply image deletions on page ${i}: page dimensions are unknown.`);
     const box = pages[i].cropBox || pages[i].mediaBox || [0, 0, 612, 792];
-    const exact = unroundedPageDims(dims, pageGeometry(pages[i]));
+    const exact = unroundedPageDims(pageGeometry(pages[i]));
     const gates = [];
     for (const rec of records) {
       const gate = mapImageDelete(/** @type {ImageEditDelete} */ (rec), exact, box, pages[i].rotate || 0);
@@ -201,7 +201,7 @@ export async function overlayPdfText({
     const dims = pageMetricsArr?.[i]?.dims;
     if (!dims) throw new Error(`Cannot apply path deletions on page ${i}: page dimensions are unknown.`);
     const box = pages[i].cropBox || pages[i].mediaBox || [0, 0, 612, 792];
-    const exact = unroundedPageDims(dims, pageGeometry(pages[i]));
+    const exact = unroundedPageDims(pageGeometry(pages[i]));
     const gates = [];
     for (const rec of records) {
       const gate = mapPathDelete(/** @type {PathEditDelete} */ (rec), exact, box, pages[i].rotate || 0);
@@ -366,7 +366,7 @@ export async function overlayPdfText({
     const pageInfo = pages[i];
     const pageObj = ocrArr?.[i];
     const pageMetrics = pageMetricsArr?.[i] || null;
-    const pixelDims = pageMetrics?.dims ? unroundedPageDims(pageMetrics.dims, pageGeometry(pageInfo)) : undefined;
+    const pixelDims = pageMetrics?.dims ? unroundedPageDims(pageGeometry(pageInfo)) : undefined;
     const pageAnnotations = annotationsPages[i] || [];
 
     // pixelDims is the rasterised CropBox region; scale and translate the overlay relative

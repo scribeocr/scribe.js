@@ -18,10 +18,11 @@ export function writeHocr(params) {
  * @param {number} [params.maxValue]
  * @param {Array<PageMetrics>} params.pageMetrics
  * @param {?{head: ?Array<string>, pages: Array<?HocrSourcePage>}} [params.hocrSource=null] - Source markup from an hOCR import, used to preserve unchanged lines and containers.
+ * @param {?Array<?[number, number]>} [params.fileDims=null] - Per page, the `[width, height]` to write the page at, for text converted from a file of another pixel size.
  * @param {?import('../containers/scribeDoc.js').ScribeDoc} [params.doc=null] - Owning document for progress reporting.
  */
 export function* writeHocrChunks({
-  ocrData, pageArr = null, minValue, maxValue, pageMetrics, hocrSource = null, doc = null,
+  ocrData, pageArr = null, minValue, maxValue, pageMetrics, hocrSource = null, fileDims = null, doc = null,
 }) {
   if (!pageArr) {
     if (minValue === null || minValue === undefined) minValue = 0;
@@ -40,6 +41,8 @@ export function* writeHocrChunks({
   const langRe = /\s(?:xml:)?lang\s*=\s*["']([^"']*)["']/;
   const idRe = /\sid\s*=\s*["']([^"']*)["']/;
   let usesFont = false;
+  let fx = 1;
+  let fy = 1;
 
   /**
    * @param {OcrLine} line
@@ -48,19 +51,21 @@ export function* writeHocrChunks({
    * @param {string} lineId
    */
   const writeLine = (line, indent, parLang, lineId) => {
-    let title = `bbox ${Math.round(line.bbox.left)} ${Math.round(line.bbox.top)} ${Math.round(line.bbox.right)} ${Math.round(line.bbox.bottom)}`;
-    title += `; baseline ${round6(line.baseline[0])} ${Math.round(line.baseline[1])}`;
+    const along = line.orientation % 2 === 1 ? fy : fx;
+    const across = line.orientation % 2 === 1 ? fx : fy;
+    let title = `bbox ${Math.round(line.bbox.left * along)} ${Math.round(line.bbox.top * across)} ${Math.round(line.bbox.right * along)} ${Math.round(line.bbox.bottom * across)}`;
+    title += `; baseline ${round6(line.baseline[0] * (across / along))} ${Math.round(line.baseline[1] * across)}`;
     // A line with only an x-height writes `x_ascenders 0`, which the importer reads as that case.
     const desc = Math.max(0, -line.baseline[1]);
     if (line.ascHeight) {
-      title += `; x_size ${round6(line.ascHeight + desc)}; x_descenders ${round6(desc)}`;
-      if (line.xHeight && line.xHeight < line.ascHeight) title += `; x_ascenders ${round6(line.ascHeight - line.xHeight)}`;
+      title += `; x_size ${round6((line.ascHeight + desc) * across)}; x_descenders ${round6(desc * across)}`;
+      if (line.xHeight && line.xHeight < line.ascHeight) title += `; x_ascenders ${round6((line.ascHeight - line.xHeight) * across)}`;
     } else if (line.xHeight) {
-      title += `; x_size ${round6(line.xHeight + desc)}; x_descenders ${round6(desc)}; x_ascenders 0`;
+      title += `; x_size ${round6((line.xHeight + desc) * across)}; x_descenders ${round6(desc * across)}; x_ascenders 0`;
     }
     let words = '';
     for (const w of line.words) {
-      let wordTitle = `bbox ${Math.round(w.bbox.left)} ${Math.round(w.bbox.top)} ${Math.round(w.bbox.right)} ${Math.round(w.bbox.bottom)}; x_wconf ${Math.round(w.conf)}`;
+      let wordTitle = `bbox ${Math.round(w.bbox.left * along)} ${Math.round(w.bbox.top * across)} ${Math.round(w.bbox.right * along)} ${Math.round(w.bbox.bottom * across)}; x_wconf ${Math.round(w.conf)}`;
       if (w.style.font && w.style.font !== 'Default') {
         usesFont = true;
         wordTitle += `; x_font ${/[\s;"]/.test(w.style.font) ? `"${w.style.font.replace(/"/g, '')}"` : w.style.font}`;
@@ -85,7 +90,9 @@ export function* writeHocrChunks({
   const bboxUnion = (lines) => {
     let l = Infinity; let t = Infinity; let r = -Infinity; let b = -Infinity;
     for (const ln of lines) {
-      l = Math.min(l, ln.bbox.left); t = Math.min(t, ln.bbox.top); r = Math.max(r, ln.bbox.right); b = Math.max(b, ln.bbox.bottom);
+      const along = ln.orientation % 2 === 1 ? fy : fx;
+      const across = ln.orientation % 2 === 1 ? fx : fy;
+      l = Math.min(l, ln.bbox.left * along); t = Math.min(t, ln.bbox.top * across); r = Math.max(r, ln.bbox.right * along); b = Math.max(b, ln.bbox.bottom * across);
     }
     return lines.length > 0 ? `bbox ${Math.round(l)} ${Math.round(t)} ${Math.round(r)} ${Math.round(b)}` : 'bbox 0 0 0 0';
   };
@@ -119,6 +126,11 @@ export function* writeHocrChunks({
     const pageObj = ocrData[i];
 
     if (!pageObj) return `\n  <div class='ocr_page' id='page_${i + 1}' title='bbox 0 0 ${Number(pageMetrics[i].dims.width)} ${Number(pageMetrics[i].dims.height)}'>\n  </div>`;
+
+    const pageWidth = fileDims?.[i] ? fileDims[i][0] : pageObj.dims.width;
+    const pageHeight = fileDims?.[i] ? fileDims[i][1] : pageObj.dims.height;
+    fx = fileDims?.[i] ? pageWidth / pageObj.dims.width : 1;
+    fy = fileDims?.[i] ? pageHeight / pageObj.dims.height : 1;
 
     const src = sourceOf(i, pageObj);
 
@@ -180,7 +192,7 @@ export function* writeHocrChunks({
       return out;
     };
 
-    if (!src) return `\n  <div class='ocr_page' id='page_${i + 1}' title='bbox 0 0 ${Number(pageObj.dims.width)} ${Number(pageObj.dims.height)}'>${writeGroups(pageObj.lines, '   ')}\n  </div>`;
+    if (!src) return `\n  <div class='ocr_page' id='page_${i + 1}' title='bbox 0 0 ${Number(pageWidth)} ${Number(pageHeight)}'>${writeGroups(pageObj.lines, '   ')}\n  </div>`;
 
     /** @type {Map<string, OcrLine>} */
     const linesById = new Map(pageObj.lines.map((l) => [l.id, l]));
@@ -223,9 +235,9 @@ export function* writeHocrChunks({
 
     const pageBbox = src.open.match(/bbox\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/);
     const pageId = src.open.match(idRe)?.[1];
-    const pageOpen = pageBbox && Number(pageBbox[3]) === pageObj.dims.width && Number(pageBbox[4]) === pageObj.dims.height
+    const pageOpen = pageBbox && Number(pageBbox[3]) === pageWidth && Number(pageBbox[4]) === pageHeight
       ? `\n${src.open}`
-      : `\n  <div class='ocr_page' id='${escAttr(pageId || `page_${i + 1}`)}' title='bbox 0 0 ${Number(pageObj.dims.width)} ${Number(pageObj.dims.height)}'>`;
+      : `\n  <div class='ocr_page' id='${escAttr(pageId || `page_${i + 1}`)}' title='bbox 0 0 ${Number(pageWidth)} ${Number(pageHeight)}'>`;
 
     // eslint-disable-next-line no-control-regex
     const parts = src.template.split(/\u0000([^\u0000]*)\u0000/);

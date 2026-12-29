@@ -7,10 +7,13 @@ import { ensureGlyphSetForText, loadBuiltInFontsRaw, loadChiSimFont } from './fo
 import { calcCharMetricsLayer } from './fontStatistics.js';
 import { gs } from './generalWorkerMain.js';
 import { ImageWrapper } from './objects/imageObjects.js';
-import { LayoutDataTablePage, LayoutPage, addCircularRefsDataTables } from './objects/layoutObjects.js';
+import {
+  LayoutDataTablePage, LayoutPage, addCircularRefsDataTables, scaleDataTablePage,
+} from './objects/layoutObjects.js';
 import ocr, { addCircularRefsOcr, OcrPage } from './objects/ocrObjects.js';
 import { PageMetrics } from './objects/pageMetricsObjects.js';
 import { estimateOcrLayerQuality } from './ocrLayerQuality.js';
+import { hocrLineFingerprint } from './import/convertPageHocr.js';
 import { selectOcrPages } from './pdf/ocrPageSelection.js';
 import { clearObjectProperties } from './utils/miscUtils.js';
 
@@ -460,37 +463,75 @@ async function convertOCRPage(ocrRaw, n, format, sourcePageN = null) {
 
 /**
  * Install a parsed `OcrPage` into `doc` at 0-based page index `n`.
+ * Sets the page's dimensions from `page` when page `n` has none.
+ * Otherwise scales `page` and `options.dataTables` in place to the page's dimensions.
  * @param {ScribeDoc} doc
  * @param {number} n
  * @param {OcrPage} page
  * @param {object} options
  * @param {string} [options.layer] - Target text layer name, created if absent.
  * @param {string} [options.engineName] - Alias of `layer`.
- * @param {LayoutDataTablePage} [options.dataTables]
+ * @param {LayoutDataTablePage} [options.dataTables] - Detected tables for the page, which replace its tables unless the user has edited them.
  * @param {Object<string,string>} [options.warn] - Conversion warnings for the page.
- * @param {boolean} [options.mainData=true] - Whether to update `pageMetrics` and `convertPageWarn` and replace existing default `dataTables` at index `n`.
+ *   When omitted, the page's stored warnings are left unchanged.
  * @param {boolean} [options.setActive=true] - Whether to make this layer active.
  * @param {?HocrSourcePage} [options.hocrSource] - Source hOCR markup for re-exporting this layer, or `null` to clear it.
  */
 export function insertParsedPage(doc, n, page, {
-  layer, engineName, dataTables, warn = {}, mainData = true, setActive = true, hocrSource = undefined,
+  layer, engineName, dataTables, warn, setActive = true, hocrSource = undefined,
 }) {
   const name = /** @type {string} */ (layer ?? engineName);
   addCircularRefsOcr([page]);
 
-  // Ensure pageMetrics[n] exists before storing the page, because PageStore writes the active page's angle into it.
-  // Update dims in place when metrics already exist to preserve user rotation and sourcePageN.
-  if (mainData) {
-    doc.convertPageWarn[n] = warn;
-    if (page.dims && page.dims.height && page.dims.width) {
-      if (doc.pageMetrics[n]) doc.pageMetrics[n].dims = { ...page.dims };
-      else doc.pageMetrics[n] = new PageMetrics(page.dims);
+  if (warn) doc.convertPageWarn[n] = warn;
+
+  const pageDims = doc.pageMetrics[n]?.dims;
+  const arrivalSized = !!(page.dims && page.dims.height && page.dims.width);
+  /** @type {?[number, number]} - Page dimensions in the imported file's pixel scale when `page` was scaled, or `null` otherwise. */
+  let fileDims = null;
+  if (!pageDims || !pageDims.width || !pageDims.height) {
+    // `pageMetrics[n]` must exist before the page is stored, because PageStore writes the active page's angle into it.
+    if (arrivalSized && doc.pageMetrics[n]) doc.pageMetrics[n].dims = { ...page.dims };
+    else if (arrivalSized) doc.pageMetrics[n] = new PageMetrics(page.dims);
+  } else if (!arrivalSized) {
+    page.dims = { ...pageDims };
+  } else if (page.dims.width !== pageDims.width || page.dims.height !== pageDims.height) {
+    let sx = pageDims.width / page.dims.width;
+    let sy = pageDims.height / page.dims.height;
+    fileDims = [page.dims.width, page.dims.height];
+    if (page.textSource === 'docx' || page.textSource === 'md' || page.textSource === 'text') {
+      sx = Math.min(sx, sy);
+      sy = sx;
+      fileDims = [Math.round(pageDims.width / sx), Math.round(pageDims.height / sy)];
+    } else if (Math.abs(sx / sy - 1) > 0.05) {
+      const turned = Math.abs((pageDims.width * page.dims.width) / (pageDims.height * page.dims.height) - 1) <= 0.05;
+      doc.warningHandler({
+        message: `Page ${n + 1}: the imported text was made for a page of ${page.dims.width} by ${page.dims.height} pixels and this page is ${pageDims.width} by ${pageDims.height}, `
+          + `so its words were fitted to the page and may not lie on the print.${turned ? ' The text\'s page appears to be turned against this page.' : ''}`,
+      });
+    }
+    ocr.scalePage(page, sx, sy, true);
+    page.dims = { ...pageDims };
+    if (dataTables) scaleDataTablePage(dataTables, sx, sy);
+    if (hocrSource) {
+      // Parsing computed these fingerprints before scaling, and hOCR export compares them against the scaled lines.
+      for (const line of page.lines) {
+        const rec = hocrSource.lines[line.id];
+        if (rec && !rec.dropped) rec.fp = hocrLineFingerprint(line);
+      }
     }
   }
 
   doc.pageStore.add(name, doc.inputData.pageCount);
   doc.pageStore.setSnapshot(n, name, PageStore.snapshotOfPage(page));
   if (setActive) doc.pageStore.active = name;
+
+  if (fileDims) {
+    if (!doc.ocrFileDims.pages[n]) doc.ocrFileDims.pages[n] = {};
+    doc.ocrFileDims.pages[n][name] = fileDims;
+  } else if (doc.ocrFileDims.pages[n]) {
+    delete doc.ocrFileDims.pages[n][name];
+  }
 
   if (hocrSource !== undefined) {
     if (!doc.hocrSource.pages[n]) doc.hocrSource.pages[n] = {};
@@ -502,12 +543,9 @@ export function insertParsedPage(doc, n, page, {
 
   doc.inputData.xmlMode[n] = true;
 
-  if (dataTables && dataTables.tables.length > 0) {
-    const existing = doc.layoutDataTables.pages[n];
-    if (!existing || existing.tables.length === 0 || (mainData && existing.default !== false)) {
-      addCircularRefsDataTables([dataTables]);
-      doc.layoutDataTables.pages[n] = dataTables;
-    }
+  if (dataTables && dataTables.tables.length > 0 && doc.layoutDataTables.pages[n]?.default !== false) {
+    addCircularRefsDataTables([dataTables]);
+    doc.layoutDataTables.pages[n] = dataTables;
   }
 
   doc.progressHandler({ n, type: 'convert', info: { engineName: name } });
@@ -520,40 +558,51 @@ export function insertParsedPage(doc, n, page, {
  * @param {ScribeDoc} doc
  * @param {Awaited<ReturnType<typeof import('./import/convertPageBlocks.js').convertPageBlocks>> & {hocrSource?: ?HocrSourcePage}} params
  * @param {number} n
- * @param {boolean} mainData
  * @param {string} engineName - Name of OCR engine.
  */
 async function convertPageCallback(doc, {
   pageObj, dataTables, warn, langSet, hocrSource,
-}, n, mainData, engineName) {
+}, n, engineName) {
   const fontPromiseArr = [];
   if (langSet && langSet.has('chi_sim')) fontPromiseArr.push(loadChiSimFont());
   fontPromiseArr.push(loadBuiltInFontsRaw());
   await Promise.all(fontPromiseArr);
 
   insertParsedPage(doc, n, pageObj, {
-    engineName, dataTables, warn, mainData, setActive: false, hocrSource,
+    engineName, dataTables, warn, setActive: false, hocrSource,
   });
 }
 
 /**
- * Convert from raw OCR data to the internal hocr format used here
- * Currently supports .hocr (used by Tesseract), Abbyy .xml, and stext (an intermediate data format used by mupdf).
+ * Convert raw OCR data and store the parsed pages on `doc`.
  *
  * @param {ScribeDoc} doc
- * @param {Array<?string>} ocrRawArr - Array with raw OCR data, with an element for each page (null for a page that has none)
- * @param {boolean} mainData - Whether this is the "main" data that document metrics are calculated from.
- *  For imports of user-provided data, the first data provided should be flagged as the "main" data.
- *  For Tesseract.js recognition, the engine's results are flagged as the "main" data.
+ * @param {Array<?string>} ocrRawArr - Array with raw OCR data, with an element for each page (null for a page that has none).
  * @param {TextSource} format - Format of raw data.
  * @param {string} engineName - Name of OCR engine.
- * @param {?PageMetrics[]} [pageMetrics=null] - Page metrics to use for the pages (Textract only).
+ * @param {?PageMetrics[]} [pageMetrics=null] - Page metrics to use for the pages.
  * @param {Object} [options]
  * @param {'width' | 'sentence'} [options.docxLineSplitMode] - DOCX line-split mode.
- *    Defaults to `scribeDocDefaults.docxLineSplitMode`. Ignored for non-docx formats.
+ *   Defaults to `scribeDocDefaults.docxLineSplitMode`.
+ *   Ignored for non-docx formats.
+ * @param {boolean} [options.supplemental=false] - Whether the data is a supplemental text layer.
+ *   A supplemental layer leaves each page's conversion warnings unchanged and stores its tables only on pages that have none.
  */
-export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, pageMetrics = null, options = {}) {
+export async function convertOCR(doc, ocrRawArr, format, engineName, pageMetrics = null, options = {}) {
   const docxLineSplitMode = options.docxLineSplitMode ?? scribeDocDefaults.docxLineSplitMode;
+  /**
+   * @param {Parameters<typeof convertPageCallback>[1]} res
+   * @param {number} n
+   */
+  const storeConverted = (res, n) => {
+    if (options.supplemental) {
+      return convertPageCallback(doc, {
+        ...res, warn: undefined, dataTables: doc.layoutDataTables.pages[n]?.tables.length ? undefined : res.dataTables,
+      }, n, engineName);
+    }
+    // `checkCharWarn` counts a page as having character data when its entry holds neither an error nor a warning, so every page gets an entry.
+    return convertPageCallback(doc, { ...res, warn: res.warn ?? {} }, n, engineName);
+  };
   if (format === 'textract') {
     if (!pageMetrics || !pageMetrics[0]?.dims) throw new Error('Page metrics must be provided for Textract data.');
     const pageDims = pageMetrics.map((metrics) => (metrics.dims));
@@ -567,13 +616,13 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
           ocrStr: [ocrRawArr[i]], pageDims: [pageDims[i]], pageNum: i, sourcePageNs: [pageMetrics[i].sourcePageN],
         });
         if (res.length > 0) {
-          await convertPageCallback(doc, res[0], i, mainData, engineName);
+          await storeConverted(res[0], i);
         }
       }
     } else {
       const res = await gs.convertDocTextract({ ocrStr: ocrRawArr, pageDims, sourcePageNs: pageMetrics.map((metrics) => metrics.sourcePageN) });
       for (let n = 0; n < res.length; n++) {
-        await convertPageCallback(doc, res[n], n, mainData, engineName);
+        await storeConverted(res[n], n);
       }
     }
     return;
@@ -584,7 +633,7 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
     const pageDims = pageMetrics.map((metrics) => (metrics.dims));
     const res = await gs.convertDocAzureDocIntel({ ocrStr: ocrRawArr, pageDims, sourcePageNs: pageMetrics.map((metrics) => metrics.sourcePageN) });
     for (let n = 0; n < res.length; n++) {
-      await convertPageCallback(doc, res[n], n, mainData, engineName);
+      await storeConverted(res[n], n);
     }
     return;
   }
@@ -594,7 +643,7 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
     const pageDims = pageMetrics.map((metrics) => (metrics.dims));
     const res = await gs.convertDocGoogleDocAI({ ocrStr: ocrRawArr, pageDims, sourcePageNs: pageMetrics.map((metrics) => metrics.sourcePageN) });
     for (let n = 0; n < res.length; n++) {
-      await convertPageCallback(doc, res[n], n, mainData, engineName);
+      await storeConverted(res[n], n);
     }
     return;
   }
@@ -604,7 +653,7 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
       const res = await gs.convertPageGoogleVision({
         ocrStr: ocrRawArr[n], n, pageDims: pageMetrics[n].dims, sourcePageN: pageMetrics[n].sourcePageN,
       });
-      await convertPageCallback(doc, res, n, mainData, engineName);
+      await storeConverted(res, n);
     }
     return;
   }
@@ -636,7 +685,7 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
     }
 
     for (let n = 0; n < res.length; n++) {
-      await convertPageCallback(doc, res[n], n, mainData, engineName);
+      await storeConverted(res[n], n);
     }
     return;
   }
@@ -653,7 +702,7 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
     if (ocrRaw == null) continue;
     while (inFlight.size >= maxInFlight) await Promise.race(inFlight);
     const job = convertOCRPage(ocrRaw, n, format, pageMetrics?.[n]?.sourcePageN)
-      .then((res) => convertPageCallback(doc, res, n, mainData, engineName))
+      .then((res) => storeConverted(res, n))
       .catch((err) => { if (!run.failure) run.failure = err; });
     inFlight.add(job);
     job.then(() => inFlight.delete(job));
@@ -667,7 +716,6 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
  * @param {ScribeDoc} doc
  * @param {boolean} legacy
  * @param {boolean} lstm
- * @param {boolean} mainData
  * @param {Array<string>} [langs=['eng']]
  * @param {boolean} [vanillaMode=false]
  * @param {Object<string, string>} [config={}]
@@ -679,7 +727,7 @@ export async function convertOCR(doc, ocrRawArr, mainData, format, engineName, p
  *   When `null`, black-and-white images are saved for all recognized pages.
  */
 async function recognizeAllPages(
-  doc, legacy = true, lstm = true, mainData = false, langs = ['eng'], vanillaMode = false, config = {}, ocrPageMask = null, signal = null, binaryPages = null,
+  doc, legacy = true, lstm = true, langs = ['eng'], vanillaMode = false, config = {}, ocrPageMask = null, signal = null, binaryPages = null,
 ) {
   const inputPages = ocrPageMask ? [...Array(doc.images.pageCount).keys()].filter((i) => ocrPageMask[i]) : [...Array(doc.images.pageCount).keys()];
 
@@ -723,7 +771,7 @@ async function recognizeAllPages(
         doc.vis[x] = new Uint8Array(await new Response(gzStream).arrayBuffer());
       }
 
-      await convertPageCallback(doc, res.convert.page, x, mainData, 'Combined');
+      await convertPageCallback(doc, res.convert.page, x, 'Combined');
       doc.ocrTiming[x] = {
         ...doc.ocrTiming[x],
         Combined: {
@@ -744,10 +792,6 @@ async function recognizeAllPages(
   await Promise.all(inFlight);
   if (run.failure) throw run.failure;
   throwIfAborted(signal);
-
-  if (mainData) {
-    await checkCharWarn(doc, doc.convertPageWarn);
-  }
 
   doc.pageStore.active = 'Combined';
 }
@@ -788,20 +832,20 @@ async function convertModelRawPage(doc, rawData, n, model) {
     const convertResult = await model.convertPage(rawData, n);
     // The built-in converters give their pages ids themselves.
     ocr.assignPageIds([{ pageObj: convertResult.pageObj, dataTables: convertResult.dataTables, sourcePageN: doc.pageMetrics[n].sourcePageN }]);
-    await convertPageCallback(doc, convertResult, n, true, engineName);
+    await convertPageCallback(doc, convertResult, n, engineName);
   } else if (outputFormat === 'textract') {
     const pageDims = [doc.pageMetrics[n].dims];
     const res = await gs.convertDocTextract({
       ocrStr: rawData, pageDims, pageNum: n, sourcePageNs: [doc.pageMetrics[n].sourcePageN],
     });
     for (let i = 0; i < res.length; i++) {
-      await convertPageCallback(doc, res[i], n + i, true, engineName);
+      await convertPageCallback(doc, res[i], n + i, engineName);
     }
   } else if (outputFormat === 'azure_doc_intel') {
     const pageDims = [doc.pageMetrics[n].dims];
     const res = await gs.convertDocAzureDocIntel({ ocrStr: rawData, pageDims, sourcePageNs: [doc.pageMetrics[n].sourcePageN] });
     for (let i = 0; i < res.length; i++) {
-      await convertPageCallback(doc, res[i], n + i, true, engineName);
+      await convertPageCallback(doc, res[i], n + i, engineName);
     }
   } else if (outputFormat === 'google_doc_ai') {
     const pageDims = [doc.pageMetrics[n].dims];
@@ -809,16 +853,16 @@ async function convertModelRawPage(doc, rawData, n, model) {
       ocrStr: rawData, pageDims, pageNum: n, sourcePageNs: [doc.pageMetrics[n].sourcePageN],
     });
     for (let i = 0; i < res.length; i++) {
-      await convertPageCallback(doc, res[i], n + i, true, engineName);
+      await convertPageCallback(doc, res[i], n + i, engineName);
     }
   } else if (outputFormat === 'google_vision') {
     const res = await gs.convertPageGoogleVision({
       ocrStr: rawData, n, pageDims: doc.pageMetrics[n].dims, sourcePageN: doc.pageMetrics[n].sourcePageN,
     });
-    await convertPageCallback(doc, res, n, true, engineName);
+    await convertPageCallback(doc, res, n, engineName);
   } else {
     const res = await convertOCRPage(rawData, n, /** @type {TextSource} */ (outputFormat), doc.pageMetrics[n].sourcePageN);
-    await convertPageCallback(doc, res, n, true, engineName);
+    await convertPageCallback(doc, res, n, engineName);
   }
 }
 
@@ -1348,12 +1392,11 @@ export async function recognize(doc, options = {}) {
         || (doc.inputData.pdfType === 'ocr' && usePDFText.ocr.main));
     }
 
-    // Tesseract is the "main" data, which the page metrics come from, unless user-uploaded data exists.
     const dual = oemMode === 'combined';
     const recognizedPages = [...Array(doc.images.pageCount).keys()].filter((i) => ocrPageMask[i]);
     const fontEvalPages = oemMode === 'lstm' ? [] : recognizedPages.slice(0, 6);
     const binaryPages = new Set(dual && existingOCR && (userOcr || wholeDocCombine) ? recognizedPages : fontEvalPages);
-    await recognizeAllPages(doc, oemMode !== 'lstm', oemMode !== 'legacy', !existingOCR, langs, vanillaMode, config, ocrPageMask, signal, binaryPages);
+    await recognizeAllPages(doc, oemMode !== 'lstm', oemMode !== 'legacy', langs, vanillaMode, config, ocrPageMask, signal, binaryPages);
 
     if (!dual) {
       // Metrics from the LSTM model are so inaccurate they are not worth using.

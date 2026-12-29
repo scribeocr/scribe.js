@@ -29,7 +29,7 @@ export const SAVED_PREAMBLE = 16;
  * @property {Uint8Array} record - Deflated page record.
  * @property {?Uint8Array} detail - Deflated detail record.
  * @property {?Int32Array} order - Detail-record word index for each word on the page, or null when word order matches.
- * @property {?{nativeText?: Object, fillShapes?: Object, truth?: Object, hocrSource?: Object}} extras
+ * @property {?{nativeText?: Object, fillShapes?: Object, truth?: Object, hocrSource?: Object, ocrFileDims?: [number, number]}} extras
  * @property {number} flags
  * @property {import('./pageStore.js').PageCounts} counts
  * @property {?number} angle

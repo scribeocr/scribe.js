@@ -495,7 +495,7 @@ export class ImageStore {
       if (!stampRows.some((r) => r.srcRef === src.srcRef)) (stamps ||= []).push({ srcRef: src.srcRef, bbox: null });
     }
     const frame = this.pageFrame(n);
-    const exact = frame ? unroundedPageDims(dims, frame) : dims;
+    const exact = frame ? unroundedPageDims(frame) : dims;
     /** @type {RenderEdits} */
     const edits = { records, dims: { width: exact.width, height: exact.height }, textMarkup: [] };
     if (stamps) edits.stamps = stamps;
@@ -750,10 +750,7 @@ export class ImageStore {
    */
   pxPerPt = (n) => {
     const frame = this.pageFrame(n);
-    const stored = this.#pageMetrics[n]?.dims;
-    if (!frame || !stored) return null;
-    if (stored.width !== frame.pageWidth || stored.height !== frame.pageHeight) return { x: stored.width / frame.visualWidthPts, y: stored.height / frame.visualHeightPts };
-    return { x: frame.scale, y: frame.scale };
+    return frame ? { x: frame.scale, y: frame.scale } : null;
   };
 
   /**
@@ -800,7 +797,7 @@ export class ImageStore {
     const report = !key ? Promise.resolve(null) : (async () => {
       const scheduler = await this.resolveSource(pm).getScheduler();
       return scheduler.getPdfRedactionReport({
-        pageIndex: pm.sourcePageN ?? n, dpi, records, marks, dims: frame ? unroundedPageDims(pm.dims, frame) : pm.dims,
+        pageIndex: pm.sourcePageN ?? n, dpi, records, marks, dims: frame ? unroundedPageDims(frame) : pm.dims,
       });
     })();
     this.#redactionReports.set(n, { key, report });
@@ -1076,13 +1073,10 @@ export class ImageStore {
       const pm = this.#pageMetrics[n];
       // Display slot `n` may hold a page copied from another document. Render it from its own source, not this doc's.
       const pdfScheduler = await this.resolveSource(pm).getScheduler();
-      const frame = this.pageFrame(n);
-      const pageFrame = !!frame && pm.dims.width === frame.pageWidth && pm.dims.height === frame.pageHeight;
-      const dpi = 300 * (pm.dims.width / this.pdfDims300[n].width);
       // Display slot `n` may have been reordered. Raster its source page, not its position.
       const sourcePageN = pm.sourcePageN ?? n;
       const result = await pdfScheduler.renderPdfPage({
-        pageIndex: sourcePageN, dpi, pageFrame, outputFormat: 'png', edits: this.#editsForPage(n, forViewer),
+        pageIndex: sourcePageN, pageFrame: true, outputFormat: 'png', edits: this.#editsForPage(n, forViewer),
       }, forViewer);
       // The render was dropped from the queue (e.g. evicted to keep the viewer lane bounded).
       if (result === SKIPPED) return SKIPPED;

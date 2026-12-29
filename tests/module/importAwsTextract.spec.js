@@ -119,6 +119,7 @@ describe('Check scribe JSON import handles null OCR pages (blank pages).', () =>
     // Inject null at the beginning and end to simulate blank/cover pages.
     scribeObj.ocr.unshift(null);
     scribeObj.ocr.push(null);
+    delete scribeObj.pageDims;
 
     const modified = JSON.stringify(scribeObj);
     const encoder = new TextEncoder();

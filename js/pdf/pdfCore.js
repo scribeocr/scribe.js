@@ -515,7 +515,7 @@ export class PdfCore {
             let bestDist = Infinity;
             // Glyph coordinates on rotated lines are stored relative to the rounded `pageObj.dims`, while `pagePointToContentPoint` expects unrounded dimensions.
             const turn = pageObj.dims;
-            const parsedDims = unroundedPageDims(turn, pageGeometry(page, dpi));
+            const parsedDims = unroundedPageDims(pageGeometry(page, dpi));
             for (const g of hit) {
               const px = g.orientation === 1 ? turn.width - g.y : g.orientation === 2 ? turn.width - g.x : g.orientation === 3 ? g.y : g.x;
               const py = g.orientation === 1 ? g.x : g.orientation === 2 ? turn.height - g.y : g.orientation === 3 ? turn.height - g.x : g.y;

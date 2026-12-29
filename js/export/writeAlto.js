@@ -18,11 +18,12 @@ export function writeAlto(params) {
  * @param {number} [params.minValue] - First 0-based page index to export (inclusive).
  * @param {number} [params.maxValue] - Last 0-based page index to export (inclusive).
  * @param {?Array<PageMetrics>} [params.pageMetrics=null] - Supplies dimensions for pages missing from `ocrData`.
+ * @param {?Array<?[number, number]>} [params.fileDims=null] - Per page, the `[width, height]` to write the page at, for text converted from a file of another pixel size.
  * @param {?import('../containers/scribeDoc.js').ScribeDoc} [params.doc=null] - Owning document for progress reporting.
  * @returns {Generator<string>}
  */
 export function* writeAltoChunks({
-  ocrData, pageArr = null, minValue, maxValue, pageMetrics = null, doc = null,
+  ocrData, pageArr = null, minValue, maxValue, pageMetrics = null, fileDims = null, doc = null,
 }) {
   if (!pageArr) {
     if (minValue === null || minValue === undefined) minValue = 0;
@@ -49,14 +50,27 @@ export function* writeAltoChunks({
     return stylesMap.get(key).id;
   }
 
+  /**
+   * Compute along-line and cross-line scale factors for writing `line` at the output pixel dimensions for page `i`.
+   * @param {number} i
+   * @param {OcrLine} line
+   */
+  const lineFactors = (i, line) => {
+    const dims = fileDims?.[i];
+    const fx = dims ? dims[0] / line.page.dims.width : 1;
+    const fy = dims ? dims[1] / line.page.dims.height : 1;
+    return line.orientation % 2 === 1 ? { along: fy, across: fx } : { along: fx, across: fy };
+  };
+
   for (const i of pageArr) {
     const pageObj = ocrData[i];
     if (!pageObj) continue;
 
     for (const lineObj of pageObj.lines) {
+      const { across } = lineFactors(i, lineObj);
       for (const wordObj of lineObj.words) {
         if (wordObj.style.font || wordObj.style.size) {
-          getStyleId(wordObj.style.font, wordObj.style.size);
+          getStyleId(wordObj.style.font, (wordObj.style.size || 0) * across);
         }
       }
     }
@@ -97,7 +111,9 @@ export function* writeAltoChunks({
 
     let pageHeight = 0;
     let pageWidth = 0;
-    if (pageObj) {
+    if (pageObj && fileDims?.[pageIndex]) {
+      [pageWidth, pageHeight] = fileDims[pageIndex];
+    } else if (pageObj) {
       pageHeight = pageObj.dims.height;
       pageWidth = pageObj.dims.width;
     } else if (pageMetrics[pageIndex]) {
@@ -132,10 +148,11 @@ export function* writeAltoChunks({
 
         parCurrent = lineObj.par;
 
-        let blockLeft = Math.round(lineObj.bbox.left);
-        let blockTop = Math.round(lineObj.bbox.top);
-        let blockRight = Math.round(lineObj.bbox.right);
-        let blockBottom = Math.round(lineObj.bbox.bottom);
+        const lineScale = lineFactors(pageIndex, lineObj);
+        let blockLeft = Math.round(lineObj.bbox.left * lineScale.along);
+        let blockTop = Math.round(lineObj.bbox.top * lineScale.across);
+        let blockRight = Math.round(lineObj.bbox.right * lineScale.along);
+        let blockBottom = Math.round(lineObj.bbox.bottom * lineScale.across);
 
         const blockStyleCounts = new Map();
         const blockLangCounts = new Map();
@@ -144,16 +161,17 @@ export function* writeAltoChunks({
           if (nextLine.words.length === 0) continue;
           if (j > lineIndex && nextLine.par !== parCurrent) break;
 
+          const nextScale = lineFactors(pageIndex, nextLine);
           if (j > lineIndex) {
-            blockLeft = Math.min(blockLeft, Math.round(nextLine.bbox.left));
-            blockTop = Math.min(blockTop, Math.round(nextLine.bbox.top));
-            blockRight = Math.max(blockRight, Math.round(nextLine.bbox.right));
-            blockBottom = Math.max(blockBottom, Math.round(nextLine.bbox.bottom));
+            blockLeft = Math.min(blockLeft, Math.round(nextLine.bbox.left * nextScale.along));
+            blockTop = Math.min(blockTop, Math.round(nextLine.bbox.top * nextScale.across));
+            blockRight = Math.max(blockRight, Math.round(nextLine.bbox.right * nextScale.along));
+            blockBottom = Math.max(blockBottom, Math.round(nextLine.bbox.bottom * nextScale.across));
           }
 
           for (const word of nextLine.words) {
             if (word.style.font || word.style.size) {
-              const styleId = getStyleId(word.style.font || '', word.style.size || 0);
+              const styleId = getStyleId(word.style.font || '', (word.style.size || 0) * nextScale.across);
               blockStyleCounts.set(styleId, (blockStyleCounts.get(styleId) || 0) + 1);
             }
             if (word.lang) {
@@ -197,10 +215,11 @@ export function* writeAltoChunks({
         blockIndex++;
       }
 
-      const lineLeft = Math.round(lineObj.bbox.left);
-      const lineTop = Math.round(lineObj.bbox.top);
-      const lineRight = Math.round(lineObj.bbox.right);
-      const lineBottom = Math.round(lineObj.bbox.bottom);
+      const { along, across } = lineFactors(pageIndex, lineObj);
+      const lineLeft = Math.round(lineObj.bbox.left * along);
+      const lineTop = Math.round(lineObj.bbox.top * across);
+      const lineRight = Math.round(lineObj.bbox.right * along);
+      const lineBottom = Math.round(lineObj.bbox.bottom * across);
       const lineWidth = lineRight - lineLeft;
       const lineHeight = lineBottom - lineTop;
 
@@ -210,10 +229,10 @@ export function* writeAltoChunks({
       for (let wordIndex = 0; wordIndex < lineObj.words.length; wordIndex++) {
         const wordObj = lineObj.words[wordIndex];
 
-        const wordLeft = Math.round(wordObj.bbox.left);
-        const wordTop = Math.round(wordObj.bbox.top);
-        const wordRight = Math.round(wordObj.bbox.right);
-        const wordBottom = Math.round(wordObj.bbox.bottom);
+        const wordLeft = Math.round(wordObj.bbox.left * along);
+        const wordTop = Math.round(wordObj.bbox.top * across);
+        const wordRight = Math.round(wordObj.bbox.right * along);
+        const wordBottom = Math.round(wordObj.bbox.bottom * across);
         const wordWidth = wordRight - wordLeft;
         const wordHeight = wordBottom - wordTop;
 
@@ -231,7 +250,7 @@ export function* writeAltoChunks({
 
         let styleRefsAttr = '';
         if (wordObj.style.font || wordObj.style.size) {
-          const styleId = getStyleId(wordObj.style.font || '', wordObj.style.size || 0);
+          const styleId = getStyleId(wordObj.style.font || '', (wordObj.style.size || 0) * across);
           // Only add STYLEREFS if it differs from the block-level style
           if (styleId !== blockStyleRef) {
             styleRefsAttr = ` STYLEREFS="${styleId}"`;
@@ -264,7 +283,7 @@ export function* writeAltoChunks({
         // https://www.loc.gov/ndnp/guidelines/NDNP_202628TechNotes.pdf
         if (wordIndex < lineObj.words.length - 1) {
           const nextWord = lineObj.words[wordIndex + 1];
-          const spaceWidth = Math.round(nextWord.bbox.left) - wordRight - 2;
+          const spaceWidth = Math.round(nextWord.bbox.left * along) - wordRight - 2;
           if (spaceWidth > 0) {
             altoOut += `<SP WIDTH="${spaceWidth}" VPOS="${wordTop}" HPOS="${wordRight + 1}"/>`;
           }

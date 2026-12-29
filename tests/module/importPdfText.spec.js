@@ -9,6 +9,7 @@ import { NO_PARAGRAPH_FAULTS, paragraphFaults, strayFields } from './_ocrFields.
 import { detectHeadingBookmarks } from '../../js/objects/outlineObjects.js';
 import { hasBrokenFontRun, selectOcrPages } from '../../js/pdf/ocrPageSelection.js';
 import { docPages } from './_pages.js';
+import { hocrAtScale } from './_scaledOcr.js';
 
 const isNode = typeof process !== 'undefined' && process.versions && process.versions.node;
 
@@ -759,10 +760,16 @@ describe('PDF internal link capture (econometrica_example.pdf).', () => {
   /** @type {?('text'|'ocr'|'image')} */ let withOcrFilePdfType;
   /** @type {number} */ let withOcrFileNativeWords;
   /** @type {number} */ let withOcrFileActiveWords;
+  /**
+   * Page dimensions, layer dimensions, links, and word boxes when opening the PDF with a scaled copy of its own hOCR, keyed by scale name.
+   * @type {Object<string, {page: string, layer: string, links: Array<Array<AnnotationLink>>, ownWord: Array<number>, ocrWord: Array<number>}>}
+   */
+  const besideOwnText = {};
 
   beforeAll(async () => {
     doc = await scribe.openDocument([LINKS_FIXTURE]);
     parsed = linkPages(doc);
+    const ownHocr = /** @type {string} */ (await doc.exportData('hocr'));
     const scribeClean = /** @type {ArrayBuffer} */ (await doc.exportData('scribe', { scribeSession: true }));
     const pdfExported = /** @type {ArrayBuffer} */ (await doc.exportData('pdf'));
 
@@ -852,12 +859,27 @@ describe('PDF internal link capture (econometrica_example.pdf).', () => {
     reopened = await scribe.openDocument({ pdfFiles: [pdfExported] });
     pdfRoundTrip = linkPages(reopened);
 
-    // `skipFontOpt` skips an optimization pass these assertions never read, so the parse is identical to the import above.
-    const withOcr = await scribe.openDocument([LINKS_FIXTURE, `${ASSETS_PATH}/econometrica_example.abbyy.xml`], { skipFontOpt: true });
-    withOcrFile = linkPages(withOcr);
-    withOcrFilePdfType = withOcr.inputData.pdfType;
-    withOcrFileNativeWords = (withOcr.getPage(0, { layer: 'pdf' })?.lines || []).reduce((n, l) => n + l.words.length, 0);
-    withOcrFileActiveWords = withOcr.getPage(0).lines.reduce((n, l) => n + l.words.length, 0);
+    for (const [name, factor] of /** @type {Array<[string, number]>} */ ([['double', 2], ['half', 0.5]])) {
+      const withOcr = await scribe.openDocument({ pdfFiles: [LINKS_FIXTURE], ocrFiles: [new TextEncoder().encode(hocrAtScale(ownHocr, factor)).buffer] }, { skipFontOpt: true });
+      const headingBox = (/** @type {string} */ layer) => {
+        const word = /** @type {OcrWord} */ (withOcr.getPage(0, { layer }).lines.flatMap((line) => line.words).find((w) => w.text === 'INTRODUCTION'));
+        return [word.bbox.left, word.bbox.top, word.bbox.right, word.bbox.bottom];
+      };
+      besideOwnText[name] = {
+        page: `${withOcr.pageMetrics[0].dims.width}x${withOcr.pageMetrics[0].dims.height}`,
+        layer: `${withOcr.getPage(0).dims.width}x${withOcr.getPage(0).dims.height}`,
+        links: linkPages(withOcr),
+        ownWord: headingBox('pdf'),
+        ocrWord: headingBox('User Upload'),
+      };
+      if (factor === 2) {
+        withOcrFile = linkPages(withOcr);
+        withOcrFilePdfType = withOcr.inputData.pdfType;
+        withOcrFileNativeWords = (withOcr.getPage(0, { layer: 'pdf' })?.lines || []).reduce((n, l) => n + l.words.length, 0);
+        withOcrFileActiveWords = withOcr.getPage(0).lines.reduce((n, l) => n + l.words.length, 0);
+      }
+      await withOcr.close();
+    }
   });
 
   test('HTML exports write an internal link as a page anchor in the exact layout only', async () => {
@@ -970,7 +992,16 @@ describe('PDF internal link capture (econometrica_example.pdf).', () => {
     expect(withOcrFile, 'an accompanying OCR file must not change which links the PDF parse produces').toEqual(parsed);
     expect(withOcrFilePdfType, 'the text/image verdict is not computed when an OCR file accompanies the PDF').toBe('text');
     expect(withOcrFileNativeWords, 'the PDF\'s own text layer is not retained alongside the OCR file').toBe(516);
-    expect(withOcrFileActiveWords, 'the supplied OCR file must stay the active layer rather than be replaced by the PDF\'s native text').toBe(532);
+    expect(withOcrFileActiveWords, 'the supplied OCR file must stay the active layer rather than be replaced by the PDF\'s native text').toBe(516);
+  });
+
+  test('A PDF opened beside OCR text of another pixel size keeps its page size, and the text is brought to the page\'s scale', () => {
+    const kept = {
+      page: '2025x2925', layer: '2025x2925', links: parsed, ownWord: [927, 1452, 1221, 1485],
+    };
+    const moved = 'the page took the file\'s size, the PDF\'s links or own text moved, or the file\'s words stayed at the file\'s scale';
+    expect(besideOwnText.double, `beside an OCR file of twice the page's pixel size ${moved}`).toEqual({ ...kept, ocrWord: [927, 1452, 1221, 1485] });
+    expect(besideOwnText.half, `beside an OCR file of half the page's pixel size ${moved}`).toEqual({ ...kept, ocrWord: [928, 1452, 1221, 1485] });
   });
 
   afterAll(async () => {
@@ -1095,8 +1126,8 @@ describe('Check that page angle is calculated correctly.', () => {
       scribe.ScribeDoc.defaults.usePDFText.ocr.main = false;
     }
     expect(doc.inputData.pdfType, 'the exported pages must read back as scans with an OCR layer').toBe('ocr');
-    expect(doc.pageMetrics[0].angle, 'the invisible layer over the -5° scan must keep the scan\'s angle').toBe(-4.943652863468941);
-    expect(doc.pageMetrics[1].angle, 'the invisible layer over the +5° scan must keep the scan\'s angle').toBe(4.8889058643536645);
+    expect(doc.pageMetrics[0].angle, 'the invisible layer over the -5° scan must keep the scan\'s angle').toBe(-4.943020256853746);
+    expect(doc.pageMetrics[1].angle, 'the invisible layer over the +5° scan must keep the scan\'s angle').toBe(4.888273309726925);
   });
 
   test('Different orientations should not impact page angle.', async () => {

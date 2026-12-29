@@ -162,6 +162,26 @@ describe('Check that text orientation is handled correctly in Abbyy imports.', (
     expect(upsideDown.extraOutsideText, 'an extra word outside the other reading\'s text lines counts as outside the text').toBe(15);
   });
 
+  test('A reading of another pixel shape compares with the page\'s reading word for word, on upright and turned pages alike', async () => {
+    const abbyyFile = `${ASSETS_PATH}/CSF_Proposed_Budget_Book_June_2024_r8_30_all_orientations.abbyy.xml`;
+    const abbyyText = typeof process !== 'undefined' && process.versions?.node
+      ? await (await import('node:fs/promises')).readFile(abbyyFile, 'utf-8') : await (await fetch(abbyyFile)).text();
+    const wide = abbyyText.replace(/\b(l|r|width)="(\d+)"/g, (_, key, v) => `${key}="${Number(v) * 2}"`);
+    /** @type {Array<string>} */
+    const warnings = [];
+    const warningHandlerPrev = doc.warningHandler;
+    doc.warningHandler = ({ message }) => { warnings.push(message); };
+    await doc.importFilesSupp([new File([wide], 'wide.abbyy.xml')], 'Wide');
+    doc.warningHandler = warningHandlerPrev;
+    expect(warnings.length, 'a reading whose page has other proportions than the page was not reported once for each of the 12 pages').toBe(12);
+    expect(warnings.find((message) => message.startsWith('Page 3:')), 'the warning for a reading of other proportions does not name the page and both sizes')
+      .toBe('Page 3: the imported text was made for a page of 5100 by 3300 pixels and this page is 2550 by 3300, so its words were fitted to the page and may not lie on the print.');
+    const res = await doc.compareOCR('active', 'Wide');
+    expect([0, 2, 3].map((n) => [res.metrics[n].total, res.metrics[n].correct, res.metrics[n].extra]),
+      'a reading of another pixel shape does not match the page\'s own reading word for word on the upright, the quarter-turned and the upside-down page')
+      .toEqual([[211, 211, 0], [196, 196, 0], [206, 206, 0]]);
+  });
+
   afterAll(async () => {
     await scribe.terminate();
   });

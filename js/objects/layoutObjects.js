@@ -167,6 +167,26 @@ export function LayoutDataTablePage(n) {
 }
 
 /**
+ * Scale a page's table column boxes, row bounds, and title boxes in place.
+ * @param {LayoutDataTablePage} tablesPage
+ * @param {number} sx - Factor across the page.
+ * @param {number} sy - Factor down the page.
+ */
+export function scaleDataTablePage(tablesPage, sx, sy) {
+  for (const table of tablesPage.tables) {
+    const boxes = table.boxes.map((column) => column.coords);
+    if (table.title) boxes.push(table.title.bbox);
+    for (const box of boxes) {
+      box.left *= sx;
+      box.top *= sy;
+      box.right *= sx;
+      box.bottom *= sy;
+    }
+    if (table.rowBounds) table.rowBounds = table.rowBounds.map((bottom) => bottom * sy);
+  }
+}
+
+/**
  * Copy the layout region pages with each region's `page` back-reference removed, so the result can be JSON-serialized.
  * @param {Array<LayoutPage>} pages - Layout region pages.
  */

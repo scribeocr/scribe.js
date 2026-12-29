@@ -443,6 +443,41 @@ export function unchangedMarkupSources(rows, sources) {
   return unchanged;
 }
 
+/**
+ * Scale an annotation row's geometry in place.
+ * @param {Annotation} row
+ * @param {number} sx - Factor across the page.
+ * @param {number} sy - Factor down the page.
+ */
+export function scaleAnnotation(row, sx, sy) {
+  if ('bbox' in row && row.bbox) {
+    const width = row.bbox.right - row.bbox.left;
+    const height = row.bbox.bottom - row.bbox.top;
+    row.bbox.left *= sx;
+    row.bbox.top *= sy;
+    row.bbox.right = row.type === 'text' ? row.bbox.left + width : row.bbox.right * sx;
+    row.bbox.bottom = row.type === 'text' ? row.bbox.top + height : row.bbox.bottom * sy;
+  }
+  if ('quadCorners' in row && row.quadCorners) {
+    for (const quad of row.quadCorners) {
+      for (let k = 0; k < quad.length; k++) quad[k] *= k % 2 ? sy : sx;
+    }
+  }
+  if ('points' in row) for (let k = 0; k < row.points.length; k++) row.points[k] *= k % 2 ? sy : sx;
+  if ('vertices' in row) for (let k = 0; k < row.vertices.length; k++) row.vertices[k] *= k % 2 ? sy : sx;
+  if (row.type === 'ink') {
+    for (const stroke of row.strokes) {
+      for (const point of stroke) {
+        point[0] *= sx;
+        point[1] *= sy;
+      }
+    }
+    row.width *= sy;
+  }
+  if ('fontSize' in row) row.fontSize *= sy;
+  if ('borderWidth' in row && row.borderWidth) row.borderWidth *= sy;
+}
+
 /** Annotation type tags emitted as vector shapes. */
 export const SHAPE_ANNOT_TYPES = new Set(['square', 'circle', 'line', 'polygon', 'polyline']);
 

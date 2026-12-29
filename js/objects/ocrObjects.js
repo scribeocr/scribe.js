@@ -309,68 +309,70 @@ Reflect.set(globalThis, Symbol.for('scribe.js tagged box'), {
 });
 
 /**
- *
- * @param {OcrChar} char - The character to scale.
- * @param {number} scale - The scale factor.
+ * Scale a line's boxes, baseline, heights and font sizes in place.
+ * @param {OcrLine} line
+ * @param {number} sx - Factor across the page.
+ * @param {number} [sy] - Factor down the page.
+ * @param {boolean} [round] - Round the boxes and the baseline offset to whole pixels.
  */
-function scaleChar(char, scale) {
-  char.bbox.left *= scale;
-  char.bbox.top *= scale;
-  char.bbox.right *= scale;
-  char.bbox.bottom *= scale;
-}
-
-/**
- *
- * @param {OcrWord} word - The word to scale.
- * @param {number} scale - The scale factor.
- */
-function scaleWord(word, scale) {
-  word.bbox.left *= scale;
-  word.bbox.top *= scale;
-  word.bbox.right *= scale;
-  word.bbox.bottom *= scale;
-
-  if (word.chars) {
-    for (const char of word.chars) {
-      scaleChar(char, scale);
+function scaleLine(line, sx, sy = sx, round = false) {
+  const along = line.orientation % 2 === 1 ? sy : sx;
+  const across = line.orientation % 2 === 1 ? sx : sy;
+  const boxes = [line.bbox];
+  for (const word of line.words) {
+    boxes.push(word.bbox);
+    if (word.chars) for (const char of word.chars) boxes.push(char.bbox);
+    if (word.style.size) word.style.size *= across;
+    if (word.styleRuns) for (const run of word.styleRuns) if (run.style.size) run.style.size *= across;
+  }
+  for (const box of boxes) {
+    box.left *= along;
+    box.top *= across;
+    box.right *= along;
+    box.bottom *= across;
+    if (round) {
+      box.left = Math.round(box.left);
+      box.top = Math.round(box.top);
+      box.right = Math.round(box.right);
+      box.bottom = Math.round(box.bottom);
     }
   }
+
+  if (line.ascHeight) line.ascHeight *= across;
+  if (line.xHeight) line.xHeight *= across;
+
+  line.baseline[0] *= across / along;
+  line.baseline[1] *= across;
+  if (round) line.baseline[1] = Math.round(line.baseline[1]);
 }
 
 /**
- *
- * @param {OcrLine} line - The page to scale.
- * @param {number} scale - The scale factor.
+ * Scale a page's lines, paragraph boxes, graphic lines, table boxes, angle, and dimensions in place.
+ * @param {OcrPage} page
+ * @param {number} sx - Factor across the page.
+ * @param {number} [sy] - Factor down the page.
+ * @param {boolean} [round] - Round the boxes and baseline offsets of lines, words and characters to whole pixels.
  */
-function scaleLine(line, scale) {
-  line.bbox.left *= scale;
-  line.bbox.top *= scale;
-  line.bbox.right *= scale;
-  line.bbox.bottom *= scale;
-
-  for (const word of line.words) {
-    scaleWord(word, scale);
+function scalePage(page, sx, sy = sx, round = false) {
+  for (const line of page.lines) scaleLine(line, sx, sy, round);
+  for (const par of page.pars || []) {
+    if (par.lines.length > 0) par.bbox = calcBboxUnion(par.lines.map((line) => line.bbox));
   }
-
-  if (line.ascHeight) line.ascHeight *= scale;
-  if (line.xHeight) line.xHeight *= scale;
-
-  line.baseline[1] *= scale;
-}
-
-/**
- *
- * @param {OcrPage} page - The page to scale.
- * @param {number} scale - The scale factor.
- */
-function scalePage(page, scale) {
-  for (const line of page.lines) {
-    scaleLine(line, scale);
+  for (const graphicLine of page.graphicLines || []) {
+    graphicLine.y *= sy;
+    graphicLine.left *= sx;
+    graphicLine.right *= sx;
   }
+  for (const box of page.tableBoxes || []) {
+    box.left *= sx;
+    box.top *= sy;
+    box.right *= sx;
+    box.bottom *= sy;
+  }
+  if (sx !== sy) page.angle = Math.atan(Math.tan(page.angle * (Math.PI / 180)) * (sy / sx)) * (180 / Math.PI);
 
-  page.dims.width *= scale;
-  page.dims.height *= scale;
+  page.dims.width *= sx;
+  page.dims.height *= sy;
 }
 
 /**

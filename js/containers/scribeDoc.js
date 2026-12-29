@@ -124,7 +124,7 @@ function densePageArrays(doc) {
   const arrs = [...uniqueLayers(doc.ocrRaw)];
   arrs.push(doc.pageMetrics, doc.layoutRegions.pages, doc.layoutDataTables.pages, doc.annotations.pages, doc.contentEdits.pages);
   arrs.push(/** @type {Array<unknown>} */ (looseOf.get(doc.nativeText.pages)), /** @type {Array<unknown>} */ (looseOf.get(doc.fillShapes.pages)));
-  arrs.push(doc.truth.pages, doc.hocrSource.pages, doc.stampSources.pages, doc.markupSources.pages, doc._liftedAnnotTypes.pages);
+  arrs.push(doc.truth.pages, doc.hocrSource.pages, doc.ocrFileDims.pages, doc.stampSources.pages, doc.markupSources.pages, doc._liftedAnnotTypes.pages);
   if (Array.isArray(doc.vis)) arrs.push(doc.vis);
   if (Array.isArray(doc.ocrTiming)) arrs.push(doc.ocrTiming);
   if (Array.isArray(doc.convertPageWarn)) arrs.push(doc.convertPageWarn);
@@ -301,6 +301,7 @@ function snapshotPage(doc, i) {
     truth,
     // A copy gets fresh line and paragraph ids, which the source markup's placeholders would no longer name.
     hocrSource: null,
+    ocrFileDims: cloneAt(doc.ocrFileDims.pages) ?? null,
     srcDocId: doc.id,
     vis: cloneAt(doc.vis),
     ocrTiming: cloneAt(doc.ocrTiming),
@@ -1030,6 +1031,14 @@ export class ScribeDoc {
     this.hocrSource = { head: {}, pages: [] };
 
     /**
+     * Per page and layer name, the `[width, height]` in pixels of the file or result that produced the layer's text.
+     * Recorded only when that text was converted to the page-pixel frame, so hOCR and ALTO exports can write it back in those dimensions.
+     * Serialized only into the `.scribe` `session` block, so a default export omits it.
+     * @type {{pages: Array<?Record<string, [number, number]>>}}
+     */
+    this.ocrFileDims = { pages: [] };
+
+    /**
      * Characters recorded against Type 3 glyph outlines, keyed by the glyph's path hash.
      * The parser's `type3GlyphMappings` option and the PDF export use the same key.
      * Written through `setType3GlyphMappings`, which applies each change to the words in place.
@@ -1378,6 +1387,13 @@ export class ScribeDoc {
         values.set(this.annotations.pages, b.srcDocId === this.id || !Array.isArray(b.annotations) ? b.annotations : b.annotations.filter((a) => !(a.type === 'link' && a.dest)));
         values.set(this.contentEdits.pages, b.contentEdits ?? []);
         values.set(this.hocrSource.pages, b.hocrSource ?? null);
+        /** @type {Record<string, [number, number]>} */
+        const fileDims = {};
+        for (const name of Object.keys(slots)) {
+          const dims = b.ocrFileDims?.[name === this.pageStore.active ? b.active : name];
+          if (dims) fileDims[name] = dims;
+        }
+        values.set(this.ocrFileDims.pages, Object.keys(fileDims).length > 0 ? fileDims : null);
         values.set(this.stampSources.pages, b.stampSources ?? null);
         values.set(this.markupSources.pages, b.markupSources ?? null);
         values.set(this._liftedAnnotTypes.pages, b.liftedAnnotTypes ?? null);
@@ -1618,6 +1634,7 @@ export class ScribeDoc {
     this.nativeText.pages.length = 0;
     this.hocrSource.head = {};
     this.hocrSource.pages.length = 0;
+    this.ocrFileDims.pages.length = 0;
     this.type3GlyphMappings.clear();
     this.fillShapes.pages.length = 0;
     this.stampSources.pages.length = 0;

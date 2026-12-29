@@ -4,6 +4,7 @@ import {
 import scribe from '../../scribe.js';
 import { ASSETS_PATH, LANG_PATH } from './_paths.js';
 import { docPages } from './_pages.js';
+import { hocrAtScale } from './_scaledOcr.js';
 
 /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
 let doc;
@@ -43,6 +44,15 @@ describe('Check evaluate function.', () => {
     expect(evalStatsDoc.incorrect, 'only the words that differ in letters or digits count as incorrect').toBe(4);
     expect(evalStatsDoc.missed).toBe(0);
     expect(evalStatsDoc.extra).toBe(0);
+
+    const truthFile = `${ASSETS_PATH}/complaint_1.truth.hocr`;
+    const truthText = typeof process !== 'undefined' && process.versions?.node
+      ? await (await import('node:fs/promises')).readFile(truthFile, 'utf-8') : await (await fetch(truthFile)).text();
+    await doc.importFilesSupp([new File([hocrAtScale(truthText, 2)], 'complaint_1.truth.double.hocr')], 'Ground Truth at double size');
+    const statsDouble = scribe.utils.calcEvalStatsDoc((await doc.compareOCR('active', 'Ground Truth at double size')).metrics);
+    expect([statsDouble.total, statsDouble.correct, statsDouble.incorrect, statsDouble.missed, statsDouble.extra],
+      'a ground truth whose file has twice the pixel size of the page is compared at the file\'s scale, so its words are not found where the page has them')
+      .toEqual([654, 650, 4, 0, 0]);
 
     const truthWord = scribe.utils.ocr.getPageWords(doc.getPage(0, { layer: 'Ground Truth' })).find((w) => w.text === 'PageID');
     if (!truthWord) throw new Error('the ground truth no longer holds the word PageID');

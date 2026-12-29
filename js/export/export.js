@@ -28,7 +28,7 @@ import { writeMarkdownChunks } from './writeMarkdown.js';
 import ocr, { OcrPage, clonePage } from '../objects/ocrObjects.js';
 import { removeCircularRefsDataTables, removeCircularRefsRegions } from '../objects/layoutObjects.js';
 import { mayHaveBakedText, hasBrokenFontRun, isScanPage } from '../pdf/ocrPageSelection.js';
-import { bboxToPageSpace, upgradeTextMarkupRows } from '../addHighlights.js';
+import { bboxToPageSpace, scaleAnnotation, upgradeTextMarkupRows } from '../addHighlights.js';
 import { nativeTextForPage } from '../textEdits.js';
 import { splitOcrWord } from '../utils/ocrUtils.js';
 import { ImageWrapper, imageUtils } from '../objects/imageObjects.js';
@@ -276,6 +276,7 @@ export function scribeSegmentHeader(envelope, pageCount) {
     layoutDataTables: envelope.layoutDataTables,
     annotations: envelope.annotations,
     pageRotations: envelope.pageRotations,
+    pageDims: envelope.pageDims,
     outline: envelope.outline,
     inputData: envelope.inputData,
     session: envelope.session
@@ -312,6 +313,7 @@ function* scribeSegmentChunks(ocrPages, serializeOpts, envelope) {
   const fillShapes = envelope.session?.fillShapes || [];
   const truth = envelope.session?.truth || [];
   const hocrSourcePages = envelope.session?.hocrSource?.pages || [];
+  const ocrFileDims = envelope.session?.ocrFileDims || [];
   for (let i = 0; i < ocrPages.length; i++) {
     const page = ocrPages[i] ? pageForScribe(ocrPages[i], serializeOpts) : null;
     /** @type {Record<string, unknown>} */
@@ -321,6 +323,7 @@ function* scribeSegmentChunks(ocrPages, serializeOpts, envelope) {
       rec.fillShapes = fillShapes[i] ?? null;
       if (envelope.session.truth) rec.truth = truth[i] ?? null;
       rec.hocrSource = hocrSourcePages[i] ?? null;
+      if (ocrFileDims[i]) rec.ocrFileDims = ocrFileDims[i];
     }
     yield '\n';
     yield JSON.stringify(rec);
@@ -491,6 +494,7 @@ export function scribeEnvelope(doc, session, layerName, taken = null) {
     layoutDataTables: removeCircularRefsDataTables(doc.layoutDataTables.pages),
     annotations: doc.annotations.pages.map((rows) => (rows ? upgradeTextMarkupRows(rows, null, doc.fonts) : rows)),
     pageRotations: (doc.pageMetrics || []).map((pm) => pm?.rotation || 0),
+    pageDims: (doc.pageMetrics || []).map((pm) => (pm?.dims?.width > 0 && pm.dims.height > 0 ? [pm.dims.width, pm.dims.height] : null)),
     outline: outlineWithoutIds(doc.outline || []),
     inputData: {
       pdfType: doc.inputData.pdfType,
@@ -516,6 +520,7 @@ export function scribeEnvelope(doc, session, layerName, taken = null) {
         return extras ? extras.nativeText ?? {} : doc.nativeText.pages[n];
       }),
       hocrSource: hocrHead || (layerName && doc.hocrSource.pages.some((recs) => recs?.[layerName])) ? { head: hocrHead, pages: hocrPages } : undefined,
+      ocrFileDims: layerName && doc.ocrFileDims.pages.some((recs) => recs?.[layerName]) ? doc.ocrFileDims.pages.map((recs) => recs?.[layerName] ?? null) : undefined,
       fillText: collectFillTextRefs(doc),
       pageSourceIndices: taken ? taken.pageSourceIndices : (doc.pageMetrics || []).map((pm) => pm?.sourcePageN ?? null),
     };
@@ -836,12 +841,10 @@ async function* exportChunks(doc, format, options) {
       for (const i of pageArr) {
         const frame = doc.images.pageFrame(i);
         const pageSize = frame ? [frame.visualWidthPts, frame.visualHeightPts] : doc.inputData.pageStats?.[i]?.pageSize;
-        const dims = frame ? unroundedPageDims(doc.pageMetrics[i].dims, frame) : doc.pageMetrics[i].dims;
+        const dims = frame ? unroundedPageDims(frame) : doc.pageMetrics[i].dims;
         if (!pageSize || !(pageSize[0] > 0) || !(pageSize[1] > 0) || !(dims.width > 0) || !(dims.height > 0)) continue;
         const scale = pageSize[0] / dims.width;
         if (scale === 1) continue;
-        // Width and height ratios that disagree mean dims came from a coordinate frame other than the PDF page size.
-        if (Math.abs(pageSize[1] / dims.height / scale - 1) > 0.02) continue;
         pointScales.set(i, scale);
         scaledDims.set(i, dims);
       }
@@ -875,26 +878,8 @@ async function* exportChunks(doc, format, options) {
         const rows = annotationsExport[i]?.length ? upgradeTextMarkupRows(annotationsExport[i], ocrDownload[i], doc.fonts) : [];
         annotationsExport[i] = rows.map((annot) => {
           const scaled = structuredClone(annot);
-          if ('bbox' in scaled) {
-            scaled.bbox.left *= scale;
-            scaled.bbox.top *= scale;
-            scaled.bbox.right *= scale;
-            scaled.bbox.bottom *= scale;
-          }
-          if ('quadCorners' in scaled && scaled.quadCorners) {
-            for (const q of scaled.quadCorners) {
-              for (let k = 0; k < q.length; k++) q[k] *= scale;
-            }
-          }
-          if ('points' in scaled) {
-            for (let k = 0; k < scaled.points.length; k++) scaled.points[k] *= scale;
-          }
-          if ('vertices' in scaled) {
-            for (let k = 0; k < scaled.vertices.length; k++) scaled.vertices[k] *= scale;
-          }
-          if ('fontSize' in scaled) scaled.fontSize *= scale;
-          if ('borderWidth' in scaled && scaled.borderWidth) scaled.borderWidth *= scale;
-          // Scaling all four edges turns a note's 24 px UI box into a tiny PDF icon (5.76 pt at 300 DPI), so replace it with a 20 pt box at the scaled anchor.
+          scaleAnnotation(scaled, scale, scale);
+          // `scaleAnnotation` scales a note's anchor but leaves its box 24 px wide, so switch it to the 20 pt PDF icon box.
           if (scaled.type === 'text') scaled.bbox = textAnnotIconBox(scaled.bbox.left, scaled.bbox.top, doc.pageMetrics[i].rotation || 0);
           return scaled;
         });
@@ -1178,11 +1163,11 @@ async function* exportChunks(doc, format, options) {
         (i) => heldJson(doc.hocrSource.pages[i][ocrLayerName])),
     } : null;
     yield* writeHocrChunks({
-      ocrData: ocrDownload, pageArr, pageMetrics: doc.pageMetrics, hocrSource, doc,
+      ocrData: ocrDownload, pageArr, pageMetrics: doc.pageMetrics, hocrSource, fileDims: ocrLayerName ? doc.ocrFileDims.pages.map((recs) => recs?.[ocrLayerName] ?? null) : null, doc,
     });
   } else if (format === 'alto') {
     yield* writeAltoChunks({
-      ocrData: ocrDownload, pageArr, pageMetrics: doc.pageMetrics, doc,
+      ocrData: ocrDownload, pageArr, pageMetrics: doc.pageMetrics, fileDims: ocrLayerName ? doc.ocrFileDims.pages.map((recs) => recs?.[ocrLayerName] ?? null) : null, doc,
     });
   } else if (format === 'html') {
     const images = /** @type {Array<ImageWrapper>} */ ([]);

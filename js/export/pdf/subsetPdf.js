@@ -523,7 +523,7 @@ export async function rebuildPdfSubset({
 
       const pageInfo = pages[i];
       const pageObj = ocrArr?.[i];
-      const pixelDims = pageMetricsArr[i].dims ? unroundedPageDims(pageMetricsArr[i].dims, pageGeometry(pageInfo)) : undefined;
+      const pixelDims = pageMetricsArr[i].dims ? unroundedPageDims(pageGeometry(pageInfo)) : undefined;
       const pageAnnotations = annotationsPages[i] || [];
 
       // pixelDims is the rasterised CropBox region; scale and translate the overlay relative

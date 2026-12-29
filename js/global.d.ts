@@ -61,6 +61,12 @@ declare global {
         annotations: Annotation[][];
         pageRotations?: number[];
         /**
+         * Per-page `[width, height]` in pixels, or `null` for a page with no size.
+         * Every coordinate in the file is in pixels at these page dimensions.
+         * Absent from files saved by v0.20.0 and earlier.
+         */
+        pageDims?: Array<[number, number] | null>;
+        /**
          * Source PDF properties and import state recorded when opening the file.
          * Absent from files saved by v0.12.6 and earlier.
          */
@@ -743,6 +749,8 @@ declare global {
         hocrSource?: { head: ?Array<string>; pages: Array<?HocrSourcePage> };
         /** The segmented save's form of `hocrSource.head`. */
         hocrSourceHead?: ?Array<string>;
+        /** Per-page `[width, height]` in pixels of the file the saved text layer came from, or `null` when the layer was not converted to the page-pixel frame. */
+        ocrFileDims?: Array<[number, number] | null>;
     };
 
     /** One page's record of how the ground-truth process settled the page and its words. */

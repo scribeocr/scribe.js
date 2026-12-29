@@ -157,6 +157,8 @@ describe('insertParsedPage round-trips layout dataTables and restores circular r
 
   let doc;
   let wirePage;
+  /** @type {string} Serialized OCR page JSON before insertParsedPage restores circular references. */
+  let wireJson;
   let insertedTableId;
   let insertedColumnId;
 
@@ -181,11 +183,13 @@ describe('insertParsedPage round-trips layout dataTables and restores circular r
 
     doc = await scribe.openDocument([PDF_PATH]);
 
-    wirePage = JSON.parse(JSON.stringify(removeCircularRefsOcr([sourceDoc.getPage(TARGET_PAGE, { layer: engineName })])[0]));
+    wireJson = JSON.stringify(removeCircularRefsOcr([sourceDoc.getPage(TARGET_PAGE, { layer: engineName })])[0]);
+    wirePage = JSON.parse(wireJson);
     const wireTables = JSON.parse(JSON.stringify(removeCircularRefsDataTables([sourceTables])[0]));
     doc.insertParsedPage(TARGET_PAGE, wirePage, {
       engineName,
       dataTables: wireTables,
+      warn: { char: 'char_warning' },
     });
 
     await sourceDoc.close();
@@ -226,7 +230,7 @@ describe('insertParsedPage round-trips layout dataTables and restores circular r
 
     const replacing = makeTablesPage(TARGET_PAGE);
     doc.insertParsedPage(TARGET_PAGE, wirePage, { engineName, dataTables: replacing });
-    expect(doc.layoutDataTables.pages[TARGET_PAGE].tables[0].id, 'a table-bearing main result replaces a page\'s default tables instead of being silently discarded').toBe(replacing.tables[0].id);
+    expect(doc.layoutDataTables.pages[TARGET_PAGE].tables[0].id, 'a table-bearing result replaces a page\'s default tables instead of being silently discarded').toBe(replacing.tables[0].id);
 
     doc.layoutDataTables.pages[TARGET_PAGE].default = false;
     doc.insertParsedPage(TARGET_PAGE, wirePage, { engineName, dataTables: makeTablesPage(TARGET_PAGE) });
@@ -236,13 +240,14 @@ describe('insertParsedPage round-trips layout dataTables and restores circular r
     doc.insertParsedPage(TARGET_PAGE, wirePage, { engineName, dataTables: new LayoutDataTablePage(TARGET_PAGE) });
     expect(doc.layoutDataTables.pages[TARGET_PAGE].tables[0].id, 'a result with no tables never wipes a page\'s existing tables').toBe(replacing.tables[0].id);
 
-    doc.insertParsedPage(TARGET_PAGE, wirePage, { engineName, dataTables: makeTablesPage(TARGET_PAGE), mainData: false });
-    expect(doc.layoutDataTables.pages[TARGET_PAGE].tables[0].id, 'a supplemental (mainData: false) result does not replace existing tables').toBe(replacing.tables[0].id);
+    doc.insertParsedPage(TARGET_PAGE, wirePage, { engineName });
+    expect(doc.layoutDataTables.pages[TARGET_PAGE].tables[0].id, 'a result passed without tables leaves a page\'s existing tables in place').toBe(replacing.tables[0].id);
+    expect(doc.convertPageWarn[TARGET_PAGE], 'results passed without warnings leave a page\'s conversion warnings as they were').toEqual({ char: 'char_warning' });
 
     const EMPTY_PAGE = 1;
     const filling = makeTablesPage(EMPTY_PAGE);
-    doc.insertParsedPage(EMPTY_PAGE, wirePage, { engineName, dataTables: filling, mainData: false });
-    expect(doc.layoutDataTables.pages[EMPTY_PAGE].tables[0].id, 'a table-bearing result still fills an empty page regardless of mainData').toBe(filling.tables[0].id);
+    doc.insertParsedPage(EMPTY_PAGE, wirePage, { engineName, dataTables: filling });
+    expect(doc.layoutDataTables.pages[EMPTY_PAGE].tables[0].id, 'a table-bearing result fills a page that has no tables').toBe(filling.tables[0].id);
 
     const regionPage = doc.layoutRegions.pages[TARGET_PAGE];
     const snap = doc.docHistory.snapshotLayout(doc, [TARGET_PAGE]);
@@ -254,6 +259,66 @@ describe('insertParsedPage round-trips layout dataTables and restores circular r
     const afterRegion = makeTablesPage(TARGET_PAGE);
     doc.insertParsedPage(TARGET_PAGE, wirePage, { engineName, dataTables: afterRegion });
     expect(doc.layoutDataTables.pages[TARGET_PAGE].tables[0].id, 'a table-bearing result still replaces the default tables of a page on which only a region was drawn').toBe(afterRegion.tables[0].id);
+  });
+
+  test('A page of twice the pixel size is stored at the page\'s scale with its tables, and the page keeps its size and its marks', () => {
+    const size = { width: 1889, height: 2942 };
+    const markBox = {
+      left: 242, top: 183, right: 318, bottom: 216,
+    };
+    doc.addRedactions([{ page: TARGET_PAGE, bbox: { ...markBox } }]);
+
+    const twice = JSON.parse(wireJson);
+    const sides = /** @type {const} */ (['left', 'top', 'right', 'bottom']);
+    twice.dims = { width: twice.dims.width * 2, height: twice.dims.height * 2 };
+    for (const line of twice.lines) {
+      for (const item of [line, ...line.words]) for (const side of sides) item.bbox[side] *= 2;
+      line.baseline[1] *= 2;
+      line.ascHeight *= 2;
+    }
+    for (const par of twice.pars) for (const side of sides) par.bbox[side] *= 2;
+    const tablesPage = new LayoutDataTablePage(TARGET_PAGE);
+    const table = new LayoutDataTable(tablesPage);
+    table.boxes.push(new LayoutDataColumn({
+      left: 20, top: 40, right: 200, bottom: 400,
+    }, table));
+    table.rowBounds = [120, 400];
+    table.title = {
+      text: 'Twice',
+      bbox: {
+        left: 20, top: 10, right: 200, bottom: 36,
+      },
+    };
+    tablesPage.tables.push(table);
+
+    doc.insertParsedPage(TARGET_PAGE, twice, { engineName, dataTables: tablesPage });
+
+    const stored = doc.getPage(TARGET_PAGE, { layer: engineName });
+    expect([doc.pageMetrics[TARGET_PAGE].dims, stored.dims, twice.dims],
+      'a page of twice the pixel size changed the size of the page it was inserted on, or kept its own size in the text layer or in the caller\'s object').toEqual([size, size, size]);
+    expect([stored.lines[0].words[0].bbox, stored.lines[0].bbox, stored.lines[0].baseline, stored.lines[0].ascHeight, stored.pars[0].bbox],
+      'the words, lines and paragraphs of a page of twice the pixel size are not stored at the scale of the page they were inserted on')
+      .toEqual([markBox, markBox, [0, -11], 22, markBox]);
+    const stayed = doc.annotations.pages[TARGET_PAGE].filter((a) => a.type === 'redact').map((a) => a.bbox);
+    expect(stayed, 'a redaction mark drawn over a word no longer covers it once a page of twice the pixel size is inserted').toEqual([markBox]);
+    const tableStored = doc.layoutDataTables.pages[TARGET_PAGE].tables[0];
+    expect([tableStored.boxes[0].coords, tableStored.rowBounds, tableStored.title?.bbox], 'the tables passed with a page of twice the pixel size are not stored at the scale of the page').toEqual([{
+      left: 10, top: 20, right: 100, bottom: 200,
+    }, [60, 200], {
+      left: 10, top: 5, right: 100, bottom: 18,
+    }]);
+  });
+
+  test('A supplemental file with tables of its own leaves a page\'s tables and conversion warnings as they are, and gives its tables to a page that has none', async () => {
+    const FREE_PAGE = 3;
+    const kept = doc.layoutDataTables.pages[TARGET_PAGE].tables.map((table) => table.id);
+
+    await doc.importFilesSupp([`${ASSETS_PATH}/border_patrol_tables.abbyy.xml`], 'Supplemental');
+
+    expect(doc.layoutDataTables.pages[TARGET_PAGE].tables.map((table) => table.id), 'a supplemental file replaced the tables of a page that already had some').toEqual(kept);
+    expect(doc.layoutDataTables.pages[FREE_PAGE].tables.map((table) => [table.detectionMethod, table.boxes.length]),
+      'a supplemental file\'s table was not stored on a page that had no tables').toEqual([['abbyy', 5]]);
+    expect([doc.convertPageWarn[TARGET_PAGE], doc.convertPageWarn[FREE_PAGE]], 'a supplemental file wrote conversion warnings').toEqual([{ char: 'char_warning' }, undefined]);
   });
 
   afterAll(async () => {
@@ -302,7 +367,7 @@ describe('setActive=false leaves the active layer untouched.', () => {
   });
 });
 
-describe('mainData=false skips pageMetrics and convertPageWarn writes.', () => {
+describe('Omitting warn leaves convertPageWarn unwritten, and pageMetrics stay as they were.', () => {
   const engineName = 'Secondary Engine';
   const FixtureModel = makeFixtureModel(engineName, 'google_vision');
 
@@ -325,11 +390,7 @@ describe('mainData=false skips pageMetrics and convertPageWarn writes.', () => {
 
     for (let n = 0; n < PAGE_COUNT; n++) {
       const wirePage = JSON.parse(JSON.stringify(removeCircularRefsOcr([sourceDoc.getPage(n, { layer: engineName })])[0]));
-      doc.insertParsedPage(n, wirePage, {
-        engineName,
-        mainData: false,
-        warn: { ignored: 'should-not-write' },
-      });
+      doc.insertParsedPage(n, wirePage, { engineName });
     }
 
     await sourceDoc.close();

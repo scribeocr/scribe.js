@@ -25,6 +25,7 @@ import { orientedJpeg } from './_exifJpeg.js';
 import { NO_PARAGRAPH_FAULTS, paragraphFaults, strayFields } from './_ocrFields.js';
 import { docPages, expectSamePage } from './_pages.js';
 import { docxPart } from './_docx.js';
+import { hocrAtScale } from './_scaledOcr.js';
 
 /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
 let doc;
@@ -545,6 +546,7 @@ describe('Check export for .pdf files.', () => {
     expect(shapeText, 'a highlight reply sits in a 20 pt box at the highlight\'s top-left corner, as Acrobat places one')
       .toContain('/Subtype /Text /Rect [71.75999999999999 757.7344 91.75999999999999 777.7344] /IRT ');
 
+    const ownHocr = /** @type {string} */ (await doc.exportData('hocr'));
     await doc.clear();
 
     doc = await scribe.openDocument({ pdfFiles: [new Uint8Array(pdfBytes).buffer] });
@@ -629,9 +631,9 @@ describe('Check export for .pdf files.', () => {
     expect(noteReplies[0].text, 'note reply text survives').toBe('The exhibits use the 2019 template.');
 
     const besideOcr = await scribe.openDocument({
-      pdfFiles: [new Uint8Array(/** @type {ArrayBuffer} */ (pdfBytes)).buffer], ocrFiles: [`${ASSETS_PATH}/scribe_test_pdf1.abbyy.xml`],
+      pdfFiles: [new Uint8Array(/** @type {ArrayBuffer} */ (pdfBytes)).buffer], ocrFiles: [new TextEncoder().encode(hocrAtScale(ownHocr, 0.5)).buffer],
     }, { skipFontOpt: true });
-    expect(besideOcr.pageMetrics[0].dims, 'a PDF page did not take the size of the OCR file\'s page, so the checks below see no rescaling').toEqual({ width: 1181, height: 2046 });
+    expect(besideOcr.pageMetrics[0].dims, 'a PDF page took the size of the page of an OCR file opened beside it').toEqual({ width: 2550, height: 3300 });
     /** @type {Record<string, Array<number>>} */
     const besideOcrCorners = {};
     for (const a of besideOcr.annotations.pages[0]) {
@@ -642,21 +644,21 @@ describe('Check export for .pdf files.', () => {
       else corners = [a.bbox.left, a.bbox.top, a.bbox.right, a.bbox.bottom];
       besideOcrCorners[a.type ?? 'highlight'] = corners.map((v) => Math.round(v * 10) / 10);
     }
-    expect(besideOcrCorners, 'an annotation of the PDF is not where the PDF has it on a page that takes an OCR file\'s size, or the note\'s box is not 24 px square').toEqual({
-      highlight: [183.4, 36.9, 997.6, 36.9, 183.4, 61.9, 997.6, 61.9],
-      underline: [138.9, 336.3, 1041.6, 336.3, 138.9, 361.3, 1041.6, 361.3],
-      strikeout: [138.9, 478, 577.1, 478, 138.9, 504.1, 577.1, 504.1],
-      freetext: [46.3, 31, 185.3, 49.6],
-      text: [231.6, 310, 255.6, 334],
-      square: [92.6, 155, 555.8, 403],
-      circle: [648.4, 155, 972.6, 589],
-      line: [92.6, 682, 1065.2, 682],
-      polygon: [208.4, 868, 625.2, 868, 416.8, 1333],
+    expect(besideOcrCorners, 'an annotation of the PDF is not where the PDF has it once an OCR file of another pixel size is opened beside it, or the note\'s box is not 24 px square').toEqual({
+      highlight: [396, 59.4, 2154, 59.4, 396, 99.8, 2154, 99.8],
+      underline: [300, 542.4, 2249, 542.4, 300, 582.8, 2249, 582.8],
+      strikeout: [300, 771, 1246, 771, 300, 813, 1246, 813],
+      freetext: [100, 50, 400, 80],
+      text: [500, 500, 524, 524],
+      square: [200, 250, 1200, 650],
+      circle: [1400, 250, 2100, 950],
+      line: [200, 1100, 2300, 1100],
+      polygon: [450, 1400, 1350, 1400, 900, 2150],
     });
     const besideOcrText = /** @type {AnnotationFreeText} */ (besideOcr.annotations.pages[0].find((a) => a.type === 'freetext'));
     const besideOcrSquare = /** @type {AnnotationShapeStyle} */ (besideOcr.annotations.pages[0].find((a) => a.type === 'square'));
     expect([besideOcrText.fontSize, besideOcrSquare.borderWidth ?? 0].map((v) => Math.round(v * 100) / 100),
-      'the text box\'s font size or the rectangle\'s stroke did not follow the page\'s height from 3300 px to 2046').toEqual([5.58, 3.72]);
+      'the text box\'s font size or the rectangle\'s stroke changed when an OCR file of another pixel size was opened beside the PDF').toEqual([9, 6]);
     await besideOcr.close();
 
     // Acrobat writes a follow-up as a reply to a reply, a nesting our own export never emits.
@@ -2412,6 +2414,7 @@ describe('Check native text line deletion and replacement survive .scribe persis
     const olderProject = JSON.parse(/** @type {string} */ (await srcDoc.exportData('scribe', { compressScribe: false, scribeSession: true, includeCharBoxesScribe: false })));
     delete olderProject.outline;
     delete olderProject.pageRotations;
+    delete olderProject.pageDims;
     delete olderProject.inputData.liftedAnnotationTypes;
     for (const page of olderProject.ocr) {
       delete page.tableBoxes;
@@ -2458,7 +2461,7 @@ describe('Check native text line deletion and replacement survive .scribe persis
 
   test('Standard .scribe carries no app session data while the session save carries it all', () => {
     expect(Object.keys(standardObj).sort(), 'the standard .scribe export grew an undocumented top-level field')
-      .toEqual(['annotations', 'fontState', 'inputData', 'layoutDataTables', 'layoutRegions', 'ocr', 'outline', 'pageRotations']);
+      .toEqual(['annotations', 'fontState', 'inputData', 'layoutDataTables', 'layoutRegions', 'ocr', 'outline', 'pageDims', 'pageRotations']);
     expect(sessionObj.session?.v, 'the session block is missing from a session save').toBe(1);
     expect(sessionObj.session?.pageSourceIndices, 'page source indices are missing from the session block').toEqual([null, null, null]);
     expect(sessionObj.session?.contentEdits?.[0]?.length, 'edit records are missing from the session block').toBe(3);
