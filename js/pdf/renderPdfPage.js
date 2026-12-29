@@ -2085,7 +2085,7 @@ function applyFormTransform(op, composedBase) {
  * @param {ObjectCache} objCache
  * @param {Map<string, object>} fonts - Font map for parsing nested form streams
  * @param {Map<string, string>} registeredFontNames
- * @param {string} [prefix=''] - key prefix for nested lookups
+ * @param {string} [prefix=''] - Slash-terminated name path of the enclosing form (empty at the page level).
  * @param {number} [pageIndex=0]
  * @param {Set<string>} [symbolFontTags]
  * @param {Set<string>} [cidPUATags]
@@ -2102,6 +2102,9 @@ function applyFormTransform(op, composedBase) {
  * @param {{nextId: number, registry: Map<number, TransparencyGroupAttrs>}|null} [groupContext]
  * @param {number|null} [currentGroupId]
  * @param {?Array<TextPatch>} [textPatches]
+ * @param {string} [scope=prefix] - Key prefix in `images` and `forms` for XObjects referenced by `imageOps`.
+ *   When a form has no /Resources dictionary, it inherits its enclosing scope, so `scope` is shorter than `prefix`.
+ * @param {ReadonlyArray<string>} [openNames] - Form names in `scope` currently being expanded, skipped to prevent cyclic references.
  * @returns {Promise<Array<DrawOp>>}
  */
 async function flattenDrawOps(
@@ -2113,6 +2116,7 @@ async function flattenDrawOps(
   inheritedFillAlpha = 1, inheritedStrokeAlpha = 1,
   groupContext = null, currentGroupId = null,
   textPatches = null,
+  scope = prefix, openNames = [],
 ) {
   /** @type {Array<DrawOp>} */
   const flattened = [];
@@ -2123,14 +2127,16 @@ async function flattenDrawOps(
   if (callCount > 100000) return flattened;
 
   for (const op of imageOps) {
+    if (openNames.includes(op.name)) continue;
     const fullName = prefix + op.name;
+    const scopedName = scope + op.name;
 
-    if (images.has(fullName)) {
+    if (images.has(scopedName)) {
       // The fields and their order are those of the parser's image op, so image ops keep one hidden class.
       /** @type {ImageDrawOp} */
       const imgOp = {
         type: 'image',
-        name: fullName,
+        name: scopedName,
         ctm: op.ctm,
         fillAlpha: op.fillAlpha,
         strokeAlpha: op.strokeAlpha,
@@ -2154,7 +2160,7 @@ async function flattenDrawOps(
       continue;
     }
 
-    const formInfo = forms.get(fullName);
+    const formInfo = forms.get(scopedName);
     if (!formInfo) continue;
 
     const formObjText = objCache.getObjectText(formInfo.objNum);
@@ -2301,6 +2307,7 @@ async function flattenDrawOps(
 
       cached = {
         formImagesResult,
+        inheritsXObjects: formImagesResult.images.size === 0 && formImagesResult.forms.size === 0 && !/\/Resources[\s<]/.test(formObjText),
         rawFormDrawOps,
         effectiveFonts: effectiveFonts2,
         effectiveRegistered: effectiveRegistered2,
@@ -2330,23 +2337,6 @@ async function flattenDrawOps(
       forms.set(`${fullName}/${name}`, info);
     }
 
-    if (cached.formImagesResult.images.size === 0
-      && cached.formImagesResult.forms.size === 0
-      && !/\/Resources[\s<]/.test(formObjText)) {
-      for (const [name, info] of [...images]) {
-        const relName = prefix ? (name.startsWith(prefix) ? name.substring(prefix.length) : null) : name;
-        if (relName && !relName.includes('/') && relName !== fullName.substring(prefix.length)) {
-          images.set(`${fullName}/${relName}`, info);
-        }
-      }
-      for (const [name, info] of [...forms]) {
-        const relName = prefix ? (name.startsWith(prefix) ? name.substring(prefix.length) : null) : name;
-        if (relName && !relName.includes('/') && relName !== fullName.substring(prefix.length)) {
-          forms.set(`${fullName}/${relName}`, info);
-        }
-      }
-    }
-
     const effectiveFonts = cached.effectiveFonts;
     const effectiveRegistered = cached.effectiveRegistered;
     const effectiveExtGStates = cached.effectiveExtGStates;
@@ -2355,6 +2345,8 @@ async function flattenDrawOps(
     const effectiveRaw = cached.effectiveRaw || rawCharCodeTags;
     const effectiveCidCollisionMap = cached.effectiveCidCollisionMap || cidCollisionMap;
     const innerPrefix = `${fullName}/`;
+    const innerScope = cached.inheritsXObjects ? scope : innerPrefix;
+    const innerOpenNames = cached.inheritsXObjects ? [...openNames, op.name] : [];
     let formGroupId = null;
     // Isolating a trivial composite (Normal, alpha 1, no mask) to a transparent canvas and source-over'ing back draws identically.
     // It also breaks child blends that depend on the backdrop (Multiply, Darken), so isolation is gated on a non-trivial composite.
@@ -2402,6 +2394,7 @@ async function flattenDrawOps(
           formInheritedFillAlpha, formInheritedStrokeAlpha,
           groupContext, innerGroupId,
           textPatches,
+          innerScope, innerOpenNames,
         );
         // applyFormTransform below re-composes each returned content op with composedBase, but a group's SMask lives in the registry rather than on an op, so it never reaches one.
         if (groupContext) {

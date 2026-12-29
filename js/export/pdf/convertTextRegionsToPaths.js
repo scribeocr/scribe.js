@@ -496,7 +496,7 @@ function codeToHex(code, numBytes) {
  *   redactBboxes?: Array<[number, number, number, number]> | null,
  *   redactFrame?: import('../../pdf/pageGeometry.js').RedactFrame | null,
  *   inkBox?: ((fontNum: number, code: number, advEm: number) => (?[number, number, number, number] | 'empty')) | null,
- *   formPatchActive?: boolean, markedContentProps?: Map<string, string> | null,
+ *   formPatchPaths?: ReadonlyArray<string>, markedContentProps?: Map<string, string> | null,
  *   initialLineWidth?: number | null, initialDashActive?: boolean, initialMiterLimit?: number | null,
  *   extGStates?: Map<string, {lw?: number, dash?: boolean, ml?: number}> | null,
  *   initialTextState?: {tc: number, tw: number, tz: number, tl: number, tr: number, ts: number} | null,
@@ -507,6 +507,7 @@ function codeToHex(code, numBytes) {
  *   - `parentXobjects`: in-scope Form XObject names -> objNum, used to identify Do calls that target a Form XObject for recursive conversion.
  *     Records appear in `formInvocations` on the return value.
  *   - `targetFontNums`: numbers of the fonts whose glyphs are always converted (broken-Type3 fonts), independent of `bboxes`.
+ *   - `formPatchPaths`: name paths, relative to this stream, of the Form XObjects that text edits patch.
  *   - `initialLineWidth`/`initialDashActive`/`initialMiterLimit`: pen state at stream start.
  *     Page streams start from the spec defaults (1 / false / 10).
  *     A recursed form inherits its caller's state as recorded at the Do site, with null meaning unknown (Tr 1/2 shows then stay verbatim).
@@ -525,6 +526,8 @@ function codeToHex(code, numBytes) {
  *   verbatimImageNames: Set<string>, imageDeleteDroppedNames: Set<string>,
  *   imageDeleteKeptNames: Set<string>, imageDeleteDroppedObjNums: Set<number>, finalCtm: number[] }
  *   | { ok: false, reason: string }}
+ *   `text` contains the provisional form aliases listed in `formInvocations`, which the caller must replace with final form names.
+ *   `changed` does not count those aliases.
  *
  * @typedef {{ fontNum: number, widths: Map<number, number>, defaultWidth: number, ascent: number, descent: number,
  *   verticalMode: boolean, vertical: ?import('../../pdf/fonts/parsePdfFonts.js').VerticalMetrics, codespaceRanges: ReadonlyArray<{bytes: number, low: number, high: number}> | null,
@@ -548,9 +551,10 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
   const inkBox = opts.inkBox || (() => null);
   const imageDeletes = opts.imageDeletes && opts.imageDeletes.length > 0 ? opts.imageDeletes : null;
   const pathDeletes = opts.pathDeletes && opts.pathDeletes.length > 0 ? opts.pathDeletes : null;
-  // A text-edit patch targets a Form XObject below this stream, so every placement is aliased and recursed into like a redacted one.
-  const formPatchActive = !!opts.formPatchActive;
+  const formPatchPaths = opts.formPatchPaths || [];
   const textDropActive = redactActive;
+  // Text edits alone only need separate aliases for placements along `formPatchPaths`, whereas converting regions in `bboxes` can affect any placement.
+  const aliasAllForms = textDropActive || !!imageDeletes || !!pathDeletes || (formPatchPaths.length > 0 && bboxes.length > 0);
   const markedContentProps = opts.markedContentProps || null;
   const commentGlyphs = !!opts.humanReadable;
   // Redaction and path deletion always tokenize, since they must see vector path ops, which this regex deliberately ignores.
@@ -994,6 +998,9 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
 
   /** @type {Map<string, string>} */
   const redactFormAliases = new Map();
+  const formNames = parentXobjects ? `/${[...parentXobjects.keys()].join('/')}` : '';
+  let formAliasPrefix = 'ScrRdF';
+  while (streamText.includes(`/${formAliasPrefix}`) || formNames.includes(`/${formAliasPrefix}`)) formAliasPrefix += '_';
   // Image invocations whose placed rect crosses a redact rect, aliased for in-place pixel redaction.
   /** @type {Array<ImageInvocation>} */
   const imageInvocations = [];
@@ -1580,17 +1587,16 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
           if (typeof formObjNum === 'number') {
             // The same form placed at several CTMs may intersect a rect at only one placement, so recursing once per name would bake that placement's rewrite into all of them.
             let alias = null;
-            if (textDropActive || imageDeletes || pathDeletes || formPatchActive) {
+            if (aliasAllForms || formPatchPaths.some((p) => p === nameTok.value || p.startsWith(`${nameTok.value}/`))) {
               // Key on `clipBox` because `sh` fills inside the form depend on the enclosing clip.
               // Key on `fillPattern` because it controls whether a rectangle fill inside the form is cut or dropped.
               const key = `${nameTok.value}\u0000${ctm.join(' ')}${redactActive && clipBox ? `\u0000${clipBox.join(' ')}` : ''}${redactActive && fillPattern ? '\u0000P' : ''}`;
               alias = redactFormAliases.get(key);
               if (!alias) {
-                alias = `ScrRdF${redactFormAliases.size}`;
+                alias = `${formAliasPrefix}${redactFormAliases.size}`;
                 redactFormAliases.set(key, alias);
               }
               operandBuf[operandBuf.length - 1] = { type: 'name', value: alias };
-              changed = true;
             }
             formInvocations.push({
               name: nameTok.value,
@@ -2117,7 +2123,7 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
 
   return {
     ok: true,
-    text: changed ? out.join('') : streamText,
+    text: changed || formInvocations.some((inv) => inv.alias) ? out.join('') : streamText,
     changed,
     usedXobj,
     skipped,
@@ -2131,6 +2137,49 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
     imageDeleteDroppedObjNums,
     finalCtm: ctm,
   };
+}
+
+/**
+ * Replace provisional Form XObject aliases in a rewritten stream with their final resource names.
+ * Unchanged forms revert to their original name.
+ * Placements of the same original name that map to the same cloned object share one alias.
+ *
+ * @param {Extract<ReturnType<typeof rewritePageContentForRegions>, { ok: true }>} smResult
+ * @param {Map<string, number>} objNumByAlias - Final form object number for each provisional alias.
+ * @returns {{ text: string, clones: Map<string, number>, replacedNames: Set<string> }}
+ *   `clones` maps each surviving alias in `text` to its cloned object number.
+ *   `replacedNames` lists original names that no placement kept.
+ */
+function resolveFormAliases(smResult, objNumByAlias) {
+  /** @type {Map<string, number>} */
+  const clones = new Map();
+  /** @type {Set<string>} */
+  const replacedNames = new Set();
+  /** @type {Set<string>} */
+  const keptNames = new Set();
+  /** @type {Map<string, string>} */
+  const finalNames = new Map();
+  /** @type {Map<string, string>} */
+  const sharedAliases = new Map();
+  for (const inv of smResult.formInvocations) {
+    if (!inv.alias || finalNames.has(inv.alias)) continue;
+    const objNum = /** @type {number} */ (objNumByAlias.get(inv.alias));
+    if (objNum === inv.formObjNum) {
+      finalNames.set(inv.alias, inv.name);
+      keptNames.add(inv.name);
+      continue;
+    }
+    const key = `${objNum} ${inv.name}`;
+    const shared = sharedAliases.get(key) || inv.alias;
+    sharedAliases.set(key, shared);
+    clones.set(shared, objNum);
+    finalNames.set(inv.alias, shared);
+    replacedNames.add(inv.name);
+  }
+  for (const name of keptNames) replacedNames.delete(name);
+  const text = finalNames.size === 0 ? smResult.text
+    : smResult.text.replace(/\/([^\s/<>[\]()]+)(?=\s+Do(?![^\s]))/g, (token, name) => (finalNames.has(name) ? `/${finalNames.get(name)}` : token));
+  return { text, clones, replacedNames };
 }
 
 /**
@@ -3262,8 +3311,9 @@ async function rewriteFormContentForRegions({
   /** @type {TextPatchStream} */
   const formStream = { kind: 'form', path: formPath };
   const formPatched = textPatchesTarget(textPatches, formStream);
-  const formPatchActive = !!textPatches && textPatches.some((r) => r.stream.kind === 'form' && r.stream.path.startsWith(`${formPath}/`));
-  const editActive = formPatched || formPatchActive;
+  const formPatchPaths = [...new Set((textPatches || []).flatMap((r) => (
+    r.stream.kind === 'form' && r.stream.path.startsWith(`${formPath}/`) ? [r.stream.path.slice(formPath.length + 1)] : [])))];
+  const editActive = formPatched || formPatchPaths.length > 0;
   const imageDeleteActive = !!(imageDeletes && imageDeletes.length > 0);
   const pathDeleteActive = !!(pathDeletes && pathDeletes.length > 0);
   if (state.inProgress.has(formObjNum)) {
@@ -3362,7 +3412,7 @@ async function rewriteFormContentForRegions({
       inkBox,
       imageDeletes,
       pathDeletes,
-      formPatchActive,
+      formPatchPaths,
       initialLineWidth,
       initialDashActive,
       initialMiterLimit,
@@ -3385,7 +3435,8 @@ async function rewriteFormContentForRegions({
     }
 
     /** @type {Map<string, number>} */
-    const nestedFormClones = new Map();
+    let nestedFormClones = new Map();
+    let rewrittenText = smResult.text;
     const skipped = smResult.skipped.slice();
     const { removed } = smResult;
     for (const r of removed) r.stream = formPath;
@@ -3395,11 +3446,10 @@ async function rewriteFormContentForRegions({
     let nestedRedactedNames = null;
     if (redactActive || editActive || imageDeleteActive || pathDeleteActive) {
       // Per-site recursion, mirroring convertSinglePageForRegions (see the Do aliasing).
-      nestedRedactedNames = new Set();
+      /** @type {Map<string, number>} */
+      const objNumByAlias = new Map();
       for (const inv of smResult.formInvocations) {
-        if (!inv.alias) continue;
-        nestedRedactedNames.add(inv.name);
-        if (nestedFormClones.has(inv.alias)) continue;
+        if (!inv.alias || objNumByAlias.has(inv.alias)) continue;
         const r = await rewriteFormContentForRegions({
           formObjNum: inv.formObjNum,
           ctm: inv.ctm,
@@ -3433,8 +3483,9 @@ async function rewriteFormContentForRegions({
         if (r.skipped && r.skipped.length > 0) skipped.push(...r.skipped);
         for (const x of r.removed) removed.push(x);
         if (r.deletedImageObjNums) for (const o of r.deletedImageObjNums) deletedImageObjNums.add(o);
-        nestedFormClones.set(inv.alias, r.cloneObjNum);
+        objNumByAlias.set(inv.alias, r.cloneObjNum);
       }
+      ({ text: rewrittenText, clones: nestedFormClones, replacedNames: nestedRedactedNames } = resolveFormAliases(smResult, objNumByAlias));
       for (const name of smResult.imageDeleteDroppedNames || []) {
         if (!(smResult.imageDeleteKeptNames && smResult.imageDeleteKeptNames.has(name))) nestedRedactedNames.add(name);
       }
@@ -3459,11 +3510,13 @@ async function rewriteFormContentForRegions({
           resourcesText: effectiveResources,
         });
       }
-    } else {
+    }
+    if (bboxes.length > 0 || targetFontNums) {
       // One recursion per form name, like the first-ctm-wins dedup.
       // Pen state baked into the shared clone's `w` values would be a rendering error if invocations disagree, so disagreement degrades it to unknown.
       const invByName = new Map();
       for (const inv of smResult.formInvocations) {
+        if (inv.alias) continue;
         const prev = invByName.get(inv.name);
         if (!prev) {
           invByName.set(inv.name, {
@@ -3511,7 +3564,7 @@ async function rewriteFormContentForRegions({
     /** @type {Map<string, number>} */
     const perGlyphEntries = new Map();
 
-    const cloneText = smResult.changed ? smResult.text : streamText;
+    const cloneText = smResult.changed || nestedFormClones.size > 0 ? rewrittenText : streamText;
     const dedupKey = makeCloneDedupKey(formObjNum, cloneText, perGlyphEntries, nestedFormClones);
     const cached = state.formCloneByKey.get(dedupKey);
     if (cached != null) {
@@ -3582,8 +3635,8 @@ export async function convertSinglePageForRegions({
   convertBrokenType3ToPaths = false, redactBboxes = null, redactFrame = null, imageDeletes = null, pathDeletes = null, textPatches = null, editFontRefs = null, reportOnly = false,
 }) {
   const redactActive = !!(redactBboxes && redactBboxes.length > 0);
-  const formPatchActive = !!textPatches && textPatches.some((r) => r.stream.kind === 'form');
-  const editActive = formPatchActive;
+  const formPatchPaths = [...new Set((textPatches || []).flatMap((r) => (r.stream.kind === 'form' ? [r.stream.path] : [])))];
+  const editActive = formPatchPaths.length > 0;
   const imageDeleteActive = !!(imageDeletes && imageDeletes.length > 0);
   const pathDeleteActive = !!(pathDeletes && pathDeletes.length > 0);
   // Bbox-driven conversion needs at least one region.
@@ -3662,7 +3715,7 @@ export async function convertSinglePageForRegions({
     inkBox,
     imageDeletes,
     pathDeletes,
-    formPatchActive,
+    formPatchPaths,
     extGStates: parseExtGStates(pageResourcesText, objCache),
     markedContentProps: parseMarkedContentProps(pageResourcesText, objCache),
     hiddenOCMCNames: offOCGs.size > 0 ? parseHiddenOCMCNames(pageObjText, objCache, offOCGs) : null,
@@ -3678,7 +3731,8 @@ export async function convertSinglePageForRegions({
   }
 
   /** @type {Map<string, number>} */
-  const formClones = new Map();
+  let formClones = new Map();
+  let pageText = smResult.text;
   const skipped = smResult.skipped.slice();
   const { removed } = smResult;
   for (const r of removed) r.stream = '';
@@ -3689,13 +3743,10 @@ export async function convertSinglePageForRegions({
   /** @type {?Set<string>} */
   let redactedFormNames = null;
   if (redactActive || editActive || imageDeleteActive || pathDeleteActive) {
-    // Per-site recursion (see the aliasing at the Do handler): each invocation carries its own CTM, and its alias resolves to that site's clone or to the original when nothing changed.
-    // Content-hash dedup in the clone cache collapses sites whose rewrites are identical.
-    redactedFormNames = new Set();
+    /** @type {Map<string, number>} */
+    const objNumByAlias = new Map();
     for (const inv of smResult.formInvocations) {
-      if (!inv.alias) continue;
-      redactedFormNames.add(inv.name);
-      if (formClones.has(inv.alias)) continue;
+      if (!inv.alias || objNumByAlias.has(inv.alias)) continue;
       const r = await rewriteFormContentForRegions({
         formObjNum: inv.formObjNum,
         ctm: inv.ctm,
@@ -3729,8 +3780,9 @@ export async function convertSinglePageForRegions({
       if (r.skipped && r.skipped.length > 0) skipped.push(...r.skipped);
       for (const x of r.removed) removed.push(x);
       if (r.deletedImageObjNums) for (const o of r.deletedImageObjNums) deletedImageObjNums.add(o);
-      formClones.set(inv.alias, r.cloneObjNum);
+      objNumByAlias.set(inv.alias, r.cloneObjNum);
     }
+    ({ text: pageText, clones: formClones, replacedNames: redactedFormNames } = resolveFormAliases(smResult, objNumByAlias));
     for (const name of smResult.imageDeleteDroppedNames || []) {
       if (!(smResult.imageDeleteKeptNames && smResult.imageDeleteKeptNames.has(name))) {
         redactedFormNames.add(name);
@@ -3758,11 +3810,13 @@ export async function convertSinglePageForRegions({
         resourcesText: pageResourcesText,
       });
     }
-  } else {
+  }
+  if (safeBboxes.length > 0 || targetFontNums) {
     // One recursion per form name (first-ctm-wins).
     // Pen state baked into the shared clone's `w` values would be a rendering error if invocations disagree, so disagreement degrades it to unknown.
     const invByName = new Map();
     for (const inv of smResult.formInvocations) {
+      if (inv.alias) continue;
       const prev = invByName.get(inv.name);
       if (!prev) {
         invByName.set(inv.name, {
@@ -3799,8 +3853,6 @@ export async function convertSinglePageForRegions({
       }
     }
   }
-
-  const pageText = smResult.changed ? smResult.text : streamText;
 
   if (!smResult.changed && formClones.size === 0) {
     return { changed: false, skipped, removed };
