@@ -2187,7 +2187,7 @@ export class ScribeDoc {
     const pm = this.pageMetrics[n];
     if (!dims || !pm) return [];
     const scheduler = await this.images.resolveSource(pm).getScheduler();
-    const annotations = await scheduler.parsePdfPageAnnotations({ pageIndex: pm.sourcePageN ?? n, dpi: 300 * Math.min(dims.width, 3500) / dims.width });
+    const annotations = await scheduler.parsePdfPageAnnotations({ pageIndex: pm.sourcePageN ?? n, dpi: this.images.parseDpi(n) });
     // A closing scheduler resolves dropped jobs with a marker value instead of an array.
     return Array.isArray(annotations) ? annotations : [];
   }

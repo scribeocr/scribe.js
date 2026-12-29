@@ -9791,7 +9791,7 @@ class ScribePDFViewer {
           }
         } catch (err) {
           console.error('Export failed:', err);
-          this._showToast('Couldn’t export the PDF. Please try again.');
+          this._showToast(err instanceof Error && err.name === 'RedactionOffPageError' ? err.message : 'Couldn’t export the PDF. Please try again.');
         } finally {
           doc.warningHandler = priorWarningHandler;
           exportItem.classList.remove('busy');
@@ -9820,7 +9820,7 @@ class ScribePDFViewer {
           await this.doc.download(format, this._baseName(), options);
         } catch (err) {
           console.error(`Export to ${format} failed:`, err);
-          this._showToast(`Couldn’t export ${label}. Please try again.`);
+          this._showToast(err instanceof Error && err.name === 'RedactionOffPageError' ? err.message : `Couldn’t export ${label}. Please try again.`);
         }
       };
       /** @type {Array<['docx'|'xlsx'|'html'|'txt'|'md'|'hocr'|'alto', string]>} */

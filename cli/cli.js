@@ -212,8 +212,9 @@ export const renderCLI = async (inputFile, outputDir, options) => {
       const pdfScheduler = await doc.images.getPdfScheduler();
 
       for (const n of pageIndices) {
-        const { bytes } = await pdfScheduler.renderPdfPage({ pageIndex: n, dpi }, true);
+        const { bytes, dpi: dpiDrawn } = await pdfScheduler.renderPdfPage({ pageIndex: n, dpi }, true);
         fs.writeFileSync(`${outputDir}/${stem}-${n}.png`, bytes);
+        if (dpiDrawn < dpi) console.log(`Page ${n} was rendered at ${Math.round(dpiDrawn * 100) / 100} dpi, the highest that keeps it within 3500 pixels of width.`);
       }
     } finally {
       await scribe.terminate();

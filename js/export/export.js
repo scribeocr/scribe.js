@@ -18,6 +18,7 @@ import { ObjectCache } from '../pdf/objectCache.js';
 import { fileIdHex } from './pdf/pdfObjectGraph.js';
 import { replaceType3FontsWithCorrected } from './pdf/replaceType3Fonts.js';
 import { defaultSanitizeOpts } from '../pdf/metadata/sanitizeMetadata.js';
+import { unroundedPageDims } from '../pdf/pageGeometry.js';
 import { remapOutline, pageArrIndexMap } from '../objects/outlineObjects.js';
 import { writeHocrChunks } from './writeHocr.js';
 import { writeTextChunks } from './writeText.js';
@@ -561,6 +562,7 @@ export function scribeEnvelope(doc, session, layerName, taken = null) {
 /**
  * Build the redaction-filtered pages and annotations for exporting `doc`.
  * Marked pages are cloned with redacted text and overlapping non-redact annotations removed, leaving `doc` unchanged.
+ * Throws a `RedactionOffPageError` when a page in `pageArr` has a redaction mark that overlaps no part of the page.
  *
  * @param {ScribeDoc} doc
  * @param {object} params
@@ -582,6 +584,16 @@ export async function pagesWithRedactionsApplied(doc, {
     for (let i = 0; i < doc.annotations.pages.length; i++) {
       const rects = (doc.annotations.pages[i] || []).filter((a) => a.type === 'redact').map((a) => a.bbox);
       if (rects.length > 0) redactRectsByPage.set(i, rects);
+    }
+    const offPage = [...new Set(pageArr)].filter((n) => {
+      const dims = doc.pageMetrics[n]?.dims;
+      return !!dims && (redactRectsByPage.get(n) || []).some((r) => r.left >= dims.width || r.top >= dims.height || r.right <= 0 || r.bottom <= 0);
+    });
+    if (offPage.length > 0) {
+      const err = new Error(`Redaction marks that lie outside their page cannot be applied (page${offPage.length > 1 ? 's' : ''} ${offPage.map((n) => n + 1).join(', ')}). `
+        + 'Move or delete them before exporting.');
+      err.name = 'RedactionOffPageError';
+      throw err;
     }
   }
 
@@ -818,16 +830,20 @@ async function* exportChunks(doc, format, options) {
 
     /** @type {Map<number, number>} */
     const pointScales = new Map();
+    /** @type {Map<number, dims>} The unrounded pixel size each scale applies to. */
+    const scaledDims = new Map();
     if (!insertInputPDF) {
       for (const i of pageArr) {
-        const pageSize = doc.inputData.pageStats?.[i]?.pageSize;
-        const { dims } = doc.pageMetrics[i];
+        const frame = doc.images.pageFrame(i);
+        const pageSize = frame ? [frame.visualWidthPts, frame.visualHeightPts] : doc.inputData.pageStats?.[i]?.pageSize;
+        const dims = frame ? unroundedPageDims(doc.pageMetrics[i].dims, frame) : doc.pageMetrics[i].dims;
         if (!pageSize || !(pageSize[0] > 0) || !(pageSize[1] > 0) || !(dims.width > 0) || !(dims.height > 0)) continue;
         const scale = pageSize[0] / dims.width;
         if (scale === 1) continue;
         // Width and height ratios that disagree mean dims came from a coordinate frame other than the PDF page size.
         if (Math.abs(pageSize[1] / dims.height / scale - 1) > 0.02) continue;
         pointScales.set(i, scale);
+        scaledDims.set(i, dims);
       }
     }
 
@@ -835,8 +851,9 @@ async function* exportChunks(doc, format, options) {
     if (standardizePageSize) {
       for (const i of pageArr) {
         const scale = pointScales.get(i) ?? 1;
-        dimsLimit.height = Math.max(dimsLimit.height, Math.round(doc.pageMetrics[i].dims.height * scale * 100) / 100);
-        dimsLimit.width = Math.max(dimsLimit.width, Math.round(doc.pageMetrics[i].dims.width * scale * 100) / 100);
+        const dims = scaledDims.get(i) ?? doc.pageMetrics[i].dims;
+        dimsLimit.height = Math.max(dimsLimit.height, Math.round(dims.height * scale * 100) / 100);
+        dimsLimit.width = Math.max(dimsLimit.width, Math.round(dims.width * scale * 100) / 100);
       }
     }
 
@@ -846,11 +863,12 @@ async function* exportChunks(doc, format, options) {
       pageMetricsExport = [...doc.pageMetrics];
       annotationsExport = [...annotationsPagesExport];
       for (const [i, scale] of pointScales) {
+        const dims = /** @type {dims} */ (scaledDims.get(i));
         pageMetricsExport[i] = {
           ...pageMetricsExport[i],
           dims: {
-            width: Math.round(pageMetricsExport[i].dims.width * scale * 100) / 100,
-            height: Math.round(pageMetricsExport[i].dims.height * scale * 100) / 100,
+            width: Math.round(dims.width * scale * 100) / 100,
+            height: Math.round(dims.height * scale * 100) / 100,
           },
         };
         // `upgradeTextMarkupRows` finds an older row's words by their pixel boxes, so run it before the boxes are scaled.

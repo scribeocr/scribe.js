@@ -72,7 +72,7 @@ export async function ensureType3GlyphCodes(doc, pages = null) {
     });
     if (!stale) continue;
     const scheduler = await doc.images.resolveSource(pm).getScheduler();
-    const fresh = (await scheduler.parsePdfPage({ pageIndex: pm.sourcePageN ?? n, dpi: 300 * Math.min(dims.width, 3500) / dims.width })).nativeText || {};
+    const fresh = (await scheduler.parsePdfPage({ pageIndex: pm.sourcePageN ?? n, dpi: doc.images.parseDpi(n) })).nativeText || {};
     const nt = doc.nativeText.pages[n];
     for (const [id, entry] of Object.entries(nt)) {
       const codes = fresh[id]?.codes;

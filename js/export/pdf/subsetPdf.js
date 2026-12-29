@@ -21,7 +21,7 @@ import { SHAPE_ANNOT_TYPES, TEXT_MARKUP_ANNOT_TYPES, upgradeTextMarkupRows } fro
 import { encodeStreamObject } from './writePdfStreams.js';
 import { buildFillItemOps } from './writeFillSignItems.js';
 import { pageStampEdits } from './writePdfStampEdits.js';
-import { pageRectToContentRect, exactPageDims } from '../../pdf/pageGeometry.js';
+import { pageGeometry, pageRectToContentRect, unroundedPageDims } from '../../pdf/pageGeometry.js';
 import {
   sanitizePageDictText, sanitizeReferencedObject, catalogKeepEntries, defaultSanitizeOpts,
 } from '../../pdf/metadata/sanitizeMetadata.js';
@@ -522,7 +522,7 @@ export async function rebuildPdfSubset({
 
       const pageInfo = pages[i];
       const pageObj = ocrArr?.[i];
-      const pixelDims = pageMetricsArr[i].dims;
+      const pixelDims = pageMetricsArr[i].dims ? unroundedPageDims(pageMetricsArr[i].dims, pageGeometry(pageInfo)) : undefined;
       const pageAnnotations = annotationsPages[i] || [];
 
       // pixelDims is the rasterised CropBox region; scale and translate the overlay relative
@@ -538,11 +538,6 @@ export async function rebuildPdfSubset({
       // rotScale is cross-axis because a quarter-turn /Rotate page's pixelDims have swapped axes relative to the box.
       const pageRotate = ((((pageInfo.rotate || 0) % 360) + 360) % 360);
       const rotScale = pixelDims ? baseWidth / pixelDims.height : 1;
-      // Annotation geometry maps back through the page's unrounded size, so a save leaves an annotation where the file had it.
-      const annotDims = pixelDims ? exactPageDims(pixelDims, overlayBox, pageRotate) : null;
-      const annotScaleX = annotDims ? baseWidth / annotDims.width : 1;
-      const annotScaleY = annotDims ? baseHeight / annotDims.height : 1;
-      const annotRotScale = annotDims ? baseWidth / annotDims.height : 1;
 
       const fillResult = await buildFillItemOps({
         pageAnnotations, pixelDims: pixelDims || null, allocObjNum, pushObj: pushOutputObj, humanReadable, warningHandler,
@@ -858,23 +853,23 @@ export async function rebuildPdfSubset({
         // 'redact' must never be emitted as an annotation; marks are applied destructively instead.
         const highlightAnns = pageAnnotations.filter((a) => (a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type)) && !keptMarkup.has(a));
         const transformed = upgradeTextMarkupRows(highlightAnns, annotationOcrArr?.[i] || pageObj, docFonts)
-          .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
+          .map((a) => overlayAnnotationBbox(a, pixelDims || null, overlayBox, pageRotate));
         const { objectTexts, annotRefs } = buildHighlightAnnotObjects(transformed, nextObjNum, outputDims, warningHandler, !!sanitize);
         for (const t of objectTexts) allOutputObjects.push({ objNum: nextObjNum++, content: t });
         const shapeAnns = pageAnnotations.filter((a) => SHAPE_ANNOT_TYPES.has(a.type))
-          .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
+          .map((a) => overlayAnnotationBbox(a, pixelDims || null, overlayBox, pageRotate));
         const shapes = buildShapeAnnotObjects(shapeAnns, nextObjNum, outputDims, warningHandler, !!sanitize);
         for (const t of shapes.objectTexts) allOutputObjects.push({ objNum: nextObjNum++, content: t });
         const freeTextAnns = pageAnnotations.filter((a) => a.type === 'freetext' && !isFillTextRow(a))
-          .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
+          .map((a) => overlayAnnotationBbox(a, pixelDims || null, overlayBox, pageRotate));
         const ft = buildFreeTextAnnotObjects(freeTextAnns, nextObjNum, outputDims, warningHandler, !!sanitize);
         for (const t of ft.objectTexts) allOutputObjects.push({ objNum: nextObjNum++, content: t });
         const textAnns = pageAnnotations.filter((a) => a.type === 'text')
-          .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale, pageMetricsArr[i].rotation || 0));
+          .map((a) => overlayAnnotationBbox(a, pixelDims || null, overlayBox, pageRotate, pageMetricsArr[i].rotation || 0));
         const textAnnots = buildTextAnnotObjects(textAnns, nextObjNum, outputDims, warningHandler, !!sanitize);
         for (const t of textAnnots.objectTexts) allOutputObjects.push({ objNum: nextObjNum++, content: t });
         const linkAnns = pageAnnotations.filter((a) => a.type === 'link')
-          .map((a) => overlayAnnotationBbox(a, annotScaleX, annotScaleY, tx, ty, pageRotate, baseWidth, baseHeight, annotRotScale));
+          .map((a) => overlayAnnotationBbox(a, pixelDims || null, overlayBox, pageRotate));
         const linkAnnots = buildLinkAnnotObjects(linkAnns, nextObjNum, outputDims, linkPageObjNums || [], warningHandler);
         for (const t of linkAnnots.objectTexts) allOutputObjects.push({ objNum: nextObjNum++, content: t });
         extraAnnotRefs = [...annotRefs, ...shapes.annotRefs, ...ft.annotRefs, ...textAnnots.annotRefs, ...linkAnnots.annotRefs];

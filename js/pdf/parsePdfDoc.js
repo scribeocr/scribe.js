@@ -15,6 +15,7 @@ import { applyTextPatchRecords, patchPageContents } from './textPatch.js';
 import { isFullPageImage, FULL_PAGE_IMAGE_MIN } from './ocrPageSelection.js';
 import { layoutFieldValue } from './formFieldLayout.js';
 import { ObjectCache } from './objectCache.js';
+import { pageGeometry } from './pageGeometry.js';
 
 import {
   parsePageFonts, glyphInkBox, glyphOutlineEmpty, zeroAdvanceGlyphSpan, verticalGlyphMetrics,
@@ -1078,50 +1079,6 @@ const brokenToUnicodeFont = (f) => {
   brokenFontCache.set(f, isBroken);
   return isBroken;
 };
-
-/**
- * A page's geometry for the parse at `dpi`.
- * @param {{ mediaBox: number[], cropBox: number[]|null, rotate: number }} page
- * @param {number} dpi
- */
-export function pageGeometry(page, dpi) {
-  const { mediaBox, cropBox, rotate } = page;
-  const effectiveBox = cropBox || mediaBox;
-  // Box corners may be stored in either order, so use absolute size and a lower-left origin.
-  const contentWidthPts = Math.abs(effectiveBox[2] - effectiveBox[0]);
-  const contentHeightPts = Math.abs(effectiveBox[3] - effectiveBox[1]);
-
-  // Baking the box origin into the CTM matches how the renderer handles CropBox offsets.
-  const boxOriginX = Math.min(effectiveBox[0], effectiveBox[2]);
-  const boxOriginY = Math.min(effectiveBox[1], effectiveBox[3]);
-  let initialCtm = [1, 0, 0, 1, -boxOriginX, -boxOriginY];
-  let visualWidthPts = contentWidthPts;
-  let visualHeightPts = contentHeightPts;
-  if (rotate === 90) {
-    initialCtm = [0, -1, 1, 0, -boxOriginY, contentWidthPts + boxOriginX];
-    visualWidthPts = contentHeightPts;
-    visualHeightPts = contentWidthPts;
-  } else if (rotate === 180) {
-    initialCtm = [-1, 0, 0, -1, contentWidthPts + boxOriginX, contentHeightPts + boxOriginY];
-  } else if (rotate === 270) {
-    initialCtm = [0, 1, -1, 0, contentHeightPts + boxOriginY, -boxOriginX];
-    visualWidthPts = contentHeightPts;
-    visualHeightPts = contentWidthPts;
-  }
-
-  // The width cap matches renderPdfPage.js and imageContainer.js.
-  // Without it, wide pages produce text positions in a larger coordinate space than the rendered image, misaligning the overlay.
-  const maxWidth = 3500;
-  const scale300 = dpi / 72;
-  const fullWidth = Math.round(visualWidthPts * scale300);
-  const scale = fullWidth > maxWidth ? maxWidth / visualWidthPts : scale300;
-
-  const pageWidth = Math.round(visualWidthPts * scale);
-  const pageHeight = Math.round(visualHeightPts * scale);
-  return {
-    initialCtm, visualWidthPts, visualHeightPts, scale, pageWidth, pageHeight, boxOriginX, boxOriginY,
-  };
-}
 
 /**
  * A page's own annotations, lifted from its dictionary.

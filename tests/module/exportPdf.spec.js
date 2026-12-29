@@ -24,6 +24,7 @@ import { ASSETS_PATH, LANG_PATH, readAssetBytes } from './_paths.js';
 import { orientedJpeg } from './_exifJpeg.js';
 import { NO_PARAGRAPH_FAULTS, paragraphFaults, strayFields } from './_ocrFields.js';
 import { docPages, expectSamePage } from './_pages.js';
+import { docxPart } from './_docx.js';
 
 /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
 let doc;
@@ -854,6 +855,10 @@ describe('Check export for .pdf files.', () => {
     expect(pngBytes instanceof Uint8Array && pngBytes[0] === 0x89 && pngBytes[1] === 0x50, 'renderPageImage PNG output is not PNG bytes').toBe(true);
     expect(pngDims(pngBytes), 'renderPageImage did not render at PDF point size under dpi 72').toEqual([612, 792]);
     expect(pngBytes[25], 'renderPageImage wrote a color page as something other than an RGB PNG (IHDR color type 2)').toBe(2);
+    const wideRender = await doc.renderPageImage(0, { dpi: 450, format: 'jpeg', quality: 0.5 });
+    expect([jpegSofDims(/** @type {Uint8Array} */ (wideRender.bytes)), wideRender.dpi, jpegRender.dpi, pngRender.dpi],
+      'a render does not report the resolution it was drawn at, or a render above the width limit is not the page at that resolution')
+      .toEqual([[3500, 4530], 3500 / 612 * 72, 150, 72]);
 
     scribe.ScribeDoc.defaults.displayMode = 'invis';
     scribe.ScribeDoc.defaults.addOverlay = true;
@@ -1019,6 +1024,9 @@ describe('Check export for .pdf files.', () => {
     expect(project.inputData.liftedAnnotationTypes?.includes('link'), 'a project saved with the text options off does not say that it holds the PDF\'s links, so a reopen beside the PDF doubles them')
       .toBe(true);
     const exportedPdf = /** @type {ArrayBuffer} */ (await unread.exportData('pdf', { displayMode: 'invis', addOverlay: true }));
+    const rebuilt = new TextDecoder('latin1').decode(new Uint8Array(/** @type {ArrayBuffer} */ (await unread.exportData('pdf', { displayMode: 'invis', addOverlay: false, pageArr: [0] }))));
+    expect(/\/MediaBox\s*\[([^\]]+)\]/.exec(rebuilt)?.[1].trim().split(/\s+/).map(Number), 'a Letter page rebuilt from its image with the text options off is not 612 x 792 pt')
+      .toEqual([0, 0, 612, 792]);
     await unread.close();
 
     const exported = await scribe.openDocument({ pdfFiles: [exportedPdf] }, textOff);
@@ -1311,6 +1319,17 @@ describe('Check export for .pdf files.', () => {
       expectSamePage(originals[n], bare[n], `page ${n}'s record`, 'chars');
       expectSamePage(originals[n], detailed[n], `page ${n}'s page and detail records`);
     }
+
+    const contacts = scribe.extractDocTableChains(originals, doc.layoutDataTables.pages, { cellFormats: true })[0];
+    const contactsSheet = await docxPart(await scribe.utils.writeXlsxFromSheets([{
+      name: 'Contacts',
+      rows: contacts.rows,
+      tableRanges: [{
+        start: 0, rowCount: contacts.rows.length, headerRows: 0, pxPerPt: doc.images.pxPerPt(0)?.y,
+      }],
+    }]), 'xl/worksheets/sheet1.xml');
+    expect(/<sz val="([\d.]+)"\/>(?:<[^>]+\/>)*<\/rPr><t xml:space="preserve">Phone:/.exec(contactsSheet || '')?.[1], 'a cell set in 8 pt on a page stored at 2.946 pixels per point is not written as 8 pt')
+      .toBe('8');
 
     scribe.ScribeDoc.defaults.displayMode = 'proof';
     scribe.ScribeDoc.defaults.addOverlay = true;
@@ -1992,6 +2011,22 @@ describe('Redaction marks are applied destructively on export.', () => {
     expect(redactDoc.annotations.pages[0].filter((a) => a.type === 'redact').length, 'live document must keep the redaction marks after export').toBe(2);
     redactDoc.removeRedactions();
     expect(redactDoc.annotations.pages[0].filter((a) => a.type === 'redact').length, 'removeRedactions clears the mark').toBe(0);
+  });
+
+  test('an export refuses a redaction mark that lies off a page it exports, and still exports the other pages', async () => {
+    redactDoc.duplicatePages([0], 1);
+    redactDoc.addRedactions([{
+      page: 1,
+      bbox: {
+        left: 4000, top: 5000, right: 4300, bottom: 5060,
+      },
+    }]);
+    const refusal = 'RedactionOffPageError: Redaction marks that lie outside their page cannot be applied (page 2). Move or delete them before exporting.';
+    const outcome = (/** @type {Promise<unknown>} */ exported) => exported.then(() => 'exported', (err) => `${err.name}: ${err.message}`);
+    expect(await outcome(redactDoc.exportData('pdf', { displayMode: 'invis', addOverlay: true })), 'a PDF export wrote a page whose redaction mark lies off it, without a word about the mark')
+      .toBe(refusal);
+    expect(await outcome(redactDoc.exportData('txt')), 'a text export wrote a page whose redaction mark lies off it, without a word about the mark').toBe(refusal);
+    expect(await outcome(redactDoc.exportData('txt', { pageArr: [0] })), 'an export of the other page alone was refused for a mark on a page it does not export').toBe('exported');
   });
 });
 
@@ -2706,6 +2741,8 @@ describe('Check faux-bold (stroked) native text keeps its weight through edit an
   let editReDoc;
   /** @type {string} */
   let exportRaw;
+  /** @type {string} */
+  let rebuiltRaw;
   /** @type {number} */
   let inkOriginal;
   /** @type {number} */
@@ -2770,9 +2807,27 @@ describe('Check faux-bold (stroked) native text keeps its weight through edit an
       inkBoldToggled = await inkInBox(img.bytes, boldLine.words[4].bbox, page.dims);
       inkAppended = await inkInBox(img.bytes, appendLine.words[appendLine.words.length - 1].bbox, page.dims);
     }
+    editDoc.addFillText(0, {
+      x: 200, y: 3420, contents: 'EDGEMARK', fontSize: 40,
+    });
+    editDoc.addFillText(0, {
+      x: 2200, y: 3420, contents: 'EDGEMARK', fontSize: 40,
+    });
     const pdfData = /** @type {ArrayBuffer} */ (await editDoc.exportData('pdf'));
     exportRaw = new TextDecoder('latin1').decode(new Uint8Array(pdfData));
     editReDoc = await scribe.openDocument({ pdfFiles: [pdfData] });
+    rebuiltRaw = new TextDecoder('latin1').decode(new Uint8Array(/** @type {ArrayBuffer} */ (await editDoc.exportData('pdf', { addOverlay: false }))));
+  });
+
+  test('Typed items placed 2000 px apart on a page of a fractional pixel width come back 2000 px apart', () => {
+    const pens = editReDoc.getPage(0).lines.flatMap((line) => line.words).filter((word) => word.text === 'EDGEMARK')
+      .map((word) => editReDoc.nativeText.pages[0][word.id].penX[0]);
+    expect(pens.length, 'the two typed items did not both reach the exported PDF as text').toBe(2);
+    expect(Math.round(Math.abs(pens[1] - pens[0]) * 10) / 10, 'two typed items 2000 px apart on a page 2480.5 px wide did not come back 2000 px apart').toBe(2000);
+  });
+
+  test('A PDF rebuilt from page images keeps the source page\'s size in points', () => {
+    expect(/\/MediaBox\s*\[([^\]]+)\]/.exec(rebuiltRaw)?.[1].trim().split(/\s+/).map(Number), 'a page of 595.32 x 841.92 pt rebuilt from its image changed size').toEqual([0, 0, 595.32, 841.92]);
   });
 
   test('Replaced word extracts in place from the exported PDF with its faux-bold neighbors intact', () => {

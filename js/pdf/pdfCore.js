@@ -8,11 +8,11 @@ import { parseAttachments } from './parseAttachments.js';
 import { parseOutline } from './parseOutline.js';
 import ocr, { bboxToPageSpace } from '../objects/ocrObjects.js';
 import {
-  colorToRgb, executeRewrittenOperator, parseSinglePage, rgbToHex, liftPageAnnotations, pageGeometry, readLayoutDocInputs, layoutPdfChunk,
+  colorToRgb, executeRewrittenOperator, parseSinglePage, rgbToHex, liftPageAnnotations, readLayoutDocInputs, layoutPdfChunk,
 } from './parsePdfDoc.js';
 import { findXrefOffset, getPageObjects, parseXref } from './parsePdfUtils.js';
 import {
-  pagePointToContentPoint, mapImageDelete, mapPathDelete, redactMarksToContent,
+  pageGeometry, pagePointToContentPoint, mapImageDelete, mapPathDelete, redactMarksToContent, unroundedPageDims,
 } from './pageGeometry.js';
 import { resolveNumArray } from './pdfPrimitives.js';
 import {
@@ -513,10 +513,13 @@ export class PdfCore {
           if (hit && hit.length > 1) {
             let best = hit[0];
             let bestDist = Infinity;
+            // Glyph coordinates on rotated lines are stored relative to the rounded `pageObj.dims`, while `pagePointToContentPoint` expects unrounded dimensions.
+            const turn = pageObj.dims;
+            const parsedDims = unroundedPageDims(turn, pageGeometry(page, dpi));
             for (const g of hit) {
-              const px = g.orientation === 1 ? dims.width - g.y : g.orientation === 2 ? dims.width - g.x : g.orientation === 3 ? g.y : g.x;
-              const py = g.orientation === 1 ? g.x : g.orientation === 2 ? dims.height - g.y : g.orientation === 3 ? dims.height - g.x : g.y;
-              const [cx, cy] = pagePointToContentPoint(px, py, dims, box, rotate);
+              const px = g.orientation === 1 ? turn.width - g.y : g.orientation === 2 ? turn.width - g.x : g.orientation === 3 ? g.y : g.x;
+              const py = g.orientation === 1 ? g.x : g.orientation === 2 ? turn.height - g.y : g.orientation === 3 ? turn.height - g.x : g.y;
+              const [cx, cy] = pagePointToContentPoint(px, py, parsedDims, box, rotate);
               const dist = Math.hypot(cx - r.x, cy - r.y);
               if (dist < bestDist) {
                 bestDist = dist;
@@ -543,7 +546,7 @@ export class PdfCore {
         if (!chars) continue;
         const removed = chars.flatMap((c, i) => (removedBy.has(c) ? [i] : []));
         // Include PDF words whose word bbox overlaps a mark even when `removed` is empty, so `pagesWithRedactionsApplied` does not mistake them for non-PDF words and drop them whole.
-        const wordBox = bboxToPageSpace(word.bbox, line.orientation, dims);
+        const wordBox = bboxToPageSpace(word.bbox, line.orientation, pageObj.dims);
         if (removed.length === 0 && !marks.some((m) => wordBox.left < m.right && wordBox.right > m.left && wordBox.top < m.bottom && wordBox.bottom > m.top)) continue;
         out.words.push({
           text: word.text,
@@ -871,14 +874,15 @@ export class PdfCore {
 
   /**
    * Render a single page to encoded image bytes or a transferable ImageBitmap.
-   * @param {{ pageIndex: number, dpi?: number, targetWidth?: number,
+   * @param {{ pageIndex: number, dpi?: number, targetWidth?: number, pageFrame?: boolean,
    * outputFormat?: 'png'|'jpeg'|'webp'|'bitmap', quality?: number,
    * edits?: ?RenderEdits }} args - `targetWidth` renders the page exactly that many pixels wide, taking precedence over `dpi`.
-   * @returns {Promise<{ bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string,
+   *   `pageFrame` draws the page in its page-pixel frame, taking precedence over both.
+   * @returns {Promise<{ bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, dpi: number, failReason?: string, failDetail?: string,
    *   perf?: { prepMs: number, drawMs: number, decodeMs: number, flushMs: number } }>}
    */
   async renderPage({
-    pageIndex, dpi, targetWidth, outputFormat = 'png', quality = 0.6, edits = null,
+    pageIndex, dpi, targetWidth, pageFrame = false, outputFormat = 'png', quality = 0.6, edits = null,
   }) {
     if (!this.#objCache || !this.#pages) throw new Error('PDF not loaded');
     // Lazy import so the renderer stays out of main-thread bundles that never render in-process.
@@ -886,14 +890,8 @@ export class PdfCore {
     if (typeof process !== 'undefined') await ca.getCanvasNode();
     const page = this.#pages[pageIndex];
     const box = page.cropBox || page.mediaBox;
-    if (targetWidth) {
-      // Deriving dpi from the same box/rotate floats renderPdfPageAsImage sizes its canvas from is what makes its ceil land on exactly `targetWidth`.
-      const widthPts = Math.abs(box[2] - box[0]);
-      const heightPts = Math.abs(box[3] - box[1]);
-      const visualWidthPts = page.rotate === 90 || page.rotate === 270 ? heightPts : widthPts;
-      dpi = (72 * targetWidth) / visualWidthPts;
-    }
-    return renderPdfPageAsImage(page.objText, this.#objCache, box, pageIndex, page.rotate, dpi, outputFormat, quality, edits);
+    if (targetWidth) dpi = (72 * targetWidth) / pageGeometry(page).visualWidthPts;
+    return renderPdfPageAsImage(page.objText, this.#objCache, box, pageIndex, page.rotate, dpi, outputFormat, quality, edits, { pageFrame });
   }
 
   /**

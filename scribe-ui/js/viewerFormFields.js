@@ -3,8 +3,6 @@
 import { layoutFieldValue } from '../../js/pdf/formFieldLayout.js';
 import { invalidateFillTargets } from './viewerFillSign.js';
 
-const PX_PER_PT = 300 / 72;
-
 const MULTI_CLICK_MS = 450;
 
 // A phone double tap and a mouse double click both deliver two clicks, and the second must not act on the field again.
@@ -70,30 +68,29 @@ function commitValue(viewer, row, newValue) {
 
 /**
  * The field's value layout, plus the font size and rect height in page px.
- * It is the same layout the PDF export writes into the field's appearance stream, so the cover matches the exported file.
  * @param {AnnotationField} row
  * @param {string} value
+ * @param {{ x: number, y: number }} perPt - Pixels per point of the row's page, across and down.
  */
-function fieldLayoutPx(row, value) {
-  const rectWpt = (row.bbox.right - row.bbox.left) / PX_PER_PT;
-  const rectHpt = (row.bbox.bottom - row.bbox.top) / PX_PER_PT;
+function fieldLayoutPx(row, value, perPt) {
+  const rectWpt = (row.bbox.right - row.bbox.left) / perPt.x;
+  const rectHpt = (row.bbox.bottom - row.bbox.top) / perPt.y;
   const layout = layoutFieldValue(value, rectWpt, rectHpt, {
     multiline: !!row.multiline, comb: !!row.comb, maxLen: row.maxLen ?? null, quadding: row.quadding || 0, da: row.da ?? null,
   });
-  return { layout, rectHpx: rectHpt * PX_PER_PT, fontPx: layout.fontSize * PX_PER_PT };
+  return { layout, rectHpx: rectHpt * perPt.y, fontPx: layout.fontSize * perPt.y };
 }
 
 /**
- * Fill a cover element with the comb rendering of `value`: the cell separators plus one centered span per character.
- * Shared by the committed cover and the live editing mirror so the two render identically and committing cannot move anything.
+ * Fill a cover element with the comb rendering of `value`.
  * @param {HTMLElement} cover
  * @param {AnnotationField} row
  * @param {string} value
- * @returns {{cellW: number, fontPx: number, top: number}} Cell width, font size, and span top in
- *   page px, for the caret bar.
+ * @param {{ x: number, y: number }} perPt - Pixels per point of the row's page, across and down.
+ * @returns {{cellW: number, fontPx: number, top: number}} Cell width, font size, and span top in page px.
  */
-function renderCombCover(cover, row, value) {
-  const { layout, rectHpx, fontPx } = fieldLayoutPx(row, value);
+function renderCombCover(cover, row, value, perPt) {
+  const { layout, rectHpx, fontPx } = fieldLayoutPx(row, value, perPt);
   const cellW = (row.bbox.right - row.bbox.left) / (row.maxLen || 1);
   // The cover hides the comb separators printed on the page, so it redraws them.
   // Each is its own element with a device-pixel width, because a 1-page-px gradient stripe vanishes or aliases into stray lines once the page is displayed below full size.
@@ -103,18 +100,18 @@ function renderCombCover(cover, row, value) {
     sep.style.left = `${b * cellW}px`;
     cover.appendChild(sep);
   }
-  const cellWpt = cellW / PX_PER_PT;
+  const cellWpt = cellW / perPt.x;
   let top = 0;
   for (const ll of layout.lines) {
-    const baselineTop = rectHpx - ll.y * PX_PER_PT;
-    top = baselineTop - layout.fontSize * 0.8 * PX_PER_PT;
+    const baselineTop = rectHpx - ll.y * perPt.y;
+    top = baselineTop - layout.fontSize * 0.8 * perPt.y;
     for (const wd of ll.words) {
       for (let i = 0; i < wd.text.length; i++) {
         const span = document.createElement('span');
         span.className = 'scribe-field-covertext';
         span.textContent = wd.text[i];
         span.dataset.i = String(Math.round(wd.x0 / cellWpt) + i);
-        span.style.left = `${wd.x0 * PX_PER_PT + i * cellW}px`;
+        span.style.left = `${wd.x0 * perPt.x + i * cellW}px`;
         span.style.width = `${cellW}px`;
         span.style.textAlign = 'center';
         span.style.top = `${top}px`;
@@ -139,6 +136,7 @@ export function renderPageFormFields(viewer, n) {
   if (viewer.elem) viewer.elem.classList.toggle('scribe-fields-off', !highlightFieldsOn || !live);
   const drawn = document.createDocumentFragment();
   const dirty = dirtyNames(viewer.doc);
+  const perPt = viewer.doc.images.pxPerPt(n) || { x: 300 / 72, y: 300 / 72 };
   const pageRows = viewer.doc.annotations.pages[n] || [];
   const rows = /** @type {AnnotationField[]} */ (pageRows
     .filter((a) => a.type === 'field' && !a.hidden && a.fieldType !== 'button' && (live || dirty.has(a.name))
@@ -208,17 +206,17 @@ export function renderPageFormFields(viewer, n) {
         }
       } else if (row.value) {
         if (row.comb && row.maxLen) {
-          renderCombCover(cover, row, row.value);
+          renderCombCover(cover, row, row.value, perPt);
         } else {
-          const { layout, rectHpx, fontPx } = fieldLayoutPx(row, row.value);
+          const { layout, rectHpx, fontPx } = fieldLayoutPx(row, row.value, perPt);
           for (const ll of layout.lines) {
-            const baselineTop = rectHpx - ll.y * PX_PER_PT;
-            const spanTop = `${baselineTop - layout.fontSize * 0.8 * PX_PER_PT}px`;
+            const baselineTop = rectHpx - ll.y * perPt.y;
+            const spanTop = `${baselineTop - layout.fontSize * 0.8 * perPt.y}px`;
             if (ll.text) {
               const span = document.createElement('span');
               span.className = 'scribe-field-covertext';
               span.textContent = ll.text;
-              span.style.left = `${ll.x * PX_PER_PT}px`;
+              span.style.left = `${ll.x * perPt.x}px`;
               span.style.top = spanTop;
               span.style.fontSize = `${fontPx}px`;
               cover.appendChild(span);
@@ -318,13 +316,13 @@ export function renderPageFormFields(viewer, n) {
       }
 
       if (el.querySelector('.scribe-field-input')) return;
-      const { fontPx } = fieldLayoutPx(row, row.value || 'X');
+      const { fontPx } = fieldLayoutPx(row, row.value || 'X', perPt);
       const ed = document.createElement(row.multiline ? 'textarea' : 'input');
       ed.className = 'scribe-field-input';
       ed.value = seed ?? (row.value || '');
       if (row.maxLen) ed.maxLength = row.maxLen;
       ed.style.fontSize = `${fontPx}px`;
-      ed.style.padding = row.multiline ? `${2 * PX_PER_PT}px ${2 * PX_PER_PT}px` : `0 ${2 * PX_PER_PT}px`;
+      ed.style.padding = row.multiline ? `${2 * perPt.y}px ${2 * perPt.x}px` : `0 ${2 * perPt.x}px`;
       if (row.quadding === 1) ed.style.textAlign = 'center';
       else if (row.quadding === 2) ed.style.textAlign = 'right';
       const comb = !!(row.comb && row.maxLen && !row.multiline);
@@ -352,7 +350,7 @@ export function renderPageFormFields(viewer, n) {
       const syncCombDisplay = () => {
         if (!liveCover || !caretEl) return;
         liveCover.replaceChildren();
-        const { cellW, fontPx: cellFontPx, top } = renderCombCover(liveCover, row, ed.value);
+        const { cellW, fontPx: cellFontPx, top } = renderCombCover(liveCover, row, ed.value, perPt);
         const selStart = ed.selectionStart ?? ed.value.length;
         const selEnd = ed.selectionEnd ?? selStart;
         for (const s of liveCover.querySelectorAll('.scribe-field-covertext')) {

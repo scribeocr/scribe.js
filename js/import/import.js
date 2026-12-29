@@ -27,6 +27,7 @@ import { countOcrPages, importOCRFiles } from './importOCR.js';
 import { extractInternalPDFText } from '../extractPDFText.js';
 import { openSavedDoc } from '../containers/savedDoc.js';
 import { PageStore, holdJson, pageRuns } from '../containers/pageStore.js';
+import { PAGE_FRAME_MAX_WIDTH } from '../pdf/pageGeometry.js';
 
 /** @typedef {import('../containers/scribeDoc.js').ScribeDoc} ScribeDoc */
 
@@ -1322,7 +1323,7 @@ export async function importFiles(doc, files, options = {}) {
       const pm = doc.pageMetrics[n];
       if (!dims300 || !pm) continue;
       const sourceId = pm.sourceId ?? doc.images.primarySourceId;
-      const readWidth = Math.min(dims300.width, 3500);
+      const readWidth = Math.min(dims300.width, PAGE_FRAME_MAX_WIDTH);
       const sx = pm.dims.width / readWidth;
       const sy = pm.dims.height / (dims300.height * readWidth / dims300.width);
       const rescale = Math.abs(sx - 1) > 1e-3 || Math.abs(sy - 1) > 1e-3;

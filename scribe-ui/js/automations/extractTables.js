@@ -1034,10 +1034,11 @@ export async function buildTablesWorkbook(doc, params) {
     const first = frags[0].n; const last = frags[frags.length - 1].n;
     const pagesPart = frags.length > 1 ? `Pages ${first + 1}\u2013${last + 1}` : `Page ${first + 1}`;
     const chainRows = frags.flatMap((f) => f.rows);
-    // Header styling applies only when the chain head made it into scope.
-    // A scoped-out head leaves continuation rows alone, which are all data.
+    const perPt = doc.images.pxPerPt(head.n) || { x: 300 / 72, y: 300 / 72 };
     /** @type {XlsxTableRange} */
-    const range = { start: 0, rowCount: chainRows.length, headerRows: frags[0] === head ? chain.headerRows : 0 };
+    const range = {
+      start: 0, rowCount: chainRows.length, headerRows: frags[0] === head ? chain.headerRows : 0, pxPerPt: perPt.y,
+    };
     /** @type {Array<number>|undefined} */
     let columnWidths;
     if (params?.formatting) {
@@ -1049,7 +1050,7 @@ export async function buildTablesWorkbook(doc, params) {
       range.alignNumeric = true;
       // A chain whose fragments disagree on column count has no single source geometry to copy, so it keeps the auto widths.
       if (!params?.flat && chain.fragments.every((f) => f.table.boxes.length === head.table.boxes.length)) {
-        columnWidths = head.table.boxes.map((b) => Math.round(Math.min(Math.max(((b.coords.right - b.coords.left) * (96 / 300) - 5) / 7, 8), 60) * 100) / 100);
+        columnWidths = head.table.boxes.map((b) => Math.round(Math.min(Math.max(((b.coords.right - b.coords.left) / perPt.x * (96 / 72) - 5) / 7, 8), 60) * 100) / 100);
       }
     }
     harvested.push({

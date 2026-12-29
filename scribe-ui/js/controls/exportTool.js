@@ -808,7 +808,14 @@ export function createExportTool(app) {
       const slot = placed.get(n);
       // A page the preview has moved away from since this loop began is left undrawn.
       if (!slot || (nearPages && !nearPages.has(n))) continue;
-      const applied = await pagesWithRedactionsApplied(doc, { pageArr: [n], layer: 'active', detail: () => true });
+      let applied;
+      try {
+        applied = await pagesWithRedactionsApplied(doc, { pageArr: [n], layer: 'active', detail: () => true });
+      } catch (err) {
+        if (!(err instanceof Error) || err.name !== 'RedactionOffPageError') throw err;
+        if (gen === renderRun) paneNote(err.message);
+        return;
+      }
       /** @type {Array<import('../../../js/objects/imageObjects.js').ImageWrapper>|undefined} */
       let images;
       if (withImages) {
@@ -960,7 +967,14 @@ export function createExportTool(app) {
         shown = all.slice(lo, hi + 1);
         previewPages = shown;
       }
-      const applied = await pagesWithRedactionsApplied(doc, { pageArr: shown, layer: 'active', detail: () => true });
+      let applied;
+      try {
+        applied = await pagesWithRedactionsApplied(doc, { pageArr: shown, layer: 'active', detail: () => true });
+      } catch (err) {
+        if (!(err instanceof Error) || err.name !== 'RedactionOffPageError') throw err;
+        if (gen === renderRun) paneNote(err.message);
+        return;
+      }
       if (gen !== renderRun) return;
       /** @type {Array<OcrPage|undefined>} */
       const shownPages = [];
@@ -1423,7 +1437,7 @@ export function createExportTool(app) {
       previewDoc = await buildPdfPreviewDoc(sv.doc);
     } catch (err) {
       console.error('PDF preview failed:', err);
-      app._showToast('Couldn’t build the PDF preview. Please try again.');
+      app._showToast(err instanceof Error && err.name === 'RedactionOffPageError' ? err.message : 'Couldn’t build the PDF preview. Please try again.');
       setBusy(false);
       if (run === pdfRun && mounted?.kind === 'pdf') app._closeSideView();
       return;
@@ -1827,7 +1841,7 @@ export function createExportTool(app) {
       }
     } catch (err) {
       console.error(`Export to ${f.id} failed:`, err);
-      app._showToast(`Couldn’t export ${f.label}. Please try again.`);
+      app._showToast(err instanceof Error && err.name === 'RedactionOffPageError' ? err.message : `Couldn’t export ${f.label}. Please try again.`);
     } finally {
       syncExportBtn();
     }

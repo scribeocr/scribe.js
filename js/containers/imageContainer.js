@@ -16,6 +16,7 @@ import {
 import { SKIPPED, laneOf, LANE_RANK } from '../../tess/TessScheduler.js';
 import { ca } from '../canvasAdapter.js';
 import { TEXT_MARKUP_ANNOT_TYPES, unchangedMarkupSources, upgradeTextMarkupRows } from '../addHighlights.js';
+import { pageGeometry, unroundedPageDims } from '../pdf/pageGeometry.js';
 
 /** @typedef {import('./scribeDoc.js').ScribeDoc} ScribeDoc */
 
@@ -157,6 +158,13 @@ export class RenderSource {
    */
   sourcePageCount = 0;
 
+  /**
+   * The effective box and `/Rotate` of each page of `pdfData`.
+   * Empty until the PDF has loaded.
+   * @type {Array<{ mediaBox: number[], rotate: number }>}
+   */
+  pages = [];
+
   /** @type {?(import('../pdfWorkerMain.js').PdfScheduler | import('../pdfWorkerMain.js').PdfSchedulerInProcess)} */
   scheduler = null;
 
@@ -237,7 +245,7 @@ export class RenderSource {
         if (this.#reloadOnWake && !data) throw new Error('The saved copy of the file this page came from is missing.');
         const s = await initPdfScheduler(this.workerN ?? undefined);
         if (data) {
-          await s.loadPdfInAllWorkers(this.schedulerBytes(s));
+          this.pages = (await s.loadPdfInAllWorkers(this.schedulerBytes(s))).pages;
           this.#reloadOnWake = false;
         }
         this.scheduler = s;
@@ -486,8 +494,10 @@ export class ImageStore {
     for (const src of sources || []) {
       if (!stampRows.some((r) => r.srcRef === src.srcRef)) (stamps ||= []).push({ srcRef: src.srcRef, bbox: null });
     }
+    const frame = this.pageFrame(n);
+    const exact = frame ? unroundedPageDims(dims, frame) : dims;
     /** @type {RenderEdits} */
-    const edits = { records, dims: { width: dims.width, height: dims.height }, textMarkup: [] };
+    const edits = { records, dims: { width: exact.width, height: exact.height }, textMarkup: [] };
     if (stamps) edits.stamps = stamps;
     if (paintMarkup) {
       const held = /** @type {Array<AnnotationHighlight>} */ ((this.#doc.annotations?.pages?.[n] || [])
@@ -720,13 +730,37 @@ export class ImageStore {
   };
 
   /**
+   * Page geometry for display slot `n`, or null when the slot is not backed by a PDF.
+   * Until the source PDF has loaded, the geometry is derived from the slot's 300 DPI size with origin (0, 0) and zero rotation.
+   * @param {number} n - Page number
+   */
+  pageFrame = (n) => {
+    const dims300 = this.pdfDims300[n];
+    if (!dims300) return null;
+    const pm = this.#pageMetrics[n];
+    const sourceId = pm?.sourceId ?? this.primarySourceId;
+    const loaded = sourceId == null ? undefined : this.sources.get(sourceId)?.pages[pm?.sourcePageN ?? n];
+    return pageGeometry(loaded || { mediaBox: [0, 0, dims300.width * 72 / 300, dims300.height * 72 / 300], rotate: 0 });
+  };
+
+  /**
+   * Horizontal and vertical pixels per point for display slot `n`'s stored coordinates, or null when the slot is not backed by a PDF.
+   * @param {number} n - Page number
+   * @returns {?{ x: number, y: number }}
+   */
+  pxPerPt = (n) => {
+    const frame = this.pageFrame(n);
+    const stored = this.#pageMetrics[n]?.dims;
+    if (!frame || !stored) return null;
+    if (stored.width !== frame.pageWidth || stored.height !== frame.pageHeight) return { x: stored.width / frame.visualWidthPts, y: stored.height / frame.visualHeightPts };
+    return { x: frame.scale, y: frame.scale };
+  };
+
+  /**
    * The resolution display slot `n`'s words were parsed at, or 0 when the slot is not backed by a PDF.
    * @param {number} n - Page number
    */
-  #parseDpi = (n) => {
-    const width300 = this.pdfDims300[n]?.width;
-    return width300 > 0 ? 300 * Math.min(width300, 3500) / width300 : 0;
-  };
+  parseDpi = (n) => this.pageFrame(n)?.dpi ?? 0;
 
   /**
    * The glyphs of the given words as display slot `n`'s source page draws them.
@@ -735,7 +769,7 @@ export class ImageStore {
    * @returns {Promise<?LineState>} Null when the page is not backed by a PDF.
    */
   getLineState = async (n, words) => {
-    const dpi = this.#parseDpi(n);
+    const dpi = this.parseDpi(n);
     if (!dpi) return null;
     const pm = this.#pageMetrics[n];
     const scheduler = await this.resolveSource(pm).getScheduler();
@@ -755,7 +789,8 @@ export class ImageStore {
    */
   getRedactionReport = (n) => {
     const marks = (this.#doc.annotations?.pages?.[n] || []).filter((a) => a.type === 'redact').map((a) => a.bbox);
-    const dpi = this.#parseDpi(n);
+    const frame = this.pageFrame(n);
+    const dpi = frame?.dpi ?? 0;
     const pm = this.#pageMetrics[n];
     const records = this.#doc.contentEdits?.pages?.[n] || [];
     // Keep synchronous so cache hits return the exact Promise instance that callers key WeakMaps on.
@@ -765,7 +800,7 @@ export class ImageStore {
     const report = !key ? Promise.resolve(null) : (async () => {
       const scheduler = await this.resolveSource(pm).getScheduler();
       return scheduler.getPdfRedactionReport({
-        pageIndex: pm.sourcePageN ?? n, dpi, records, marks, dims: pm.dims,
+        pageIndex: pm.sourcePageN ?? n, dpi, records, marks, dims: frame ? unroundedPageDims(pm.dims, frame) : pm.dims,
       });
     })();
     this.#redactionReports.set(n, { key, report });
@@ -780,7 +815,7 @@ export class ImageStore {
    * @returns {Promise<TextEditPreview>}
    */
   previewTextEdit = async (n, req) => {
-    const dpi = this.#parseDpi(n);
+    const dpi = this.parseDpi(n);
     if (!dpi) return { refused: 'The page is not backed by a PDF.' };
     const pm = this.#pageMetrics[n];
     const scheduler = await this.resolveSource(pm).getScheduler();
@@ -798,7 +833,7 @@ export class ImageStore {
    * @returns {Promise<TextEditResult>}
    */
   applyTextEdit = async (n, req, groupId) => {
-    const dpi = this.#parseDpi(n);
+    const dpi = this.parseDpi(n);
     if (!dpi) return { refused: 'The page is not backed by a PDF.' };
     const pm = this.#pageMetrics[n];
     const scheduler = await this.resolveSource(pm).getScheduler();
@@ -1041,12 +1076,13 @@ export class ImageStore {
       const pm = this.#pageMetrics[n];
       // Display slot `n` may hold a page copied from another document. Render it from its own source, not this doc's.
       const pdfScheduler = await this.resolveSource(pm).getScheduler();
-      const targetWidth = pm.dims.width;
-      const dpi = 300 * (targetWidth / this.pdfDims300[n].width);
+      const frame = this.pageFrame(n);
+      const pageFrame = !!frame && pm.dims.width === frame.pageWidth && pm.dims.height === frame.pageHeight;
+      const dpi = 300 * (pm.dims.width / this.pdfDims300[n].width);
       // Display slot `n` may have been reordered. Raster its source page, not its position.
       const sourcePageN = pm.sourcePageN ?? n;
       const result = await pdfScheduler.renderPdfPage({
-        pageIndex: sourcePageN, dpi, outputFormat: 'png', edits: this.#editsForPage(n, forViewer),
+        pageIndex: sourcePageN, dpi, pageFrame, outputFormat: 'png', edits: this.#editsForPage(n, forViewer),
       }, forViewer);
       // The render was dropped from the queue (e.g. evicted to keep the viewer lane bounded).
       if (result === SKIPPED) return SKIPPED;
@@ -1315,8 +1351,9 @@ export class ImageStore {
    * @param {number} [options.dpi=300] - Render resolution in dots per inch (72 renders at the PDF's point size).
    * @param {'png'|'jpeg'|'webp'|'bitmap'} [options.format='png'] - Output encoding.
    * @param {number} [options.quality=0.6] - JPEG/WebP quality (0-1); ignored for 'png' and 'bitmap'.
-   * @returns {Promise<{bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string}>}
+   * @returns {Promise<{bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, dpi: number, failReason?: string, failDetail?: string}>}
    *   The image as encoded `bytes` ('png', 'jpeg', 'webp', and 'bitmap' in Node), or as a `bitmap` ('bitmap' in a browser).
+   *   `dpi` is the resolution the image was drawn at, which is lower than `options.dpi` when the page would exceed 3500 pixels wide at that DPI.
    *   A 'png' of a page with no color is single-channel.
    *   On failure `ok` is false and `bytes` is a blank PNG, whatever format was requested.
    */
@@ -1520,21 +1557,7 @@ export class ImageStore {
     this.#doc.attachments.collection = attachments?.collection ?? null;
     this.#doc.attachments.files = attachments?.files ?? [];
 
-    this.pdfDims300.length = 0;
-    for (const page of pages) {
-      const widthPts = Math.abs(page.mediaBox[2] - page.mediaBox[0]);
-      const heightPts = Math.abs(page.mediaBox[3] - page.mediaBox[1]);
-      // /Rotate swaps the visual page dimensions for 90°/270°.
-      // The renderer and parser (parsePdfDoc.js) both operate in the
-      // post-rotation coordinate space, so pdfDims300 must match.
-      const rotated = page.rotate === 90 || page.rotate === 270;
-      const visualWidthPts = rotated ? heightPts : widthPts;
-      const visualHeightPts = rotated ? widthPts : heightPts;
-      const width = Math.round(visualWidthPts * 300 / 72);
-      const height = Math.round(visualHeightPts * 300 / 72);
-      this.pdfDims300.push({ width, height });
-    }
-
+    src.pages = pages;
     this.inputModes.pdf = true;
 
     // Set page metrics based on PDF dimensions.
@@ -1542,14 +1565,11 @@ export class ImageStore {
     // This is done to ensure that the page metrics are always set (which is necessary to prevent a crash),
     // even if (due to some edge case) metrics cannot be parsed from the OCR data for all pages.
     // For example, this was encountered using Archive.org data where the page counts of the PDFs and OCR data did not match perfectly.
-
-    // For reasons that are unclear, a small number of pages have been rendered into massive files
-    // so a hard-cap on resolution must be imposed.
-    const pageDPI = this.pdfDims300.map((x) => 300 * Math.min(x.width, 3500) / x.width);
-
-    this.pdfDims300.forEach((x, i) => {
-      const pageDims = { width: Math.round(x.width * pageDPI[i] / 300), height: Math.round(x.height * pageDPI[i] / 300) };
-      this.#pageMetrics[i] = new PageMetrics(pageDims);
+    this.pdfDims300.length = 0;
+    pages.forEach((page, i) => {
+      const frame = pageGeometry(page);
+      this.pdfDims300.push({ width: Math.round(frame.visualWidthPts * 300 / 72), height: Math.round(frame.visualHeightPts * 300 / 72) });
+      this.#pageMetrics[i] = new PageMetrics({ width: frame.pageWidth, height: frame.pageHeight });
     });
   };
 }

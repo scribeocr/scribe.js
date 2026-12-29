@@ -16,7 +16,7 @@ import {
 import { parseDrawOps } from './parseDrawOps.js';
 import { applyTextPatchRecords, patchPageContents, textPatchesTarget } from './textPatch.js';
 import {
-  mapImageDelete, imageDrawMatchesDelete, mapPathDelete, pathDrawMatchesDelete, pageRectToContentRect, pagePointToContentPoint, exactPageDims,
+  mapImageDelete, imageDrawMatchesDelete, mapPathDelete, pathDrawMatchesDelete, pageGeometry, pageRectToContentRect, pagePointToContentPoint, PAGE_FRAME_MAX_WIDTH,
 } from './pageGeometry.js';
 
 /** @typedef {import('./objectCache.js').ObjectCache} ObjectCache */
@@ -5178,10 +5178,12 @@ function textMarkupDrawOps(subtype, color, opacity, quads) {
  *   WebP quality 1.0 encodes losslessly in Chromium.
  * @param {?RenderEdits} [edits] - Edit records for this page plus the page dimensions in the records' page-pixel frame.
  *   Glyphs covered by `deleteText` rects are suppressed, matching what the PDF exporter removes.
- * @param {{ transparent?: boolean }} [options] - `transparent` leaves the page background unpainted and returns a 'png' render that keeps its alpha channel.
- * @returns {Promise<{bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string,
+ * @param {{ transparent?: boolean, pageFrame?: boolean }} [options] - `transparent` leaves the page background unpainted and returns a 'png' render that keeps its alpha channel.
+ *   `pageFrame` draws the page in its page-pixel frame, in place of `dpi`.
+ * @returns {Promise<{bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, dpi: number, failReason?: string, failDetail?: string,
  *   perf?: {prepMs: number, drawMs: number, decodeMs: number, flushMs: number}}>}
  *   The rendered image as encoded `bytes` ('png', 'jpeg', 'webp'), or as a `bitmap` ('bitmap').
+ *   `dpi` is the actual render resolution, which may be reduced to fit the width limit or set by the page-pixel frame when `options.pageFrame` is true.
  *   A 'png' of a page with no color is single-channel.
  *   'bitmap' falls back to PNG `bytes` when the canvas is not a real OffscreenCanvas (Node).
  *   On failure `ok` is false and `bytes` is a blank PNG, whatever `outputFormat` requested.
@@ -5230,7 +5232,7 @@ export async function renderPdfPageAsImage(
     cCtx.fillRect(0, 0, w, h);
     const _imgData = cCtx.getImageData(0, 0, w, h);
     const out = {
-      bytes: await buildPngBytes(_imgData, 'gray'), ok: false, failReason: 'corrupt_encrypted',
+      bytes: await buildPngBytes(_imgData, 'gray'), ok: false, failReason: 'corrupt_encrypted', dpi: 300,
     };
     ca.closeDrawable(c);
     return out;
@@ -5448,8 +5450,7 @@ export async function renderPdfPageAsImage(
     ...annotsParsed.passthroughRefs.filter((r) => annotIsWidget(r)),
   ];
   if (annotRefs.length > 0) {
-    // Rows hold page pixels, which map to content space through the page's unrounded size, as the export maps them.
-    const rowDims = edits && edits.textMarkup && edits.dims ? exactPageDims(edits.dims, mediaBox, rotate) : null;
+    const rowDims = edits && edits.textMarkup && edits.dims ? edits.dims : null;
     for (const annotRef of annotRefs) {
       if (typeof annotRef !== 'number') {
         if (!rowDims) continue;
@@ -6105,15 +6106,13 @@ export async function renderPdfPageAsImage(
     }
   }
 
-  // The 3500px width cap must match the one in imageContainer.js and extractPDFText.js.
-  // Without it a wide page renders larger than the dimensions the viewer lays out against.
-  const maxCanvasWidth = 3500;
-  const scaleReq = dpi / 72;
-  const fullWidth = Math.ceil(pageWidthPts * scaleReq);
-  const scale = fullWidth > maxCanvasWidth ? maxCanvasWidth / pageWidthPts : scaleReq;
-
-  const canvasWidth = Math.ceil(pageWidthPts * scale - 0.001);
-  const canvasHeight = Math.ceil(pageHeightPts * scale - 0.001);
+  const pageFrame = options.pageFrame ? pageGeometry({ mediaBox, rotate }) : null;
+  const scaleAsked = dpi / 72;
+  const lowered = !pageFrame && Math.ceil(pageWidthPts * scaleAsked) > PAGE_FRAME_MAX_WIDTH;
+  const scale = pageFrame ? pageFrame.scale : (lowered ? PAGE_FRAME_MAX_WIDTH / pageWidthPts : scaleAsked);
+  const dpiDrawn = pageFrame ? pageFrame.dpi : (lowered ? scale * 72 : dpi);
+  const canvasWidth = pageFrame ? pageFrame.pageWidth : Math.ceil(pageWidthPts * scale - 0.001);
+  const canvasHeight = pageFrame ? pageFrame.pageHeight : Math.ceil(pageHeightPts * scale - 0.001);
 
   const canvas = ca.makeCanvas(canvasWidth, canvasHeight);
   // `willReadFrequently` forces Chromium's software 2D canvas backend.
@@ -8838,7 +8837,7 @@ export async function renderPdfPageAsImage(
     blankCtx.fillRect(0, 0, canvasWidth, canvasHeight);
     const blankData = blankCtx.getImageData(0, 0, canvasWidth, canvasHeight);
     const blankResult = {
-      bytes: await buildPngBytes(blankData, 'gray'), ok: false, failReason, failDetail,
+      bytes: await buildPngBytes(blankData, 'gray'), ok: false, failReason, failDetail, dpi: dpiDrawn,
     };
     ca.closeDrawable(blankCanvas);
     return blankResult;
@@ -8851,7 +8850,7 @@ export async function renderPdfPageAsImage(
     perf.flushMs = performance.now() - tFlushStart;
     ca.closeDrawable(canvas);
     return {
-      bytes, ok: true, perf,
+      bytes, ok: true, perf, dpi: dpiDrawn,
     };
   }
 
@@ -8869,7 +8868,7 @@ export async function renderPdfPageAsImage(
     perf.flushMs = performance.now() - tFlushStart;
     ca.closeDrawable(canvas);
     return {
-      bitmap, ok: true, perf,
+      bitmap, ok: true, perf, dpi: dpiDrawn,
     };
   }
 
@@ -8879,7 +8878,7 @@ export async function renderPdfPageAsImage(
     perf.flushMs = performance.now() - tFlushStart;
     ca.closeDrawable(canvas);
     return {
-      bytes, ok: true, perf,
+      bytes, ok: true, perf, dpi: dpiDrawn,
     };
   }
 
@@ -8890,7 +8889,7 @@ export async function renderPdfPageAsImage(
   const bytes = await buildPngBytes(imageData, drawOps.length > 0 && pageHasColor ? 'color' : 'gray');
   perf.flushMs = performance.now() - tFlushStart;
   const result = {
-    bytes, ok: true, perf,
+    bytes, ok: true, perf, dpi: dpiDrawn,
   };
   ca.closeDrawable(canvas);
   return result;

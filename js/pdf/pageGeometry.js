@@ -2,6 +2,91 @@
  * Geometry of the page-pixel frame against content user space.
  */
 
+/** Maximum page width in the page-pixel frame, in pixels. */
+export const PAGE_FRAME_MAX_WIDTH = 3500;
+
+/**
+ * Reduce a `/Rotate` value to 0, 90, 180 or 270.
+ * A value that is not a multiple of 90 counts as 0.
+ * @param {number} rotate
+ */
+export function pageRotation(rotate) {
+  const turn = ((rotate % 360) + 360) % 360;
+  return turn % 90 === 0 ? turn : 0;
+}
+
+/**
+ * Return whether `box` is a usable PDF page box.
+ * Requires four finite numbers with non-zero width and height.
+ * @param {?number[]|undefined} box
+ */
+export function usablePageBox(box) {
+  return !!box && box.length === 4 && box.every(Number.isFinite) && box[0] !== box[2] && box[1] !== box[3];
+}
+
+/**
+ * Compute the effective box, rotation, initial CTM, and pixel dimensions for a PDF page.
+ * Defaults to the 300 DPI page-pixel frame, capped so page width does not exceed `PAGE_FRAME_MAX_WIDTH`.
+ * @param {{ mediaBox: number[], cropBox?: ?number[], rotate: number }} page
+ * @param {number} [dpi] - Target resolution in DPI, also capped at `PAGE_FRAME_MAX_WIDTH` pixels wide.
+ */
+export function pageGeometry(page, dpi) {
+  const effectiveBox = page.cropBox || page.mediaBox;
+  const rotate = pageRotation(page.rotate);
+  const contentWidthPts = Math.abs(effectiveBox[2] - effectiveBox[0]);
+  const contentHeightPts = Math.abs(effectiveBox[3] - effectiveBox[1]);
+
+  const boxOriginX = Math.min(effectiveBox[0], effectiveBox[2]);
+  const boxOriginY = Math.min(effectiveBox[1], effectiveBox[3]);
+  let initialCtm = [1, 0, 0, 1, -boxOriginX, -boxOriginY];
+  let visualWidthPts = contentWidthPts;
+  let visualHeightPts = contentHeightPts;
+  if (rotate === 90) {
+    initialCtm = [0, -1, 1, 0, -boxOriginY, contentWidthPts + boxOriginX];
+    visualWidthPts = contentHeightPts;
+    visualHeightPts = contentWidthPts;
+  } else if (rotate === 180) {
+    initialCtm = [-1, 0, 0, -1, contentWidthPts + boxOriginX, contentHeightPts + boxOriginY];
+  } else if (rotate === 270) {
+    initialCtm = [0, 1, -1, 0, contentHeightPts + boxOriginY, -boxOriginX];
+    visualWidthPts = contentHeightPts;
+    visualHeightPts = contentWidthPts;
+  }
+
+  const width300 = Math.round(visualWidthPts * 300 / 72);
+  const dpiAsked = dpi ?? 300 * Math.min(width300, PAGE_FRAME_MAX_WIDTH) / width300;
+  const scaleAsked = dpiAsked / 72;
+  const limited = Math.round(visualWidthPts * scaleAsked) > PAGE_FRAME_MAX_WIDTH;
+  const scale = limited ? PAGE_FRAME_MAX_WIDTH / visualWidthPts : scaleAsked;
+
+  return {
+    box: [boxOriginX, boxOriginY, Math.max(effectiveBox[0], effectiveBox[2]), Math.max(effectiveBox[1], effectiveBox[3])],
+    rotate,
+    initialCtm,
+    visualWidthPts,
+    visualHeightPts,
+    dpi: limited ? scale * 72 : dpiAsked,
+    scale,
+    pageWidth: Math.round(visualWidthPts * scale),
+    pageHeight: Math.round(visualHeightPts * scale),
+    boxOriginX,
+    boxOriginY,
+  };
+}
+
+/**
+ * Return a page's unrounded size in its page-pixel frame.
+ * Returns `dims` unchanged if it differs from the rounded frame size, preserving dimensions from an imported OCR file.
+ * @param {{width: number, height: number}} dims - The page's stored size.
+ * @param {{ visualWidthPts: number, visualHeightPts: number, dpi: number, pageWidth: number, pageHeight: number }} geometry
+ * @returns {{width: number, height: number}}
+ */
+export function unroundedPageDims(dims, geometry) {
+  if (dims.width !== geometry.pageWidth || dims.height !== geometry.pageHeight) return dims;
+  // Multiply by dpi before dividing by 72 rather than using geometry.scale so exact integer pixel dimensions avoid float drift.
+  return { width: geometry.visualWidthPts * geometry.dpi / 72, height: geometry.visualHeightPts * geometry.dpi / 72 };
+}
+
 /**
  * Map a rect from the page-pixel frame (top-left origin, the frame OCR words and edit records live in) to content-stream user space.
  * Inverts the box-origin + /Rotate transform the importer bakes into its initial CTM.
@@ -39,7 +124,7 @@ export function pagePointToContentPoint(px, py, dims, box, rotate) {
   const contentH = Math.abs(box[3] - box[1]);
   const ox = Math.min(box[0], box[2]);
   const oy = Math.min(box[1], box[3]);
-  const rot = ((rotate % 360) + 360) % 360;
+  const rot = pageRotation(rotate);
   const visW = rot % 180 === 0 ? contentW : contentH;
   const visH = rot % 180 === 0 ? contentH : contentW;
   const vx = px * (visW / dims.width);
@@ -48,29 +133,6 @@ export function pagePointToContentPoint(px, py, dims, box, rotate) {
   if (rot === 180) return [contentW + ox - vx, contentH + oy - vy];
   if (rot === 270) return [vy + ox, contentH + oy - vx];
   return [vx + ox, vy + oy];
-}
-
-/**
- * Unrounded page dimensions in the PDF import pixel frame.
- * Returns `dims` unchanged when `dims` does not come from that frame.
- * @param {{width: number, height: number}} dims - Page dimensions in the page-pixel frame.
- * @param {number[]} box - Effective page box (CropBox when present, else MediaBox).
- * @param {number} rotate - Source PDF /Rotate (0/90/180/270).
- * @returns {{width: number, height: number}}
- */
-export function exactPageDims(dims, box, rotate) {
-  const contentW = Math.abs(box[2] - box[0]);
-  const contentH = Math.abs(box[3] - box[1]);
-  const rot = ((rotate % 360) + 360) % 360;
-  const visW = rot % 180 === 0 ? contentW : contentH;
-  const visH = rot % 180 === 0 ? contentH : contentW;
-  // The parse runs at 300 dpi, lowered on a page that would be wider than 3500 pixels (extractPDFText.js).
-  const width300 = Math.round(visW * 300 / 72);
-  const lowered = Math.min(width300, 3500) / width300;
-  // Multiplying before dividing keeps a page of a whole number of pixels at exactly that number.
-  const width = visW * 300 / 72 * lowered;
-  const height = visH * 300 / 72 * lowered;
-  return Math.abs(dims.width - width) <= 1 && Math.abs(dims.height - height) <= 1 ? { width, height } : dims;
 }
 
 /**

@@ -426,7 +426,7 @@ Render a PDF page to an image.
 | `options.format` | `'png' \| 'jpeg' \| 'webp' \| 'bitmap'` | `'png'` | Output encoding. |
 | `options.quality` | `number` | `0.6` | JPEG or WebP quality, `0-1`. |
 
-Returns `Promise<{ bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, failReason?: string, failDetail?: string }>`. The image is in `bytes` for `'png'`, `'jpeg'` and `'webp'`, and in `bitmap` for `'bitmap'` (falling back to PNG `bytes` in Node.js). On render failure, `ok` is `false` and `bytes` holds a blank PNG. Throws if page `n` is not backed by a PDF. (Async)
+Returns `Promise<{ bytes?: Uint8Array, bitmap?: ImageBitmap, ok: boolean, dpi: number, failReason?: string, failDetail?: string }>`. The image is in `bytes` for `'png'`, `'jpeg'` and `'webp'`, and in `bitmap` for `'bitmap'` (falling back to PNG `bytes` in Node.js). `dpi` reports the actual rendered resolution (lower than `options.dpi` when capped at 3500 pixels wide). On render failure, `ok` is `false` and `bytes` holds a blank PNG. Throws if page `n` is not backed by a PDF. (Async)
 
 ### Font methods
 

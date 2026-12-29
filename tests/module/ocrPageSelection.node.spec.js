@@ -257,7 +257,12 @@ class StubOcrModel {
 
   static hocr = '';
 
-  static async recognizeImage() {
+  /** @type {Set<string>} Width and height of every PNG the model was handed. */
+  static imageSizes = new Set();
+
+  /** @param {Uint8Array} png */
+  static async recognizeImage(png) {
+    StubOcrModel.imageSizes.add(`${((png[16] << 24) | (png[17] << 16) | (png[18] << 8) | png[19])}x${((png[20] << 24) | (png[21] << 16) | (png[22] << 8) | png[23])}`);
     return { success: true, rawData: StubOcrModel.hocr, format: 'hocr' };
   }
 }
@@ -298,7 +303,9 @@ describe('autoDeep gate wiring through a custom OCR model', () => {
     page6Pdf = /** @type {ArrayBuffer} */ (await intelDoc.exportData('pdf', { pageArr: [6] }));
     page6NativeText = scribe.utils.ocr.getPageText(intelDoc.getPage(6, { layer: 'pdf' }));
 
+    StubOcrModel.imageSizes.clear();
     await intelDoc.recognize({ model: StubOcrModel, ocrPages: 'autoDeep' });
+    expect([...StubOcrModel.imageSizes], 'the image a recognition model is handed is not the size of the page its words are placed on').toEqual(['3500x2333']);
 
     // `active` is reference-identical to the named 'Combined' layer, which is how GUI version-switching identifies the active version.
     expect(intelDoc.activeLayer).toBe('Combined');

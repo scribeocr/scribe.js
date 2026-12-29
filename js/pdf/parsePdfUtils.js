@@ -4,6 +4,7 @@ import { decodeCCITTFax } from './codecs/decodeCCITT.js';
 import { decodeJBIG2 } from './codecs/decodeJBIG2.js';
 import { inflate as pakoInflate, inflatePartial as pakoInflatePartial } from '../../lib/pako-inflate.js';
 import { aesDecrypt, computeObjectKey, rc4 } from './pdfCrypto.js';
+import { pageRotation, usablePageBox } from './pageGeometry.js';
 import {
   byteIndexOf, byteLastIndexOf, bytesEqualAt, bytesToLatin1, extractDict, extractDictFromBytes,
   findTopLevelKeyIndex, isAsciiDigit, isPdfWhitespace, matchesBareXrefEntry, matchesObjHeader, matchesStreamEnd,
@@ -1196,18 +1197,16 @@ function collectPages(objNum, objCache, inheritedMediaBox, inheritedCropBox, inh
     return;
   }
 
-  // resolveNumArray covers the inline, whole-value-ref, and ref-element forms alike.
-  const mbArr = resolveNumArray(objText, 'MediaBox', objCache, null);
-  const mediaBox = mbArr && mbArr.length === 4 ? mbArr : inheritedMediaBox;
-
-  const cbArr = resolveNumArray(objText, 'CropBox', objCache, null);
-  const cropBoxResolved = cbArr && cbArr.length === 4 ? cbArr : inheritedCropBox;
-
-  const hasRotate = /\/Rotate\s/.test(objText);
-  const rotate = hasRotate ? ((resolveIntValue(objText, 'Rotate', objCache) % 360) + 360) % 360 : inheritedRotate;
-
-  // A page's /Resources can hold a copy of the /Pages dict, /Kids and /Resources included, so the node's kind, kids and resources come from its own top-level keys.
+  // Scope lookups to top-level keys because a page's /Resources can contain a copy of the /Pages dict with its own boxes, /Kids, and /Resources.
   const nodeKeys = scopeDictKeys(objText);
+
+  const mbArr = resolveNumArray(nodeKeys.keyText('MediaBox'), 'MediaBox', objCache, null);
+  const mediaBox = usablePageBox(mbArr) ? mbArr : inheritedMediaBox;
+
+  const cbArr = resolveNumArray(nodeKeys.keyText('CropBox'), 'CropBox', objCache, null);
+  const cropBoxResolved = usablePageBox(cbArr) ? cbArr : inheritedCropBox;
+
+  const rotate = nodeKeys.has('Rotate') ? pageRotation(resolveIntValue(nodeKeys.keyText('Rotate'), 'Rotate', objCache)) : inheritedRotate;
 
   let resources = inheritedResources;
   const ownResources = nodeKeys.keyText('Resources');
@@ -1243,10 +1242,11 @@ function collectPages(objNum, objCache, inheritedMediaBox, inheritedCropBox, inh
               finalObjText = finalObjText.substring(0, lastClose) + resources + finalObjText.substring(lastClose);
             }
           }
-          const inlineMbArr = resolveNumArray(finalObjText, 'MediaBox', objCache, null);
-          const inlineMediaBox = inlineMbArr && inlineMbArr.length === 4 ? inlineMbArr : mediaBox;
-          const inlineCbArr = resolveNumArray(finalObjText, 'CropBox', objCache, null);
-          let inlineCropBox = inlineCbArr && inlineCbArr.length === 4 ? inlineCbArr : cropBoxResolved;
+          const inlineKeys = scopeDictKeys(inlineDict);
+          const inlineMbArr = resolveNumArray(inlineKeys.keyText('MediaBox'), 'MediaBox', objCache, null);
+          const inlineMediaBox = usablePageBox(inlineMbArr) ? inlineMbArr : mediaBox;
+          const inlineCbArr = resolveNumArray(inlineKeys.keyText('CropBox'), 'CropBox', objCache, null);
+          let inlineCropBox = usablePageBox(inlineCbArr) ? inlineCbArr : cropBoxResolved;
           if (inlineCropBox && (inlineCropBox[0] < inlineMediaBox[0] || inlineCropBox[1] < inlineMediaBox[1]
             || inlineCropBox[2] > inlineMediaBox[2] || inlineCropBox[3] > inlineMediaBox[3])) {
             inlineCropBox = [
@@ -1256,8 +1256,7 @@ function collectPages(objNum, objCache, inheritedMediaBox, inheritedCropBox, inh
               Math.min(inlineCropBox[3], inlineMediaBox[3]),
             ];
           }
-          const inlineHasRot = /\/Rotate\s/.test(finalObjText);
-          const inlineRotate = inlineHasRot ? ((resolveIntValue(finalObjText, 'Rotate', objCache) % 360) + 360) % 360 : rotate;
+          const inlineRotate = inlineKeys.has('Rotate') ? pageRotation(resolveIntValue(inlineKeys.keyText('Rotate'), 'Rotate', objCache)) : rotate;
           pages.push({
             objNum: -1, objText: finalObjText, mediaBox: inlineMediaBox, cropBox: inlineCropBox, rotate: inlineRotate,
           });

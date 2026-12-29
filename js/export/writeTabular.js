@@ -229,10 +229,11 @@ export async function* writeXlsxChunks({
 
 /**
  * One styled table region within a sheet's rows, addressed by row offsets.
- * The `headerRows` leading rows are bolded and underlined, except that a rich cell keeps the weight its own runs carry.
+ * The `headerRows` leading rows are bolded and underlined, except that a rich cell keeps the font weight of its runs.
  * `grid` draws a thin border around every cell, `zebra` fills alternating data rows, and `alignNumeric` right-aligns columns whose data cells are at least 70 percent numeric.
  * `zebraColor` sets the zebra fill as `#rrggbb`, defaulting to light gray.
- * @typedef {{start: number, rowCount: number, headerRows: number, grid?: boolean, zebra?: boolean, zebraColor?: string, alignNumeric?: boolean}} XlsxTableRange
+ * `pxPerPt` is the source page's pixels per point, overriding the sheet value when converting rich-cell font sizes to points.
+ * @typedef {{start: number, rowCount: number, headerRows: number, grid?: boolean, zebra?: boolean, zebraColor?: string, alignNumeric?: boolean, pxPerPt?: number}} XlsxTableRange
  */
 
 /**
@@ -297,6 +298,8 @@ const stylesGrew = (s) => s.fonts.length > 2 || s.fills.length > 2 || s.borders.
  * @param {boolean} [options.autoFilter=false] - Add dropdown filters spanning the data range.
  * @param {'auto'|Array<number>} [options.columnWidths] - Column width strategy.
  * @param {?Array<XlsxTableRange>} [options.tableRanges] - Styled table regions, which override `headerRows` when present.
+ * @param {number} [options.pxPerPt] - Pixels per point of the source page, used to convert rich-cell font sizes to points.
+ *   Defaults to 300 pixels per inch.
  */
 export async function writeXlsxFromRows(rows, options = {}) {
   const { xlsxStrings, sheetPreamble, sheetClose } = await import('./resources/xlsxFiles.js');
@@ -318,7 +321,7 @@ export async function writeXlsxFromRows(rows, options = {}) {
  */
 function buildSheetXml(rows, options, sheetIndex, resources, styleState) {
   const {
-    headerRows = 0, autoFilter = false, columnWidths, tableRanges = null,
+    headerRows = 0, autoFilter = false, columnWidths, tableRanges = null, pxPerPt = null,
   } = options;
 
   const isRich = (val) => val != null && typeof val === 'object' && Array.isArray(val.runs);
@@ -457,7 +460,8 @@ function buildSheetXml(rows, options, sheetIndex, resources, styleState) {
           if (st.underline) rPr += '<u/>';
           if (st.sup) rPr += '<vertAlign val="superscript"/>';
           if (st.size) {
-            const pt = Math.min(Math.max(Math.round((st.size * (72 / 300)) * 2) / 2, 6), 36);
+            const ptPerPx = range?.pxPerPt || pxPerPt ? 1 / (range?.pxPerPt || pxPerPt) : 72 / 300;
+            const pt = Math.min(Math.max(Math.round((st.size * ptPerPx) * 2) / 2, 6), 36);
             if (pt !== 11) rPr += `<sz val="${pt}"/>`;
           }
           if (st.color && /^#[0-9a-fA-F]{6}$/.test(st.color)
@@ -506,12 +510,13 @@ function buildSheetXml(rows, options, sheetIndex, resources, styleState) {
 
 /**
  * One named worksheet of cell rows, with optional per-sheet styling overrides.
- * @typedef {{name: string, rows: Array<Array<string|number|null|undefined|TableCellRich>>, tableRanges?: Array<XlsxTableRange>, columnWidths?: 'auto'|Array<number>}} XlsxSheet
+ * `pxPerPt` is the pixels per point of the source page, used to convert rich-cell font sizes to points.
+ * @typedef {{name: string, rows: Array<Array<string|number|null|undefined|TableCellRich>>, tableRanges?: Array<XlsxTableRange>, columnWidths?: 'auto'|Array<number>, pxPerPt?: number}} XlsxSheet
  */
 
 /**
  * Create a multi-sheet xlsx workbook from plain data, one worksheet per entry.
- * A sheet's optional `tableRanges` and `columnWidths` override the workbook-level options for that sheet.
+ * A sheet's optional `tableRanges`, `columnWidths` and `pxPerPt` override the workbook-level options for that sheet.
  * @param {Array<XlsxSheet>} sheets - Worksheets in workbook order.
  * @param {Object} [options] - Same options as `writeXlsxFromRows`, applied to every sheet.
  */
@@ -555,6 +560,7 @@ export async function writeXlsxFromSheets(sheets, options = {}) {
     ...options,
     tableRanges: sheet.tableRanges ?? null,
     columnWidths: sheet.columnWidths ?? options.columnWidths,
+    pxPerPt: sheet.pxPerPt ?? options.pxPerPt,
   }, i, { sheetPreamble, sheetClose }, styleState));
   if (stylesGrew(styleState)) byPath.set('xl/styles.xml', buildStylesXml(byPath.get('xl/styles.xml'), styleState));
   return collectBytes(xlsxZipChunks(sheetXmls, xlsxStrings.map((f) => ({ path: f.path, content: byPath.get(f.path) }))));

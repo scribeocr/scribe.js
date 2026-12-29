@@ -31,7 +31,7 @@ export async function extractInternalPDFText(doc, options = {}) {
   const pageCount = doc.images.pageCount;
   const inProcess = pdfScheduler instanceof PdfSchedulerInProcess;
 
-  const pageDPI = doc.images.pdfDims300.map((x) => 300 * Math.min(x.width, 3500) / x.width);
+  const pageDPI = doc.images.pdfDims300.map((_, n) => doc.images.parseDpi(n));
   const staged = new PageStore();
   /**
    * Per-page parse results.

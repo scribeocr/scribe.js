@@ -11,6 +11,7 @@ import { unchangedMarkupSources } from '../../addHighlights.js';
 import { encodeStreamObject } from './writePdfStreams.js';
 import { convertSinglePageForRegions } from './convertTextRegionsToPaths.js';
 import { textAnnotIconBox } from './writePdfAnnots.js';
+import { pagePointToContentPoint } from '../../pdf/pageGeometry.js';
 
 /**
  * Parse /Contents from a page dict, returning an array of indirect references to
@@ -653,32 +654,25 @@ export function buildReplacementPageDict(
 }
 
 /**
- * Transform a pixel-space annotation's geometry into the coordinate frame the overlay's page uses.
+ * Transform a pixel-space annotation's geometry into unrotated page-box points for the annotation writers.
+ * Output Y coordinates are measured down from the top of the box.
  *
  * @param {Annotation} annot
- * @param {number} scaleX
- * @param {number} scaleY
- * @param {number} tx
- * @param {number} ty
- * @param {number} [rotate] - the page's /Rotate (0|90|180|270); annotation coords are rotated back into unrotated MediaBox space.
- * @param {number} [pageW] - unrotated MediaBox width (points), used for the 180/270 reflections.
- * @param {number} [pageH] - unrotated MediaBox height (points), used for the 90/180 reflections.
- * @param {number} [rotScale] - uniform reading-to-points scale for a quarter turn: the unrotated MediaBox width divided by the pixel frame's height.
+ * @param {?{width: number, height: number}} dims - Unrounded page pixel dimensions, or null to treat pixels as points.
+ * @param {number[]} box - Effective page box (CropBox when present, else MediaBox).
+ * @param {number} [rotate] - The page's /Rotate (0|90|180|270).
  * @param {number} [userRotation] - user-applied page rotation (0|90|180|270), used to orient fixed-size note icon boxes.
  * @returns {Annotation}
  */
-export function overlayAnnotationBbox(annot, scaleX, scaleY, tx, ty, rotate = 0, pageW = 0, pageH = 0, rotScale = scaleX, userRotation = 0) {
-  // Map a reading-frame pixel (px, py) into the overlay page's frame: top-left origin, y-down, in unrotated MediaBox points.
-  // The parser's reading frame is the post-rotation display frame, and the page keeps its /Rotate on export.
-  // Rotated points are therefore mapped back into unrotated MediaBox space, where the viewer's /Rotate carries them onto the content.
-  // On a quarter turn the pixel frame's axes are swapped relative to the MediaBox, so scaleX/scaleY are cross-axis and rotScale is the single uniform scale used instead.
-  // Rotated pages are assumed to have a zero CropBox origin, as essentially all do.
-  const s = rotScale;
+export function overlayAnnotationBbox(annot, dims, box, rotate = 0, userRotation = 0) {
+  const boxHeight = Math.abs(box[3] - box[1]);
+  const quarter = rotate === 90 || rotate === 270;
+  const visualDims = { width: quarter ? boxHeight : Math.abs(box[2] - box[0]), height: quarter ? Math.abs(box[2] - box[0]) : boxHeight };
+  const pixelDims = dims || visualDims;
   const mapPt = (px, py) => {
-    if (rotate === 90) return [py * s, pageH - px * s];
-    if (rotate === 270) return [pageW - py * s, px * s];
-    if (rotate === 180) return [pageW - px * scaleX, pageH - py * scaleY];
-    return [px * scaleX + tx, py * scaleY - ty];
+    const [x, y] = pagePointToContentPoint(px, py, pixelDims, box, rotate);
+    // The annotation writers flip by the box's height.
+    return [x, boxHeight - y];
   };
   const transformBbox = (b) => {
     const [ax, ay] = mapPt(b.left, b.top);
@@ -706,7 +700,7 @@ export function overlayAnnotationBbox(annot, scaleX, scaleY, tx, ty, rotate = 0,
   if (annot.vertices) out.vertices = transformFlat(annot.vertices);
   // FreeText font size lives in the same pixel frame as the bbox,
   // so convert it to page points alongside the rect for the text to fit its box at any scale.
-  const fontScale = (rotate === 90 || rotate === 270) ? s : scaleY;
+  const fontScale = visualDims.height / pixelDims.height;
   if (annot.type === 'freetext' && typeof annot.fontSize === 'number') out.fontSize = annot.fontSize * fontScale;
   // A shape's stroke is a distance in that same pixel frame, so it converts with the geometry it outlines.
   if (typeof annot.borderWidth === 'number') out.borderWidth = annot.borderWidth * fontScale;

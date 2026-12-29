@@ -2,8 +2,6 @@ import ocr from './objects/ocrObjects.js';
 import { layoutFieldValue } from './pdf/formFieldLayout.js';
 import { calcLang, round3 } from './utils/miscUtils.js';
 
-const PX_PER_PT = 300 / 72;
-
 /**
  * Sets a form field's value by fully-qualified name.
  * The field's lifted words in the page text are regenerated.
@@ -49,8 +47,9 @@ export function setFormValue(doc, name, value) {
       if (row.hidden || !(row.fieldType === 'text' || row.fieldType === 'choice')) continue;
       if (!row.value || row.value.trim().length === 0) continue;
 
-      const rectW = (row.bbox.right - row.bbox.left) / PX_PER_PT;
-      const rectH = (row.bbox.bottom - row.bbox.top) / PX_PER_PT;
+      const perPt = doc.images.pxPerPt(n) || { x: 300 / 72, y: 300 / 72 };
+      const rectW = (row.bbox.right - row.bbox.left) / perPt.x;
+      const rectH = (row.bbox.bottom - row.bbox.top) / perPt.y;
       if (rectW <= 0 || rectH <= 0) continue;
       const layout = layoutFieldValue(row.value, rectW, rectH, {
         multiline: !!row.multiline, comb: !!row.comb, maxLen: row.maxLen ?? null, quadding: row.quadding || 0, da: row.da ?? null,
@@ -61,14 +60,14 @@ export function setFormValue(doc, name, value) {
       for (const ll of layout.lines) {
         if (ll.words.length === 0) continue;
         liftLineIdx++;
-        const baselineY = row.bbox.bottom - ll.y * PX_PER_PT;
+        const baselineY = row.bbox.bottom - ll.y * perPt.y;
         const wordSpecs = ll.words.map((lw) => ({
           text: lw.text,
           bbox: {
-            left: Math.round(row.bbox.left + lw.x0 * PX_PER_PT),
-            top: Math.round(baselineY - asc * PX_PER_PT),
-            right: Math.round(row.bbox.left + lw.x1 * PX_PER_PT),
-            bottom: Math.round(baselineY + desc * PX_PER_PT),
+            left: Math.round(row.bbox.left + lw.x0 * perPt.x),
+            top: Math.round(baselineY - asc * perPt.y),
+            right: Math.round(row.bbox.left + lw.x1 * perPt.x),
+            bottom: Math.round(baselineY + desc * perPt.y),
           },
         }));
         const lineBbox = {
@@ -77,7 +76,7 @@ export function setFormValue(doc, name, value) {
           right: Math.max(...wordSpecs.map((s) => s.bbox.right)),
           bottom: Math.max(...wordSpecs.map((s) => s.bbox.bottom)),
         };
-        const lineObj = new ocr.OcrLine(pageObj, lineBbox, [0, Math.round(baselineY) - lineBbox.bottom], asc * PX_PER_PT, null);
+        const lineObj = new ocr.OcrLine(pageObj, lineBbox, [0, Math.round(baselineY) - lineBbox.bottom], asc * perPt.y, null);
         for (let wi = 0; wi < wordSpecs.length; wi++) {
           const wordID = `word_${n + 1}_f${row.srcRef ?? 'x'}e${liftLineIdx}_${wi + 1}`;
           const wordObj = new ocr.OcrWord(lineObj, wordID, wordSpecs[wi].text, wordSpecs[wi].bbox);
@@ -85,7 +84,7 @@ export function setFormValue(doc, name, value) {
           wordObj.visualCoords = false;
           wordObj.lang = calcLang(wordSpecs[wi].text);
           wordObj.style.font = 'Helvetica';
-          wordObj.style.size = round3(layout.fontSize * PX_PER_PT);
+          wordObj.style.size = round3(layout.fontSize * perPt.y);
           lineObj.words.push(wordObj);
         }
         const insertAt = pageObj.lines.findIndex((l) => l.bbox.top > lineBbox.top);
