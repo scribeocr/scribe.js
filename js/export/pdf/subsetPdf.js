@@ -3,7 +3,8 @@ import {
   getPageObjects, collectPageTreeObjNums, findRootObjNum,
 } from '../../pdf/parsePdfUtils.js';
 import {
-  extractDict, parseDictEntries, bytesToLatin1, decodePdfName, mergeResources, findTopLevelKeyIndex, resolveArrayValue,
+  extractDict, parseDictEntries, bytesToLatin1, decodePdfName, mergeResources, findTopLevelKeyIndex, resolveArrayValue, resolveDictValue, scopeDictKeys,
+  resolveNameValue, resolveStringValue, dictValueEnd,
 } from '../../pdf/pdfPrimitives.js';
 import {
   reconcileStructTree, readPageLabelRanges, pageLabelAt, pageLabelsTree,
@@ -48,7 +49,7 @@ import {
   annotLinkTargetsDroppedPage, writeInheritedPageAttrs, pageHasSourceAnnotsToDrop, appearanceBakeOp,
 } from './pdfPageRewrite.js';
 import {
-  readDigitalSignatures, removeKids, stripTopLevelKey,
+  readDigitalSignatures, removeArrayRefs, stripTopLevelKey,
 } from './writePdfFormFields.js';
 import { createConversionState } from './convertTextRegionsToPaths.js';
 import { buildNameDests } from '../../pdf/parseOutline.js';
@@ -980,61 +981,188 @@ export async function rebuildPdfSubset({
     for (const t of conversionState.redactTraceTexts) tracingTexts.push(t);
   }
 
-  let structTreeExclude = null;
-  if (catalogKeep.some((k) => k.name === 'StructTreeRoot')) {
-    /** The annotation object numbers a page dict lists. @param {string} text */
-    const annotsOf = (text) => {
-      const dictStart = text.indexOf('<<');
-      const list = dictStart === -1 ? null : resolveArrayValue(extractDict(text, dictStart), 'Annots', objCache);
-      return new Set((list ? list.match(/\d+\s+\d+\s+R/g) || [] : []).map((ref) => parseInt(ref, 10)));
-    };
-    /** @type {Map<number, Set<number>>} */
-    const outputAnnotsByPage = new Map();
-    const identity = keptPageObjNums.size === pages.length;
-    let annotDropped = false;
-    if (identity) {
-      for (const i of pageIndices) {
-        if (i >= pages.length) continue;
-        const pg = pages[i];
-        const outputAnnots = annotsOf(rewrittenPageTexts.get(pg.objNum) || replacementPageTexts.get(pg.objNum) || pg.objText);
-        outputAnnotsByPage.set(pg.objNum, outputAnnots);
-        if ([...annotsOf(pg.objText)].some((n) => !outputAnnots.has(n))) {
-          annotDropped = true;
-          break;
-        }
-      }
+  /** The annotation object numbers a page dict lists. @param {string} text */
+  const annotsOf = (text) => {
+    const dictStart = text.indexOf('<<');
+    const list = dictStart === -1 ? null : resolveArrayValue(extractDict(text, dictStart), 'Annots', objCache);
+    return new Set((list ? list.match(/\d+\s+\d+\s+R/g) || [] : []).map((ref) => parseInt(ref, 10)));
+  };
+  const omitsPages = keptPageObjNums.size < pages.length;
+  const tagged = catalogKeep.some((k) => k.name === 'StructTreeRoot');
+  /** @type {Map<number, Set<number>>} */
+  const outputAnnotsByPage = new Map();
+  /** Source annotation object numbers from the inspected kept pages. @type {Set<number>} */
+  const sourceAnnots = new Set();
+  let annotDropped = false;
+  let widgetDropped = false;
+  /**
+   * Record what a kept page lists in the output and what it listed in the source.
+   * @param {{objNum: number, objText: string}} pg
+   */
+  const listAnnots = (pg) => {
+    const outputAnnots = annotsOf(rewrittenPageTexts.get(pg.objNum) || replacementPageTexts.get(pg.objNum) || pg.objText);
+    outputAnnotsByPage.set(pg.objNum, outputAnnots);
+    for (const n of annotsOf(pg.objText)) {
+      sourceAnnots.add(n);
+      if (outputAnnots.has(n)) continue;
+      annotDropped = true;
+      if ((objCache.getObjectText(n) || '').includes('/Widget')) widgetDropped = true;
     }
-    if (!identity || annotDropped) {
-      for (const i of pageIndices) {
-        if (i >= pages.length || outputAnnotsByPage.has(pages[i].objNum)) continue;
-        const pg = pages[i];
-        outputAnnotsByPage.set(pg.objNum, annotsOf(rewrittenPageTexts.get(pg.objNum) || replacementPageTexts.get(pg.objNum) || pg.objText));
+  };
+  // Non-replaced pages only drop source annotations for omitted-page links or signed widgets.
+  for (const i of pageIndices) {
+    if (i < pages.length && (omitsPages || tagged || signedWidgetObjNums.size > 0 || replacementPageTexts.has(pages[i].objNum))) listAnnots(pages[i]);
+  }
+
+  let structTreeExclude = null;
+  if ((omitsPages || annotDropped) && tagged) {
+    const res = reconcileStructTree(objCache, catBody0, {
+      keptPageObjNums,
+      allPageObjNums: new Set(pages.map((p) => p.objNum)),
+      outputAnnotsByPage,
+      resourcesByPage: outputResourcesByPage,
+      allocObjNum,
+      sanitizeDictText: sanitize ? sanitizePageDictText : null,
+    });
+    if (res.action === 'drop') {
+      catalogKeep = catalogKeep.filter((k) => k.name !== 'StructTreeRoot' && k.name !== 'MarkInfo');
+    } else if (res.action === 'rewrite') {
+      for (const o of res.objects) {
+        allOutputObjects.push(o);
+        tracingTexts.push(o.content);
       }
-      const res = reconcileStructTree(objCache, catBody0, {
-        keptPageObjNums,
-        allPageObjNums: new Set(pages.map((p) => p.objNum)),
-        outputAnnotsByPage,
-        resourcesByPage: outputResourcesByPage,
-        allocObjNum,
-        sanitizeDictText: sanitize ? sanitizePageDictText : null,
-      });
-      if (res.action === 'drop') {
-        catalogKeep = catalogKeep.filter((k) => k.name !== 'StructTreeRoot' && k.name !== 'MarkInfo');
-      } else if (res.action === 'rewrite') {
-        for (const o of res.objects) {
-          allOutputObjects.push(o);
-          tracingTexts.push(o.content);
-        }
-        const entry = catalogKeep.find((k) => k.name === 'StructTreeRoot');
-        if (entry) {
-          entry.valueText = `${res.rootObjNum} 0 R`;
-          entry.tracing = '';
-        }
-        structTreeExclude = res.excludeObjNums;
+      const entry = catalogKeep.find((k) => k.name === 'StructTreeRoot');
+      if (entry) {
+        entry.valueText = `${res.rootObjNum} 0 R`;
+        entry.tracing = '';
       }
+      structTreeExclude = res.excludeObjNums;
     }
   }
-  const traceExclude = structTreeExclude || sigExclude.size > 0 ? new Set([...pageTreeObjNums, ...(structTreeExclude || []), ...sigExclude]) : pageTreeObjNums;
+
+  // The reference walk reaches fields through /AcroForm and through /Parent links from kept widgets, leaking their values unless fields with no kept widget are pruned first.
+  const acroFormText = catText0 ? resolveDictValue(scopeDictKeys(catText0).keyText('AcroForm'), 'AcroForm', objCache) : null;
+  /** Field-tree objects left out of the output. @type {Set<number>} */
+  const goneFields = new Set();
+  /** Kept fields that lose kids, with the object numbers to remove. @type {Map<number, Set<number>>} */
+  const kidsToRemove = new Map();
+  // An XFA form holds a second copy of every value, with nothing tying a value to a page.
+  let dropsXfa = omitsPages;
+  if (omitsPages || widgetDropped || (sigs && sigs.signedFields.length > 0)) {
+    for (const i of pageIndices) {
+      if (i < pages.length && !outputAnnotsByPage.has(pages[i].objNum)) listAnnots(pages[i]);
+    }
+    const listed = new Set([...outputAnnotsByPage.values()].flatMap((annots) => [...annots]));
+    /** Ancestor fields above a listed widget. @type {Set<number>} */
+    const ancestors = new Set();
+    /** Starting field object numbers for the field-tree walk. @type {Set<number>} */
+    const tops = new Set(((resolveArrayValue(scopeDictKeys(acroFormText || '').keyText('Fields'), 'Fields', objCache) || '').match(/\d+\s+\d+\s+R/g) || []).map((ref) => parseInt(ref, 10)));
+    /** @type {Set<number>} */
+    const climbed = new Set();
+    // Process listed widgets before sourceAnnots so stopping early at an already-climbed parent never misses a higher ancestor.
+    for (const annotObjNum of [...listed, ...sourceAnnots]) {
+      if (climbed.has(annotObjNum)) continue;
+      const annotText = objCache.getObjectText(annotObjNum) || '';
+      if (!annotText.includes('/Widget') || !/\/Widget\b/.test(scopeDictKeys(annotText).keyText('Subtype'))) continue;
+      let top = annotObjNum;
+      while (!climbed.has(top)) {
+        climbed.add(top);
+        const parentM = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(scopeDictKeys(objCache.getObjectText(top) || '').keyText('Parent'));
+        if (!parentM || pageTreeObjNums.has(Number(parentM[1]))) break;
+        top = Number(parentM[1]);
+        if (listed.has(annotObjNum)) ancestors.add(top);
+      }
+      tops.add(top);
+    }
+    /** Whether each visited field object stays. @type {Map<number, boolean>} */
+    const stays = new Map();
+    /** @param {number} objNum */
+    const visitField = (objNum) => {
+      if (stays.has(objNum) || pageTreeObjNums.has(objNum)) return;
+      stays.set(objNum, false);
+      const text = objCache.getObjectText(objNum);
+      if (!text) return;
+      const kids = ((resolveArrayValue(scopeDictKeys(text).keyText('Kids'), 'Kids', objCache) || '').match(/\d+\s+\d+\s+R/g) || []).map((ref) => parseInt(ref, 10));
+      for (const k of kids) visitField(k);
+      const lost = kids.filter((k) => goneFields.has(k));
+      // Preserve /AcroForm fields absent from every page's /Annots when all pages are kept, so signature or widget removal leaves unplaced fields intact.
+      const keep = !sigExclude.has(objNum) && (listed.has(objNum) || ancestors.has(objNum) || kids.some((k) => stays.get(k))
+        || (!omitsPages && lost.length === 0 && !sourceAnnots.has(objNum)));
+      stays.set(objNum, keep);
+      if (!keep) {
+        goneFields.add(objNum);
+        if (!sigExclude.has(objNum) && sourceAnnots.has(objNum)) dropsXfa = true;
+      } else if (lost.length > 0) {
+        kidsToRemove.set(objNum, new Set(lost));
+      }
+    };
+    for (const n of tops) visitField(n);
+  }
+  for (const [objNum, lost] of kidsToRemove) {
+    // Flattened exports do not emit formFieldUpdates.replacements below, so edit the source object directly.
+    const replaced = flattenFormFields ? undefined : formFieldUpdates?.replacements.get(objNum);
+    const fieldSource = replaced ?? objCache.getObjectText(objNum) ?? '';
+    const kids = ((resolveArrayValue(scopeDictKeys(fieldSource).keyText('Kids'), 'Kids', objCache) || '').match(/\d+\s+\d+\s+R/g) || []).map((ref) => parseInt(ref, 10));
+    let fieldText = removeArrayRefs(fieldSource, 'Kids', lost, objCache);
+    /** @type {?string} */
+    let fieldType = null;
+    /** @type {?number} */
+    let level = objNum;
+    for (let depth = 0; level != null && fieldType == null && depth < 16; depth++) {
+      const levelKeys = scopeDictKeys(objCache.getObjectText(level) || '');
+      fieldType = resolveNameValue(levelKeys.keyText('FT'), 'FT', objCache);
+      const parentM = /\/Parent\s+(\d+)\s+\d+\s+R/.exec(levelKeys.keyText('Parent'));
+      level = parentM ? Number(parentM[1]) : null;
+    }
+    // Per ISO 32000-2 (12.7.5.2.4 and Table 230), a button field's /V names the selected widget's on-state and /Opt has one entry per /Kids element.
+    if (fieldType === 'Btn') {
+      /** @type {Set<string>} */
+      const states = new Set();
+      for (const kid of kids) {
+        if (lost.has(kid)) continue;
+        const kidKeys = scopeDictKeys(formFieldUpdates?.replacements.get(kid) ?? objCache.getObjectText(kid) ?? '');
+        const appearanceState = resolveNameValue(kidKeys.keyText('AS'), 'AS', objCache);
+        if (appearanceState != null) states.add(decodePdfName(appearanceState));
+        const appearances = resolveDictValue(kidKeys.keyText('AP'), 'AP', objCache) || '';
+        for (const key of ['N', 'D']) {
+          const stateDict = resolveDictValue(appearances, key, objCache);
+          if (!stateDict || /\/BBox(?![A-Za-z0-9])/.test(stateDict)) continue;
+          for (const e of parseDictEntries(stateDict.slice(2, -2))) states.add(decodePdfName(e.name));
+        }
+      }
+      for (const key of ['V', 'DV']) {
+        const pair = scopeDictKeys(fieldText).keyText(key);
+        const stateName = resolveNameValue(pair, key, objCache);
+        const state = stateName != null ? decodePdfName(stateName) : resolveStringValue(pair, key, objCache);
+        if (!state || state === 'Off' || states.has(state)) continue;
+        fieldText = stripTopLevelKey(fieldText, key);
+        if (key === 'V') {
+          const close = fieldText.lastIndexOf('>>');
+          fieldText = `${fieldText.slice(0, close)} /V /Off${fieldText.slice(close)}`;
+        }
+      }
+      const options = resolveArrayValue(scopeDictKeys(fieldText).keyText('Opt'), 'Opt', objCache);
+      /** @type {string[]} */
+      const entries = [];
+      for (let at = 0; options != null && at < options.length;) {
+        if (/\s/.test(options[at])) {
+          at++;
+        } else {
+          const end = Math.max(dictValueEnd(options, at), at + 1);
+          entries.push(options.slice(at, end));
+          at = end;
+        }
+      }
+      if (entries.length > 0 && entries.length === kids.length) {
+        fieldText = stripTopLevelKey(fieldText, 'Opt');
+        const close = fieldText.lastIndexOf('>>');
+        fieldText = `${fieldText.slice(0, close)} /Opt [${entries.filter((_, k) => !lost.has(kids[k])).join(' ')}]${fieldText.slice(close)}`;
+      }
+    }
+    if (replaced !== undefined && formFieldUpdates) formFieldUpdates.replacements.set(objNum, fieldText);
+    else allOutputObjects.push({ objNum, content: `${objNum} 0 obj\n${sanitize ? sanitizePageDictText(fieldText) : fieldText}\nendobj\n\n` });
+  }
+  const traceExclude = new Set([...pageTreeObjNums, ...(structTreeExclude || []), ...sigExclude, ...goneFields]);
 
   // Preserve the catalog's /OCProperties (optional-content configuration) on the rebuilt catalog.
   // Without this, ObjectCache.getOffOCGs() finds no OFF groups and every OFF layer (e.g. alternate values or registration/crop marks) paints.
@@ -1062,82 +1190,56 @@ export async function rebuildPdfSubset({
   let acroFormEntry = '';
   if (catText && !sanitize && !flattenFormFields) {
     const acroRefM = /\/AcroForm\s+(\d+)\s+(\d+)\s+R/.exec(catText);
-    const acroIdx = catText.indexOf('/AcroForm');
     /** @type {?number} */
     const acroObjNum = acroRefM ? Number(acroRefM[1]) : null;
-    /** Inline /AcroForm dictionary text, or the rewritten dictionary text when stripping signatures modifies an indirect /AcroForm object. */
-    let formText = acroObjNum == null && acroIdx >= 0 ? extractDict(catText, catText.indexOf('<<', acroIdx)) || '' : '';
-    let formGone = acroObjNum == null && !formText;
-    let formRewritten = false;
-    if (sigs?.acroForm && !formGone && (sigs.signedFields.length > 0 || sigs.acroForm.sigFlags !== 0)) {
+    const replacedForm = acroObjNum != null ? formFieldUpdates?.replacements.get(acroObjNum) : undefined;
+    const sourceForm = replacedForm ?? acroFormText ?? '';
+    let formText = sourceForm;
+    if (goneFields.size > 0) formText = removeArrayRefs(removeArrayRefs(formText, 'Fields', goneFields, objCache), 'CO', goneFields, objCache);
+    if (dropsXfa) formText = stripTopLevelKey(formText, 'XFA');
+    if (sigs?.acroForm && (sigs.signedFields.length > 0 || sigs.acroForm.sigFlags !== 0)) {
       // Recompute /SigFlags to SignaturesExist (1) only if unsigned signature fields remain, always clearing AppendOnly (2) since no signature survives a rebuild.
-      /** @type {Map<number, Set<number>>} */
-      const kidsToRemove = new Map();
-      const rootsToRemove = new Set();
-      for (const f of sigs.signedFields) {
-        let child = f.fieldObjNum;
-        let emptied = true;
-        for (const parent of f.parents) {
-          const set = kidsToRemove.get(parent) || new Set();
-          set.add(child);
-          kidsToRemove.set(parent, set);
-          const kids = (resolveArrayValue(objCache.getObjectText(parent) || '', 'Kids', objCache) || '').match(/\d+\s+\d+\s+R/g) || [];
-          if (kids.some((ref) => !set.has(parseInt(ref, 10)))) { emptied = false; break; }
-          sigExclude.add(parent);
-          child = parent;
-        }
-        if (emptied) rootsToRemove.add(child);
-      }
-      for (const [parent, set] of kidsToRemove) {
-        if (sigExclude.has(parent)) continue;
-        const replaced = formFieldUpdates?.replacements.get(parent);
-        if (replaced && formFieldUpdates) formFieldUpdates.replacements.set(parent, removeKids(replaced, set, objCache));
-        else allOutputObjects.push({ objNum: parent, content: `${parent} 0 obj\n${removeKids(objCache.getObjectText(parent) || '', set, objCache)}\nendobj\n\n` });
-      }
-      const replacedForm = acroObjNum != null ? formFieldUpdates?.replacements.get(acroObjNum) : undefined;
-      let text = replacedForm ?? sigs.acroForm.text;
-      const fieldsM = /\/Fields\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(text);
-      const roots = fieldsM
-        ? ((fieldsM[1].startsWith('[') ? fieldsM[1] : objCache.getObjectText(parseInt(fieldsM[1], 10)) || '').match(/\d+\s+\d+\s+R/g) || []).filter((ref) => !rootsToRemove.has(parseInt(ref, 10)))
-        : [];
-      if (fieldsM) text = `${text.slice(0, fieldsM.index)}/Fields [${roots.join(' ')}]${text.slice(fieldsM.index + fieldsM[0].length)}`;
-      text = stripTopLevelKey(text, 'SigFlags');
-      const removedFields = new Set(sigs.signedFields.map((f) => f.fieldObjNum));
-      if ([...sigs.sigFieldObjNums].some((n) => !removedFields.has(n))) {
-        const close = text.lastIndexOf('>>');
-        text = `${text.slice(0, close)} /SigFlags 1${text.slice(close)}`;
-      }
-      if (roots.length === 0) {
-        formGone = true;
-        if (acroObjNum != null) sigExclude.add(acroObjNum);
-      } else if (acroObjNum == null) {
-        formText = text;
-      } else if (replacedForm && formFieldUpdates) {
-        formFieldUpdates.replacements.set(acroObjNum, text);
-        formText = text;
-        formRewritten = true;
-      } else {
-        allOutputObjects.push({ objNum: acroObjNum, content: `${acroObjNum} 0 obj\n${text}\nendobj\n\n` });
-        formText = text;
-        formRewritten = true;
+      formText = stripTopLevelKey(formText, 'SigFlags');
+      if ([...sigs.sigFieldObjNums].some((n) => !goneFields.has(n))) {
+        const close = formText.lastIndexOf('>>');
+        formText = `${formText.slice(0, close)} /SigFlags 1${formText.slice(close)}`;
       }
     }
-    if (formGone) {
-      acroFormEntry = '';
-    } else if (acroRefM) {
-      acroFormEntry = `/AcroForm ${acroRefM[1]} ${acroRefM[2]} R`;
-      tracingTexts.push(formRewritten ? formText : `${acroRefM[1]} ${acroRefM[2]} R`);
+    if (formText === sourceForm) {
+      if (acroRefM) acroFormEntry = `/AcroForm ${acroRefM[1]} ${acroRefM[2]} R`;
+      else if (formText) acroFormEntry = `/AcroForm ${formText}`;
+      if (acroFormEntry) tracingTexts.push(acroFormEntry);
     } else {
-      acroFormEntry = `/AcroForm ${formText}`;
-      tracingTexts.push(formText);
+      if (replacedForm) formFieldUpdates?.replacements.delete(/** @type {number} */ (acroObjNum));
+      if (/\d+\s+\d+\s+R/.test(resolveArrayValue(scopeDictKeys(formText).keyText('Fields'), 'Fields', objCache) || '')) {
+        acroFormEntry = acroRefM ? `/AcroForm ${acroRefM[1]} ${acroRefM[2]} R` : `/AcroForm ${formText}`;
+        if (acroObjNum != null) allOutputObjects.push({ objNum: acroObjNum, content: replacedForm ? formText : `${acroObjNum} 0 obj\n${formText}\nendobj\n\n` });
+        tracingTexts.push(formText);
+      }
     }
   }
-  if (!acroFormEntry && !flattenFormFields && formFieldUpdates?.catalogInsertRef) acroFormEntry = formFieldUpdates.catalogInsertRef.trim();
   // Replacements reuse the source object numbers, so the dedupe below drops the unedited originals from the verbatim-copy set.
   // A flatten ships neither, keeping only the appearance streams its bake references.
   if (formFieldUpdates && !flattenFormFields) {
-    for (const [objNum, content] of formFieldUpdates.replacements) allOutputObjects.push({ objNum, content });
-    for (const o of formFieldUpdates.newObjects) allOutputObjects.push(o);
+    let goneText = '';
+    for (const [objNum, content] of formFieldUpdates.replacements) {
+      if (goneFields.has(objNum)) goneText += content;
+      else allOutputObjects.push({ objNum, content });
+    }
+    // When the source has no /AcroForm, buildFormFieldUpdates builds one from the unedited source pages, so its /Fields can still list dropped fields.
+    const madeForm = acroFormEntry ? '' : formFieldUpdates.catalogInsertRef.trim();
+    for (const o of formFieldUpdates.newObjects) {
+      // An appearance stream written for a field that is gone draws the field's new value.
+      if (new RegExp(`\\s${o.objNum} 0 R`).test(goneText)) continue;
+      if (madeForm !== `/AcroForm ${o.objNum} 0 R`) {
+        allOutputObjects.push(o);
+        continue;
+      }
+      const madeText = removeArrayRefs(o.content, 'Fields', goneFields, objCache);
+      if (!/\d+\s+\d+\s+R/.test(resolveArrayValue(scopeDictKeys(madeText).keyText('Fields'), 'Fields', objCache) || '')) continue;
+      allOutputObjects.push({ objNum: o.objNum, content: madeText });
+      acroFormEntry = madeForm;
+    }
   } else if (formFieldUpdates) {
     for (const o of formFieldUpdates.newObjects) if (bakedApObjNums.has(o.objNum)) allOutputObjects.push(o);
   }

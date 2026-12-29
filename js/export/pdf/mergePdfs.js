@@ -22,7 +22,7 @@ import { buildOutlineObjects } from './writeOutline.js';
 import {
   writeInheritedPageAttrs, appearanceBakeOp, resolvePageResources, parseExistingContents,
 } from './pdfPageRewrite.js';
-import { readDigitalSignatures, removeKids } from './writePdfFormFields.js';
+import { readDigitalSignatures, removeArrayRefs } from './writePdfFormFields.js';
 import { filterPageAnnots, appendPageBake } from './subsetPdf.js';
 
 /**
@@ -312,7 +312,7 @@ export async function mergePdfs(pdfInputs, options = {}) {
             objText = bytesToLatin1(src.pdfBytes, range.start, range.end);
           }
           const dropKids = src.kidsToRemove.get(oldObjNum);
-          if (dropKids) objText = removeKids(objText, dropKids, src.objCache);
+          if (dropKids) objText = removeArrayRefs(objText, 'Kids', dropKids, src.objCache);
           const rewritten = rewriteIndirectRefs(objText, map)
             .replace(/^\d+\s+\d+\s+obj/, `${newObjNum} 0 obj`);
           allOutputObjects.push({ objNum: newObjNum, content: `${rewritten}\n\n` });
@@ -367,7 +367,7 @@ export async function mergePdfs(pdfInputs, options = {}) {
         let objText = src.objCache.getObjectText(oldObjNum);
         if (!objText) continue;
         const dropKids = src.kidsToRemove.get(oldObjNum);
-        if (dropKids) objText = removeKids(objText, dropKids, src.objCache);
+        if (dropKids) objText = removeArrayRefs(objText, 'Kids', dropKids, src.objCache);
         const rewritten = rewriteIndirectRefs(objText, map);
         allOutputObjects.push({
           objNum: newObjNum,

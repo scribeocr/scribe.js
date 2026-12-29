@@ -1723,9 +1723,11 @@ describe('Check digital signatures are removed cleanly from rebuilt PDF exports.
     const catText = oc.getObjectText(/** @type {number} */ (findRootObjNum(bytes))) || '';
     let byteRangeHolders = 0;
     let sigObjs = 0;
+    let widgetObjs = 0;
     for (const k of Object.keys(xref)) {
       const t = oc.getObjectText(Number(k)) || '';
       if (/\/ByteRange\s*\[/.test(t)) byteRangeHolders += 1;
+      if (/\/Subtype\s*\/Widget\b/.test(t)) widgetObjs += 1;
       if (/\/Type\s*\/(Sig|DocTimeStamp)\b/.test(t) && !/\/Type\s*\/Catalog\b/.test(t)) sigObjs += 1;
     }
     const acroRefM = /\/AcroForm\s+(\d+)\s+\d+\s+R/.exec(catText);
@@ -1746,8 +1748,10 @@ describe('Check digital signatures are removed cleanly from rebuilt PDF exports.
     return {
       byteRangeHolders,
       sigObjs,
+      widgetObjs,
       hasPerms: /\/Perms\b/.test(catText),
       hasAcroForm: acroIdx >= 0,
+      hasXfa: /\/XFA\b/.test(acroText),
       sigFlags: sigFlagsM ? Number(sigFlagsM[1]) : null,
       pageCount: pages.length,
       page,
@@ -1789,6 +1793,9 @@ describe('Check digital signatures are removed cleanly from rebuilt PDF exports.
     formDoc = await scribe.openDocument([`${ASSETS_PATH}/DA FORM 4604.pdf`]);
     await formDoc.textReady;
     await run('formPlain', () => formDoc.exportData('pdf'));
+    const markedField = formDoc.annotations.pages[0].find((a) => a.type === 'field' && a.name === 'form1[0].Page1[0].CONDITN[0]');
+    formDoc.addRedactions([{ page: 0, bbox: { ...markedField.bbox } }]);
+    await run('formMarked', () => formDoc.exportData('pdf'));
 
     const statuteBytes = await readAssetBytes(`${ASSETS_PATH}/STATUTE-118-Pg4012.pdf`);
     const formBytes = await readAssetBytes(`${ASSETS_PATH}/DA FORM 4604.pdf`);
@@ -1875,6 +1882,74 @@ describe('Check digital signatures are removed cleanly from rebuilt PDF exports.
     const fields = (re.annotations.pages[0] || []).filter((a) => a.type === 'field' && a.fieldType === 'signature').map((a) => [a.name, a.signed ?? null]);
     await re.close();
     expect(fields, 'the unsigned signature field re-imports as an unsigned signature field').toEqual([['form1[0].Page1[0].signature_BUTTON1[0]', null]]);
+  });
+
+  test('A redaction mark over a field of the usage-rights form removes the field and the form\'s XFA packet', () => {
+    const f = inspect(out.formMarked);
+    expect(f.widgetObjs, 'the field under the mark is still in the exported file').toBe(12);
+    expect(f.page(0).annots.length, 'page 0 lists other than its 12 fields outside the mark').toBe(12);
+    expect(f.hasXfa, 'a form that lost a field to a redaction mark kept its XFA packet').toBe(false);
+    expect(f.hasAcroForm, 'the fields outside the mark lost their form').toBe(true);
+    expect(f.sigFlags, 'the unsigned signature field outside the mark no longer sets SignaturesExist').toBe(1);
+    expect(inspect(out.formPlain).hasXfa, 'a rebuild that drops no field dropped the XFA packet').toBe(true);
+  });
+});
+
+describe('Check form fields that leave the exported pages leave the exported PDF.', () => {
+  /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
+  let formDoc;
+  /** @type {import('../../js/containers/scribeDoc.js').ScribeDoc} */
+  let reimported;
+  let raw = '';
+
+  beforeAll(async () => {
+    scribe.ScribeDoc.defaults.usePDFText.native.main = true;
+    scribe.ScribeDoc.defaults.displayMode = 'invis';
+    scribe.ScribeDoc.defaults.addOverlay = true;
+    formDoc = await scribe.openDocument([`${ASSETS_PATH}/high-risk_protection_order_application_for_and_declaration_in_support_of_mandatory_use.pdf`]);
+    await formDoc.textReady;
+    formDoc.setFormValue('Describe what kind of weapon was used or threatened', 'KEPTVALUE');
+    formDoc.setFormValue('Check Box - Did Police Come', 'Yes');
+    const yesBox = formDoc.annotations.pages[2].find((a) => a.type === 'field' && a.name === 'Check Box - Did Police Come' && a.onState === 'Yes');
+    formDoc.addRedactions([{ page: 2, bbox: { ...yesBox.bbox } }]);
+    formDoc.setFormValue('Check Box - Was anyone arrested', 'No');
+    formDoc.setFormValue('Check Box - Were there any witnesses', 'Maybe');
+    const pdfBuf = /** @type {ArrayBuffer} */ (await formDoc.exportData('pdf', { pageArr: [2] }));
+    const bytes = new Uint8Array(pdfBuf);
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]);
+    reimported = await scribe.openDocument({ pdfFiles: [pdfBuf] });
+  });
+
+  afterAll(async () => {
+    await formDoc.close();
+    await reimported.close();
+  });
+
+  test('A page-subset export of a form holds the fields its page shows and no field of the pages left out', () => {
+    expect(reimported.inputData.pageCount, 'the one-page export of the form re-imports with a different page count').toBe(1);
+    expect((raw.match(/\/Subtype\s*\/Widget\b/g) || []).length, 'the exported file holds a form field that its page does not show').toBe(23);
+    expect(raw.includes('(Court Code)'), 'the name of a field on a page left out reached the exported file').toBe(false);
+  });
+
+  test('A field on the exported page keeps the value typed into it', () => {
+    const fields = reimported.annotations.pages[0].filter((a) => a.type === 'field');
+    expect(fields.length, 'the exported page re-imports with other than its 24 fields less the one under the mark').toBe(23);
+    expect(fields.find((a) => a.name === 'Describe what kind of weapon was used or threatened').value, 'a value typed into a field of the exported page was lost').toBe('KEPTVALUE');
+  });
+
+  test('A choice under a redaction mark is not reported by the other box of its group', () => {
+    const boxes = reimported.annotations.pages[0].filter((a) => a.type === 'field' && a.name === 'Check Box - Did Police Come');
+    expect(boxes.map((a) => [a.onState, a.value]), 'the box left outside the mark reports the choice that was under it').toEqual([['No', null]]);
+    expect(/\/V\s*\/Yes\b/.test(raw), 'the choice under the mark is still the stored value of its field').toBe(false);
+  });
+
+  test('A group of boxes keeps a choice one of them shows and takes no state that none of them offers', () => {
+    // No field group in this PDF spans multiple pages, so 'Maybe' stands in for a choice whose box was on an omitted page.
+    // Each field entry on an exported page still stores the group's value from the whole document, so it can name a state none of the exported boxes offer.
+    const rowsOf = (/** @type {string} */ name) => reimported.annotations.pages[0].filter((a) => a.type === 'field' && a.name === name).map((a) => [a.onState, a.value]);
+    expect(rowsOf('Check Box - Was anyone arrested'), 'a choice that a box of the exported page shows was lost').toEqual([['Yes', 'No'], ['No', 'No']]);
+    expect(rowsOf('Check Box - Were there any witnesses'), 'a group reports a state that none of its boxes offers').toEqual([['Yes', null], ['No', null]]);
+    expect(/\/V\s*\/Maybe\b/.test(raw), 'a state that no box of the group offers is the stored value of its field').toBe(false);
   });
 });
 

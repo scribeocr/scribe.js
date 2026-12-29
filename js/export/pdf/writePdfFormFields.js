@@ -168,9 +168,18 @@ export function buildFormFieldUpdates({
 
   /** @type {Map<number, import('../../pdf/parsePdfAnnots.js').PdfWidgetRaw>} */
   const rawByObjNum = new Map();
+  /** @type {Map<number, Set<?string>>} */
+  const shownStates = new Map();
   for (const i of pageIndices) {
     const { widgets } = extractPdfAnnotations(objCache, pages[i].objText);
-    for (const w of widgets) if (!rawByObjNum.has(w.objNum)) rawByObjNum.set(w.objNum, w);
+    for (const w of widgets) {
+      if (rawByObjNum.has(w.objNum)) continue;
+      rawByObjNum.set(w.objNum, w);
+      if (w.ft !== 'Btn') continue;
+      let shown = shownStates.get(w.valueRef);
+      if (!shown) { shown = new Set(); shownStates.set(w.valueRef, shown); }
+      shown.add(w.onState);
+    }
   }
 
   let needAppearances = false;
@@ -181,8 +190,14 @@ export function buildFormFieldUpdates({
     const rowRaw = row.value == null || row.value === '' ? null : row.value;
     // A `.scribe` restore can put 'Off' in a row.
     // The parser normalizes it to null.
-    const rowValue = isButton && rowRaw === 'Off' ? null : rowRaw;
+    let rowValue = isButton && rowRaw === 'Off' ? null : rowRaw;
     const rawValue = raw.value == null || raw.value === '' ? null : raw.value;
+    // Every widget row of a button field carries the shared value, so a kept page's row can hold a new value whose widget is on an omitted page.
+    // A widget with a null onState can display any value, so keep rowValue when one is present.
+    if (isButton && rowValue != null && rowValue !== rawValue) {
+      const shown = /** @type {Set<?string>} */ (shownStates.get(raw.valueRef));
+      if (!shown.has(rowValue) && !shown.has(null)) rowValue = null;
+    }
     if (rowValue === rawValue) continue;
 
     let srcText = objCache.getObjectText(row.srcRef);
@@ -356,18 +371,20 @@ export function buildFormFieldUpdates({
 }
 
 /**
- * Rewrite a field dictionary's /Kids without the given object numbers, inlining an indirect /Kids array.
- * @param {string} objText - The field object's text, with or without its `N 0 obj` wrapper.
+ * Rewrite a dictionary's reference array without the given object numbers.
+ * Indirect arrays are resolved and inlined.
+ * @param {string} objText - The object's text, with or without its `N 0 obj` wrapper.
+ * @param {'Kids'|'Fields'|'CO'} key
  * @param {Set<number>} dropObjNums
  * @param {import('../../pdf/objectCache.js').ObjectCache} objCache
  * @returns {string}
  */
-export function removeKids(objText, dropObjNums, objCache) {
-  const m = /\/Kids\s*(\[[^\]]*\]|\d+\s+\d+\s+R)/.exec(objText);
+export function removeArrayRefs(objText, key, dropObjNums, objCache) {
+  const m = new RegExp(`/${key}\\s*(\\[[^\\]]*\\]|\\d+\\s+\\d+\\s+R)`).exec(objText);
   if (!m) return objText;
   const arrText = m[1].startsWith('[') ? m[1] : (objCache.getObjectText(parseInt(m[1], 10)) || '');
   const kept = (arrText.match(/\d+\s+\d+\s+R/g) || []).filter((ref) => !dropObjNums.has(parseInt(ref, 10)));
-  return `${objText.slice(0, m.index)}/Kids [${kept.join(' ')}]${objText.slice(m.index + m[0].length)}`;
+  return `${objText.slice(0, m.index)}/${key} [${kept.join(' ')}]${objText.slice(m.index + m[0].length)}`;
 }
 
 /**
