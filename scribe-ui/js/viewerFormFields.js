@@ -393,8 +393,8 @@ export function renderPageFormFields(viewer, n) {
         // The transparent input's own proportional metrics would misplace clicks, so map them to the nearest cell boundary instead.
         onCombPress = (e) => {
           e.preventDefault();
-          const r = el.getBoundingClientRect();
-          const idx = Math.round(((e.clientX - r.left) / r.width) * (row.maxLen || 1));
+          const at = viewer.clientToLocal(n, 'scanned', e.clientX, e.clientY);
+          const idx = Math.round(((at.x - row.bbox.left) / (row.bbox.right - row.bbox.left)) * (row.maxLen || 1));
           ed.focus({ preventScroll: true });
           ed.setSelectionRange(idx, idx);
           syncCombDisplay();

@@ -1,4 +1,3 @@
-import scribe from '../../scribe.js';
 import { getDefault } from './viewerRegistry.js';
 import { initBitmapWorker } from './bitmapWorkerMain.js';
 import { range } from '../../js/utils/miscUtils.js';
@@ -256,11 +255,7 @@ export class ViewerImageCache {
    * @param {number} [angle=0] - Deskew angle already applied to the source raster, in degrees.
    */
   _displayRotation(n, angle = 0) {
-    const viewer = this._viewer();
-    let rotation = angle;
-    if (scribe.ScribeDoc.defaults.autoRotate) rotation -= viewer.doc.pageMetrics[n].angle || 0;
-    rotation += viewer.doc.pageMetrics[n].rotation || 0;
-    return rotation;
+    return angle + this._viewer()._groupRotation(n, 'scanned');
   }
 
   /**

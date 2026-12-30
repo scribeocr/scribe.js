@@ -113,7 +113,10 @@ export function createCommentsPanel(scribe, { onNavigate, onResize, onComposeFoc
     if (scribe.scrollContainer && scribe.clientToPage) {
       const r = scribe.scrollContainer.getBoundingClientRect();
       const p = scribe.clientToPage(r.left + r.width / 2, r.top + r.height / 2);
-      if (p && p.n != null && p.n >= 0) { n = p.n; x = p.x; y = p.y; }
+      if (p && p.n != null && p.n >= 0) {
+        n = p.n;
+        ({ x, y } = scribe.pageToLocal(n, 'scanned', p.x, p.y));
+      }
     }
     if (n < 0) n = (scribe.state && scribe.state.cp) ? scribe.state.cp.n : 0;
     if (n == null || n < 0) return;

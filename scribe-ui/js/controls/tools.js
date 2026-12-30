@@ -661,12 +661,13 @@ export function createHighlightTool(initialViewer, rootElem, { colors, defaultCo
       } else {
         // A note's mark is not rendered while comments are off in the viewer, so its card opens from where the mark would sit.
         const { effZ } = computePageBubbleZoom(scribe, target.n);
-        const left = target.annot.bbox.left - 11 / effZ;
+        const anchor = scribe.localToLocal(target.n, 'scanned', 0, target.annot.bbox.left, target.annot.bbox.top);
+        const left = anchor.x - 11 / effZ;
         const rightRoom = (view.right - 8) - (pcRect.left + left * z);
         const leftRoom = (pcRect.left + (left + 22 / effZ) * z) - (view.left + 8);
         const lockRight = rightRoom < 196 && leftRoom > rightRoom;
         rest = {
-          left, top: target.annot.bbox.top - 25 / effZ, w: (22 / effZ) * z, h: (22 / effZ) * z, lockRight, tailClass: lockRight ? 'is-down-right' : 'is-down-left', room: 0, clear: 0, textGap: 0,
+          left, top: anchor.y - 25 / effZ, w: (22 / effZ) * z, h: (22 / effZ) * z, lockRight, tailClass: lockRight ? 'is-down-right' : 'is-down-left', room: 0, clear: 0, textGap: 0,
         };
       }
       const bLeft = pcRect.left + rest.left * z;
@@ -2802,7 +2803,10 @@ export function createRedactTool(initialViewer, rootElem, { onMark } = {}) {
 
     // Region box-draw in the capture phase, so it preempts the selection engine's own drag start.
     // Alt+drag co-opts the engine's Alt=rectangle convention; a plain drag on non-text also boxes, since the engine cannot start a drag there.
-    /** @type {?{ n: number, x: number, y: number, preview: HTMLDivElement }} */
+    /**
+     * Active box-drag state with start and current points in displayed-page coordinates.
+     * @type {?{ n: number, x: number, y: number, x1: number, y1: number, preview: HTMLDivElement }}
+     */
     let drag = null;
     const cancelDrag = () => {
       if (drag) drag.preview.remove();
@@ -2812,16 +2816,20 @@ export function createRedactTool(initialViewer, rootElem, { onMark } = {}) {
     };
     const onDragMove = (ev) => {
       if (!drag) return;
-      const pt = scribe.clientToPage(ev.clientX, ev.clientY);
-      const x1 = pt.n === drag.n ? pt.x : (pt.n > drag.n ? Infinity : -Infinity);
-      const y1 = pt.n === drag.n ? pt.y : (pt.n > drag.n ? Infinity : -Infinity);
       const dims = scribe.doc.pageMetrics[drag.n]?.dims;
-      const cx = Math.max(0, Math.min(dims ? dims.width : Infinity, x1));
-      const cy = Math.max(0, Math.min(dims ? dims.height : Infinity, y1));
-      drag.preview.style.left = `${Math.min(drag.x, cx)}px`;
-      drag.preview.style.top = `${Math.min(drag.y, cy)}px`;
-      drag.preview.style.width = `${Math.abs(cx - drag.x)}px`;
-      drag.preview.style.height = `${Math.abs(cy - drag.y)}px`;
+      if (!dims) return;
+      const disp = scribe.getDisplayDims(drag.n);
+      const c = scribe.clientToContent(ev.clientX, ev.clientY);
+      drag.x1 = Math.max(0, Math.min(disp.width, c.x - scribe._pageLeft(drag.n)));
+      drag.y1 = Math.max(0, Math.min(disp.height, c.y - scribe.getPageStop(drag.n)));
+      const box = scribe.pageRectToLocal(drag.n, 'scanned', drag.x, drag.y, drag.x1, drag.y1);
+      // Clamp again in scanned coordinates because points on a deskewed page can map outside the scanned bounds.
+      const left = Math.max(0, Math.min(dims.width, box.left));
+      const top = Math.max(0, Math.min(dims.height, box.top));
+      drag.preview.style.left = `${left}px`;
+      drag.preview.style.top = `${top}px`;
+      drag.preview.style.width = `${Math.max(0, Math.min(dims.width, box.right)) - left}px`;
+      drag.preview.style.height = `${Math.max(0, Math.min(dims.height, box.bottom)) - top}px`;
     };
     const onDragUp = () => {
       if (!drag) return;
@@ -2830,9 +2838,10 @@ export function createRedactTool(initialViewer, rootElem, { onMark } = {}) {
       const top = parseFloat(drag.preview.style.top);
       const width = parseFloat(drag.preview.style.width) || 0;
       const height = parseFloat(drag.preview.style.height) || 0;
-      cancelDrag();
       // Ignore sub-4px page-unit twitches (an accidental click, not a box).
-      if (width < 4 || height < 4) return;
+      const twitch = Math.abs(drag.x1 - drag.x) < 4 || Math.abs(drag.y1 - drag.y) < 4;
+      cancelDrag();
+      if (twitch) return;
       if (redactRegion(scribe, n, {
         left, top, right: left + width, bottom: top + height,
       }) && onMark) onMark(1);
@@ -2857,13 +2866,14 @@ export function createRedactTool(initialViewer, rootElem, { onMark } = {}) {
       const pt = scribe.clientToPage(event.clientX, event.clientY);
       const group = scribe.getRedactionsGroup(pt.n);
       if (!group) return;
+      const at = scribe.pageToLocal(pt.n, 'scanned', pt.x, pt.y);
       const preview = document.createElement('div');
       preview.className = 'scribe-redact-preview';
-      preview.style.left = `${pt.x}px`;
-      preview.style.top = `${pt.y}px`;
+      preview.style.left = `${at.x}px`;
+      preview.style.top = `${at.y}px`;
       group.appendChild(preview);
       drag = {
-        n: pt.n, x: pt.x, y: pt.y, preview,
+        n: pt.n, x: pt.x, y: pt.y, x1: pt.x, y1: pt.y, preview,
       };
       window.addEventListener('pointermove', onDragMove);
       window.addEventListener('pointerup', onDragUp);
@@ -4049,8 +4059,7 @@ export function createEditTextTool(initialViewer) {
       const ig = parseInt(hex.slice(3, 5), 16);
       const ib = parseInt(hex.slice(5, 7), 16);
       for (const { line, n, e } of orderedSelection()) {
-        // A rotated group's boxes are not axis-aligned on screen; those lines wait for the commit.
-        if (e.orientation) continue;
+        if (e.orientation || (scribe.doc.pageMetrics[n].rotation || 0) % 360) continue;
         const frame = frames.get(line);
         const group = scribe.getTextGroup(n, 0);
         const canvas = scribe.pageContainerArr?.[n]?.querySelector('canvas.scribe-layer-image');
@@ -4070,8 +4079,8 @@ export function createEditTextTool(initialViewer) {
         const src = canvas.getContext('2d');
         if (!src) continue;
         for (const w of line.words) {
-          const a = scribe.pageToLocal(n, 0, w.bbox.left, w.bbox.top);
-          const b = scribe.pageToLocal(n, 0, w.bbox.right, w.bbox.bottom);
+          const a = scribe.localToLocal(n, 'scanned', 0, w.bbox.left, w.bbox.top);
+          const b = scribe.localToLocal(n, 'scanned', 0, w.bbox.right, w.bbox.bottom);
           const l = Math.min(a.x, b.x) - 1;
           const t = Math.min(a.y, b.y) - 1;
           const r = Math.max(a.x, b.x) + 1;
@@ -4538,14 +4547,10 @@ export function createEditTextTool(initialViewer) {
         if (pr.width === 0 || pr.right < r.left || pr.left > r.right || pr.bottom < r.top || pr.top > r.bottom) continue;
         const idx = scribe.textSel.index(n);
         if (!idx) continue;
-        const dims = scribe.doc.pageMetrics[n].dims;
         for (const [orientation, indices] of idx.byOrientation) {
-          let L = Infinity; let T = Infinity; let R = -Infinity; let B = -Infinity;
-          for (const [cx, cy] of [[r.left, r.top], [r.right, r.top], [r.left, r.bottom], [r.right, r.bottom]]) {
-            const loc = scribe.pageToLocal(n, orientation, ((cx - pr.left) * dims.width) / pr.width, ((cy - pr.top) * dims.height) / pr.height);
-            L = Math.min(L, loc.x); T = Math.min(T, loc.y);
-            R = Math.max(R, loc.x); B = Math.max(B, loc.y);
-          }
+          const {
+            left: L, top: T, right: R, bottom: B,
+          } = scribe.clientRectToLocal(n, orientation, r);
           for (const li of indices) {
             const e = idx.lines[li];
             if (!lineEligible(e.line)) continue;
@@ -4979,16 +4984,11 @@ export function createGraphicsEditTool(initialViewer) {
   };
 
   const placementAt = (clientX, clientY) => {
-    const pt = scribe.clientToPage(clientX, clientY);
-    if (!pt) return null;
+    const shown = scribe.clientToPage(clientX, clientY);
+    if (!scribe.doc?.pageMetrics?.[shown.n]?.dims) return null;
+    const pt = { n: shown.n, ...scribe.pageToLocal(shown.n, 'scanned', shown.x, shown.y) };
     // Hairline graphic lines have near-zero extents, so thin path targets get a minimum hit band of ~4 css px per side.
-    let slop = 4;
-    const cont = scribe.pageContainerArr?.[pt.n];
-    const dims = scribe.doc?.pageMetrics?.[pt.n]?.dims;
-    if (cont && cont.isConnected && dims) {
-      const pr = cont.getBoundingClientRect();
-      if (pr.width > 0) slop = (4 * dims.width) / pr.width;
-    }
+    const slop = 4 / (scribe.zoomLevel || 1);
     let best = null;
     for (const { kind, e } of placementsForPage(pt.n)) {
       const sx = kind === 'path' && (e.right - e.left) < slop * 2 ? slop : 0;
@@ -5011,7 +5011,7 @@ export function createGraphicsEditTool(initialViewer) {
     el.style.top = `${entry.top - pad}px`;
     el.style.width = `${entry.right - entry.left + 2 * pad}px`;
     el.style.height = `${entry.bottom - entry.top + 2 * pad}px`;
-    const group = scribe.getTextGroup(n, 0);
+    const group = scribe.getTextGroup(n, 'scanned');
     if (group && el.parentElement !== group) group.appendChild(el);
   };
 
@@ -5131,23 +5131,24 @@ export function createGraphicsEditTool(initialViewer) {
     };
     const selectionAnchor = () => {
       let anchor = null;
+      const layer = scribe.zoomLayer.getBoundingClientRect();
       for (const [entry, sel] of selected) {
         const cont = scribe.pageContainerArr?.[sel.n];
         const dims = scribe.doc?.pageMetrics?.[sel.n]?.dims;
         if (!cont || !cont.isConnected || !dims) continue;
-        const pr = cont.getBoundingClientRect();
-        const r = {
-          left: pr.left + (entry.left * pr.width) / dims.width,
-          top: pr.top + (entry.top * pr.height) / dims.height,
-          right: pr.left + (entry.right * pr.width) / dims.width,
-          bottom: pr.top + (entry.bottom * pr.height) / dims.height,
-        };
-        anchor = anchor ? {
-          left: Math.min(anchor.left, r.left),
-          top: Math.min(anchor.top, r.top),
-          right: Math.max(anchor.right, r.right),
-          bottom: Math.max(anchor.bottom, r.bottom),
-        } : r;
+        for (const [x, y] of [[entry.left, entry.top], [entry.right, entry.top], [entry.left, entry.bottom], [entry.right, entry.bottom]]) {
+          const shown = scribe.localToContent(sel.n, 'scanned', x, y);
+          const cx = layer.left + shown.x * scribe.zoomLevel;
+          const cy = layer.top + shown.y * scribe.zoomLevel;
+          anchor = anchor ? {
+            left: Math.min(anchor.left, cx),
+            top: Math.min(anchor.top, cy),
+            right: Math.max(anchor.right, cx),
+            bottom: Math.max(anchor.bottom, cy),
+          } : {
+            left: cx, top: cy, right: cx, bottom: cy,
+          };
+        }
       }
       return anchor;
     };
@@ -5161,14 +5162,10 @@ export function createGraphicsEditTool(initialViewer) {
         if (!cont || !cont.isConnected) continue;
         const pr = cont.getBoundingClientRect();
         if (pr.width === 0 || pr.right < r.left || pr.left > r.right || pr.bottom < r.top || pr.top > r.bottom) continue;
-        const dims = scribe.doc?.pageMetrics?.[n]?.dims;
-        if (!dims) continue;
-        const L = ((r.left - pr.left) * dims.width) / pr.width;
-        const R = ((r.right - pr.left) * dims.width) / pr.width;
-        const T = ((r.top - pr.top) * dims.height) / pr.height;
-        const B = ((r.bottom - pr.top) * dims.height) / pr.height;
+        if (!scribe.doc?.pageMetrics?.[n]?.dims) continue;
+        const box = scribe.clientRectToLocal(n, 'scanned', r);
         for (const { kind, e } of placementsForPage(n)) {
-          if (e.left <= R && e.right >= L && e.top <= B && e.bottom >= T) hits.set(e, { n, kind });
+          if (e.left <= box.right && e.right >= box.left && e.top <= box.bottom && e.bottom >= box.top) hits.set(e, { n, kind });
         }
       }
       return hits;

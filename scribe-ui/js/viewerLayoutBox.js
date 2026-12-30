@@ -5,7 +5,8 @@ import { UiText } from './viewerWordObjects.js';
 export const colColorsHex = ['#287bb5', '#19aa9a', '#099b57'];
 
 /**
- * Make a DOM element draggable, invoking the handlers on pointerdown/move/up with the pointer mapped to page-local coordinates (image px).
+ * Make a DOM element draggable.
+ * Handlers receive pointer coordinates on the straightened page.
  * @param {HTMLElement} el
  * @param {import('../viewer.js').ScribeViewer} viewer
  * @param {number} n - Page number the element belongs to (its page-local origin).
@@ -18,10 +19,7 @@ export function makeDraggable(el, viewer, n, {
   onStart, onMove, onEnd, canDrag = () => true,
 } = {}) {
   let active = false;
-  const toLocal = (e) => {
-    const c = viewer.clientToContent(e.clientX, e.clientY);
-    return { x: c.x - viewer._pageLeft(n), y: c.y - viewer.getPageStop(n) };
-  };
+  const toLocal = (e) => viewer.clientToLocal(n, 0, e.clientX, e.clientY);
   const onMovePointer = (e) => { if (active && onMove) onMove(toLocal(e)); };
   const onUpPointer = (e) => {
     if (!active) return;

@@ -3456,15 +3456,42 @@ describe('Check invisible text layer orientation on source pages with /Rotate.',
       .toEqual([255, 246, 210]);
   });
 
-  test('An export without the overlay deskews a skewed page once and keeps a redaction mark on its word, in color and in black and white', async () => {
+  test('An export without the overlay deskews a skewed page once and keeps a redaction mark, a highlight and a rectangle on their words, in color and in black and white', async () => {
     const marked = doc.addRedactions([{ page: 5, text: 'PublicWorks' }]);
     expect(marked.marksAdded, 'the redaction target on page 5 is one word').toBe(1);
     const mark = marked.groups[0].bbox;
     const { angle, dims } = doc.pageMetrics[5];
+    const rowsBefore = doc.annotations.pages[5].length;
+    doc.addHighlights([{ page: 5, startLine: 0, color: '#ffe93b' }]);
+    doc.addShapes([{
+      page: 5, type: 'square', bbox: { ...doc.getPage(5).lines[0].words[0].bbox }, borderColor: '#0000ff', borderWidth: 6,
+    }]);
+    /** @type {Array<Array<string>>} */
+    const markGeometry = [];
     for (const colorMode of ['color', 'binary']) {
       const out = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', {
         displayMode: 'invis', addOverlay: false, colorMode, pageArr: [5],
       }));
+      markGeometry.push([...new TextDecoder('latin1').decode(new Uint8Array(out)).matchAll(/\/(?:QuadPoints|Rect) \[[^\]]*\]/g)].map((m) => m[0]));
+      if (colorMode === 'color') {
+        scribe.ScribeDoc.defaults.usePDFText.ocr.main = true;
+        const rebuilt = await scribe.openDocument({ pdfFiles: [out] });
+        scribe.ScribeDoc.defaults.usePDFText.ocr.main = false;
+        await rebuilt.textReady;
+        const title = rebuilt.getPage(0).lines.find((line) => lineText(line) === 'SAN FRANCISCO: AN OVERVIEW');
+        expect([title?.bbox, title?.words[0].bbox], 'the upright line of a skewed page, and its first word, are not level where the page turned level has them').toEqual([{
+          left: 315, top: 3128, right: 1084, bottom: 3198,
+        }, {
+          left: 315, top: 3128, right: 418, bottom: 3198,
+        }]);
+        const highlight = /** @type {AnnotationHighlight} */ (rebuilt.annotations.pages[0].find((a) => a.type === 'highlight'));
+        expect(highlight.quadCorners?.[0].map((v) => Math.round(v)), 'a highlight on a skewed page does not lie on its line in a PDF rebuilt from images')
+          .toEqual([317, 3147, 1083, 3145, 317, 3190, 1083, 3188]);
+        const square = /** @type {AnnotationSquare} */ (rebuilt.annotations.pages[0].find((a) => a.type === 'square'));
+        expect([square.bbox.left, square.bbox.top, square.bbox.right, square.bbox.bottom].map((v) => Math.round(v)),
+          'a rectangle around a word of a skewed page is not around it in a PDF rebuilt from images').toEqual([319, 3144, 415, 3188]);
+        await rebuilt.clear();
+      }
       const { dataUrl } = await renderPdfPage(new Uint8Array(out), 0);
       const img = await ca.createImageBitmapFromData(dataUrlToPngBytes(dataUrl));
       const ctx = ca.makeCanvas(img.width, img.height).getContext('2d');
@@ -3493,6 +3520,8 @@ describe('Check invisible text layer orientation on source pages with /Rotate.',
       const i = (y * img.width + x) * 4;
       expect([data[i], data[i + 1], data[i + 2]], `the redaction mark of the ${colorMode} export does not cover its word`).toEqual([0, 0, 0]);
     }
+    expect(markGeometry[1], 'the highlight and the rectangle of the black-and-white export are not where the color export has them').toEqual(markGeometry[0]);
+    doc.annotations.pages[5].length = rowsBefore;
   });
 
   test('An HTML export with images turns a skewed page level and places its lines on the turned page', async () => {

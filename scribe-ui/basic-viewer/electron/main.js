@@ -1288,9 +1288,29 @@ if (!gotTheLock) {
       }
       return permission !== 'deprecated-sync-clipboard-read';
     });
-    // These headers make the renderer crossOriginIsolated, which is what lets PDF bytes be shared across workers instead of cloned per worker.
-    // The isolation headers must be set only here: adding a webRequest hook as well stacks duplicate values ("require-corp, require-corp"), which silently voids the policies.
+    // The isolation headers make the renderer crossOriginIsolated, which is what lets PDF bytes be shared across workers instead of cloned per worker.
+    // They must be set only here: adding a webRequest hook as well stacks duplicate values ("require-corp, require-corp"), which silently voids the policies.
     // A webRequest hook cannot replace this either, since it never decorates worker-script responses, which must carry COEP themselves to spawn.
+    // The CSP allows blob: in frame-src for the frame Print loads and in worker-src for the worker zip.js starts to read a Word file.
+    // Packaged builds do not download language data from cdn.jsdelivr.net or ship with Automate enabled for api.anthropic.com.
+    const responseHeaders = {
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': [
+        "default-src 'none'",
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "worker-src 'self' blob:",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' blob: data:",
+        "font-src 'self' blob: data:",
+        `connect-src 'self' blob: data:${app.isPackaged ? '' : ' https://cdn.jsdelivr.net https://api.anthropic.com'}`,
+        'frame-src blob:',
+        "base-uri 'none'",
+        "form-action 'none'",
+      ].join('; '),
+    };
     protocol.handle(APP_SCHEME, async (request) => {
       const { pathname } = new URL(request.url);
       const saved = /^\/_saved-work\/([0-9a-f]{16})\/([0-9a-f]{16}\.(?:work(?:\.bak)?|[0-9a-f]{16}\.pdf)|details\.json)$/.exec(pathname);
@@ -1301,9 +1321,8 @@ if (!gotTheLock) {
         const start = range ? Number(range[1]) : 0;
         const end = stat ? Math.min(range ? Number(range[2]) : Infinity, stat.size - 1) : -1;
         const headers = {
-          'Cross-Origin-Opener-Policy': 'same-origin',
-          'Cross-Origin-Embedder-Policy': 'require-corp',
-          'Cross-Origin-Resource-Policy': 'same-origin',
+          ...responseHeaders,
+          'Content-Type': 'application/octet-stream',
           'Cache-Control': 'no-store',
           'Content-Length': String(Math.max(0, end - start + 1)),
         };
@@ -1315,13 +1334,11 @@ if (!gotTheLock) {
         });
       }
       const target = path.normalize(path.join(APP_ROOT, decodeURIComponent(pathname)));
-      if (!target.startsWith(APP_ROOT + path.sep)) return new Response('Not found', { status: 404 });
+      if (!target.startsWith(APP_ROOT + path.sep)) return new Response('Not found', { status: 404, headers: responseHeaders });
       // Without this the inner fetch outlives an abandoned request (window closed mid-load) and its stream holds the main process open on exit.
       const res = await net.fetch(pathToFileURL(target).toString(), { signal: request.signal });
       const headers = new Headers(res.headers);
-      headers.set('Cross-Origin-Opener-Policy', 'same-origin');
-      headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
-      headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+      for (const [name, value] of Object.entries(responseHeaders)) headers.set(name, value);
       return new Response(res.body, { status: res.status, headers });
     });
     powerMonitor.on('on-battery', syncSleepBlocker);

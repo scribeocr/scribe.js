@@ -561,9 +561,7 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     const togetherLines = (await scribeText(await together.exportData('scribe', sessionOptions))).split('\n').filter(Boolean);
     const togetherRecords = new Blob((await writeSavedDoc(together)).parts);
     fromSaved.recordsPageDims = (await readSavedHead(togetherRecords, true)).blocks.pageDims;
-    const fromOcr = await scribe.openDocument({ pdfFiles: [filingPath] }, {
-      saved: { records: togetherRecords, pageDims: together.pageMetrics.map((pm) => [pm.dims.width, pm.dims.height]) },
-    });
+    const fromOcr = await scribe.openDocument({ pdfFiles: [filingPath] }, { saved: { records: togetherRecords } });
     await together.close();
     const fromOcrLines = (await scribeText(await fromOcr.exportData('scribe', sessionOptions))).split('\n').filter(Boolean);
     fromSaved.ocrFileChanged = [];

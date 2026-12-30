@@ -349,8 +349,8 @@ export class ScribeViewer {
     this._contentHeight = 0;
 
     /**
-     * Per-page text-layer containers, indexed by page then line orientation (0/1/2/3 = 0/90/180/270deg).
-     * The +-1 page virtualization keys off the page index.
+     * Per-page text-layer containers, indexed by page then frame.
+     * Each frame key is a line orientation (0/1/2/3 for 0/90/180/270 degrees) or `scanned` for the page as scanned.
      * @type {Array<Object<string, HTMLDivElement>>}
      */
     this._textGroups = [];
@@ -1034,7 +1034,7 @@ export class ScribeViewer {
         pc.style.width = `${width}px`;
         pc.style.height = `${height}px`;
         for (const group of /** @type {NodeListOf<HTMLElement>} */ (pc.querySelectorAll(':scope > [data-orientation]'))) {
-          const box = this.createGroup(n, Number(group.dataset.orientation)).style;
+          const box = this.createGroup(n, group.dataset.orientation === 'scanned' ? 'scanned' : Number(group.dataset.orientation)).style;
           Object.assign(group.style, {
             left: box.left, top: box.top, width: box.width, height: box.height, transformOrigin: box.transformOrigin,
           });
@@ -1390,31 +1390,35 @@ export class ScribeViewer {
   }
 
   /**
-   * The rotation, in degrees, that `createGroup` applies to page `n`'s group for orientation `orientation`.
+   * Display rotation, in degrees, for a frame of page `n`.
    * @param {number} n
-   * @param {number} orientation
+   * @param {number|'scanned'} frame - Line orientation (0 to 3 quarter turns on the straightened page) for text, regions, and tables.
+   *   `'scanned'` selects the page as scanned, for annotations, redactions, and page graphics.
+   * @returns {number}
    */
-  _groupRotation(n, orientation) {
+  _groupRotation(n, frame) {
     const metrics = this.doc.pageMetrics[n];
-    const textRotation = scribe.ScribeDoc.defaults.autoRotate ? 0 : (metrics.angle || 0);
-    return textRotation + orientation * 90 + (metrics.rotation || 0);
+    const angle = metrics.angle || 0;
+    const { autoRotate } = scribe.ScribeDoc.defaults;
+    if (frame === 'scanned') return (autoRotate ? -angle : 0) + (metrics.rotation || 0);
+    return (autoRotate ? 0 : angle) + frame * 90 + (metrics.rotation || 0);
   }
 
   /**
-   * Map a displayed-page point into the local space of page `n`'s orientation group, the space the OCR line and word boxes live in.
-   * Inverts the centre-rotation `createGroup` applies.
+   * Map a displayed-page point into a frame of page `n`.
    * @param {number} n
-   * @param {number} orientation
+   * @param {number|'scanned'} frame - Line orientation (0 to 3) or `'scanned'`.
    * @param {number} x
    * @param {number} y
    * @returns {{x: number, y: number}}
    */
-  pageToLocal(n, orientation, x, y) {
+  pageToLocal(n, frame, x, y) {
     const disp = this.getDisplayDims(n);
     const dims = this.doc.pageMetrics[n].dims;
-    const localW = orientation % 2 === 1 ? dims.height : dims.width;
-    const localH = orientation % 2 === 1 ? dims.width : dims.height;
-    const rad = -this._groupRotation(n, orientation) * (Math.PI / 180);
+    const sideways = frame === 1 || frame === 3;
+    const localW = sideways ? dims.height : dims.width;
+    const localH = sideways ? dims.width : dims.height;
+    const rad = -this._groupRotation(n, frame) * (Math.PI / 180);
     const dx = x - disp.width / 2;
     const dy = y - disp.height / 2;
     const cos = Math.cos(rad);
@@ -1423,19 +1427,71 @@ export class ScribeViewer {
   }
 
   /**
-   * Map a point in page `n`'s orientation-group local space to content (page-stop) space.
+   * Map a client (viewport) point into a frame of page `n`.
+   * Works even when the point lies outside page `n`.
    * @param {number} n
-   * @param {number} orientation
+   * @param {number|'scanned'} frame - Line orientation (0 to 3) or `'scanned'`.
+   * @param {number} clientX
+   * @param {number} clientY
+   * @returns {{x: number, y: number}}
+   */
+  clientToLocal(n, frame, clientX, clientY) {
+    const { x, y } = this.clientToContent(clientX, clientY);
+    return this.pageToLocal(n, frame, x - this._pageLeft(n), y - this.getPageStop(n));
+  }
+
+  /**
+   * Map a rectangle on the displayed page into a frame of page `n`.
+   * Returns the axis-aligned bounding box of its four transformed corners.
+   * @param {number} n
+   * @param {number|'scanned'} frame - Line orientation (0 to 3) or `'scanned'`.
+   * @param {number} x0
+   * @param {number} y0
+   * @param {number} x1
+   * @param {number} y1
+   * @returns {bbox}
+   */
+  pageRectToLocal(n, frame, x0, y0, x1, y1) {
+    const corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map(([x, y]) => this.pageToLocal(n, frame, x, y));
+    return {
+      left: Math.min(...corners.map((c) => c.x)),
+      top: Math.min(...corners.map((c) => c.y)),
+      right: Math.max(...corners.map((c) => c.x)),
+      bottom: Math.max(...corners.map((c) => c.y)),
+    };
+  }
+
+  /**
+   * Map a rectangle in client (viewport) space into a frame of page `n`.
+   * Returns the axis-aligned bounding box of its four transformed corners.
+   * @param {number} n
+   * @param {number|'scanned'} frame - Line orientation (0 to 3) or `'scanned'`.
+   * @param {{left: number, top: number, right: number, bottom: number}} rect
+   * @returns {bbox}
+   */
+  clientRectToLocal(n, frame, rect) {
+    const from = this.clientToContent(rect.left, rect.top);
+    const to = this.clientToContent(rect.right, rect.bottom);
+    const pageLeft = this._pageLeft(n);
+    const pageTop = this.getPageStop(n);
+    return this.pageRectToLocal(n, frame, from.x - pageLeft, from.y - pageTop, to.x - pageLeft, to.y - pageTop);
+  }
+
+  /**
+   * Map a point in a frame of page `n` to content (page-stop) space.
+   * @param {number} n
+   * @param {number|'scanned'} frame - Line orientation (0 to 3) or `'scanned'`.
    * @param {number} x
    * @param {number} y
    * @returns {{x: number, y: number}}
    */
-  localToContent(n, orientation, x, y) {
+  localToContent(n, frame, x, y) {
     const disp = this.getDisplayDims(n);
     const dims = this.doc.pageMetrics[n].dims;
-    const localW = orientation % 2 === 1 ? dims.height : dims.width;
-    const localH = orientation % 2 === 1 ? dims.width : dims.height;
-    const rad = this._groupRotation(n, orientation) * (Math.PI / 180);
+    const sideways = frame === 1 || frame === 3;
+    const localW = sideways ? dims.height : dims.width;
+    const localH = sideways ? dims.width : dims.height;
+    const rad = this._groupRotation(n, frame) * (Math.PI / 180);
     const dx = x - localW / 2;
     const dy = y - localH / 2;
     const cos = Math.cos(rad);
@@ -1444,6 +1500,20 @@ export class ScribeViewer {
       x: this._pageLeft(n) + disp.width / 2 + dx * cos - dy * sin,
       y: this.getPageStop(n) + disp.height / 2 + dx * sin + dy * cos,
     };
+  }
+
+  /**
+   * Map a point from one frame of page `n` to another.
+   * @param {number} n
+   * @param {number|'scanned'} from - Line orientation (0 to 3) or `'scanned'`.
+   * @param {number|'scanned'} to - Line orientation (0 to 3) or `'scanned'`.
+   * @param {number} x
+   * @param {number} y
+   * @returns {{x: number, y: number}}
+   */
+  localToLocal(n, from, to, x, y) {
+    const shown = this.localToContent(n, from, x, y);
+    return this.pageToLocal(n, to, shown.x - this._pageLeft(n), shown.y - this.getPageStop(n));
   }
 
   /**
@@ -3114,6 +3184,11 @@ export class ScribeViewer {
 
     for (const p of windowArr) {
       if (!inDoc(p)) continue;
+      // Recognition or an imported OCR file can set the page skew angle after these mark layers were built.
+      const turn = this._groupRotation(p, 'scanned');
+      for (const groups of [this._redactGroups, this._redactTabGroups, this._modeMarkGroups, this._fieldGroups, this._itemGroups]) {
+        if (groups[p]) groups[p].style.transform = turn ? `rotate(${turn}deg)` : 'none';
+      }
       this.renderNotes(p);
       this.renderRedactions(p);
       this.renderModeMarks(p);
@@ -3186,8 +3261,7 @@ export class ScribeViewer {
     const { n, x, y } = this.clientToPage(clientX, clientY);
     const arr = pagesAnnots[n];
     if (!arr || arr.length === 0 || !this.doc.pageMetrics[n]?.dims) return null;
-    // Link bboxes live in base (orientation-0) space, the frame the OCR word boxes use.
-    const local = this.pageToLocal(n, 0, x, y);
+    const local = this.pageToLocal(n, 'scanned', x, y);
     for (const entry of arr) {
       if (entry.type !== 'link') continue;
       const b = entry.bbox;
@@ -3486,26 +3560,22 @@ export class ScribeViewer {
   }
 
   /**
-   * Build a per-page, per-orientation group `<div>`.
-   * The group's local space is the page's unrotated space.
-   * It is sized to that space, rotated about its centre, and centred within the displayed page.
-   * Not yet attached to the DOM.
+   * Build a group `<div>` whose local space is a frame of page `n`.
+   * The returned element is not attached to the DOM.
    * @param {number} n
-   * @param {number} [orientation=0]
+   * @param {number|'scanned'} [frame=0] - Line orientation (0 to 3) or `'scanned'`.
    * @returns {HTMLDivElement}
    */
-  createGroup(n, orientation = 0) {
+  createGroup(n, frame = 0) {
     const dims = this.doc.pageMetrics[n].dims;
     const disp = this.getDisplayDims(n);
-    const userRotation = this.doc.pageMetrics[n].rotation || 0;
-    const angle = this.doc.pageMetrics[n].angle || 0;
-    const textRotation = scribe.ScribeDoc.defaults.autoRotate ? 0 : angle;
-    const rotation = textRotation + orientation * 90 + userRotation;
-    const localW = orientation % 2 === 1 ? dims.height : dims.width;
-    const localH = orientation % 2 === 1 ? dims.width : dims.height;
+    const rotation = this._groupRotation(n, frame);
+    const sideways = frame === 1 || frame === 3;
+    const localW = sideways ? dims.height : dims.width;
+    const localH = sideways ? dims.width : dims.height;
     const group = document.createElement('div');
     group.className = 'scribe-group';
-    group.dataset.orientation = String(orientation);
+    group.dataset.orientation = String(frame);
     Object.assign(group.style, {
       position: 'absolute',
       left: `${disp.width * 0.5 - localW * 0.5}px`,
@@ -3520,24 +3590,26 @@ export class ScribeViewer {
   }
 
   /**
+   * Return or create the text-layer group for a frame of page `n`.
    * @param {number} n
-   * @param {number} [orientation=0]
+   * @param {number|'scanned'} [frame=0] - Line orientation (0 to 3) or `'scanned'`.
+   * @returns {HTMLDivElement}
    */
-  getTextGroup(n, orientation = 0) {
+  getTextGroup(n, frame = 0) {
     if (!this._textGroups[n]) this._textGroups[n] = {};
-    if (!this._textGroups[n][orientation]) {
-      const group = this.createGroup(n, orientation);
+    if (!this._textGroups[n][frame]) {
+      const group = this.createGroup(n, frame);
       // The group box is sized to the whole page, so a rotated-orientation group overlaps the other orientation groups.
       // An interactive container would then swallow selection and clicks meant for the text under it.
       // Keep the container transparent to the pointer.
       // The word spans opt back in with their own `pointer-events: auto`.
       group.style.pointerEvents = 'none';
       group.classList.add('scribe-layer-text');
-      this._textGroups[n][orientation] = group;
+      this._textGroups[n][frame] = group;
       const pc = this._ensurePageContainer(n);
       if (pc) pc.appendChild(group);
     }
-    return this._textGroups[n][orientation];
+    return this._textGroups[n][frame];
   }
 
   /**
@@ -3548,7 +3620,7 @@ export class ScribeViewer {
     this.getTextGroup(n);
     const userRotation = this.doc.pageMetrics[n]?.rotation || 0;
     for (const [key, group] of Object.entries(this._textGroups[n])) {
-      group.style.transform = `rotate(${Number(key) * 90 + rotation + userRotation}deg)`;
+      group.style.transform = `rotate(${key === 'scanned' ? this._groupRotation(n, 'scanned') : Number(key) * 90 + rotation + userRotation}deg)`;
     }
     // Keep the selection groups rotated in lock-step too, so selection and match rectangles track the words.
     if (this._selectGroups[n]) {
@@ -3716,7 +3788,7 @@ export class ScribeViewer {
    */
   getRedactionsGroup(n) {
     if (!this._redactGroups[n]) {
-      const group = this.createGroup(n);
+      const group = this.createGroup(n, 'scanned');
       group.style.zIndex = '2';
       group.style.pointerEvents = 'none'; // Content under a mark stays selectable.
       group.style.mixBlendMode = 'multiply'; // Darkens rather than covers, so the hatch reads behind the glyphs and they keep full contrast.
@@ -3735,7 +3807,7 @@ export class ScribeViewer {
    */
   getRedactTabGroup(n) {
     if (!this._redactTabGroups[n]) {
-      const group = this.createGroup(n);
+      const group = this.createGroup(n, 'scanned');
       // Clears .scribe-redact-export and .scribe-redact-export-failed (z-index:4).
       group.style.zIndex = '5';
       group.style.pointerEvents = 'none';
@@ -3765,7 +3837,7 @@ export class ScribeViewer {
     const marks = this.pageMarks ? this.pageMarks(n) : [];
     if (marks.length === 0 && !this._modeMarkGroups[n]) return;
     if (!this._modeMarkGroups[n]) {
-      const group = this.createGroup(n);
+      const group = this.createGroup(n, 'scanned');
       group.style.zIndex = '2';
       group.style.pointerEvents = 'none';
       group.classList.add('scribe-layer-mode-marks');
@@ -3793,7 +3865,7 @@ export class ScribeViewer {
    */
   getFieldsGroup(n) {
     if (!this._fieldGroups[n]) {
-      const group = this.createGroup(n);
+      const group = this.createGroup(n, 'scanned');
       group.style.zIndex = '2';
       group.style.pointerEvents = 'none';
       group.classList.add('scribe-layer-fields');
@@ -3816,10 +3888,7 @@ export class ScribeViewer {
    */
   getItemsGroup(n) {
     if (!this._itemGroups[n]) {
-      const group = this.createGroup(n);
-      // Placed items are stored as the viewer displays the page, so keep only page rotation and drop the skew angle createGroup adds when autoRotate is off.
-      const { rotation } = this.doc.pageMetrics[n];
-      group.style.transform = rotation ? `rotate(${rotation}deg)` : 'none';
+      const group = this.createGroup(n, 'scanned');
       group.style.zIndex = '2';
       group.style.pointerEvents = 'none';
       group.classList.add('scribe-layer-items');
@@ -3894,26 +3963,15 @@ export class ScribeViewer {
   }
 
   calcSelectionImageCoords() {
-    // `this.bbox` holds the marquee in content space; reduce it to the page-local box the OCR expects.
-    const left = Math.min(this.bbox.left, this.bbox.right);
-    const top = Math.min(this.bbox.top, this.bbox.bottom);
-    const n = this.pageAtContentPoint(left, top);
+    // Recognition and layout tools expect coordinates on the straightened page (frame 0).
+    const n = this.pageAtContentPoint(Math.min(this.bbox.left, this.bbox.right), Math.min(this.bbox.top, this.bbox.bottom));
+    const pageLeft = this._pageLeft(n);
+    const pageTop = this.getPageStop(n);
+    const box = this.pageRectToLocal(n, 0, this.bbox.left - pageLeft, this.bbox.top - pageTop, this.bbox.right - pageLeft, this.bbox.bottom - pageTop);
 
-    const canvasCoordsPage = {
-      left: left - this._pageLeft(n),
-      top: top - this.getPageStop(n),
-      width: Math.abs(this.bbox.right - this.bbox.left),
-      height: Math.abs(this.bbox.bottom - this.bbox.top),
+    const imageCoords = {
+      left: Math.round(box.left), top: Math.round(box.top), width: Math.round(box.right - box.left), height: Math.round(box.bottom - box.top),
     };
-
-    const angle = this.doc.pageMetrics[n].angle || 0;
-
-    const imageCoords = scribe.utils.coords.canvasToImage(canvasCoordsPage, scribe.ScribeDoc.defaults.autoRotate, n, this.doc.pageMetrics, angle);
-
-    imageCoords.left = Math.round(imageCoords.left);
-    imageCoords.top = Math.round(imageCoords.top);
-    imageCoords.width = Math.round(imageCoords.width);
-    imageCoords.height = Math.round(imageCoords.height);
 
     const pageDims = this.doc.pageMetrics[n].dims;
     const leftClip = Math.max(0, imageCoords.left);
@@ -4656,20 +4714,12 @@ export class ScribeViewer {
 
     const pLeft0 = this._pageLeft(n);
     const pTop0 = this.getPageStop(n);
-    // The word layer shows a skewed page's text turned back about the page's center by the page's angle.
-    // The quads lie on the page as scanned, so they are turned with it.
-    const angle = this.doc.pageMetrics[n].angle || 0;
-    const deskew = Math.abs(angle) > 0.05;
-    const cos = Math.cos(-angle * (Math.PI / 180));
-    const sin = Math.sin(-angle * (Math.PI / 180));
     const toDispBox = (/** @type {Array<number>} */ q) => {
       const box = {
         left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity,
       };
       for (let k = 0; k < 8; k += 2) {
-        const dx = q[k] - dims.width / 2;
-        const dy = q[k + 1] - dims.height / 2;
-        const c = this.localToContent(n, 0, deskew ? cos * dx - sin * dy + dims.width / 2 : q[k], deskew ? sin * dx + cos * dy + dims.height / 2 : q[k + 1]);
+        const c = this.localToContent(n, 'scanned', q[k], q[k + 1]);
         box.left = Math.min(box.left, c.x - pLeft0);
         box.right = Math.max(box.right, c.x - pLeft0);
         box.top = Math.min(box.top, c.y - pTop0);
@@ -4686,11 +4736,12 @@ export class ScribeViewer {
     Object.assign(svg.style, {
       position: 'absolute', left: '0', top: '0', overflow: 'visible',
     });
+    const turn = this._groupRotation(n, 'scanned') - this._groupRotation(n, 0);
     /** @type {SVGElement} */
     let holder = svg;
-    if (deskew) {
+    if (turn) {
       holder = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-      holder.setAttribute('transform', `rotate(${-angle} ${dims.width / 2} ${dims.height / 2})`);
+      holder.setAttribute('transform', `rotate(${turn} ${dims.width / 2} ${dims.height / 2})`);
       svg.appendChild(holder);
     }
 

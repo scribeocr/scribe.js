@@ -69,16 +69,16 @@ jobs:
       - name: Build
         working-directory: scribe-ui/basic-viewer/electron
         run: bash build.sh ${{ matrix.args }} --publish never
+      # The smoke test opens fixtures from this submodule.
+      - name: Check out the test-assets submodule
+        if: matrix.os == 'ubuntu-latest'
+        run: git submodule update --init tests/test-assets
       # A bundle that packages but cannot boot is the failure mode the test suites never see.
-      - name: Boot-smoke the packaged build
+      - name: Smoke-test the packaged build
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update -q && sudo apt-get install -yq xvfb
-          xvfb-run --auto-servernum "scribe-ui/basic-viewer/electron/dist/linux-unpacked/viewer-21" --no-sandbox --disable-gpu &
-          pid=$!
-          sleep 20
-          kill -0 "$pid"
-          kill "$pid" || true
+          xvfb-run --auto-servernum npm run smoke:electron
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.os }}

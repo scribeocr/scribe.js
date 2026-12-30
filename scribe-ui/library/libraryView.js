@@ -2746,7 +2746,6 @@ export function createLibraryInstance(viewer, opts) {
       entry.layerTrusted = true;
       delete entry.ocrError;
     }
-    // A save can delete, insert or rotate pages, and a provisional document lays its pages out from these.
     const pagesBefore = entry.pageCount;
     entry.pageCount = doc.pageMetrics.length;
     entry.pageDims = doc.pageMetrics.map((pm) => [
@@ -8626,11 +8625,7 @@ export function createLibraryInstance(viewer, opts) {
       const page = shown ? shown.state.cp.n : (tab.lastPage ?? 0);
       /** @type {?import('../basic-viewer/pdf-viewer.js').ProvisionalSeed} */
       let seed = null;
-      if (relPath && entry && !entry.portfolio) {
-        // Drop the old sidecar's page dimensions so makeSeed does not apply them to the reopened document.
-        delete entry.pageDims;
-        seed = await loads.makeSeed(relPath, entry, page).catch(() => null);
-      }
+      if (relPath && entry && !entry.portfolio) seed = await loads.makeSeed(relPath, entry, page).catch(() => null);
       if (!seed || !entry) {
         tab.libraryDirty = false;
         viewer._closeTab(viewer._tabs.indexOf(tab), { force: true });

@@ -121,7 +121,7 @@ async function addWordManual(viewer, n, box) {
   let sinAngle = 0;
   let shiftX = 0;
   let shiftY = 0;
-  if (scribe.ScribeDoc.defaults.autoRotate && Math.abs(viewer.doc.pageMetrics[n].angle ?? 0) > 0.05) {
+  if (Math.abs(viewer.doc.pageMetrics[n].angle ?? 0) > 0.05) {
     const rotateAngle = viewer.doc.pageMetrics[n].angle || 0;
 
     const pageDims = viewer.doc.pageMetrics[n].dims;
@@ -517,7 +517,8 @@ const splitDataColumnClick = () => {
   tableMenuTarget = null;
   const column = t ? t.uiTable.columns[t.c] : viewer.CanvasSelection.getUiDataColumns()[0];
   if (!column) return;
-  let x = t?.gapX ?? t?.x ?? viewer.contextMenuPointer.x;
+  const n = column.layoutBox.table.page.n;
+  let x = t?.gapX ?? t?.x ?? viewer.pageToLocal(n, 0, viewer.contextMenuPointer.x - viewer._pageLeft(n), viewer.contextMenuPointer.y - viewer.getPageStop(n)).x;
   if (t && t.gapX == null && t.x != null && t.uiTable.tableContent) {
     const words = (t.uiTable.tableContent.rowWordArr[t.r]?.[t.c] || []).slice().sort((a, b) => a.bbox.left - b.bbox.left);
     const lineH = words.length ? words.reduce((sum, w) => sum + (w.bbox.bottom - w.bbox.top), 0) / words.length : 0;
@@ -825,8 +826,9 @@ const commentSelectionClick = (event) => {
     return;
   }
   if (commentNoteTarget && viewer._openNoteEditor) {
-    const { n, x, y } = commentNoteTarget;
-    const annot = createNote(viewer, n, x, y);
+    const { n } = commentNoteTarget;
+    const at = viewer.pageToLocal(n, 'scanned', commentNoteTarget.x, commentNoteTarget.y);
+    const annot = createNote(viewer, n, at.x, at.y);
     viewer.renderNotes(n);
     viewer.annotationsEdited(n);
     // Refresh the Comments panel so the new note is listed, then focus its inline editor last so the rebuild does not steal focus.
@@ -1708,8 +1710,9 @@ export const contextMenuFunc = (viewer, event) => {
     /** @type {?UiDataColumn} */
     let rightClickColumn = targetObj instanceof UiDataColumn ? targetObj : null;
     if (targetObj instanceof UiDataRowSep && targetObj.draggable) {
-      const pageX = viewer.clientToPage(event.clientX, event.clientY).x;
-      const columns = /** @type {UiDataRowSep} */ (targetObj).uiTable.columns;
+      const { uiTable } = /** @type {UiDataRowSep} */ (targetObj);
+      const pageX = viewer.clientToLocal(uiTable.layoutDataTable.page.n, 0, event.clientX, event.clientY).x;
+      const { columns } = uiTable;
       rightClickColumn = columns.find((col) => pageX >= col.layoutBox.coords.left && pageX <= col.layoutBox.coords.right) || columns[0];
     }
     if (!viewer.state.tablePreview && rightClickColumn && !selectedColumns.some((c) => c.layoutBox.id === rightClickColumn.layoutBox.id)) {
@@ -1876,7 +1879,7 @@ export const contextMenuFunc = (viewer, event) => {
     if (viewer.state.tablePreview) {
       // Sheet-view verbs are populated below after resolving the preview selection.
     } else if (selectedTables.length === 1) {
-      const clickPoint = viewer.clientToPage(event.clientX, event.clientY);
+      const clickPoint = viewer.clientToLocal(selectedTables[0].page.n, 0, event.clientX, event.clientY);
       if (targetObj instanceof UiDataColumn && targetObj.uiTable.tableContent && targetObj.uiTable.tableContent.rowBottomArr.length > 0) {
         const uiTable = targetObj.uiTable;
         const content = uiTable.tableContent;
@@ -1973,7 +1976,7 @@ export const contextMenuFunc = (viewer, event) => {
         const rLo = Math.min(sel.r, sel.r2);
         const rHi = Math.max(sel.r, sel.r2);
         const cLo = Math.min(sel.c, sel.c2);
-        const clickPoint = viewer.clientToPage(event.clientX, event.clientY);
+        const clickPoint = viewer.clientToLocal(uiTable.layoutDataTable.page.n, 0, event.clientX, event.clientY);
         tableMenuTarget = {
           uiTable, r: rLo, r2: rHi, c: cLo, x: cellEl ? clickPoint.x : null, y: cellEl ? clickPoint.y : null,
         };

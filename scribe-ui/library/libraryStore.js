@@ -153,7 +153,7 @@ export const folderNameProblem = (name) => {
  * @property {boolean} [retried] - Set once the automatic retry for an interrupted failure has been spent.
  * @property {number} [order] - Manual position under the Custom sort; absent until the user first drag-reorders.
  * @property {number} [arrived] - Epoch ms when a drag last moved the document into its current folder; absent until then.
- * @property {Array<[number, number, number]>} [pageDims] - Per-page `[width, height, rotation]` in points, captured at ingest.
+ * @property {Array<[number, number, number]>} [pageDims] - Per-page `[width, height, rotation]`, with the size in pixels and the rotation in degrees, written at ingest and at each save.
  *    Recorded only from an open the app performs anyway, never from one run to measure.
  * @property {number[]} [pageSources] - Source PDF page index for each display page, or -1 for a page from another file.
  *    Omitted while every page is the file's own page at its own index.

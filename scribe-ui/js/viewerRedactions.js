@@ -176,11 +176,12 @@ export function removeRedactionGroup(viewer, groupId, refreshPanels = true) {
  * @returns {?{ n: number, groupId: string, annot: AnnotationRedact }}
  */
 export function hitTestRedaction(viewer, clientX, clientY) {
-  const pt = viewer.clientToPage(clientX, clientY);
-  if (!pt) return null;
-  for (const annot of pageRedactions(viewer, pt.n)) {
+  const { n, x, y } = viewer.clientToPage(clientX, clientY);
+  if (!viewer.doc.pageMetrics[n]) return null;
+  const pt = viewer.pageToLocal(n, 'scanned', x, y);
+  for (const annot of pageRedactions(viewer, n)) {
     if (pt.x >= annot.bbox.left && pt.x <= annot.bbox.right && pt.y >= annot.bbox.top && pt.y <= annot.bbox.bottom) {
-      return { n: pt.n, groupId: annot.groupId, annot };
+      return { n, groupId: annot.groupId, annot };
     }
   }
   return null;
@@ -391,11 +392,12 @@ export function updateRedactTab(viewer, event) {
     clearTimeout(st.hideT);
     return;
   }
-  const pt = viewer.clientToPage(event.clientX, event.clientY);
+  const { n, x, y } = viewer.clientToPage(event.clientX, event.clientY);
   const pad = TAB_FORGIVE_PX / viewer.zoomLevel;
   let hit = null;
-  if (pt && viewer.doc.pageMetrics[pt.n]) {
-    for (const annot of pageRedactions(viewer, pt.n)) {
+  if (viewer.doc.pageMetrics[n]) {
+    const pt = viewer.pageToLocal(n, 'scanned', x, y);
+    for (const annot of pageRedactions(viewer, n)) {
       if (pt.x >= annot.bbox.left - pad && pt.x <= annot.bbox.right + pad
         && pt.y >= annot.bbox.top - pad && pt.y <= annot.bbox.bottom + pad) { hit = annot; break; }
     }
@@ -444,21 +446,21 @@ export function updateRedactTab(viewer, event) {
   clearTimeout(state.hideT);
   // Anchor to the group's top rect, not the hovered one: otherwise the single tab would hop line to line as the pointer moves through a multi-line group's per-line rects.
   let anchor = hit;
-  for (const annot of pageRedactions(viewer, pt.n)) {
+  for (const annot of pageRedactions(viewer, n)) {
     if (annot.groupId !== hit.groupId) continue;
     if (annot.bbox.top < anchor.bbox.top
       || (annot.bbox.top === anchor.bbox.top && annot.bbox.left < anchor.bbox.left)) anchor = annot;
   }
-  const moved = state.n !== pt.n || state.groupId !== anchor.groupId
+  const moved = state.n !== n || state.groupId !== anchor.groupId
     || state.left !== anchor.bbox.left || state.top !== anchor.bbox.top;
   if (!moved && state.el.isConnected) return;
-  state.n = pt.n;
+  state.n = n;
   state.groupId = anchor.groupId;
   state.left = anchor.bbox.left;
   state.top = anchor.bbox.top;
   // Position the tab flush against the mark's top-left corner (CSS lifts it to sit just above the top edge).
   state.el.style.left = `${anchor.bbox.left}px`;
   state.el.style.top = `${anchor.bbox.top}px`;
-  const tabGroup = viewer.getRedactTabGroup(pt.n);
+  const tabGroup = viewer.getRedactTabGroup(n);
   if (tabGroup && state.el.parentElement !== tabGroup) tabGroup.appendChild(state.el);
 }

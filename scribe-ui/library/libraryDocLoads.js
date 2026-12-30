@@ -47,7 +47,7 @@ export const openLibraryDoc = async (store, relPath, entry, {
     doc = await scribeLib.openDocument({ pdfFiles: [file] }, {
       pdfWorkerN,
       saved: {
-        records: /** @type {Blob} */ (records), work, pageDims: entry.pageDims?.map(([width, height]) => [width, height]), origin: (key) => store.originBlob(/** @type {string} */ (entry.hash), key),
+        records: /** @type {Blob} */ (records), work, origin: (key) => store.originBlob(/** @type {string} */ (entry.hash), key),
       },
     });
     if (!deferText) await doc.textReady;

@@ -478,6 +478,50 @@ export function scaleAnnotation(row, sx, sy) {
   if ('borderWidth' in row && row.borderWidth) row.borderWidth *= sy;
 }
 
+/**
+ * Rotate an annotation row's geometry in place around the page center to undo page skew.
+ * @param {Annotation} row
+ * @param {number} angle - Page skew angle in degrees.
+ * @param {dims} dims - Page dimensions in the row's coordinate units.
+ */
+export function straightenAnnotation(row, angle, dims) {
+  const cos = Math.cos(angle * (Math.PI / 180));
+  const sin = Math.sin(angle * (Math.PI / 180));
+  /** @type {(x: number, y: number) => [number, number]} */
+  const turn = (x, y) => {
+    const dx = x - dims.width / 2;
+    const dy = y - dims.height / 2;
+    return [dims.width / 2 + dx * cos + dy * sin, dims.height / 2 - dx * sin + dy * cos];
+  };
+  /** @type {(flat: Array<number>) => void} */
+  const turnFlat = (flat) => {
+    for (let k = 0; k < flat.length; k += 2) [flat[k], flat[k + 1]] = turn(flat[k], flat[k + 1]);
+  };
+
+  if ('quadCorners' in row && row.quadCorners) {
+    row.quadCorners.forEach(turnFlat);
+    row.bbox = quadsOuterBox(row.quadCorners);
+  } else if (row.type === 'ink') {
+    const margin = Math.min(...row.strokes.flat().map((point) => point[0])) - row.bbox.left;
+    for (const stroke of row.strokes) stroke.forEach((point, k) => { stroke[k] = turn(point[0], point[1]); });
+    const xs = row.strokes.flat().map((point) => point[0]);
+    const ys = row.strokes.flat().map((point) => point[1]);
+    row.bbox = {
+      left: Math.min(...xs) - margin, top: Math.min(...ys) - margin, right: Math.max(...xs) + margin, bottom: Math.max(...ys) + margin,
+    };
+  } else if ('bbox' in row && row.bbox) {
+    const width = row.bbox.right - row.bbox.left;
+    const height = row.bbox.bottom - row.bbox.top;
+    const anchor = row.type === 'text' ? 0 : 0.5;
+    const [x, y] = turn(row.bbox.left + anchor * width, row.bbox.top + anchor * height);
+    row.bbox = {
+      left: x - anchor * width, top: y - anchor * height, right: x + (1 - anchor) * width, bottom: y + (1 - anchor) * height,
+    };
+  }
+  if ('points' in row) turnFlat(row.points);
+  if ('vertices' in row) turnFlat(row.vertices);
+}
+
 /** Annotation type tags emitted as vector shapes. */
 export const SHAPE_ANNOT_TYPES = new Set(['square', 'circle', 'line', 'polygon', 'polyline']);
 

@@ -1083,7 +1083,6 @@ export class LibraryIngest {
       /** @type {Awaited<ReturnType<typeof previewKeysOf>>} */
       let keys = {};
       if (sidecar) {
-        const sourceDims = doc.pageMetrics.map((pm) => pm.dims);
         if (task) {
           task.workers = 1;
           task.leasing = true;
@@ -1097,8 +1096,6 @@ export class LibraryIngest {
           },
         });
         if (task) task.leasing = false;
-        // Restore any OCR-file page dimensions, since opening with `saved` sizes pages from the PDF alone.
-        for (const [i, pm] of doc.pageMetrics.entries()) if (pm.sourceId == null) pm.dims = sourceDims[pm.sourcePageN ?? i] ?? pm.dims;
         keys = await previewKeysOf(doc);
         // No await sits between this check and addDoc below, so any save starting afterwards queues behind addDoc in the search client.
         if (entry.editedAt !== editedAtRead || this.savesInFlight.has(hash)) {

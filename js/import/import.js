@@ -1183,10 +1183,7 @@ export async function importFiles(doc, files, options = {}) {
   }
 
   if (saved) {
-    const { pageDims, onError } = /** @type {SavedOpen} */ (options.saved);
-    if (pageDims?.length === doc.pageMetrics.length) {
-      pageDims.forEach(([width, height], i) => { doc.pageMetrics[i].dims = { width, height }; });
-    }
+    const { onError } = /** @type {SavedOpen} */ (options.saved);
     if (saved.slots.length !== (saved.layer === null ? 0 : doc.inputData.pageCount)) throw new Error('The saved files do not hold the pages this document has.');
     doc._textMissing = true;
     if (options.saved.text === false) return;
@@ -1433,7 +1430,6 @@ export async function importFiles(doc, files, options = {}) {
  * @typedef {Object} SavedOpen
  * @property {Blob} records - Base records file written at initial ingest.
  * @property {?Blob} [work] - Incremental work file holding edits saved since ingest.
- * @property {Array<[number, number]>} [pageDims] - Saved per-page `[width, height]` overrides for documents whose page dimensions came from an OCR file.
  * @property {(key: string) => Promise<?Blob>} [origin] - Loads an external-source PDF stored under `key`, resolving to `null` if missing.
  *   Required when reopening saved files that reference external sources.
  *   Called lazily when an external page is first rendered, exported, or saved again.

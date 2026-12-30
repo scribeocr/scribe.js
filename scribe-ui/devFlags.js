@@ -11,5 +11,8 @@ export const DEBUG_MENU = false;
  */
 export const DOCUMENT_LIBRARY = false;
 
-/** Enable the Automate panel in the basic viewer's bootstrap app. */
+/**
+ * Enable the Automate panel in the viewer app.
+ * Packaged desktop builds with this flag enabled must also allow `api.anthropic.com` in the CSP in `basic-viewer/electron/main.js`.
+ */
 export const AUTOMATE = false;

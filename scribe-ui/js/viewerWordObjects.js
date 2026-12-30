@@ -1257,13 +1257,15 @@ export class UiOcrWord extends UiText {
       // Edge positions captured at pointerdown, so each move sets the dragged edge to its start plus the cumulative pointer delta.
       // Adding the delta to the live bbox instead would re-apply the running total on every event, growing the box far beyond the pointer movement.
       let startX = 0;
+      let startY = 0;
       let startLeft = 0;
       let startBboxLeft = 0;
       let startBboxRight = 0;
 
       /** @param {PointerEvent} e */
       const onMove = (e) => {
-        const delta = (e.clientX - startX) / (viewer.zoomLevel || 1);
+        const { orientation, page: { n } } = itext.word.line;
+        const delta = viewer.clientToLocal(n, orientation, e.clientX, e.clientY).x - viewer.clientToLocal(n, orientation, startX, startY).x;
         if (side === 'left') {
           // Keep the dragged left edge at least 7px short of the fixed right edge.
           const newBboxLeft = Math.min(startBboxLeft + delta, startBboxRight - 7);
@@ -1309,6 +1311,7 @@ export class UiOcrWord extends UiText {
         e.preventDefault();
         e.stopPropagation();
         startX = e.clientX;
+        startY = e.clientY;
         startLeft = itext.x();
         startBboxLeft = itext.word.bbox.left;
         startBboxRight = itext.word.bbox.right;

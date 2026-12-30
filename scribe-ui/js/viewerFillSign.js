@@ -580,12 +580,8 @@ export function renderPageFillItems(viewer, n) {
   if (editing?.n === n && editing.el.isConnected) return;
   const live = viewer.opt.enableForms;
   const drawn = document.createDocumentFragment();
-  // Shapes and text boxes use as-scanned page coordinates, so rotate this container by the same deskew angle as the page raster.
   const marks = document.createElement('div');
   marks.style.cssText = 'position:absolute;inset:0';
-  const skew = viewer.imageCache._displayRotation(n) - (viewer.doc.pageMetrics[n].rotation || 0);
-  // Firefox shifts text by part of a pixel under any transform, `rotate(0deg)` included.
-  if (skew) marks.style.transform = `rotate(${skew}deg)`;
   const rows = viewer.doc.annotations.pages[n] || [];
   const sel = selectionByViewer.get(viewer);
   const svgNS = 'http://www.w3.org/2000/svg';
@@ -792,15 +788,15 @@ function wireItemPointer(viewer, n, row, el) {
     const startBbox = { ...row.bbox };
     const startFontSize = row.type === 'freetext' ? row.fontSize : 0;
     const startStrokes = row.type === 'ink' ? row.strokes.map((s) => s.map(([x, y]) => /** @type {[number, number]} */ ([x, y]))) : null;
-    const rect = el.getBoundingClientRect();
-    const pxPerClient = (startBbox.right - startBbox.left) / Math.max(1, rect.width);
     const pageDims = row.type === 'stamp' ? viewer.doc.pageMetrics[n]?.dims : null;
     let moved = false;
 
     const onMove = (mv) => {
-      let dx = (mv.clientX - startX) * pxPerClient;
-      let dy = (mv.clientY - startY) * pxPerClient;
       if (!moved && Math.hypot(mv.clientX - startX, mv.clientY - startY) < dragPx) return;
+      const from = viewer.clientToLocal(n, 'scanned', startX, startY);
+      const to = viewer.clientToLocal(n, 'scanned', mv.clientX, mv.clientY);
+      let dx = to.x - from.x;
+      let dy = to.y - from.y;
       if (!moved && row.type === 'stamp') {
         // Hide the stamp annotation only past the drag threshold so a plain click triggers no page re-render.
         stampDragByViewer.set(viewer, { n, row });
@@ -1225,14 +1221,26 @@ export function createFillSignPalette(app) {
   let snapState = null;
 
   /**
+   * Map a client point to a page index and coordinates on that page as scanned.
+   * @param {number} clientX
+   * @param {number} clientY
+   * @returns {?{n: number, x: number, y: number}} Null past the last page.
+   */
+  const scannedPointAt = (clientX, clientY) => {
+    const shown = viewer.clientToPage(clientX, clientY);
+    if (shown.n < 0) return null;
+    return { n: shown.n, ...viewer.pageToLocal(shown.n, 'scanned', shown.x, shown.y) };
+  };
+
+  /**
    * Place the armed item at client point (clientX, clientY).
    * @param {number} clientX
    * @param {number} clientY
    */
   const placeArmed = (clientX, clientY) => {
     if (!armed) return;
-    const pt = viewer.clientToPage(clientX, clientY);
-    if (pt == null || pt.n == null || pt.n < 0) return;
+    const pt = scannedPointAt(clientX, clientY);
+    if (!pt) return;
     const r = pxPerPt(viewer, pt.n);
     if (armed.kind === 'sig') {
       placeSignatureAsset(viewer, pt.n, armed.asset, {
@@ -1293,8 +1301,8 @@ export function createFillSignPalette(app) {
     if (e.button !== 0) return;
     if (e.target instanceof Element && (pal.contains(e.target))) return;
     if (!armed && e.target instanceof Element && e.target.closest('.scribe-item, .scribe-field')) return;
-    const pt = viewer.clientToPage(e.clientX, e.clientY);
-    if (pt == null || pt.n == null || pt.n < 0) return;
+    const pt = scannedPointAt(e.clientX, e.clientY);
+    if (!pt) return;
     const hit = armed ? null : fdHitTarget(viewer, pt.n, pt.x, pt.y);
     if (!armed && !hit) return;
     e.preventDefault();
@@ -1328,12 +1336,11 @@ export function createFillSignPalette(app) {
   };
 
   const onScrollMove = (e) => {
-    const pt = viewer.clientToPage(e.clientX, e.clientY);
-    const onPage = pt != null && pt.n != null && pt.n >= 0;
+    const pt = scannedPointAt(e.clientX, e.clientY);
     if (!armed) {
       // Hovering a detected spot reveals just that spot, so the page otherwise looks untouched.
-      const hit = onPage ? fdHitTarget(viewer, pt.n, pt.x, pt.y) : null;
-      setFdOverlay(viewer, hit ? { n: pt.n, bbox: hit.bbox } : null);
+      const hit = pt ? fdHitTarget(viewer, pt.n, pt.x, pt.y) : null;
+      setFdOverlay(viewer, hit && pt ? { n: pt.n, bbox: hit.bbox } : null);
       if (viewer.textSel) {
         const want = hit ? (hit.kind === 'checkbox' ? 'pointer' : 'text') : null;
         if (want) viewer.textSel.cursorOverride = want;
@@ -1344,8 +1351,8 @@ export function createFillSignPalette(app) {
       return;
     }
     if (!ghostElem) return;
-    const group = onPage ? viewer.getItemsGroup(pt.n) : null;
-    if (!group) {
+    const group = pt ? viewer.getItemsGroup(pt.n) : null;
+    if (!pt || !group) {
       ghostElem.remove();
       if (ghostReg) ghostReg.n = -1;
       snapState = null;

@@ -226,11 +226,10 @@ export class DocSessions {
     if (!s.storedThumbs) s.storedThumbs = store.listPageThumbs(ref.hash).catch(() => new Set());
     const [file, records, work] = await Promise.all([store.readFile(ref.relPath), store.recordsBlob(ref.hash), store.sidecarBlob(ref.hash, !text), s.storedThumbs]);
     if (!records && text) throw new Error('The document has no records file.');
-    const dims = ref.entry.pageDims;
     const doc = await scribeLib.openDocument({ pdfFiles: [file] }, records ? {
       pdfWorkerN: 1,
       saved: {
-        records, work, pageDims: dims ? dims.map(([width, height]) => [width, height]) : undefined, text, onError, origin: (key) => store.originBlob(ref.hash, key),
+        records, work, text, onError, origin: (key) => store.originBlob(ref.hash, key),
       },
     } : {
       pdfWorkerN: 1, usePDFText: { native: { main: false, supp: false }, ocr: { main: false, supp: false } }, skipAnnotations: true,

@@ -33,6 +33,7 @@
     "preview": "vite preview",
     "smoke:dist": "node tests/smoke/distSmoke.mjs",
     "smoke:vscode": "node tests/smoke/vscodeSmoke.mjs",
+    "smoke:electron": "node tests/smoke/electronSmoke.mjs",
     "stop": "curl http://localhost:3031/shutdown",
     "test": "npm run test:module",
     "test:module": "npm run test:module:node && npm run test:module:browser",

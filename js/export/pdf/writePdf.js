@@ -7,7 +7,9 @@ import { ocrPageToPDFStream } from './writePdfText.js';
 import {
   buildHighlightAnnotObjects, buildFreeTextAnnotObjects, buildShapeAnnotObjects, buildTextAnnotObjects, buildLinkAnnotObjects,
 } from './writePdfAnnots.js';
-import { SHAPE_ANNOT_TYPES, TEXT_MARKUP_ANNOT_TYPES, upgradeTextMarkupRows } from '../../addHighlights.js';
+import {
+  SHAPE_ANNOT_TYPES, TEXT_MARKUP_ANNOT_TYPES, upgradeTextMarkupRows, straightenAnnotation,
+} from '../../addHighlights.js';
 import { encodeStreamObject } from './writePdfStreams.js';
 import { buildInfoDictBody, patchFileId, FILE_ID_PLACEHOLDER } from './pdfObjectGraph.js';
 
@@ -160,6 +162,26 @@ export async function writePdf({
     const pageImageObjIndices = hasImage ? [imageObjIndices[k % images.length]] : [];
     const regionImages = regionPlacementsByPage.get(i) || [];
 
+    // `type == null` is a legacy highlight (UI/consolidated annots omit `type`).
+    // Never emit 'redact' as an annotation; its marks are applied destructively at export instead.
+    let pageAnnotations = [
+      ...upgradeTextMarkupRows((annotationsPages?.[i] || []).filter((a) => a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type)), ocrArr?.[i], docFonts),
+      ...(annotationsPages?.[i] || []).filter((a) => SHAPE_ANNOT_TYPES.has(a.type)),
+      ...(annotationsPages?.[i] || []).filter((a) => a.type === 'freetext'),
+      ...(annotationsPages?.[i] || []).filter((a) => a.type === 'text'),
+    ];
+    let linkAnns = /** @type {AnnotationLink[]} */ ((annotationsPages?.[i] || []).filter((a) => a.type === 'link'));
+    if (rotateBackground && Math.abs(angle) > 0.05) {
+      /** @type {<T extends Annotation>(row: T) => T} */
+      const straightened = (row) => {
+        const turned = structuredClone(row);
+        straightenAnnotation(turned, angle, dims);
+        return turned;
+      };
+      pageAnnotations = pageAnnotations.map(straightened);
+      linkAnns = linkAnns.map(straightened);
+    }
+
     const { pdfObj, pdfFontsUsed: pdfFontsUsedI } = (await ocrPageToPDF({
       pageObj: ocrArr?.[i],
       textScale: pointScales.get(i) ?? 1,
@@ -184,14 +206,7 @@ export async function writePdf({
       imageAngle: hasImage ? images[k % images.length].angle || 0 : 0,
       imageOrientation: hasImage ? imageOrientations[k % images.length] : 1,
       regionImages,
-      // `type == null` is a legacy highlight (UI/consolidated annots omit `type`).
-      // Never emit 'redact' as an annotation; its marks are applied destructively at export instead.
-      pageAnnotations: [
-        ...upgradeTextMarkupRows((annotationsPages?.[i] || []).filter((a) => a.type == null || TEXT_MARKUP_ANNOT_TYPES.has(a.type)), ocrArr?.[i], docFonts),
-        ...(annotationsPages?.[i] || []).filter((a) => SHAPE_ANNOT_TYPES.has(a.type)),
-        ...(annotationsPages?.[i] || []).filter((a) => a.type === 'freetext'),
-        ...(annotationsPages?.[i] || []).filter((a) => a.type === 'text'),
-      ],
+      pageAnnotations,
       humanReadable,
       docFonts,
       warningHandler,
@@ -201,7 +216,6 @@ export async function writePdf({
       pdfFontsUsed.add(font);
     }
 
-    const linkAnns = /** @type {AnnotationLink[]} */ ((annotationsPages?.[i] || []).filter((a) => a.type === 'link'));
     if (linkAnns.length > 0) {
       linkAnnotPatches.push({
         linkAnns, pageDictIdx: pdfPageObjArr.length, outputDims: dimsLimit.width < 1 ? dims : dimsLimit,

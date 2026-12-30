@@ -14,7 +14,7 @@ export function pageNotes(viewer, n) {
 }
 
 /**
- * Create a note annotation at page-local pixel point (x, y).
+ * Create a note annotation at point (x, y) of the page as scanned.
  * @param {import('../viewer.js').ScribeViewer} viewer @param {number} n @param {number} x @param {number} y
  * @returns {AnnotationText}
  */
@@ -81,8 +81,7 @@ function placeSingleNoteIcon(viewer, n, icon, annot) {
   const { z, effZ } = computePageBubbleZoom(viewer, n);
   const sizePage = 22 / effZ;
   const halfSpan = 11 / effZ;
-  const x = annot.bbox.left;
-  const y = annot.bbox.top;
+  const { x, y } = viewer.localToLocal(n, 'scanned', 0, annot.bbox.left, annot.bbox.top);
 
   // The left edge of the page's upright text, taken as where the left margin ends.
   let colLeft = dims.width * 0.22;
@@ -168,7 +167,6 @@ export function placePageNotes(viewer, n) {
 function startNoteDrag(viewer, annot, icon, event, n) {
   if (event.button !== 0) return;
   event.preventDefault();
-  const z = viewer.zoomLevel || 1;
   const startX = event.clientX;
   const startY = event.clientY;
   const origLeft = annot.bbox.left;
@@ -186,8 +184,10 @@ function startNoteDrag(viewer, annot, icon, event, n) {
       dropPreviewStrip(icon);
       icon.classList.remove('is-unrolled');
     }
-    annot.bbox.left = Math.min(maxLeft, Math.max(0, origLeft + (ev.clientX - dragFrom.x) / z));
-    annot.bbox.top = Math.min(maxTop, Math.max(0, origTop + (ev.clientY - dragFrom.y) / z));
+    const from = viewer.clientToLocal(n, 'scanned', dragFrom.x, dragFrom.y);
+    const to = viewer.clientToLocal(n, 'scanned', ev.clientX, ev.clientY);
+    annot.bbox.left = Math.min(maxLeft, Math.max(0, origLeft + to.x - from.x));
+    annot.bbox.top = Math.min(maxTop, Math.max(0, origTop + to.y - from.y));
     annot.bbox.right = annot.bbox.left + TEXT_ANNOT_ICON_PX;
     annot.bbox.bottom = annot.bbox.top + TEXT_ANNOT_ICON_PX;
     placeSingleNoteIcon(viewer, n, icon, annot);
