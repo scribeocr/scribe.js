@@ -39,6 +39,9 @@ for (let c = 0x41; c <= 0x5A; c++) TOK_OP_CHAR[c] = 1;
 for (let c = 0x61; c <= 0x7A; c++) TOK_OP_CHAR[c] = 1;
 TOK_OP_CHAR[0x27] = 1; TOK_OP_CHAR[0x22] = 1; TOK_OP_CHAR[0x2A] = 1;
 
+/** Powers of ten used to divide parsed decimal mantissas. */
+const POW10 = [1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
+
 /**
  * Operators a `textOnly` tokenization drops.
  * The text walk reads `w` for stroked text and `gs` for fill alpha, so neither belongs here.
@@ -119,7 +122,7 @@ export function locateInlineImage(streamText, i) {
 /**
  * Tokenize a PDF content stream into tokens.
  * @param {string} streamText
- * @param {{ textOnly?: boolean }} [opts] - `textOnly` drops the operators in `TEXT_ONLY_DROP_OPS` along with their operands.
+ * @param {?{ textOnly?: boolean }} [opts] - `textOnly` drops the operators in `TEXT_ONLY_DROP_OPS` along with their operands.
  * @returns {Array<PDFToken>}
  */
 export function tokenizeContentStream(streamText, opts = null) {
@@ -330,15 +333,31 @@ export function tokenizeContentStream(streamText, opts = null) {
     }
 
     if (TOK_NUM_START[cc]) {
-      const nstart = i;
-      let hasDot = false;
-      while (i < len) {
+      // Up to 15 digits, the integer and the power of ten are both exact, so their quotient is the same double `Number` gives.
+      let mant = 0;
+      let digits = 0;
+      let dotAt = -1;
+      if (cc === 0x2B || cc === 0x2D) i++;
+      for (; i < len; i++) {
         const nc = streamText.charCodeAt(i);
-        if (nc === 0x2E) { if (hasDot) break; hasDot = true; } else if (nc === 0x2B || nc === 0x2D) { if (i > nstart) break; } else if (!TOK_DIGIT[nc]) { break; }
-        i++;
+        if (nc >= 0x30 && nc <= 0x39) {
+          mant = mant * 10 + (nc - 0x30);
+          digits++;
+        } else if (nc === 0x2E && dotAt === -1) {
+          dotAt = i;
+        } else {
+          break;
+        }
       }
-      const nv = Number(streamText.slice(nstart, i));
-      tokens.push({ type: 'number', value: Number.isFinite(nv) ? nv : 0, start: tokStart });
+      let nv = 0;
+      if (digits > 15) {
+        nv = Number(streamText.slice(tokStart, i));
+        if (!Number.isFinite(nv)) nv = 0;
+      } else if (digits > 0) {
+        nv = dotAt === -1 ? mant : mant / POW10[i - dotAt - 1];
+        if (cc === 0x2D) nv = -nv;
+      }
+      tokens.push({ type: 'number', value: nv, start: tokStart });
       continue;
     }
 

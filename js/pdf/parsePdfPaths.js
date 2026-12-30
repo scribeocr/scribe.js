@@ -8,6 +8,12 @@ import { tokenizeContentStream } from './contentStream.js';
 import { ObjectCache } from './objectCache.js';
 
 /**
+ * Byte-length threshold above which a page or Form XObject content stream skips path extraction.
+ * Text, images, and nested forms in oversized streams are still extracted.
+ */
+export const GRAPHICS_HEAVY_STREAM_BYTES = 2_000_000;
+
+/**
  * @typedef {{
  *   type: 'M', x: number, y: number
  * } | {
@@ -44,12 +50,30 @@ import { ObjectCache } from './objectCache.js';
  */
 
 /**
+ * A Form XObject's decoded stream and its tokens.
+ * @typedef {{ text: string, tokens: Array<import('./parsePdfUtils.js').PDFToken> }} FormStream
+ */
+
+/**
+ * Optional outputs and initial CTM passed into the path walk.
+ * `pathsSkipped` is set when a page or Form XObject content stream exceeds `GRAPHICS_HEAVY_STREAM_BYTES`.
+ * `formStreams` stores each tokenized Form XObject keyed by object number.
+ * @typedef {{
+ *   imagePlacements?: Array<{left: number, bottom: number, right: number, top: number, objNum?: number}>,
+ *   pathPlacements?: Array<PathPlacement>,
+ *   initialCtm?: number[],
+ *   pathsSkipped?: boolean,
+ *   formStreams?: Map<number, FormStream>,
+ * }} PathCollect
+ */
+
+/**
  * Extract all painted vector paths from a single page.
  *
  * @param {string} pageObjText - raw text of the Page object
  * @param {ObjectCache} objCache
  * @param {Array} [prefetchedTokens] - tokens from `tokenizeContentStream(getPageContentStream(...))`
- * @param {{ imagePlacements?: Array<{left: number, bottom: number, right: number, top: number, objNum?: number}>, pathPlacements?: Array<PathPlacement>, initialCtm?: number[] }} [collect]
+ * @param {PathCollect} [collect]
  *   When `imagePlacements` is present, every image placement (a `Do` surviving form inlining, or an inline image) is appended as its unit square through the live CTM, in PDF points (y-up).
  *   When `pathPlacements` is present, every painted path is appended as its hull AABB through the live CTM, in the same frame.
  * @returns {PaintedPath[]}
@@ -59,10 +83,12 @@ export function parsePagePaths(pageObjText, objCache, prefetchedTokens, collect)
   if (!tokens) {
     const contentStreamText = getPageContentStream(pageObjText, objCache);
     if (!contentStreamText) return [];
-    tokens = tokenizeContentStream(contentStreamText);
+    const heavy = contentStreamText.length > GRAPHICS_HEAVY_STREAM_BYTES;
+    if (heavy && collect) collect.pathsSkipped = true;
+    tokens = tokenizeContentStream(contentStreamText, heavy ? { textOnly: true } : null);
   }
 
-  const expanded = inlineFormXObjects(tokens, pageObjText, objCache, new Set());
+  const expanded = inlineFormXObjects(tokens, pageObjText, objCache, new Set(), collect);
 
   return executePathOperators(expanded, collect);
 }
@@ -75,8 +101,9 @@ export function parsePagePaths(pageObjText, objCache, prefetchedTokens, collect)
  * @param {string} containerObjText - object text of the container (page or form)
  * @param {ObjectCache} objCache
  * @param {Set<number>} visited - cycle detection
+ * @param {PathCollect} [collect]
  */
-function inlineFormXObjects(tokens, containerObjText, objCache, visited) {
+function inlineFormXObjects(tokens, containerObjText, objCache, visited, collect) {
   // XObject names are scoped to their own container, so this recursive walk is the only place an image `Do` can be resolved to an object number.
   /** @type {Map<string, number>} */
   const imageObjNums = new Map();
@@ -117,8 +144,11 @@ function inlineFormXObjects(tokens, containerObjText, objCache, visited) {
             const formContentStream = bytesToLatin1(formBytes);
             const formMatrix = parseFormMatrix(formObjText, objCache);
 
-            const formTokens = tokenizeContentStream(formContentStream);
-            const expanded = inlineFormXObjects(formTokens, formObjText, objCache, visited);
+            const heavy = formContentStream.length > GRAPHICS_HEAVY_STREAM_BYTES;
+            if (heavy && collect) collect.pathsSkipped = true;
+            const formTokens = tokenizeContentStream(formContentStream, heavy ? { textOnly: true } : null);
+            if (collect && collect.formStreams) collect.formStreams.set(form.objNum, { text: formContentStream, tokens: formTokens });
+            const expanded = inlineFormXObjects(formTokens, formObjText, objCache, visited, collect);
 
             result.push({ type: 'operator', value: 'q' });
             for (let mi = 0; mi < formMatrix.length; mi++) result.push({ type: 'number', value: formMatrix[mi] });
@@ -193,7 +223,7 @@ function ctmScale(ctm) {
  * Process tokenized content-stream operators and collect painted paths.
  *
  * @param {Array<import('./parsePdfDoc.js').PDFToken>} tokens
- * @param {{ imagePlacements?: Array<{left: number, bottom: number, right: number, top: number, objNum?: number}>, pathPlacements?: Array<PathPlacement>, initialCtm?: number[] }} [collect]
+ * @param {PathCollect} [collect]
  * @returns {PaintedPath[]}
  */
 function executePathOperators(tokens, collect) {

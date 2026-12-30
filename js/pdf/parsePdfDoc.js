@@ -20,7 +20,7 @@ import { pageGeometry } from './pageGeometry.js';
 import {
   parsePageFonts, glyphInkBox, glyphOutlineEmpty, zeroAdvanceGlyphSpan, verticalGlyphMetrics,
 } from './fonts/parsePdfFonts.js';
-import { parsePagePaths } from './parsePdfPaths.js';
+import { GRAPHICS_HEAVY_STREAM_BYTES, parsePagePaths } from './parsePdfPaths.js';
 import { detectTableRegions, NUM_TOKEN_RE } from './detectPdfTables.js';
 import {
   extractPdfAnnotations, pdfHighlightToAnnotation, pdfFreeTextToAnnotation, pdfTextAnnotToAnnotation, pdfShapeToAnnotation, pdfRedactToAnnotations,
@@ -39,10 +39,6 @@ import {
 } from '../objects/layoutObjects.js';
 import { extractTextFromTables } from '../extractTables.js';
 import { substituteFaceResourceEntries } from './substituteFaces.js';
-
-// Above this size a page skips path parsing, which disables table detection, underline detection, and the path-edit inventory (the page reports path-ineligible).
-// Path rendering is unaffected.
-const GRAPHICS_HEAVY_STREAM_BYTES = 2_000_000;
 
 // A glyph-op map tracks clips, so it needs the path and clip operators textOnly drops.
 /**
@@ -71,7 +67,8 @@ const REPEAT_FORM_DRAW_TOKENS = 50;
  * Per-page state for walking Form XObject draws.
  * `open` holds object numbers on the active recursion branch.
  * `drawn` holds object numbers already read on the page.
- * @typedef {{ open: Set<number>, drawn: Set<number>, repeatTokens: number, forms: Map<number, ?ParsedForm> }} FormWalk
+ * `streams` holds the forms the path pass has already tokenized, by object number.
+ * @typedef {{ open: Set<number>, drawn: Set<number>, repeatTokens: number, forms: Map<number, ?ParsedForm>, streams?: Map<number, import('./parsePdfPaths.js').FormStream> }} FormWalk
  */
 
 // A filter miss means the exact map or ring lookup behind it would also miss.
@@ -805,8 +802,9 @@ function extractFormXObjectText(containerObjText, containerTokens, parentFonts, 
       const objText = objCache.getObjectText(form.objNum);
       const bytes = objText ? objCache.getStreamBytes(form.objNum) : null;
       if (objText && bytes) {
-        const text = bytesToLatin1(bytes);
-        const tokens = tokenizeContentStream(text, textPassTokenizerOpts(text, glyphOpMap));
+        const stream = formWalk.streams && !glyphOpMap ? formWalk.streams.get(form.objNum) : undefined;
+        const text = stream ? stream.text : bytesToLatin1(bytes);
+        const tokens = stream ? stream.tokens : tokenizeContentStream(text, textPassTokenizerOpts(text, glyphOpMap));
         parsed = {
           objText,
           text,
@@ -1336,9 +1334,11 @@ export function parseSinglePage(page, objCache, n, dpi, type3GlyphMappings, dest
   const imagePlacements = [];
   /** @type {Array<{left: number, bottom: number, right: number, top: number, paint: 'f'|'s'|'fs', commands: number}>} */
   const pathPlacements = [];
-  const paths = graphicsHeavy
-    ? []
-    : parsePagePaths(objText, objCache, tokens, { imagePlacements, pathPlacements, initialCtm });
+  const collect = {
+    imagePlacements, pathPlacements, initialCtm, pathsSkipped: graphicsHeavy, formStreams: new Map(),
+  };
+  // When `glyphOpMap` is set, `tokens` still contains path ops, so re-tokenize with `textOnly` to skip paths on heavy streams.
+  const paths = parsePagePaths(objText, objCache, graphicsHeavy && glyphOpMap ? tokenizeContentStream(contentStreamText, { textOnly: true }) : tokens, collect);
   // parsePagePaths applies initialCtm only to the placements it collects, so the returned commands are still in raw user space.
   // Consumers subtract the box origin themselves, so it is added back here.
   if (rotate === 90 || rotate === 180 || rotate === 270) {
@@ -1360,62 +1360,6 @@ export function parseSinglePage(page, objCache, n, dpi, type3GlyphMappings, dest
         cmd.y = b * cmd.x + d * cmd.y + f + boxOriginY;
         cmd.x = x;
       }
-    }
-  }
-  if (graphicsHeavy) {
-    // Heavy streams skip path extraction (cost), but image placements must still be collected:
-    // a scanned page must not lose its full-page-image classification (largestImageFrac).
-    let ctmH = initialCtm.slice();
-    const ctmStackH = [];
-    const numsH = [];
-    /** @type {Map<string, number>} */
-    const imageObjNumsH = new Map();
-    const formsH = findFormXObjects(objText, objCache, imageObjNumsH);
-    let lastNameH = null;
-    for (let ti = 0; ti < tokens.length; ti++) {
-      const t = tokens[ti];
-      if (t.type === 'number') { numsH.push(t.value); continue; }
-      if (t.type === 'name') { lastNameH = t.value; clearStack(numsH); continue; }
-      if (t.type === 'operator' && t.value === 'Do' && lastNameH !== null && formsH.has(lastNameH)) { lastNameH = null; clearStack(numsH); continue; }
-      if (t.type === 'inlineImage' || (t.type === 'operator' && t.value === 'Do')) {
-        const corners = [
-          [ctmH[4], ctmH[5]],
-          [ctmH[0] + ctmH[4], ctmH[1] + ctmH[5]],
-          [ctmH[2] + ctmH[4], ctmH[3] + ctmH[5]],
-          [ctmH[0] + ctmH[2] + ctmH[4], ctmH[1] + ctmH[3] + ctmH[5]],
-        ];
-        let minX = Infinity; let maxX = -Infinity;
-        let minY = Infinity; let maxY = -Infinity;
-        for (const [px, py] of corners) {
-          if (px < minX) minX = px;
-          if (px > maxX) maxX = px;
-          if (py < minY) minY = py;
-          if (py > maxY) maxY = py;
-        }
-        const placementH = {
-          left: minX, bottom: minY, right: maxX, top: maxY,
-        };
-        if (t.type === 'operator' && lastNameH !== null && imageObjNumsH.has(lastNameH)) placementH.objNum = imageObjNumsH.get(lastNameH);
-        imagePlacements.push(placementH);
-        lastNameH = null;
-        clearStack(numsH);
-        continue;
-      }
-      if (t.type !== 'operator') { lastNameH = null; clearStack(numsH); continue; }
-      if (t.value === 'q') ctmStackH.push(ctmH.slice());
-      else if (t.value === 'Q') { if (ctmStackH.length > 0) ctmH = ctmStackH.pop(); } else if (t.value === 'cm' && numsH.length >= 6) {
-        const nh = numsH.length;
-        const a = numsH[nh - 6]; const b = numsH[nh - 5];
-        const c = numsH[nh - 4]; const d = numsH[nh - 3];
-        const e = numsH[nh - 2]; const fv = numsH[nh - 1];
-        ctmH = [
-          a * ctmH[0] + b * ctmH[2], a * ctmH[1] + b * ctmH[3],
-          c * ctmH[0] + d * ctmH[2], c * ctmH[1] + d * ctmH[3],
-          e * ctmH[0] + fv * ctmH[2] + ctmH[4], e * ctmH[1] + fv * ctmH[3] + ctmH[5],
-        ];
-      }
-      lastNameH = null;
-      clearStack(numsH);
     }
   }
 
@@ -1495,7 +1439,7 @@ export function parseSinglePage(page, objCache, n, dpi, type3GlyphMappings, dest
   const formChars = extractFormXObjectText(
     objText, tokens, fonts, scale, visualHeightPts, initialCtm, objCache,
     {
-      open: new Set(), drawn: new Set(), repeatTokens: REPEAT_FORM_TOKEN_BUDGET, forms: new Map(),
+      open: new Set(), drawn: new Set(), repeatTokens: REPEAT_FORM_TOKEN_BUDGET, forms: new Map(), streams: collect.formStreams,
     },
     extGStates, undefined, textColorSpaces, glyphOpMap, records, '', pageDos,
     pageBox ? { pageBox, chars, paintsOpaquely: () => true } : null,
@@ -1902,11 +1846,8 @@ export function parseSinglePage(page, objCache, n, dpi, type3GlyphMappings, dest
       if (fillPaths.length > PATH_PLACEMENT_CAP) break;
     }
   }
-  let fillPathsIneligible = graphicsHeavy;
-  if (fillPaths.length > PATH_PLACEMENT_CAP) {
-    fillPaths = [];
-    fillPathsIneligible = true;
-  }
+  const fillPathsIneligible = collect.pathsSkipped || fillPaths.length > PATH_PLACEMENT_CAP;
+  if (fillPathsIneligible) fillPaths = [];
 
   const {
     pageObj, langSet, fontSet, wordSignals, nativeText, dataTablePage, provisionalTables, fillGlyphBoxes,
