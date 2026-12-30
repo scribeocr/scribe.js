@@ -2,7 +2,7 @@ import {
   findXrefOffset, parseXref, sourceXrefIsWellFormed, xrefSectionIsStream, getPageObjects, findRootObjNum,
 } from '../../pdf/parsePdfUtils.js';
 import {
-  byteIndexOf, mergeResources, extractDict, findTopLevelKeyIndex, parseTopLevelPairs,
+  byteIndexOf, mergeResources, extractDict, findTopLevelKeyIndex, parseTopLevelPairs, resolveDictValue, scopeDictKeys,
 } from '../../pdf/pdfPrimitives.js';
 import {
   pageGeometry, pageRectToContentRect, mapImageDelete, mapPathDelete, unroundedPageDims, redactMarksToContent,
@@ -30,7 +30,7 @@ import {
   FILE_ID_PLACEHOLDER,
 } from './pdfObjectGraph.js';
 import {
-  parseExistingContents, rewriteContentsStripAndConvert, buildReplacementPageDict, overlayAnnotationBbox, pageHasSourceAnnotsToDrop, rowsLeftToSource,
+  parseExistingContents, rewriteContentsStripAndConvert, buildReplacementPageDict, overlayAnnotationBbox, pageHasSourceAnnotsToDrop, resolvePageResources, rowsLeftToSource,
 } from './pdfPageRewrite.js';
 import { createConversionState } from './convertTextRegionsToPaths.js';
 import { rebuildPdfSubset, prunePageResources, replacePageResources } from './subsetPdf.js';
@@ -219,11 +219,16 @@ export async function overlayPdfText({
   nextObjNum += 1;
 
   // Step 3: Create font references starting at nextObjNum when writing text overlay.
-  const needsOcrFonts = !!ocrArr?.some((p) => p?.lines?.length > 0);
+  const textPages = effectivePageArr.filter((i) => ocrArr?.[i]?.lines?.length > 0);
   /** @type {Object<string, PdfFontFamily>} */
   let pdfFonts = {};
-  if (needsOcrFonts) {
-    const fontRefs = await createPdfFontRefs(nextObjNum, ocrArr, docFonts, { ligatures });
+  if (textPages.length > 0) {
+    let fontNameOffset = 0;
+    for (const i of textPages) {
+      const fontDict = resolveDictValue(scopeDictKeys(resolvePageResources(pages[i].objText, objCache)).keyText('Font'), 'Font', objCache) || '';
+      for (const m of fontDict.matchAll(/\/FO(\d+)/g)) fontNameOffset = Math.max(fontNameOffset, Number(m[1]) + 1);
+    }
+    const fontRefs = await createPdfFontRefs(nextObjNum, ocrArr, docFonts, { ligatures }, fontNameOffset);
     pdfFonts = fontRefs.pdfFonts;
     nextObjNum = fontRefs.objectI;
   }

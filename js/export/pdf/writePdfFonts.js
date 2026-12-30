@@ -385,8 +385,9 @@ export async function createEmbeddedFontType0(options) {
  *    Used to subset supplementary fonts to only the characters that are actually used.
  * @param {DocFonts} [docFonts] - Per-document fonts.
  * @param {Parameters<typeof addLigatures>[2]} [settings] - Must match what `ocrPageToPDFStream` gets, or it draws letters the subsets lack.
+ * @param {number} [fontNameOffset=0] - Added to each font's `index` to number its `/FO<n>` name.
  */
-export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts, settings) => {
+export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts, settings, fontNameOffset = 0) => {
   if (!GlobalFonts.raw) throw new Error('No fonts loaded.');
 
   const fonts = docFonts;
@@ -447,10 +448,6 @@ export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts, settings
       if (!value) continue;
       // This should include both (1) if this is a standard 14 font and (2) if characters outside of the Windows-1252 range are used.
       // If the latter is true, then a composite font is needed, even if the font is a standard 14 font.
-      // TODO: We currently have no mechanism for resolving name conflicts between fonts in the base and overlay document.
-      // As a workaround, we use the names `/FO[n]` rather than the more common `/F[n]`.
-      // However, this likely will cause issues if this application is used to create visible text, and then the resulting PDF is uploaded.
-      // This would move the fonts from the overlay document to the base document, and the names would conflict.
       const isStandardFont = false;
 
       let opentype = value.opentype;
@@ -464,7 +461,7 @@ export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts, settings
 
       if (isStandardFont) {
         pdfFonts[familyKey][key] = {
-          type: 1, index: fontI, name: `/FO${String(fontI)}`, objN: objectI, opentype,
+          type: 1, index: fontI, name: `/FO${String(fontI + fontNameOffset)}`, objN: objectI, opentype,
         };
         pdfFontRefs.push({ familyKey, key });
         pdfFontObjStrArr.push(null);
@@ -472,7 +469,7 @@ export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts, settings
       } else {
         /** @type {PdfFontInfo} */
         const baseInfo = {
-          type: 0, index: fontI, name: `/FO${String(fontI)}`, objN: objectI, opentype,
+          type: 0, index: fontI, name: `/FO${String(fontI + fontNameOffset)}`, objN: objectI, opentype,
         };
         pdfFonts[familyKey][key] = baseInfo;
         pdfFontRefs.push({ familyKey, key });
@@ -492,7 +489,7 @@ export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts, settings
               info: {
                 type: 0,
                 index: fontI,
-                name: `/FO${String(fontI)}`,
+                name: `/FO${String(fontI + fontNameOffset)}`,
                 objN: objectI,
                 opentype,
                 widthScale: scale,
@@ -535,7 +532,7 @@ export const createPdfFontRefs = async (objectIStart, ocrArr, docFonts, settings
 
       pdfFonts.NotoSansSC = {};
       pdfFonts.NotoSansSC.normal = {
-        type: 0, index: fontI, name: `/FO${String(fontI)}`, objN: objectI, opentype: fontExport,
+        type: 0, index: fontI, name: `/FO${String(fontI + fontNameOffset)}`, objN: objectI, opentype: fontExport,
       };
       pdfFontRefs.push({ familyKey: 'NotoSansSC', key: 'normal' });
       pdfFontObjStrArr.push(null);

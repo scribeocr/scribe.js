@@ -1115,6 +1115,9 @@ describe('Check export for .pdf files.', () => {
       .then(() => 'exported', (err) => err.message), 'the removed mode must name its replacement')
       .toBe('Unknown displayMode \'annot\'. To save annotations alone, use annotationsOnly.');
 
+    doc.addFillText(2, {
+      x: 900, y: 3070, contents: 'John Q Public', fontSize: 40,
+    });
     Object.assign(scribe.ScribeDoc.defaults, { displayMode: 'ebook', addOverlay: false, convertDupSourceTextToPaths: true });
     const exportedPdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { annotationsOnly: true }));
     Object.assign(scribe.ScribeDoc.defaults, { displayMode: 'invis', addOverlay: true, convertDupSourceTextToPaths: false });
@@ -1129,8 +1132,8 @@ describe('Check export for .pdf files.', () => {
     expect(docPages(doc).length, 'all 3 source pages survive the overlay round-trip').toBe(3);
     expect(
       countWords(docPages(doc)),
-      'an annotationsOnly export must not add a text layer to the source text',
-    ).toBe(1064);
+      'an annotationsOnly export must add the three typed words and no text layer to the source text',
+    ).toBe(1067);
     expect(docPages(doc).flatMap((page) => page.lines.flatMap((line) => line.words)).filter((w) => w.style.opacity === 0).length, 'the page text was replaced by a hidden copy').toBe(0);
     expect(pageImagePlacements(doc, 1).length, 'the pictures of page 1 must stay as the source has them').toBe(2);
 
@@ -1169,6 +1172,9 @@ describe('Check export for .pdf files.', () => {
     const addedUriLink = (doc.annotations.pages[1] || []).find((a) => a.type === 'link' && a.uri === 'https://example.com/added-by-test');
     expect(addedUriLink, 'the addLinks external link survives the round-trip with its exact URL').toBeTruthy();
 
+    doc.addFillText(2, {
+      x: 900, y: 3150, contents: 'Signed 2026', fontSize: 40,
+    });
     // The highlight now lives in both the source /Annots and the model, so export must drop the source copy or each round-trip doubles the count.
     // That only happens after a round-trip, so only this second export can catch the duplication.
     const reExportedPdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf', { annotationsOnly: true }));
@@ -1176,6 +1182,8 @@ describe('Check export for .pdf files.', () => {
     scribe.ScribeDoc.defaults.usePDFText.native.main = true;
     scribe.ScribeDoc.defaults.keepPDFTextAlways = true;
     doc = await scribe.openDocument({ pdfFiles: [reExportedPdf] });
+    expect(doc.getPage(2).lines.slice(-2).map((line) => line.words.map((w) => w.text).join(' ')), 'text typed before an earlier save changed once more text was typed and saved')
+      .toEqual(['John Q Public', 'Signed 2026']);
     const reHighlights = doc.annotations.pages.flatMap((p) => p || []).filter((a) => a.type === 'highlight');
     expect(reHighlights.length, 'highlight duplicated on re-export: it survives in both the source /Annots and the model').toBe(1);
     expect(reHighlights[0].quadCorners.length, 'consolidated highlight lost its per-line quads on the second round-trip').toBe(3);
