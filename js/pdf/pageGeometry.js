@@ -232,6 +232,21 @@ export function pathDrawMatchesDelete(hull, gate, paint, commands) {
 }
 
 /**
+ * Return the sign (1 or -1) that aligns the x axis of `Tm * CTM` with the text's reading direction.
+ * Negative `fontSize * tz` draws glyphs against that axis (ISO 32000-2, 9.4.4), so unmirrored text returns -1.
+ * When `fontSize * tz` is negative, mirrored text still returns 1 so its glyph boxes stay on the ascent side of the baseline.
+ * @param {number} fontSize
+ * @param {number} tz - Horizontal scaling percentage.
+ * @param {number[]} tm
+ * @param {number[]} ctm
+ */
+export function textDirectionSign(fontSize, tz, tm, ctm) {
+  if (!(fontSize * tz < 0)) return 1;
+  const flipped = (tm[0] * tm[3] - tm[1] * tm[2]) * (ctm[0] * ctm[3] - ctm[1] * ctm[2]) < 0;
+  return (tz < 0) === flipped ? -1 : 1;
+}
+
+/**
  * The size of a page pixel along each content axis, and the page's longer side, in content user space.
  * @typedef {{ pixel: [number, number], extent: number }} RedactFrame
  */
@@ -293,11 +308,12 @@ const segmentCrosses = (seg, rect, along) => (along
  * @param {?{ w1: number, cellTop: number }} vertical - Vertical glyph metrics in em, or null in horizontal writing.
  * @param {Array<[number, number, number, number]>} rects - Redaction marks as `[x0, y0, x1, y1]` in user space.
  * @param {RedactFrame} frame
- * @param {{ textSign: number, ascent: number, descent: number, inkBox: () => (?[number, number, number, number] | 'empty') }} glyph
- *   `textSign` is the sign of the font size times the horizontal scaling.
+ * @param {{ textSign: number, ascent: number, descent: number, whitespace: boolean, inkBox: () => (?[number, number, number, number] | 'empty') }} glyph
+ *   `textSign` is -1 for a glyph drawn against its line's reading direction, which is mirrored text, and 1 otherwise.
  *   `ascent` and `descent` are the font metrics in 1/1000 em units.
+ *   `whitespace` is whether the importer reads the glyph as a space.
  *   `inkBox` returns the glyph's ink box in text space, `'empty'` for a blank glyph, or null when ink bounds are unavailable.
- *   `inkBox` is called only when the box test misses.
+ *   `inkBox` is called only for whitespace or when the box test misses.
  * @returns {number[]} Indices into `rects`.
  */
 export function glyphMarksHit(trm, advEm, vertical, rects, frame, glyph) {
@@ -387,8 +403,14 @@ export function glyphMarksHit(trm, advEm, vertical, rects, frame, glyph) {
   const px1 = along ? frame.pixel[0] : frame.pixel[1];
   // A glyph set under 4 px, as a Type 3 font at a size near 1 is, keeps a reach of one page pixel along the line.
   const tiny = xl < 4 * px1;
-  const s0 = tiny ? Math.max(0.1 * xl, px1) : 0.1 * xl;
-  const s1 = tiny ? Math.max(0.05 * xl, px1) : 0.05 * xl;
+  // Pad blank spaces past their advance so a mark on a word also removes adjacent spaces.
+  // Leaving a trailing space at the end of a line would require a TJ offset as wide as the removed word to hold its position.
+  const space = glyph.whitespace && !Array.isArray(inkBoundsOf());
+  // Test other glyphs at the midpoint of their advance so a mark does not hit a touching neighbor.
+  // Because word boxes round to integer pixels, pad glyphs narrower than 1 px by the remainder of 1 px on each side.
+  const toMiddle = Math.max(0, px1 - Math.abs(advEm) * xl) - 0.5 * advEm * xl;
+  const s0 = tiny ? Math.max(0.1 * xl, px1) : (space ? 0.1 * xl : toMiddle);
+  const s1 = tiny ? Math.max(0.05 * xl, px1) : (space ? 0.05 * xl : toMiddle);
   const f0x = ox - s0 * ux;
   const f0y = oy - s0 * uy;
   const f1x = ox + advEm * trm[0] + s1 * ux;
@@ -410,9 +432,13 @@ export function glyphMarksHit(trm, advEm, vertical, rects, frame, glyph) {
     }
     if (inkSeg === undefined) {
       const ib = inkBoundsOf();
-      inkSeg = ib && ib !== 'empty'
-        ? (along ? [ib[0], (ib[1] + ib[3]) / 2, ib[2], (ib[1] + ib[3]) / 2] : [(ib[0] + ib[2]) / 2, ib[1], (ib[0] + ib[2]) / 2, ib[3]])
-        : ib;
+      if (ib && ib !== 'empty') {
+        // Rounding an adjacent word box to integer pixels can overshoot into this glyph's ink by up to 0.5 px.
+        const inset = tiny ? 0 : Math.min(px1, along ? ib[2] - ib[0] : ib[3] - ib[1]) / 2;
+        inkSeg = along ? [ib[0] + inset, (ib[1] + ib[3]) / 2, ib[2] - inset, (ib[1] + ib[3]) / 2] : [(ib[0] + ib[2]) / 2, ib[1] + inset, (ib[0] + ib[2]) / 2, ib[3] - inset];
+      } else {
+        inkSeg = ib;
+      }
     }
     if (inkSeg === 'empty') continue;
     if (inkSeg === null) {

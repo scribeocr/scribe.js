@@ -16,3 +16,9 @@ export const DOCUMENT_LIBRARY = false;
  * Packaged desktop builds with this flag enabled must also allow `api.anthropic.com` in the CSP in `basic-viewer/electron/main.js`.
  */
 export const AUTOMATE = false;
+
+/**
+ * Enable dark mode in the viewer app.
+ * The desktop shell cannot import this file, so enabling dark mode also means removing `themeSource = 'light'` and showing the Dark Mode menu row in `basic-viewer/electron/main.js`.
+ */
+export const DARK_MODE = false;

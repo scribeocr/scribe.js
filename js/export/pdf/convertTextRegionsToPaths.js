@@ -12,9 +12,9 @@ import {
 import {
   tokenizeContentStream, serializeContentToken,
 } from '../../pdf/contentStream.js';
-import { parsePageFonts, verticalGlyphMetrics } from '../../pdf/fonts/parsePdfFonts.js';
+import { parsePageFonts, glyphOutlineEmpty, verticalGlyphMetrics } from '../../pdf/fonts/parsePdfFonts.js';
 import {
-  glyphMarksHit, imageDrawMatchesDelete, pathDrawMatchesDelete,
+  glyphMarksHit, imageDrawMatchesDelete, pathDrawMatchesDelete, textDirectionSign,
 } from '../../pdf/pageGeometry.js';
 import { aglLookup } from '../../pdf/fonts/standardEncodings.js';
 import { deflateBytes, encodeStreamObject } from './writePdfStreams.js';
@@ -531,7 +531,7 @@ function codeToHex(code, numBytes) {
  *
  * @typedef {{ fontNum: number, widths: Map<number, number>, defaultWidth: number, ascent: number, descent: number,
  *   verticalMode: boolean, vertical: ?import('../../pdf/fonts/parsePdfFonts.js').VerticalMetrics, codespaceRanges: ReadonlyArray<{bytes: number, low: number, high: number}> | null,
- *   charCodeToCID: Map<number, number> | null, isType0: boolean, isType3?: boolean }} FontBinding
+ *   charCodeToCID: Map<number, number> | null, isType0: boolean, isType3?: boolean, isWhitespace: (code: number) => boolean }} FontBinding
  *
  * @typedef {(arg: { fontNum: number, charCode: number }) => { glyphIndex: number, formMatrix: number[],
  *   pathCommands: Array<any>, bbox: {xMin: number, yMin: number, xMax: number, yMax: number},
@@ -1868,9 +1868,10 @@ export function rewritePageContentForRegions(streamText, fontsByTag, bboxes, res
       if (textDropActive) {
         const advEm = (binding.widths.get(widthSrc) ?? binding.defaultWidth) / 1000;
         const hitMarks = redactActive ? glyphMarksHit(trm, advEm, vert, redactBboxes, redactFrame, {
-          textSign: Math.sign(currentFontSize * tz) || 1,
+          textSign: textDirectionSign(currentFontSize, tz, tm, ctm) * (Math.sign(currentFontSize * tz) || 1),
           ascent: binding.ascent,
           descent: binding.descent,
+          whitespace: binding.isWhitespace(code),
           inkBox: () => inkBox(binding.fontNum, code, advEm),
         }) : [];
         if (hitMarks.length > 0) {
@@ -2587,6 +2588,7 @@ function mergeContainerFonts(pdfFontInfos, fontsByTag, fontInfoByNum, state) {
         state.inlineFontNums.set(fi.inlineDictText, fontNum);
       }
     }
+    const isType0 = !!fi.isCIDFont || !!fi.type0;
     fontsByTag.set(tag, {
       fontNum,
       widths: fi.widths,
@@ -2598,8 +2600,14 @@ function mergeContainerFonts(pdfFontInfos, fontsByTag, fontInfoByNum, state) {
       vertical: fi.vertical,
       codespaceRanges: fi.codespaceRanges,
       charCodeToCID: fi.charCodeToCID,
-      isType0: !!fi.isCIDFont || !!fi.type0,
+      isType0,
       isType3: !!fi.type3,
+      // Match the importer's fallback for unmapped codes in parsePdfDoc.js so the redaction hit test agrees on spaces.
+      isWhitespace: (code) => {
+        const text = fi.toUnicode.get(code) || fi.encodingUnicode?.get(code);
+        if (text) return /^\s+$/.test(text);
+        return isType0 ? !!fi.cmaplessNoToUnicode && glyphOutlineEmpty(fi, code) === true : /\s/.test(String.fromCharCode(code));
+      },
     });
     if (!fontInfoByNum.has(fontNum)) fontInfoByNum.set(fontNum, fi);
   }

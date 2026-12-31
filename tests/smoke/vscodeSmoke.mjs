@@ -281,15 +281,10 @@ try {
   if (opened.fetched !== !crossOriginRun) throw new Error(`workers: expected opt.fetchWorkerScripts to be ${!crossOriginRun}`);
   if (opened.pages !== 1) throw new Error(`open PDF: expected 1 page, got ${opened.pages}`);
   if (opened.lines !== NATIVE_LINES) throw new Error(`open PDF: expected ${NATIVE_LINES} extracted lines, got ${opened.lines}`);
-  if (opened.theme !== 'dark') throw new Error(`theme: expected the viewer dark under a vscode-dark body, got ${JSON.stringify(opened.theme)}`);
+  if (opened.theme !== null) throw new Error(`theme: expected the viewer light under a vscode-dark body, got ${JSON.stringify(opened.theme)}`);
+  console.log('theme: light under a dark VS Code theme');
   const recognizeShown = await browser.execute(() => !!globalThis.df.pdfViewer._recognizeTool?.toolbarElem.isConnected);
   if (recognizeShown) throw new Error('recognition: the Recognize Text button is shown, but this build has no OCR engine');
-
-  await browser.execute(() => { document.body.className = 'vscode-light'; });
-  await browser.waitUntil(async () => browser.execute(() => globalThis.df.pdfViewer.pdfViewerElem.getAttribute('data-theme') === null), {
-    timeout: 5000, interval: 100, timeoutMsg: 'theme: the viewer did not follow the body class to light',
-  });
-  console.log('theme: follows the body class');
 
   const hooks = await runInPage('hooks', async () => {
     const { opt } = globalThis.df.scribe;

@@ -59,7 +59,7 @@ import { STRUCT_TREE_REMOVED_WARNING } from '../../js/export/pdf/subsetPdf.js';
 import { readingsListDestroy } from '../js/viewerReadings.js';
 import { outlineSplitSegments } from '../../js/objects/outlineObjects.js';
 import { selectOcrPages } from '../../js/pdf/ocrPageSelection.js';
-import { DEBUG_MENU } from '../devFlags.js';
+import { DEBUG_MENU, DARK_MODE } from '../devFlags.js';
 
 /**
  * The view-switch strip of a sidebar: one tab per view the sidebar offers.
@@ -765,7 +765,7 @@ class ScribePDFViewer {
    * @param {boolean} [options.coarsePointer] - Size controls for a touch-primary device.
    *   Defaults to the `(pointer: coarse)` media query.
    *   Pass explicitly to override.
-   * @param {boolean} [options.edit=true] - Enable editing: page ops (reorder/delete/rotate/insert), text recognition, redaction, the Export/Split app-menu actions, and the dark-mode toggle.
+   * @param {boolean} [options.edit=true] - Enable editing: page ops (reorder/delete/rotate/insert), text recognition, redaction, and the Export/Split app-menu actions.
    *   Pass `false` for a lean read-only viewer.
    * @param {boolean} [options.redact=edit] - Enable redaction marks, reached through the context menu's "Redact".
    *   Defaults to `edit`.
@@ -9879,7 +9879,7 @@ class ScribePDFViewer {
       ];
       for (const row of this._fitRows) row.classList.add('scribe-fit-row');
       this._menuCommands['cover-alone'] = () => { if (this._coverApplies()) this._toggleCoverAlone(); };
-      this._menuCommands['dark-mode'] = () => this._toggleDarkMode();
+      if (DARK_MODE) this._menuCommands['dark-mode'] = () => this._toggleDarkMode();
       this._menuCommands['highlight-fields'] = () => {
         if (this._fieldsToggleItem?.classList.contains('disabled')) return;
         setHighlightFields(this.scribe, !getHighlightFields());
@@ -9889,7 +9889,7 @@ class ScribePDFViewer {
       this._coverToggleItem = coverToggle.item;
       coverToggle.item.classList.add('scribe-phone-hide');
       this._syncPageLayoutControls();
-      appMenu.addToggle('Dark mode', ICON_DARK, () => this._effectiveTheme() === 'dark', this._menuCommands['dark-mode']);
+      if (DARK_MODE) appMenu.addToggle('Dark mode', ICON_DARK, () => this._effectiveTheme() === 'dark', this._menuCommands['dark-mode']);
       const fieldsToggle = appMenu.addToggle('Highlight fields', ICON_FIELDS, () => getHighlightFields(), this._menuCommands['highlight-fields']);
       this._fieldsToggleItem = fieldsToggle.item;
     }
@@ -10517,10 +10517,11 @@ class ScribePDFViewer {
   }
 
   /**
-   * The theme actually in effect: the explicit setting, or the OS preference when set to 'system'.
+   * Return the theme currently in effect.
    * @returns {'light' | 'dark'}
    */
   _effectiveTheme() {
+    if (!DARK_MODE) return 'light';
     if (this._themeSetting === 'system') return (this._osDarkQuery && this._osDarkQuery.matches) ? 'dark' : 'light';
     return this._themeSetting;
   }
@@ -10534,6 +10535,7 @@ class ScribePDFViewer {
 
   /**
    * Set the theme and persist the choice for the next session.
+   * The viewer stays light whatever the choice while the `DARK_MODE` flag is off.
    * @param {'system' | 'light' | 'dark'} value
    */
   setTheme(value) {

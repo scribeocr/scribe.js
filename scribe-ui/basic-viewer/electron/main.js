@@ -748,7 +748,7 @@ function buildAppMenu(closeTab, recentFolderRows) {
         { type: 'separator' },
         { id: 'cover-alone', label: 'Separate Cover Page', type: 'checkbox', enabled: false, click: send('cover-alone') },
         { id: 'highlight-fields', label: 'Highlight Fields', type: 'checkbox', enabled: false, click: send('highlight-fields') },
-        { id: 'dark-mode', label: 'Dark Mode', type: 'checkbox', click: send('dark-mode') },
+        { id: 'dark-mode', label: 'Dark Mode', type: 'checkbox', visible: false, click: send('dark-mode') },
         { type: 'separator' },
         { role: 'togglefullscreen' },
         ...(app.isPackaged ? [] : [{ type: 'separator' }, { role: 'toggleDevTools' }]),
@@ -1256,6 +1256,8 @@ if (!gotTheLock) {
   });
 
   app.whenReady().then(() => {
+    // The viewer is always light while `DARK_MODE` in scribe-ui/devFlags.js is off, so a dark OS must not darken the window's first paint, caption buttons or native dialogs.
+    nativeTheme.themeSource = 'light';
     // macOS gets a real application menu carrying the app's commands; the in-window menu button is hidden there.
     // Other platforms keep the in-window menu, and their window styling is unchanged.
     if (process.platform === 'darwin') {

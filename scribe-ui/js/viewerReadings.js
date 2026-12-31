@@ -302,7 +302,9 @@ export function readingsListSync(viewer) {
   const selected = viewer.CanvasSelection.getUiWords().filter((w) => w.selected);
   const itext = selected.length === 1 ? selected[0] : null;
   if (itext !== dismissedWord) dismissedWord = null;
-  const groups = itext ? scribe.utils.ocr.groupReadings(itext.word) : [];
+  // A preview's stand-in word would count as settled: the text of a multi-word reading matches no group, and text the user typed earlier matches a `user` reading.
+  const word = previewState && previewState.itext === itext ? previewState.word : itext?.word;
+  const groups = word ? scribe.utils.ocr.groupReadings(word) : [];
   const settled = !groups[0]?.own || groups[0].readings.some((r) => r.source === 'user');
   if (!viewer.opt.enableReadingsList || !viewer.proofreadEditing || !itext || !itext.el || settled || groups.length < 2 || UiText.input || itext === dismissedWord) {
     if (!listViewer || listViewer === viewer) readingsListHide();

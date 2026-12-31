@@ -15,7 +15,7 @@ import { applyTextPatchRecords, patchPageContents } from './textPatch.js';
 import { isFullPageImage, FULL_PAGE_IMAGE_MIN } from './ocrPageSelection.js';
 import { layoutFieldValue } from './formFieldLayout.js';
 import { ObjectCache } from './objectCache.js';
-import { pageGeometry } from './pageGeometry.js';
+import { pageGeometry, textDirectionSign } from './pageGeometry.js';
 
 import {
   parsePageFonts, glyphInkBox, glyphOutlineEmpty, zeroAdvanceGlyphSpan, verticalGlyphMetrics,
@@ -3276,8 +3276,9 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
   const vScale = hScale > 0 ? Math.abs(trmA * trmD - trmB * trmC) / hScale : Math.hypot(trmC, trmD);
   let byteOff = 0;
 
-  const dirX = tm[0] * ctm[0] + tm[1] * ctm[2];
-  const dirY = -(tm[0] * ctm[1] + tm[1] * ctm[3]);
+  const dirSign = textDirectionSign(fontSize, tz, tm, ctm);
+  const dirX = dirSign * trmA;
+  const dirY = -dirSign * trmB;
   const dirMag = Math.hypot(dirX, dirY);
   let orientation = 0;
   if (dirMag > 0.001) {
@@ -3365,10 +3366,10 @@ function showLiteralString(str, font, fontSize, tm, ctm, tc, tw, tz, tr, trise, 
     const visualGlyphWidth = font.type3 && visualSpan ? visualSpan.right / 1000 * fontSize : glyphWidth;
     const boxWidth = Math.abs(visualGlyphWidth * tz / 100) * hScale * scale;
     const zeroAdvanceSpan = !!visualSpan && glyphWidth === 0 && !font.type3;
-    // Keep pxPerUnit signed so negative fontSize or Tz mirrors the ink span across the pen, then order the two endpoints.
-    const pxPerUnit = fontSize * (tz / 100) * hScale * scale / 1000;
+    // Keep pxPerUnit signed because mirrored text draws glyphs backward against the reading direction.
+    const pxPerUnit = dirSign * fontSize * (tz / 100) * hScale * scale / 1000;
     const inkA = zeroAdvanceSpan ? visualSpan.left * pxPerUnit : 0;
-    const inkB = zeroAdvanceSpan ? visualSpan.right * pxPerUnit : boxWidth;
+    const inkB = zeroAdvanceSpan ? visualSpan.right * pxPerUnit : Math.sign(pxPerUnit) * boxWidth;
     const inkLeft = Math.min(inkA, inkB, 0);
     const inkRight = Math.max(inkA, inkB);
 
@@ -4416,7 +4417,7 @@ export function groupCharsIntoPage(
         if (currentWord.length > 0) {
           const prevCh = currentWord[currentWord.length - 1];
           // A glyph arrives at its ink's left edge when that lies left of its pen, as a mark drawn back over the preceding glyph does.
-          const gapBack = ch.x + ch.inkLeft - (prevCh.x + prevCh.width);
+          const gapBack = ch.x + (ch.zeroAdv ? ch.inkLeft : 0) - (prevCh.x + prevCh.width);
           // Only measure forward gaps from runningRight after zero-advance glyphs or marks, because doing so for positive-advance glyphs changes word splitting on ordinary text.
           // Keep gapBack separate so backward-jump checks below still measure from prevCh's right edge.
           const gap = prevCh.zeroAdv || markRe.test(prevCh.text) ? Math.min(gapBack, ch.x - runningRight) : gapBack;
