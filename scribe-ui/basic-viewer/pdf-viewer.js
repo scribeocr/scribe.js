@@ -760,6 +760,11 @@ class ScribePDFViewer {
    * @param {'auto'|'contain'} [options.overscrollBehavior='auto'] - CSS `overscroll-behavior` on the scroll container.
    *   `'auto'` (default) lets edge scrolls chain to a scrollable host page.
    *   Pass `'contain'` in a full-viewport standalone shell to stop them from chaining to ancestor scrollers or triggering pull-to-refresh.
+   * @param {boolean | ((doc: import('../../js/containers/scribeDoc.js').ScribeDoc) => boolean)} [options.beforeUnload=false] - Prompt before leaving the page with unsaved edits.
+   *   `false` (default) registers no `beforeunload` listener.
+   *   `true` prompts for any document with unsaved edits.
+   *   A function receives each document with unsaved edits and returns whether to prompt for it.
+   *   Ignored when `edit` is false.
    * @param {boolean} [options.comments=false] - Enable the note tool, comments side panel, and rendering of imported /Text note annotations.
    *   The note tool also needs `highlight` enabled.
    * @param {boolean} [options.coarsePointer] - Size controls for a touch-primary device.
@@ -807,6 +812,7 @@ class ScribePDFViewer {
       autoResize = true,
       keyboardScope = 'focused',
       overscrollBehavior = 'auto',
+      beforeUnload = false,
       comments = false,
       edit = true,
       redact = edit,
@@ -2354,13 +2360,15 @@ class ScribePDFViewer {
       // A read-only viewer has no modes, so the listener serves its highlighter alone.
       document.addEventListener('keydown', onEscape);
     }
-    const onBeforeUnload = (/** @type {BeforeUnloadEvent} */ e) => {
-      if (!this._modes.dirtyTabs().length) return;
-      e.preventDefault();
-      e.returnValue = '';
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    this._teardownCallbacks.push(() => window.removeEventListener('beforeunload', onBeforeUnload));
+    if (beforeUnload && edit) {
+      const onBeforeUnload = (/** @type {BeforeUnloadEvent} */ e) => {
+        if (!this._modes.dirtyTabs().some((t) => beforeUnload === true || beforeUnload(t.doc))) return;
+        e.preventDefault();
+        e.returnValue = '';
+      };
+      window.addEventListener('beforeunload', onBeforeUnload);
+      this._teardownCallbacks.push(() => window.removeEventListener('beforeunload', onBeforeUnload));
+    }
 
     // The library is Chromium-only (File System Access API) and dynamically imported so disabled or unsupported viewers never fetch its code or styles.
     if (library && typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
