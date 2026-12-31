@@ -45,7 +45,7 @@ import {
 } from '../objects/outlineObjects.js';
 import { runOptimization as runOptimizationImpl } from '../fontEval.js';
 import { estimateOcrLayerQuality as estimateOcrLayerQualityImpl } from '../ocrLayerQuality.js';
-import { clonePage, reIdPage } from '../objects/ocrObjects.js';
+import { clonePage, reIdPage, writableWordsKey } from '../objects/ocrObjects.js';
 import { PageStore, inflateRecord } from './pageStore.js';
 import { decodePageRecord, decodeDetailRecord } from './pageRecord.js';
 
@@ -132,6 +132,7 @@ function densePageArrays(doc) {
   if (Array.isArray(doc.inputData.xmlMode)) arrs.push(doc.inputData.xmlMode);
   if (Array.isArray(doc.inputData.pageStats)) arrs.push(doc.inputData.pageStats);
   if (Array.isArray(doc.inputData.ocrApplied)) arrs.push(doc.inputData.ocrApplied);
+  if (Array.isArray(doc.inputData.wordsEdited)) arrs.push(doc.inputData.wordsEdited);
   // A PDF has one name for all its pages, while each image page has its own.
   if (doc.inputData.imageMode) arrs.push(doc.inputData.inputFileNames);
   return [...new Set(arrs)];
@@ -309,6 +310,7 @@ function snapshotPage(doc, i) {
     pageStats: cloneAt(doc.inputData.pageStats),
     xmlMode: refAt(doc.inputData.xmlMode),
     ocrApplied: refAt(doc.inputData.ocrApplied),
+    wordsEdited: refAt(doc.inputData.wordsEdited),
     fileName: doc.inputData.imageMode ? doc.inputData.inputFileNames[i] : undefined,
     nativeSrc: refAt(doc.images.nativeSrc),
     pdfDims300: refAt(doc.images.pdfDims300),
@@ -1361,6 +1363,7 @@ export class ScribeDoc {
         this.pageStore.add(arrivingLayer, prevLen);
         this.pageStore.active = arrivingLayer;
       }
+      if (!this.inputData.wordsEdited && snapshots.some((b) => b.wordsEdited)) this.inputData.wordsEdited = Array(prevLen).fill(false);
       /** @type {Map<number, PageColumn>} */
       const arriving = new Map();
       snapshots.forEach((b, k) => {
@@ -1406,6 +1409,7 @@ export class ScribeDoc {
         if (Array.isArray(this.inputData.xmlMode)) values.set(this.inputData.xmlMode, b.xmlMode);
         if (Array.isArray(this.inputData.pageStats)) values.set(this.inputData.pageStats, b.pageStats);
         if (Array.isArray(this.inputData.ocrApplied)) values.set(this.inputData.ocrApplied, b.ocrApplied);
+        if (Array.isArray(this.inputData.wordsEdited)) values.set(this.inputData.wordsEdited, !!b.wordsEdited);
         if (this.inputData.imageMode) values.set(this.inputData.inputFileNames, b.fileName);
         arriving.set(at + k, { slots, values });
       });
@@ -1953,7 +1957,18 @@ export class ScribeDoc {
         const current = this.getPage(n, { detail: true });
         if (typeof p !== 'number' && current && current !== p) throw new Error(`editWords: the page object handed in for page ${n} is no longer the document's; read the page again.`);
       }
+      const { inputData } = this;
+      const unmarked = ns.filter((n) => !inputData.wordsEdited?.[n]);
+      const keys = unmarked.map((n) => writableWordsKey(/** @type {OcrPage} */ (store.readOnlyPage(n, layer))));
       const result = fn();
+      const marked = unmarked.filter((n, i) => writableWordsKey(/** @type {OcrPage} */ (store.readOnlyPage(n, layer))) !== keys[i]);
+      const created = marked.length > 0 && !inputData.wordsEdited;
+      const mark = () => {
+        if (marked.length === 0) return;
+        if (!inputData.wordsEdited) inputData.wordsEdited = Array(this.pageMetrics.length).fill(false);
+        for (const n of marked) inputData.wordsEdited[n] = true;
+      };
+      mark();
       /** @type {Array<import('./pageStore.js').PageSnapshot>} */
       let after = [];
       this.docHistory.record({
@@ -1962,10 +1977,13 @@ export class ScribeDoc {
         undo: () => {
           after = /** @type {Array<import('./pageStore.js').PageSnapshot>} */ (ns.map((n) => store.snapshot(n, layer)));
           ns.forEach((n, i) => store.restore(n, layer, before[i]));
+          if (created) inputData.wordsEdited = null;
+          else if (inputData.wordsEdited) for (const n of marked) inputData.wordsEdited[n] = false;
           return ns.slice();
         },
         redo: () => {
           ns.forEach((n, i) => store.restore(n, layer, after[i]));
+          mark();
           return ns.slice();
         },
       });

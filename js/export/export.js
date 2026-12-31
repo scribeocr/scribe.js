@@ -501,6 +501,8 @@ export function scribeEnvelope(doc, session, layerName, taken = null) {
       pageStats: doc.inputData.pageStats,
       requiresOCR: doc.inputData.requiresOCR,
       ocrApplied: doc.inputData.ocrApplied,
+      // Written only when a page is marked, since a key that is always present would make this block differ from every base records file saved before the key existed.
+      ...(doc.inputData.wordsEdited?.some(Boolean) ? { wordsEdited: doc.inputData.wordsEdited } : {}),
       // Record only types lifted on every page, since this single list applies to all pages on reopen and over-reporting drops unread source annotations.
       liftedAnnotationTypes: [...(doc._liftedAnnotTypes.pages[0] || [])].filter((t) => doc._liftedAnnotTypes.pages.every((held) => !!held && held.has(t))),
     },
@@ -1033,6 +1035,28 @@ async function* exportChunks(doc, format, options) {
               return np;
             });
             convertBrokenType3 = false;
+
+            // Read from `pageStore` because `ocrIn` omits redacted words, which `invisibleTextPatches` treats as deletions.
+            /** @type {Array<{ i: number, n: number, words: Array<{ id: string, text: string, bbox: bbox }> }>} */
+            const asked = [];
+            for (let i = 0; i < pageStats.length; i++) {
+              const n = composed ? pageArr[i] : i;
+              if (!(i in pageStats) || !doc.inputData.wordsEdited?.[n] || convertFullPages.includes(i)) continue;
+              const page = doc.pageStore.readOnlyPage(n, ocrLayerName ?? 'active');
+              if (!page || page.textSource !== 'pdf') continue;
+              asked.push({ i, n, words: page.lines.flatMap((line) => line.words).filter((w) => w.style.opacity === 0).map((w) => ({ id: w.id, text: w.text, bbox: w.bbox })) });
+            }
+            const answers = await Promise.all(asked.map(({ n, words }) => doc.images.invisibleTextPatches(n, words)
+              .catch((err) => ({ declined: err instanceof Error ? err.message : String(err) }))));
+            if (answers.some((res) => 'records' in res && res.records.length > 0)) overlayContentEditsPages = overlayContentEditsPages.slice();
+            answers.forEach((res, k) => {
+              const { i, n } = asked[k];
+              if ('declined' in res) {
+                warningHandler(`Page ${n + 1}: the edits to this page's hidden text were not written to the PDF, which keeps the text it had. ${res.declined}`);
+              } else if (res.records.length > 0) {
+                overlayContentEditsPages[i] = [...(overlayContentEditsPages[i] || []).filter((rec) => !res.foldedIds.includes(rec.id)), ...res.records];
+              }
+            });
           }
 
           overlaid = await overlayPdfText({

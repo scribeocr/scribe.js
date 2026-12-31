@@ -13,6 +13,7 @@ import {
 import { ObjectCache } from '../../js/pdf/objectCache.js';
 import { resolvePageResources } from '../../js/export/pdf/pdfPageRewrite.js';
 import { resolveRegionImage } from '../../js/export/export.js';
+import { writeSavedDoc } from '../../js/export/writeSavedDoc.js';
 import { writePdf } from '../../js/export/pdf/writePdf.js';
 import { imageUtils } from '../../js/objects/imageObjects.js';
 import { pageImagePlacements, pagePathPlacements } from '../../js/fillSign.js';
@@ -232,7 +233,29 @@ describe('Check export for .pdf files.', () => {
       let inkedPdf = null;
       /** @type {?ArrayBuffer} */
       let inkedPage0Pdf = null;
+      /** @type {Array<string>} */
+      const warnings = [];
       if (mode === 'invis') {
+        const records = new Blob((await writeSavedDoc(doc)).parts);
+        doc.editWords([0, 1], 'Edited words', () => {
+          doc.getPage(0).lines[3].words[0].text = 'Stunning';
+          // The page's font is a subset that cannot type "K".
+          doc.getPage(0).lines[4].words[4].text = 'Knave';
+          // Nine letters squeezed into the box of "I" read back with letters merged, so the export cannot write this page's edits.
+          doc.getPage(1).lines[4].words[1].text = 'committee';
+        });
+        const marked = doc.inputData.wordsEdited;
+        expect(marked, 'an edit to a hidden word must mark its page, so a PDF export knows to write the edit').toEqual([true, true]);
+        doc.inputData.wordsEdited = null;
+        const work = new Blob((await writeSavedDoc(doc)).parts);
+        doc.inputData.wordsEdited = marked;
+        const reopened = await scribe.openDocument({ pdfFiles: [`${ASSETS_PATH}/scribe_test_pdf1.pdf`] }, { saved: { records, work } });
+        await reopened.textReady;
+        expect(reopened.inputData.wordsEdited, 'a document saved without a record of its edited pages reopens with every page marked whose hidden words differ from the ingested ones')
+          .toEqual([true, true]);
+        await reopened.close();
+
+        doc.warningHandler = ({ message }) => { warnings.push(message); };
         doc.addInk(0, { strokes: [[[100, 100], [200, 130], [300, 100]]], width: 3 });
         inkedPdf = /** @type {ArrayBuffer} */ (await doc.exportData('pdf'));
         // This source is linearized, so its whole-document export rebuilds and only a page subset reaches the incremental writer.
@@ -281,6 +304,17 @@ describe('Check export for .pdf files.', () => {
         const inkedPages = docPages(inked).length ? docPages(inked) : docPages(inked, 'pdf');
         expect(inkedPages[0].lines.reduce((n, line) => n + line.words.length, 0),
           'a page rewritten for a fill item with no replacement text layer keeps its existing invisible OCR layer').toBe(187);
+        expect(inkedPages[0].lines[3].words.map((w) => w.text).join(' '), 'a corrected hidden word is missing from the PDF the rebuild writer exports')
+          .toBe('Stunning beside the consecrated mound,');
+        expect(inkedPages[0].lines[4].words.map((w) => w.text).join(' '), 'a corrected hidden word with a letter the page font cannot type is missing from the PDF the rebuild writer exports')
+          .toBe('That marked the narrow Knave wherein he lay,');
+        expect(inkedPages[0].lines[4].words[4].style.opacity, 'a corrected hidden word typed in a built-in font must stay text the page does not show').toBe(0);
+        expect(inkedPages[1].lines.reduce((n, line) => n + line.words.length, 0), 'a page whose edits the export cannot write keeps every hidden word the source has').toBe(220);
+        expect(inkedPages[1].lines[4].words.map((w) => w.text).join(' '), 'a page whose edits the export cannot write keeps the text the source has, never a garbled retype')
+          .toBe('As I look backward on the devious track,');
+        expect(warnings, 'an export that cannot write a page\'s hidden-text edits must say so once, naming the page and the reason')
+          .toEqual(['Page 2: the edits to this page\'s hidden text were not written to the PDF, which keeps the text it had. '
+            + '"committee" would read back as "commite" in the space of the word it replaces.']);
         await inked.close();
       }
       if (inkedPage0Pdf) {
@@ -288,6 +322,10 @@ describe('Check export for .pdf files.', () => {
         const page0 = docPages(inkedPage0).length ? docPages(inkedPage0) : docPages(inkedPage0, 'pdf');
         expect((page0[0]?.lines ?? []).reduce((n, line) => n + line.words.length, 0),
           'a page the incremental writer rewrites for a fill item with no replacement text layer keeps its existing invisible OCR layer').toBe(187);
+        expect(page0[0].lines[3].words.map((w) => w.text).join(' '), 'a corrected hidden word is missing from the PDF the incremental writer exports')
+          .toBe('Stunning beside the consecrated mound,');
+        expect(page0[0].lines[4].words.map((w) => w.text).join(' '), 'a corrected hidden word with a letter the page font cannot type is missing from the PDF the incremental writer exports')
+          .toBe('That marked the narrow Knave wherein he lay,');
         await inkedPage0.close();
       }
 

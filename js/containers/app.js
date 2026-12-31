@@ -105,6 +105,13 @@ export class InputData {
   ocrApplied = null;
 
   /**
+   * Per-page boolean: whether an edit changed a word that a PDF export writes.
+   * `null` until an edit marks a page.
+   * @type {?boolean[]}
+   */
+  wordsEdited = null;
+
+  /**
    * `true` when any page has content that needs OCR: a sizeable image, path-drawn text, image-borne text,
    * a broken-font run, or a full-page scan. It is a recommendation only.
    */
@@ -135,6 +142,7 @@ export class InputData {
     this.pdfMode = false;
     this.pageStats = null;
     this.ocrApplied = null;
+    this.wordsEdited = null;
     this.ocrPageMatch = null;
     this.requiresOCR = false;
     this.imageMode = false;

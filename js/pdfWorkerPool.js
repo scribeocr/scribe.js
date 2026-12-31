@@ -88,6 +88,7 @@ export async function initPdfWorker() {
     obj.getPdfRedactionReport = wrap('getPdfRedactionReport');
     obj.previewPdfTextEdit = wrap('previewPdfTextEdit');
     obj.applyPdfTextEdit = wrap('applyPdfTextEdit');
+    obj.getPdfInvisibleTextPatches = wrap('getPdfInvisibleTextPatches');
     obj.getPdfEmbeddedFileBytes = wrap('getPdfEmbeddedFileBytes');
     obj.setImageCacheBudget = wrap('setImageCacheBudget');
     obj.unloadPdf = wrap('unloadPdf');

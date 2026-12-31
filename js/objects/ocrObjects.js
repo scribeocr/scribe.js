@@ -495,6 +495,24 @@ const getPageWords = (page) => {
 };
 
 /**
+ * Return a comparison key for the words on `page` that PDF export writes.
+ * Includes hidden words on pages with `textSource === 'pdf'`, and all words except lifted form-field values and typed fill text on other pages.
+ * @param {OcrPage} page
+ * @returns {string}
+ */
+export const writableWordsKey = (page) => {
+  /** @type {Array<string>} */
+  const keys = [];
+  for (const line of page.lines) {
+    for (const word of line.words) {
+      if (page.textSource === 'pdf' ? word.style.opacity !== 0 : /^word_\d+_(f|txt)/.test(word.id)) continue;
+      keys.push(`${word.id}\t${word.text}\t${word.bbox.left},${word.bbox.top},${word.bbox.right},${word.bbox.bottom}`);
+    }
+  }
+  return keys.sort().join('\n');
+};
+
+/**
  * Return an array of all characters used in the provided OCR data.
  * Used for subsetting fonts to only the necessary characters.
  * @param {Array<OcrPage>} ocrPageArr

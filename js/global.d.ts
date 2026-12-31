@@ -76,6 +76,11 @@ declare global {
             requiresOCR: boolean;
             ocrApplied: boolean[] | null;
             /**
+             * Per page, whether an edit changed a word that a PDF export writes.
+             * Absent when no page is marked.
+             */
+            wordsEdited?: boolean[];
+            /**
              * Annotation types lifted from the source PDF into `annotations`.
              * Types not listed are read from the source PDF, so an empty array means no types were lifted.
              * Absent from older files, where import infers the lifted types from what earlier releases wrote.

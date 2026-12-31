@@ -840,6 +840,22 @@ export class ImageStore {
   };
 
   /**
+   * Ask the worker for the patch records that write the edits to display slot `n`'s hidden words into its source page.
+   * @param {number} n - Page number
+   * @param {Array<{ id: string, text: string, bbox: bbox }>} words - The page's hidden words as the document holds them.
+   * @returns {ReturnType<import('../pdf/pdfCore.js').PdfCore['invisibleTextPatches']>}
+   */
+  invisibleTextPatches = async (n, words) => {
+    const dpi = this.parseDpi(n);
+    if (!dpi) return { declined: 'The page is not backed by a PDF.' };
+    const pm = this.#pageMetrics[n];
+    const scheduler = await this.resolveSource(pm).getScheduler();
+    return scheduler.getPdfInvisibleTextPatches({
+      pageIndex: pm?.sourcePageN ?? n, dpi, records: this.#doc.contentEdits?.pages?.[n] || [], words,
+    });
+  };
+
+  /**
    * The settled `getEditFont` result for `fontObjNum` on display slot `n`, or `undefined` when no lookup has settled.
    * A settled entry with a null `faceName` means no usable face, so fall back rather than retry.
    * @param {number} n - Page number

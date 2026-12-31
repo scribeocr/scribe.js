@@ -22,6 +22,9 @@ export function combineOCRPage(pageA, pageB, pageMetricsObj, replaceFontSize = f
 
     if (lineNew.words.length === 0) continue;
 
+    // Mark merged words as hidden so edit tracking and PDF export do not ignore them as visible native PDF text.
+    if (pageB.textSource === 'pdf') for (const wordNew of lineNew.words) wordNew.style.opacity = 0;
+
     const lineNewRot = ocr.cloneLine(lineNew);
     if (pageMetricsObj.angle) ocr.rotateLine(lineNewRot, pageMetricsObj.angle * -1, pageMetricsObj.dims);
 

@@ -15,7 +15,9 @@ import { imageUtils, ImageWrapper } from '../objects/imageObjects.js';
 import {
   addCircularRefsDataTables, addCircularRefsRegions, LayoutDataTablePage, LayoutPage, scaleDataTablePage,
 } from '../objects/layoutObjects.js';
-import ocr, { OcrPage, addCircularRefsOcr, updateOcrFormat } from '../objects/ocrObjects.js';
+import ocr, {
+  OcrPage, addCircularRefsOcr, updateOcrFormat, writableWordsKey,
+} from '../objects/ocrObjects.js';
 import { PageMetrics } from '../objects/pageMetricsObjects.js';
 import { reassignOutlineIds } from '../objects/outlineObjects.js';
 import { checkCharWarn, convertOCR } from '../recognizeConvert.js';
@@ -27,7 +29,10 @@ import {
 import { countOcrPages, importOCRFiles } from './importOCR.js';
 import { extractInternalPDFText } from '../extractPDFText.js';
 import { openSavedDoc } from '../containers/savedDoc.js';
-import { PageStore, holdJson, heldJson, pageRuns } from '../containers/pageStore.js';
+import {
+  PageStore, holdJson, heldJson, inflateRecord, pageRuns,
+} from '../containers/pageStore.js';
+import { decodePageRecord } from '../containers/pageRecord.js';
 import { hocrLineFingerprint } from './convertPageHocr.js';
 
 /** @typedef {import('../containers/scribeDoc.js').ScribeDoc} ScribeDoc */
@@ -565,6 +570,9 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
     if (doc.inputData.ocrApplied == null && scribeRestoreObj.inputData.ocrApplied) {
       doc.inputData.ocrApplied = scribeRestoreObj.inputData.ocrApplied;
     }
+    if (doc.inputData.wordsEdited == null && scribeRestoreObj.inputData.wordsEdited) {
+      doc.inputData.wordsEdited = scribeRestoreObj.inputData.wordsEdited;
+    }
   }
 
   const savedRotations = scribeRestoreObj.pageRotations ?? null;
@@ -587,6 +595,11 @@ async function restoreSession(doc, { file: scribeRestoreObj, segmentedNormalized
     if (!segmentedNormalized) {
       updateOcrFormat(pages);
       addCircularRefsOcr(pages);
+      // Backfill `textSource` for files saved before pages recorded it.
+      const { pageStats, ocrApplied } = scribeRestoreObj.inputData || {};
+      pages.forEach((page, i) => {
+        if (page && page.textSource == null && pageStats?.[i] && !ocrApplied?.[i]) page.textSource = 'pdf';
+      });
     }
 
     const pageCount = statedDims && !doc.inputData.pdfMode && !doc.inputData.imageMode ? Math.max(pages.length, statedDims.length) : pages.length;
@@ -1217,6 +1230,27 @@ export async function importFiles(doc, files, options = {}) {
         doc.tableLinkSuggestions = file.tableLinks ?? [];
         await restoreSession(doc, { file, segmentedNormalized: true }, 'pageRecords', { layer: saved.layer, pages });
         if (doc._textReadySettle !== settle) return null;
+        // Backfill `wordsEdited` for work files saved before this field existed.
+        if (options.saved.work && saved.layer !== null && !saved.blocks.inputData?.wordsEdited) {
+          const { session } = saved.blocks;
+          const stored = saved.slots.flatMap((slot, n) => (slot && typeof slot.key === 'string' && slot.row[7] === 'pdf' && !session?.pageOrigins?.[n] ? [n] : []));
+          if (stored.length > 0) {
+            const base = await openSavedDoc(options.saved.records);
+            /** @type {Array<string>} */
+            const baseKeys = [];
+            for (const n of stored) {
+              const s = session?.pageSourceIndices?.[n] ?? n;
+              const [basePage] = await base.read(s, s + 1, false);
+              baseKeys.push(basePage ? writableWordsKey(decodePageRecord(inflateRecord(basePage.record))) : '');
+            }
+            if (doc._textReadySettle !== settle) return null;
+            for (let k = 0; k < stored.length; k++) {
+              if (writableWordsKey(/** @type {OcrPage} */ (doc.pageStore.readOnlyPage(stored[k], saved.layer))) === baseKeys[k]) continue;
+              if (!doc.inputData.wordsEdited) doc.inputData.wordsEdited = Array(doc.pageMetrics.length).fill(false);
+              doc.inputData.wordsEdited[stored[k]] = true;
+            }
+          }
+        }
         /** @type {Map<import('../containers/pageStore.js').HeldRecord, number|string>} */
         const keyOf = new Map();
         saved.slots.forEach((slot, n) => {

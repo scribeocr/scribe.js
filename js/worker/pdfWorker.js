@@ -209,6 +209,14 @@ export async function applyPdfTextEdit(args) {
 }
 
 /**
+ * The edits to a page's hidden words as content-stream patch records, verified against a re-parse.
+ * @param {Parameters<typeof core.invisibleTextPatches>[0]} args
+ */
+export async function getPdfInvisibleTextPatches(args) {
+  return core.invisibleTextPatches(args);
+}
+
+/**
  * The decoded bytes of an embedded file stream (a portfolio member or a plain attachment).
  * @param {{ objNum: number }} args
  */
@@ -256,6 +264,7 @@ if (parentPort) {
       getPdfRedactionReport,
       previewPdfTextEdit,
       applyPdfTextEdit,
+      getPdfInvisibleTextPatches,
       getPdfEmbeddedFileBytes,
       setImageCacheBudget,
       unloadPdf,

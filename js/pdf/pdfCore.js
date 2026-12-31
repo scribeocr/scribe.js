@@ -15,8 +15,9 @@ import {
   pageGeometry, pagePointToContentPoint, mapImageDelete, mapPathDelete, redactMarksToContent, unroundedPageDims,
 } from './pageGeometry.js';
 import { resolveNumArray } from './pdfPrimitives.js';
+import { formatPdfNumber } from './contentStream.js';
 import {
-  charStateKey, codesForText, drawnPen, editsFromPlans, fontCodeTable, glyphCopies, glyphVisible, locateWords, planTextEdit, rewriteShowOperator, segmentAt,
+  charStateKey, codesForText, drawnPen, editsFromPlans, fontCodeTable, glyphCopies, glyphVisible, locateWords, planTextEdit, rewriteShowOperator, segmentAt, typedAdvance,
 } from './textPatch.js';
 import {
   builtInFit, parseEditFontPayload, resolveReplacementChar, substituteFaceFor,
@@ -870,6 +871,253 @@ export class PdfCore {
       };
     });
     return { records: newRecords, foldedIds: [...foldedIds], lineWords };
+  }
+
+  /**
+   * Turn edits to a page's hidden words into content-stream patch records.
+   * @param {{ pageIndex: number, dpi: number, records: ?Array<ContentEdit>, words: Array<{ id: string, text: string, bbox: bbox }> }} args
+   *   `words` are the page's current hidden words, and `dpi` is the resolution they were parsed at.
+   * @returns {Promise<{ records: Array<TextPatch>, foldedIds: Array<string> } | { declined: string }>}
+   *   `records` is empty when no hidden words changed, and `foldedIds` lists prior `records` replaced by the new ones.
+   *   `declined` explains why the edits could not be written as patches.
+   */
+  async invisibleTextPatches({
+    pageIndex, dpi, records, words,
+  }) {
+    const recs = (records || []).filter((r) => r && r.type === 'patchText');
+    const before = await this.#opMappedPage(pageIndex, dpi, recs);
+    const { glyphOpMap } = before;
+    const boxKey = (/** @type {bbox} */ b) => `${b.left},${b.top},${b.right},${b.bottom}`;
+    /** @type {Map<string, Array<OcrWord>>} */
+    const sourceByBox = new Map();
+    for (const line of before.pageObj.lines) {
+      for (const word of line.words) {
+        if (word.style.opacity !== 0) continue;
+        const list = sourceByBox.get(boxKey(word.bbox));
+        if (list) list.push(word);
+        else sourceByBox.set(boxKey(word.bbox), [word]);
+      }
+    }
+    /** @type {Array<{ source: OcrWord, text: string }>} */
+    const retyped = [];
+    for (const w of words) {
+      const list = sourceByBox.get(boxKey(w.bbox));
+      if (!list || list.length === 0) return { declined: `"${w.text}" is not at the place of a hidden word the page draws.` };
+      let at = list.findIndex((sw) => sw.id === w.id);
+      if (at < 0) at = list.findIndex((sw) => sw.text === w.text);
+      const [source] = list.splice(Math.max(at, 0), 1);
+      if (source.text !== w.text) retyped.push({ source, text: w.text });
+    }
+    // Process deleted words before retyped ones so a replacement overwrites a drop if both share a glyph.
+    /** @type {Array<{ source: OcrWord, text: ?string }>} */
+    const changed = [...[...sourceByBox.values()].flat().map((source) => ({ source, text: null })), ...retyped];
+    if (changed.length === 0) return { records: [], foldedIds: [] };
+
+    /** @type {ReturnType<typeof planTextEdit>['plans']} */
+    const plans = new Map();
+    /** @type {Set<PositionedChar>} */
+    const touched = new Set();
+    /** @type {Map<import('./parsePdfDoc.js').PageFont, Map<string, import('./textPatch.js').FontCode>>} */
+    const tables = new Map();
+    /** @type {Array<{ text: string, spelled: string, start: [number, number], end: [number, number] }>} */
+    const spans = [];
+    /** @type {Map<OcrWord, string>} */
+    const typedTexts = new Map();
+    /** @type {Map<string, NonNullable<TextPatch['fonts']>[number]>} */
+    const faces = new Map();
+    for (const { source, text } of changed) {
+      const chars = glyphOpMap.words.get(source.id);
+      if (!chars || chars.length === 0 || chars.some((c) => !c._src)) return { declined: `"${source.text}" has no glyphs in the page stream.` };
+      if (chars.some((c) => !c.invisible)) return { declined: `Part of "${source.text}" is text the page shows.` };
+      if (chars.some((c) => c.sharedStream)) return { declined: 'The hidden text sits in a form the page draws more than once.' };
+      const last = chars[chars.length - 1];
+      const lastOp = glyphOpMap.ops[last._src.op];
+      const start = drawnPen(glyphOpMap.ops[chars[0]._src.op], chars[0]._src.tx, chars[0]._src.ty);
+      const end = drawnPen(lastOp, last._src.tx + last._src.adv * lastOp.tm[0], last._src.ty + last._src.adv * lastOp.tm[1]);
+      for (let gi = 0; gi < chars.length; gi++) {
+        for (const d of glyphCopies(glyphOpMap, chars[gi])) {
+          if (!d._src || !d.invisible) continue;
+          touched.add(d);
+          let plan = plans.get(d._src.op);
+          if (!plan) { plan = { op: glyphOpMap.ops[d._src.op], actions: new Map(), pens: new Map() }; plans.set(d._src.op, plan); }
+          const key = `${d._src.elem}:${d._src.byte}`;
+          if (text === null || gi > 0) { plan.actions.set(key, { drop: true }); continue; }
+          const { op } = plan;
+          if (!op.font || op.font.verticalMode) return { declined: 'The hidden text is set in a font that cannot be retyped.' };
+          let table = tables.get(op.font);
+          if (!table) { table = fontCodeTable(op.font, glyphOpMap, null); tables.set(op.font, table); }
+          /** @type {?Array<import('./textPatch.js').FontCode & { text: string }>} */
+          let codes = codesForText(table, text);
+          /** @type {?import('./substituteFaces.js').SubstituteFaceEntry} */
+          let face = null;
+          if (!codes && op.fontTag) {
+            const sub = substituteFaceFor({
+              kind: 'none',
+              font: null,
+              allGlyphsEmpty: false,
+              baseName: op.font.baseName,
+              familyName: op.font.familyName,
+              bold: !!op.font.bold,
+              italic: !!op.font.italic,
+              serifFlag: /** @type {{ serifFlag?: boolean }} */ (op.font).serifFlag ?? null,
+            }, { bold: !!op.font.bold, italic: !!op.font.italic });
+            if (sub) {
+              const metrics = Number.isFinite(op.font.ascent) && Number.isFinite(op.font.descent) ? { ascent: Math.round(op.font.ascent), descent: Math.round(op.font.descent) } : null;
+              const entry = await ensureSubstituteFace(/** @type {ObjectCache} */ (this.#objCache), sub.family, sub.styleKey, metrics);
+              /** @type {Array<import('./textPatch.js').FontCode & { text: string }>} */
+              const typed = [];
+              for (const ch of text) {
+                const gid = entry.font.charToGlyphIndex(ch);
+                const glyph = gid > 0 ? entry.font.glyphs.get(gid) : null;
+                if (!glyph || !(glyph.advanceWidth >= 0)) break;
+                // Round to thousandths of an em to match the font widths the writer outputs and the parser reads back.
+                typed.push({
+                  code: gid, nBytes: 2, advEm: Math.round((glyph.advanceWidth * 1000) / entry.font.unitsPerEm) / 1000, used: false, text: ch,
+                });
+              }
+              if (typed.length === [...text].length) {
+                codes = typed;
+                face = entry;
+                faces.set(entry.tag, metrics ? { family: sub.family, styleKey: sub.styleKey, ...metrics } : { family: sub.family, styleKey: sub.styleKey });
+              }
+            }
+          }
+          if (!codes) return { declined: `The font of the page's hidden text has no code for a character of "${text}".` };
+          const natural = typedAdvance(codes, {
+            size: op.fontSize, tc: op.tc, tw: op.tw, tz: op.tz,
+          });
+          const perUnit = Math.hypot(op.ctm[0] * op.tm[0] + op.ctm[2] * op.tm[1], op.ctm[1] * op.tm[0] + op.ctm[3] * op.tm[1]) || 1;
+          const extent = Math.hypot(end[0] - start[0], end[1] - start[1]) / perUnit;
+          if (!(Math.abs(natural) > 0) || !(extent > 0)) return { declined: `"${text}" has no width in the font of the page's hidden text.` };
+          const tz = op.tz * (extent / Math.abs(natural));
+          const spelled = codes.map((c) => c.canon ?? c.text).join('');
+          typedTexts.set(source, spelled);
+          const dStart = drawnPen(op, d._src.tx, d._src.ty);
+          spans.push({
+            text, spelled: spelled.replace(/\s/g, ''), start: dStart, end: [dStart[0] + (end[0] - start[0]), dStart[1] + (end[1] - start[1])],
+          });
+          const size = formatPdfNumber(op.fontSize);
+          plan.actions.set(key, {
+            replace: {
+              hex: codes.map((c) => c.code.toString(16).padStart(c.nBytes * 2, '0')).join(''),
+              adv: (natural * tz) / op.tz,
+              size: op.fontSize,
+              tz,
+              wrap: {
+                before: [...(face ? [`/${face.tag} ${size} Tf`] : []), `${formatPdfNumber(tz)} Tz`],
+                after: [...(face ? [`/${op.fontTag} ${size} Tf`] : []), `${formatPdfNumber(op.tz)} Tz`],
+              },
+            },
+          });
+        }
+      }
+    }
+    for (const c of glyphOpMap.glyphs) {
+      if (!c._src) continue;
+      const plan = plans.get(c._src.op);
+      if (plan) plan.pens.set(`${c._src.elem}:${c._src.byte}`, [c._src.tx, c._src.ty, c._src.adv]);
+    }
+
+    const { edits, folded } = editsFromPlans(glyphOpMap, plans);
+    const foldedIds = new Set(folded.map((r) => r.id));
+    // Carry over fonts from folded records because their surviving edits still reference those font tags.
+    /** @type {Map<string, NonNullable<TextPatch['fonts']>[number]>} */
+    const fonts = new Map();
+    for (const r of folded) for (const f of r.fonts || []) fonts.set(recordFaceTag(f), f);
+    for (const [tag, f] of faces) fonts.set(tag, f);
+    /** @type {Array<TextPatch>} */
+    const newRecords = [];
+    for (const [streamIdx, list] of edits) {
+      /** @type {TextPatch} */
+      const rec = {
+        type: 'patchText', id: getRandomAlphanum(10), stream: glyphOpMap.streams[streamIdx].stream, edits: list,
+      };
+      if (fonts.size > 0) rec.fonts = [...fonts.values()];
+      newRecords.push(rec);
+    }
+
+    const after = await this.#opMappedPage(pageIndex, dpi, [...recs.filter((r) => !foldedIds.has(r.id)), ...newRecords]);
+    const TOL = 0.02;
+    /** @type {(map: GlyphOpMap, c: PositionedChar) => [number, number]} */
+    const drawnAt = (map, c) => (c._src ? drawnPen(map.ops[c._src.op], c._src.tx, c._src.ty) : [c.x, c.y]);
+    const describe = (/** @type {PositionedChar} */ c) => `"${c.text}" at ${c.x.toFixed(2)},${c.y.toFixed(2)} size ${c.fontSize.toFixed(2)}`;
+    /** @type {Map<string, Array<{ c: PositionedChar, at: [number, number] }>>} */
+    const actual = new Map();
+    for (const d of after.glyphOpMap.glyphs) {
+      const k = charStateKey(d);
+      const list = actual.get(k);
+      if (list) list.push({ c: d, at: drawnAt(after.glyphOpMap, d) });
+      else actual.set(k, [{ c: d, at: drawnAt(after.glyphOpMap, d) }]);
+    }
+    for (const d of glyphOpMap.glyphs) {
+      if (touched.has(d)) continue;
+      const at = drawnAt(glyphOpMap, d);
+      const candidates = actual.get(charStateKey(d)) || [];
+      const j = candidates.findIndex((a) => Math.abs(a.at[0] - at[0]) <= TOL && Math.abs(a.at[1] - at[1]) <= TOL && Math.abs(a.c.fontSize - d.fontSize) <= TOL);
+      if (j === -1) return { declined: `A glyph outside the edited words changed: ${describe(d)} is not drawn there after the edit.` };
+      candidates.splice(j, 1);
+    }
+    /** @type {Map<number, Array<{ c: PositionedChar, at: [number, number] }>>} Remaining retyped glyphs grouped by show operator. */
+    const typedByOp = new Map();
+    for (const list of actual.values()) {
+      for (const e of list) {
+        if (!e.c._src || !e.c.invisible) return { declined: `The patched page draws a glyph the source did not: ${describe(e.c)}.` };
+        const run = typedByOp.get(e.c._src.op);
+        if (run) run.push(e);
+        else typedByOp.set(e.c._src.op, [e]);
+      }
+    }
+    const runs = [...typedByOp.values()];
+    for (const run of runs) run.sort((x, y) => (x.c._src.elem - y.c._src.elem) || (x.c._src.byte - y.c._src.byte));
+    for (const want of spans) {
+      const at = runs.findIndex((run) => Math.abs(run[0].at[0] - want.start[0]) <= TOL && Math.abs(run[0].at[1] - want.start[1]) <= TOL
+        && run.map((e) => e.c.text).join('').replace(/\s/g, '') === want.spelled);
+      if (at === -1) return { declined: `"${want.text}" does not read back at its place.` };
+      const [run] = runs.splice(at, 1);
+      const tail = run[run.length - 1].c;
+      const tailOp = after.glyphOpMap.ops[tail._src.op];
+      const end = drawnPen(tailOp, tail._src.tx + tail._src.ext * tailOp.tm[0], tail._src.ty + tail._src.ext * tailOp.tm[1]);
+      if (Math.hypot(end[0] - want.end[0], end[1] - want.end[1]) > 0.5) return { declined: `"${want.text}" would not end where the word it replaces ends.` };
+    }
+    if (runs.length > 0) return { declined: `The patched page draws a glyph the source did not: ${describe(runs[0][0].c)}.` };
+
+    // Verify parsed words across the whole page too, since glyph edits can change word breaks or merges on untouched words.
+    const changedSources = new Set(changed.map((ch) => ch.source));
+    /** @type {Map<string, Array<OcrWord>>} */
+    const afterByText = new Map();
+    for (const line of after.pageObj.lines) {
+      for (const word of line.words) {
+        const list = afterByText.get(word.text);
+        if (list) list.push(word);
+        else afterByText.set(word.text, [word]);
+      }
+    }
+    for (const line of before.pageObj.lines) {
+      for (const word of line.words) {
+        if (changedSources.has(word)) continue;
+        const list = afterByText.get(word.text) || [];
+        const j = list.findIndex((w) => Math.abs(w.bbox.left - word.bbox.left) <= 1 && Math.abs(w.bbox.top - word.bbox.top) <= 1
+          && Math.abs(w.bbox.right - word.bbox.right) <= 1 && Math.abs(w.bbox.bottom - word.bbox.bottom) <= 1);
+        if (j === -1) return { declined: `"${word.text}", which the edit leaves alone, would not read back as it does now.` };
+        list.splice(j, 1);
+      }
+    }
+    const left = [...afterByText.values()].flat();
+    for (const { source, text } of retyped) {
+      const b = source.bbox;
+      const got = left.filter((w) => {
+        const cx = (w.bbox.left + w.bbox.right) / 2;
+        const cy = (w.bbox.top + w.bbox.bottom) / 2;
+        return cx >= b.left - 1 && cx <= b.right + 1 && cy >= b.top - 1 && cy <= b.bottom + 1;
+      }).sort((x, y) => x.bbox.left - y.bbox.left);
+      const typed = /** @type {string} */ (typedTexts.get(source)).trim().split(/\s+/);
+      if (got.length !== typed.length || got.some((w, i) => w.text !== typed[i] || w.style.opacity !== 0)) {
+        return { declined: `"${text}" would read back as ${got.length ? `"${got.map((w) => w.text).join(' ')}"` : 'nothing'} in the space of the word it replaces.` };
+      }
+      for (const w of got) left.splice(left.indexOf(w), 1);
+    }
+    if (left.length > 0) return { declined: `The patched page would read a word the document does not hold: "${left[0].text}".` };
+    return { records: newRecords, foldedIds: [...foldedIds] };
   }
 
   /**

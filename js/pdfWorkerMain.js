@@ -97,6 +97,13 @@ export class PdfScheduler {
   applyPdfTextEdit = (args) => this.scheduler.addJob('applyPdfTextEdit', args);
 
   /**
+   * The edits to a page's hidden words as content-stream patch records, verified against a re-parse.
+   * @param {Parameters<PdfCore['invisibleTextPatches']>[0]} args
+   * @returns {ReturnType<PdfCore['invisibleTextPatches']>}
+   */
+  getPdfInvisibleTextPatches = (args) => this.scheduler.addJob('getPdfInvisibleTextPatches', args);
+
+  /**
    * The decoded bytes of an embedded file stream (a portfolio member or a plain attachment).
    * @param {{ objNum: number }} args
    */
@@ -263,6 +270,12 @@ export class PdfSchedulerInProcess {
    * @param {{ pageIndex: number, dpi: number, records: ?Array<ContentEdit>, req: import('./pdf/textPatch.js').TextEditRequest, groupId?: string }} args
    */
   applyPdfTextEdit = (args) => this.#core.applyTextEdit(args);
+
+  /**
+   * The edits to a page's hidden words as content-stream patch records, verified against a re-parse.
+   * @param {Parameters<PdfCore['invisibleTextPatches']>[0]} args
+   */
+  getPdfInvisibleTextPatches = (args) => this.#core.invisibleTextPatches(args);
 
   /**
    * The decoded bytes of an embedded file stream (a portfolio member or a plain attachment).

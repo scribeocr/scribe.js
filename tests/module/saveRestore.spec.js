@@ -491,6 +491,7 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
         tablesPage.tables.push(table);
         filing.addBookmark({ title: 'Added', page: 1 });
         filing.pageMetrics[4].rotation = 90;
+        filing.editWords([1], 'Resized word', () => { filing.getPage(1).lines[0].words[0].bbox.right += 2; });
       }
       for (const [layout, options] of LAYOUTS) {
         for (const path of pathsFor(state)) {
@@ -517,6 +518,7 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     // A deleted and a moved page give the saved file a page order that differs from the PDF's.
     filing.deletePages([5]);
     filing.movePages([0], 1);
+    fromSaved.marksAfterPageEdits = filing.inputData.wordsEdited?.slice();
     // The document library saves with these options.
     // Segmenting puts the document-level blocks alone on the first line.
     const sessionOptions = {
@@ -574,7 +576,9 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     fromSaved.unmovedWorkBlocks = Object.keys((await readSavedHead(new Blob(unmoved.parts), true)).blocks);
     const undonePage = fromOcr.getPage(2);
     fromOcr.editWords([undonePage], 'Edited word', () => { undonePage.lines[0].words[0].text = 'EDITED'; });
+    fromSaved.marksWhileEdited = fromOcr.inputData.wordsEdited?.slice();
     fromOcr.undo();
+    fromSaved.marksAfterUndo = fromOcr.inputData.wordsEdited;
     fromSaved.undoneEditChangesText = (await writeSavedDoc(fromOcr)).textChanged;
     fromSaved.undoneWord = fromOcr.getPage(2).lines[0].words[0].text;
     fromOcr.resolveCitation('3');
@@ -825,7 +829,13 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     expect(fromSaved.readChangesText, 'a page read through doc.getPage and not edited was reported as changed text at the next save').toBe(false);
     expect([fromSaved.undoneEditChangesText, fromSaved.undoneWord], 'a word edit that was undone was reported as changed text at the next save, or the word was not put back')
       .toEqual([false, 'Case']);
+    expect([fromSaved.marksWhileEdited, fromSaved.marksAfterUndo], 'a word edit did not mark its page as edited, or undoing the edit left the mark behind')
+      .toEqual([[false, false, true, false, false, false], null]);
     expect(fromSaved.lookupChangesText, 'a citation lookup and an address lookup were reported as changed text at the next save').toBe(false);
+  });
+
+  test('A page with an edited word stays marked through a page delete and a page move', () => {
+    expect(fromSaved.marksAfterPageEdits, 'the mark of the page whose word was edited did not follow the page to its new place').toEqual([true, false, false, false, false]);
   });
 
   test('A document saved with every page deleted reopens with no pages', () => {
@@ -957,7 +967,8 @@ describe('A standard .scribe file survives save and restore unchanged.', () => {
     expect(Object.keys(filledFile).sort(), grew).toEqual([
       'annotations', 'fontState', 'inputData', 'layoutDataTables', 'layoutRegions', 'ocr', 'outline', 'pageDims', 'pageRotations',
     ]);
-    expect(Object.keys(filledFile.inputData).sort(), grew).toEqual(['liftedAnnotationTypes', 'ocrApplied', 'pageStats', 'pdfType', 'requiresOCR']);
+    expect(Object.keys(filledFile.inputData).sort(), grew).toEqual(['liftedAnnotationTypes', 'ocrApplied', 'pageStats', 'pdfType', 'requiresOCR', 'wordsEdited']);
+    expect(filledFile.inputData.wordsEdited, 'the saved file does not record which page had a word edited').toEqual([false, true, false, false, false, false]);
     expect([...emptyStores(filledFile), ...emptyStores(filledFile.inputData, 'inputData.')], 'a store holds nothing in the filled state, so its round trip goes untested').toEqual([]);
   });
 
